@@ -24,31 +24,6 @@ class Network;
 
 namespace workerd {
 
-namespace server {
-// Request entry installs a borrowed identity only for its synchronous JS scope. The loader copies
-// it before asynchronous source retrieval; the inline accessor shares one TLS slot across users.
-inline kj::StringPtr& memoryStartupIdentitySlot() {
-  static thread_local kj::StringPtr identity;
-  return identity;
-}
-inline kj::String captureMemoryStartupIdentity() {
-  return kj::str(memoryStartupIdentitySlot());
-}
-}  // namespace server
-
-// Owned load-time input from the platform's WorkerLoader capability. The factory copies this
-// into the single cxx CoworkerdLoadIdentity value before asynchronous source retrieval.
-struct CoworkerdLoadIdentity {
-  kj::String startupIdentity;
-  bool present = false;
-  kj::String tenant;
-  kj::String workerId;
-  kj::String versionId;
-  uint64_t generation = 0;
-  uint32_t cpuLimitMs = 0;
-  uint32_t memoryLimitMiB = 0;
-};
-
 class WorkerInterface;
 
 // Indicates whether the target worker of a stub had the `allow_irrevocable_stub_storage` compat
@@ -247,11 +222,6 @@ class IoChannelFactory: public virtual kj::Refcounted {
 
     // Address of the client as IP:port on whose behalf this request is being made.
     kj::Maybe<kj::String> clientAddress;
-
-    // Bound by a Coworkerd platform dynamic entrypoint, never inferred from cf or props.
-    // Reporting identity only; it does not change the request or context lifetime.
-    kj::Maybe<kj::String> coworkerdInvocationIdentity;
-    capnp::Capability::Client coworkerdBudgetLifetime = nullptr;
   };
 
   // Parameters that can influence the version of a worker that is used to serve a subrequest.
@@ -527,8 +497,7 @@ class IoChannelFactory: public virtual kj::Refcounted {
   // Use a dynamic Worker loader binding to obtain an Worker by name. If name is null, or if the named Worker doesn't already exist, the callback will be called to fetch the source code from which the Worker should be created.
   virtual kj::Own<WorkerStubChannel> loadIsolate(uint loaderChannel,
       kj::Maybe<kj::String> name,
-      kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource,
-      CoworkerdLoadIdentity identity) {
+      kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) {
     JSG_FAIL_REQUIRE(Error, "Dynamic worker loading is not supported by this runtime.");
   }
 
@@ -542,9 +511,6 @@ class IoChannelFactory: public virtual kj::Refcounted {
   virtual rpc::WorkerdDebugPort::Client getWorkerdDebugPort() {
     JSG_FAIL_REQUIRE(Error, "WorkerdDebugPort bindings are not supported by this runtime.");
   }
-
-  // For the trusted local Coworkerd root loader to carry the same budget into the selected event.
-  virtual capnp::Capability::Client getCoworkerdBudgetLifetime() { return nullptr; }
 
   // Converts a token created with {SubrequestChannel,ActorClassChannel}::getToken() back into a
   // live channel. Default implementations throw.
@@ -621,11 +587,9 @@ class WorkerStubChannel: public kj::Refcounted {
   // As with IoChannelFactory::getSubrequestChannel(), the non-virtual method waits for `props` to
   // resolve first, then calls the virtual method.
   kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypoint(
-      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits,
-      kj::Maybe<kj::String> invocationIdentity = kj::none);
+      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits);
   virtual kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypointResolved(
-      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits,
-      kj::Maybe<kj::String> invocationIdentity) = 0;
+      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) = 0;
 
   // As with IoChannelFactory::getActorClass(), the non-virtual method waits for `props` to
   // resolve first, then calls the virtual method.

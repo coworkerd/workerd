@@ -67,7 +67,6 @@ impl WorkerLoaderNamespace {
         self: &Rc<Self>,
         name: Option<&str>,
         source: KjOwn<DynamicSource>,
-        load_identity: ffi::CoworkerdLoadIdentity,
     ) -> Result<Rc<WorkerStub>> {
         let server = self
             .server
@@ -92,7 +91,6 @@ impl WorkerLoaderNamespace {
                     Weak::clone(&self.server),
                     format!("{}:{name}", self.name),
                     source,
-                    load_identity,
                     Some(on_abort),
                 );
                 self.isolates
@@ -105,7 +103,6 @@ impl WorkerLoaderNamespace {
                 Weak::clone(&self.server),
                 format!("{}:dynamic:{:032x}", self.name, rand::random::<u128>()),
                 source,
-                load_identity,
                 None,
             ),
         };
@@ -116,21 +113,9 @@ impl WorkerLoaderNamespace {
         // an aborted named stub has left the map. A stub dropped before its service exists would
         // leave that service never unlinked.
         let keep = Rc::clone(&stub);
-        let namespace = Rc::downgrade(self);
-        let name = name.map(str::to_owned);
         factory.spawn_detached(async move {
-            // Callers retain the failed result, but a later named load may try fresh source.
-            if keep.startup().await.is_err()
-                && let (Some(namespace), Some(name)) = (namespace.upgrade(), name)
-            {
-                let mut isolates = namespace.isolates.borrow_mut();
-                if isolates
-                    .get(&name)
-                    .is_some_and(|current| Rc::ptr_eq(current, &keep))
-                {
-                    isolates.remove(&name);
-                }
-            }
+            // A startup failure reaches the callers that await the stub.
+            let _ = keep.startup().await;
         });
         Ok(stub)
     }
@@ -160,11 +145,10 @@ impl WorkerStub {
         server: Weak<Server>,
         isolate_name: String,
         source: KjOwn<DynamicSource>,
-        load_identity: ffi::CoworkerdLoadIdentity,
         on_abort: Option<Box<dyn Fn()>>,
     ) -> Rc<Self> {
         let fired = Cell::new(false);
-        let abort_isolate: Box<dyn Fn(&str)> = Box::new(move |_reason| {
+        let abort_isolate: Box<dyn Fn()> = Box::new(move || {
             if fired.replace(true) {
                 return;
             }
@@ -172,16 +156,10 @@ impl WorkerStub {
                 on_abort();
             }
         });
-        let startup = WorkerService::new_dynamic(
-            factory,
-            isolate_name,
-            source,
-            load_identity,
-            server,
-            abort_isolate,
-        )
-        .boxed_local()
-        .shared();
+        let startup =
+            WorkerService::new_dynamic(factory, isolate_name, source, server, abort_isolate)
+                .boxed_local()
+                .shared();
         Rc::new(Self {
             startup,
             unlinked: Cell::new(false),
@@ -233,13 +211,11 @@ impl crate::channels::WorkerStub {
         &self,
         name: KjMaybe<&str>,
         props: KjOwn<Frankenvalue>,
-        invocation_identity: KjMaybe<&str>,
     ) -> Box<SubrequestChannel> {
         SubrequestChannel::new(Rc::new(DynamicEntrypoint {
             stub: Rc::clone(&self.0),
             name: Option::<&str>::from(name).map(str::to_owned),
             props,
-            invocation_identity: Option::<&str>::from(invocation_identity).map(str::to_owned),
         }))
     }
 
@@ -271,17 +247,10 @@ struct DynamicEntrypoint {
     /// `None` is the default entrypoint.
     name: Option<String>,
     props: KjOwn<Frankenvalue>,
-    invocation_identity: Option<String>,
 }
 
 impl Channel for DynamicEntrypoint {
-    fn start_request(
-        &self,
-        mut metadata: KjOwn<RequestMetadata>,
-    ) -> Result<KjOwn<WorkerInterface>> {
-        if let Some(identity) = &self.invocation_identity {
-            ffi::request_metadata_set_coworkerd_invocation_identity(metadata.as_mut(), identity);
-        }
+    fn start_request(&self, metadata: KjOwn<RequestMetadata>) -> Result<KjOwn<WorkerInterface>> {
         let (stub, name) = (Rc::clone(&self.stub), self.name.clone());
         let props = ffi::frankenvalue_clone(&self.props);
         // Starts the request on the started worker. The request keeps the stub alive until it

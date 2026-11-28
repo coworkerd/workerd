@@ -449,22 +449,12 @@ struct Service {
 
     bucket @6 :ClusterBucket;
     # A directory in the cluster's bucket, served over HTTP. Requires `Config.cluster`.
-
-    coworkerdRootLoader @7 :CoworkerdRootLoader;
-    # Private platform capability, bound only into the trusted durable runtime.
   }
 
   # TODO(someday): Allow defining a list of middlewares to stack on top of the service. This would
   #   be a list of Worker names, where each Worker must have a binding called `next`. This
   #   implicitly creates an inherited worker that wraps this service, with the `next` binding
   #   pointing to the service itself (or to the next middleware in the stack).
-}
-
-struct CoworkerdRootLoader {
-  storagePath @0 :Text;
-  # The trusted process configuration's writable root storage directory.
-  plainOnly @1 :Bool = false;
-  # Ordinary process roles accept only namespace-free tenant plans.
 }
 
 struct ClusterBucket {
@@ -790,10 +780,6 @@ struct Worker {
       #        const fetcher = await client.getEntrypoint("service", "entrypoint");
       #
       # This is a workerd-only API intended for local development and testing.
-
-      coworkerdRootLoader @29 :ServiceDesignator;
-      # Private platform capability. getRoot() binds an explicit, dispatch-checked root selection;
-      # inherited fetch() manages load plans. Never place this binding in a tenant worker.
 
       # TODO(someday): dispatch, other new features
     }
@@ -1198,9 +1184,7 @@ struct ExternalServer {
       certificateHost @6 :Text;
     }
 
-    capnp @7 :HttpOptions;
-    # Use WorkerdBootstrap and RpcWorkerInterface for every event, including fetch().
-    # Establish the connection with HTTP CONNECT; capnpConnectHost must be specified.
+    # TODO(someday): Cap'n Proto RPC
   }
 }
 

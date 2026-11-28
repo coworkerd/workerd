@@ -274,19 +274,15 @@ kj::Rc<IoChannelFactory::RpcChannel> IoChannelFactory::makeRestoredRpcChannel(
 }
 
 kj::Rc<IoChannelFactory::SubrequestChannel> WorkerStubChannel::getEntrypoint(
-    kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits,
-    kj::Maybe<kj::String> invocationIdentity) {
+    kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) {
   KJ_IF_SOME(promise, props.resolveCaps(resolveCap)) {
     return kj::rc<PromisedSubrequestChannel>(
-        promise.then([self = addRefToThis(), name = kj::mv(name), limits = kj::mv(limits),
-                         invocationIdentity = kj::mv(invocationIdentity)](
+        promise.then([self = addRefToThis(), name = kj::mv(name), limits = kj::mv(limits)](
                          Frankenvalue props) mutable {
-      return self->getEntrypointResolved(
-          kj::mv(name), kj::mv(props), kj::mv(limits), kj::mv(invocationIdentity));
+      return self->getEntrypointResolved(kj::mv(name), kj::mv(props), kj::mv(limits));
     }));
   } else {
-    return getEntrypointResolved(
-          kj::mv(name), kj::mv(props), kj::mv(limits), kj::mv(invocationIdentity));
+    return getEntrypointResolved(kj::mv(name), kj::mv(props), kj::mv(limits));
   }
 }
 

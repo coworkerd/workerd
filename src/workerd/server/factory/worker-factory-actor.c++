@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-#include "coworkerd-wal-shipper.h"
 #include "worker-factory-impl.h"
 
 #include <workerd/api/actor-state.h>
@@ -169,14 +168,14 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
     : actors(kj::mv(actorsParam)),
       directory(kj::mv(directoryParam)),
       vfsDirectory(directory.map([](kj::Own<const kj::Directory>& d) { return d->clone(); })
-              .orDefault(
-                  [&]() { return kj::newInMemoryDirectory(kj::systemPreciseCalendarClock()); })),
+                       .orDefault([&]() {
+                         return kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+                       })),
       sqliteDirectory(actors->replicated()
               ? kj::heap<ClusterDirectory>(vfsDirectory->clone(), *actors)
               : vfsDirectory->clone()),
       vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
       uniqueKey(kj::mv(uniqueKey)),
-      timer(factory.getImpl().timer),
       alarmScheduler(kj::heap<AlarmScheduler>(kj::systemPreciseCalendarClock(),
           factory.getImpl().timer,
           vfs,
@@ -207,9 +206,6 @@ void ActorStorage::Impl::deleteFacet(
     const kj::Directory& dir, kj::StringPtr rootKey, FacetTreeIndex& index, uint facetId) {
   index.forEachChild(
       facetId, [&](uint childId, kj::StringPtr) { deleteFacet(dir, rootKey, index, childId); });
-  KJ_IF_SOME(name, actors->durable_log_name(toRust(rootKey))) {
-    durableLogFacetDeleted(kj::str(name), facetId);
-  }
   // The database may not exist at all if the facet never ran.
   dir.tryRemove(getSqlitePath(rootKey, facetId));
   dir.tryRemove(getSqlitePath(rootKey, facetId, "-wal"));
@@ -261,34 +257,6 @@ void ActorStorage::Impl::cloneFacet(const kj::Directory& dir,
         .run("PRAGMA wal_checkpoint(TRUNCATE);");
     dir.tryRemove(getSqlitePath(rootKey, dstId, "-wal"));
   }
-}
-
-bool factory_durable_log_enabled() {
-  return durableLogEnabled();
-}
-
-uint64_t factory_durable_log_resident_objects() {
-  return durableResidentLimit();
-}
-
-void actor_namespace_durable_log_residency(
-    const ActorNamespaceHandle&, const DurableResidencyReport& report) {
-  durableLogResidency({.resident = report.resident,
-    .limit = report.limit,
-    .evicted = report.evicted,
-    .woken = report.woken,
-    .wakes = report.wakes,
-    .wakeUsTotal = report.wake_us_total,
-    .wakeUsMax = report.wake_us_max});
-}
-
-::rust::String actor_id_name(const ActorIdHandle& id) {
-  KJ_IF_SOME(obj, id.tryGet<kj::Own<ActorIdFactory::ActorId>>()) {
-    KJ_IF_SOME(name, obj->getName()) {
-      return toRustString(name);
-    }
-  }
-  return ::rust::String();
 }
 
 ActorStorage::ActorStorage(kj::Own<Impl> impl): impl(kj::mv(impl)) {}
@@ -553,20 +521,6 @@ class FacetAlarmHooks final: public ActorSqlite::Hooks {
   }
 };
 
-// Shipped roots report only to the node; they never arm the local scheduler.
-class ShippedRootAlarmHooks final: public ActorSqlite::Hooks {
- public:
-  explicit ShippedRootAlarmHooks(kj::String objectName): objectName(kj::mv(objectName)) {}
-  kj::Promise<void> scheduleRun(
-      kj::Maybe<kj::Date> newAlarmTime, kj::Promise<void> priorTask) override {
-    durableLogAlarm(objectName, 0, newAlarmTime);
-    return kj::READY_NOW;
-  }
-
- private:
-  kj::String objectName;
-};
-
 // The actor's storage: SQLite in the namespace's directory, or an in-memory cache over empty
 // storage when the namespace has no directory. None for an ephemeral actor.
 Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl> storage,
@@ -574,11 +528,7 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     kj::String rootKey,
     kj::Maybe<kj::String> actorName,
     kj::Maybe<::rust::Box<Committer>> committer) {
-  KJ_REQUIRE(!(spec.shipped && spec.replicated),
-      "cluster mode and the node's Durable Object log are mutually exclusive");
   return [storage = kj::mv(storage), durable = spec.durable, facetId = spec.facet_id,
-             shipped = spec.shipped, rootName = kj::str(spec.root_name),
-             facetName = kj::str(spec.facet_name), parentFacetId = spec.parent_facet_id,
              rootKey = kj::mv(rootKey), actorName = kj::mv(actorName),
              committer = kj::mv(committer)](const ActorCache::SharedLru& sharedLru,
              OutputGate& outputGate, ActorCache::Hooks& hooks,
@@ -592,12 +542,7 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     kj::Own<ActorSqlite::Hooks> sqliteHooks;
     kj::Maybe<ActorSqliteHooks&> rootHooks;
     uint selfId = facetId.orDefault(0);
-    auto shippedName = kj::str(rootName.size() == 0 ? rootKey.asPtr() : rootName.asPtr());
-    if (shipped && facetId == kj::none) {
-      // A shipped root's database is authoritative; remove any local scheduler entry.
-      storage->alarmScheduler->deleteAlarm(ActorKey(rootKey.asPtr(), actorName));
-      sqliteHooks = kj::heap<ShippedRootAlarmHooks>(kj::str(shippedName));
-    } else if (facetId == kj::none) {
+    if (facetId == kj::none) {
       auto root =
           kj::heap<ActorSqliteHooks>(kj::addRef(*storage), ActorKey(rootKey.asPtr(), actorName));
       rootHooks = *root;
@@ -612,30 +557,10 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     // also deletes the child facets' storage; that is not transactional with the reset, as it is
     // in production).
     db->run("PRAGMA journal_mode=WAL;");
-    kj::Maybe<kj::Own<DurableLogShipper>> shipper;
-    if (shipped) {
-      DurableObjectName name{
-        .objectName = kj::str(shippedName),
-        .storageId = kj::str(rootKey),
-        .facetId = selfId,
-        .parentFacetId = parentFacetId.orDefault(0),
-        .facetName = kj::str(facetName),
-      };
-      shipper = kj::heap<DurableLogShipper>(*KJ_ASSERT_NONNULL(storage->directory),
-          storage->getSqlitePath(rootKey, selfId, "-wal"_kj),
-          storage->getSqlitePath(rootKey, selfId), kj::mv(name), *db, storage->timer);
-    }
-    DurableLogShipper* shipperPtr = nullptr;
-    KJ_IF_SOME(s, shipper) {
-      shipperPtr = s.get();
-    }
-    db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId, shipperPtr](
+    db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                        SqliteDatabase& db) mutable {
-      // Close descendant actors before deleting their files; preserve cluster reset handling.
       storage->actors->database_reset(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
       db.run("PRAGMA journal_mode=WAL;");
-      // Configure the replacement connection and order RESET before descendant DELETE records.
-      if (shipperPtr != nullptr) shipperPtr->afterReset(db);
       storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
     });
     kj::Function<kj::Promise<void>(SpanParent)> commit = [](SpanParent) -> kj::Promise<void> {
@@ -645,13 +570,6 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
       commit = [c = kj::mv(c)](
                    SpanParent) -> kj::Promise<void> { return result_task_run(c->commit()); };
       committer = kj::none;
-    }
-    KJ_IF_SOME(s, shipper) {
-      commit = [s = kj::mv(s)](SpanParent) mutable -> kj::Promise<void> { return s->onCommit(); };
-    }
-    // Every open reports the persisted value, including none, before ActorSqlite owns the database.
-    if (shipped && facetId == kj::none) {
-      durableLogAlarm(shippedName, 0, readDurableAlarm(*db));
     }
     auto sqlite = kj::heap<ActorSqlite>(kj::mv(db), outputGate, kj::mv(commit), *sqliteHooks);
     KJ_IF_SOME(root, rootHooks) {
@@ -880,10 +798,6 @@ void actor_close_storage(const ActorHandle& actor) {
 kj::Maybe<kj::Rc<HibernationManager>> actor_hibernation_manager(const ActorHandle& actor) {
   return actor.getActor().getHibernationManager().map(
       [](HibernationManager& m) { return kj::Rc<HibernationManager>(m.addRef()); });
-}
-
-bool hibernation_manager_has_connections(const HibernationManager& manager) {
-  return manager.getWebSocketCount() != 0;
 }
 
 kj::Promise<FacetStartInfo> facet_start_resolve(kj::Own<FacetStart> start) {

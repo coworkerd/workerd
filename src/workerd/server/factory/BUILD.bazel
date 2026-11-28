@@ -151,29 +151,14 @@ wd_cc_library(
     name = "worker-factory",
     srcs = [
         "worker-factory.c++",
-        "coworkerd-cpu-limit.c++",
-        "coworkerd-cpu-limit.h",
-        "coworkerd-memory-limit.c++",
-        "coworkerd-memory-limit.h",
-        "coworkerd-steady.c++",
-        "coworkerd-steady.h",
-        "coworkerd-gc.c++",
-        "coworkerd-gc.h",
-        "coworkerd-idle-eviction.c++",
-        "coworkerd-idle-eviction.h",
         "worker-factory-actor.c++",
         "worker-factory-impl.h",
         "worker-factory-listen.c++",
         "worker-factory-rpc.c++",
     ],
-    hdrs = ["coworkerd-channels.h"],
     linkstatic = CC_LIBRARY_LINKSTATIC,
     deps = [
-        ":coworkerd-alarm-limit",
-        ":coworkerd-sandbox",
-        ":coworkerd-wal",
         ":worker-factory-hdrs",
-        "@sqlite3",
         "//src/rust/worker:bridge",
         "//src/workerd/api:memory-cache",
         "//src/workerd/api:pyodide",
@@ -219,12 +204,10 @@ wd_cc_library(
 # V8 on the Rust-owned event loop and builds the worker factory the Rust server runs.
 wd_cc_library(
     name = "bootstrap",
-    srcs = ["bootstrap.c++", "coworkerd-parent-death.h"],
+    srcs = ["bootstrap.c++"],
     linkstatic = CC_LIBRARY_LINKSTATIC,
     deps = [
         ":bootstrap-hdrs",
-        ":coworkerd-sandbox",
-        ":coworkerd-wal",
         ":worker-factory",
         "//src/pyodide:pyodide_extra_capnp",
         "//src/rust/cxx/kj-rs",
@@ -284,10 +267,7 @@ kj_test(
     src = "coworkerd-sandbox-test.c++",
     deps = [
         ":coworkerd-sandbox",
-        ":worker-factory",
         "//src/workerd/jsg",
         "//src/workerd/server:v8-platform-impl",
-        # The factory's bridge reaches the Rust server, which links the bootstrap.
-        "//src/workerd/server/server:workerd-server",
     ],
 )

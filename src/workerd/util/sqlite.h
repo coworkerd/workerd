@@ -40,8 +40,6 @@ using SqliteQueryId = uint64_t;
 class SqlExecutionBudget {
  public:
   enum class Cause { NONE, CPU, WALL, DISCONNECTED };
-  static bool isEnabled();
-  SqlExecutionBudget();
   SqlExecutionBudget(uint64_t eventCpuLimitNs, uint64_t threadCpuDeadlineNs);
   SqlExecutionBudget(uint64_t wallLimitNs, std::function<Cause()> checkDeadline);
   bool hasDeadline() const { return bool(deadlineCheck); }
@@ -53,7 +51,6 @@ class SqlExecutionBudget {
   uint64_t cpuLimitNs, wallLimitNs;
   kj::Maybe<uint64_t> threadCpuDeadline;
   std::function<Cause()> deadlineCheck;
-  uint64_t cpuUsedNs = 0, wallUsedNs = 0;
   Cause cause = Cause::NONE;
   friend class SqliteDatabase;
 };
@@ -539,8 +536,6 @@ class SqliteDatabase {
 
   struct ExecutionScope;
   ExecutionScope* activeExecutionScope = nullptr;
-  uint64_t executionRandomState = 0;
-  bool sampleSqlExecution();
   kj::Maybe<kj::Function<void()>> commitCheck;
   static int progressCallback(void* database) noexcept;
   void handleExecutionLimit(kj::Maybe<int> errorCode, StaticRegulator regulator);
