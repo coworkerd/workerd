@@ -2817,7 +2817,7 @@ struct ThreadedServer {
   std::optional<HomeRetirement> homeVictim;
   const char* lastHomeRefusal = nullptr;
   const char* lastDurableRefusal = nullptr;
-  uint64_t homeRefusals = 0, homeRetirements = 0;
+  uint64_t homeRefusals = 0, homeRetirements = 0, homeResponseSettlingRetries = 0;
   uint64_t durableDescriptorBudget = 0;
   static constexpr auto HOME_RESERVATION = server::DurableAdmission::Resources{
     .threads = 1, .descriptors = 5, .memory = 256 << 10,
@@ -3543,17 +3543,40 @@ struct ThreadedServer {
 
   // The routing lock is held. The home rechecks live actor state before it
   // fences the set, since the router only has each loop's idle snapshot.
+  static bool homeRetirementCandidate(const Thread& thread) {
+    const auto& home = *thread.home;
+    return !home.definition.empty() && !home.stopping && !home.reclaiming && !home.releaseWarmCopy &&
+        !home.pressure.resetting() && !home.admissionTurnDelayed && !home.load.hasRunningTurn() &&
+        home.reservedTrees == home.resident.size();
+  }
+
   bool canReclaimHome(const Thread& thread) const {
     const auto& home = *thread.home;
-    if (home.definition.empty() || home.stopping || home.reclaiming || home.releaseWarmCopy ||
-        home.pressure.resetting() || home.admissionTurnDelayed || home.load.hasRunningTurn() ||
-        home.reservedTrees != home.resident.size()) return false;
+    if (!homeRetirementCandidate(thread)) return false;
     const bool database = home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
     if (database ? (home.reservedTrees != 0 && !home.databaseCanRetire)
                  : home.resident.size() != home.idleObjects.size()) return false;
     return std::ranges::all_of(home.resident, [&](uint64_t tree) {
       return durableAdmission->isIdleTree(tree, thread.homeId);
     });
+  }
+
+  bool hasSettlingObjectHome(server::DurableAdmission::Time now) const {
+    for (const auto& [id, thread]: durableHomes) {
+      const auto& home = *thread->home;
+      if (now < home.databasePreferredUntil || !homeRetirementCandidate(*thread) ||
+          home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) continue;
+      bool settling = false;
+      const bool all = std::ranges::all_of(home.resident, [&](uint64_t tree) {
+        if (durableAdmission->isSettlingTree(tree, id)) {
+          settling = true;
+          return true;
+        }
+        return home.idleObjects.contains(tree) && durableAdmission->isIdleTree(tree, id);
+      });
+      if (all && settling) return true;
+    }
+    return false;
   }
 
   bool requestHomeRetirement(server::DurableAdmission::Time now, bool database, bool needsCopyCredit) {
@@ -3688,6 +3711,13 @@ struct ThreadedServer {
       const bool needsCopyCredit = refusal != nullptr && std::string_view(refusal).starts_with("copy-");
       if (retiringTree || (lackingHome && requestHomeRetirement(now, database, needsCopyCredit))) {
         return {.status = Admission::Status::RETIRING, .refusal = result.refusal};
+      }
+      if (!database && lackingHome && refusal != nullptr &&
+          std::string_view(refusal) == "home-ceiling" && hasSettlingObjectHome(now)) {
+        // Try again on the original lease. The next placement still has to
+        // fence the home and wait for its normal confirmed retirement.
+        ++homeResponseSettlingRetries;
+        return {.status = Admission::Status::RETIRING, .refusal = "home-response-settling"};
       }
       if (refusal != nullptr) {
         lastHomeRefusal = refusal;
@@ -3865,6 +3895,14 @@ struct ThreadedServer {
       // The membrane keeps streams and capabilities alive independently of
       // the timer for the unanswered open.
       co_await scope->transport.wrap(kj::mv(serving));
+      if (const auto* directory = durableLifecycleTestDirectory()) {
+        const auto path = kj::str(directory, "/hold-response-session");
+        const auto fd = open(path.cStr(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+          close(fd);
+          co_await state.io.provider->getTimer().afterDelay(500 * kj::MILLISECONDS);
+        }
+      }
     } catch (const kj::Exception &error) {
       reportDurableFailureForTest("session", error);
     }
@@ -3901,7 +3939,7 @@ struct ThreadedServer {
     }));
   }
 
-  static bool canRetireAtAdmission(ThreadState::DurableRoot &root) {
+  static bool canRetireAtAdmission(ThreadState::DurableRoot &root, bool responseCompleting = false) {
     if (root.resetting || root.closeRequested || root.idleClosing || root.admissionClosing ||
         root.adopting ||
         root.parking != kj::none || root.parked != kj::none || root.idle->hasPending() ||
@@ -3911,9 +3949,16 @@ struct ThreadedServer {
       return false;
     }
     KJ_IF_SOME(context, root.actor->getIoContext()) {
-      if (context.hasCurrentIncomingRequest()) return false;
+      if (!responseCompleting && context.hasCurrentIncomingRequest()) return false;
     }
     return true;
+  }
+
+  void markDurableResponse(ThreadState& state, server::DurableAdmission::Ticket ticket) {
+    auto root = state.durableRoots.find(ticket.tree);
+    if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return;
+    std::lock_guard lock(durableRoutingMutex);
+    durableAdmission->markResponseComplete(ticket, state.durableHome);
   }
 
   // The caller holds the routing lock across the last check and the stop.
@@ -4354,6 +4399,7 @@ struct ThreadedServer {
         ",\"homeReservedBytes\":" + std::to_string(homeMemory) +
         ",\"homeRetirements\":" + std::to_string(homeRetirements) +
         ",\"homeRefusals\":" + std::to_string(homeRefusals) +
+        ",\"homeResponseSettlingRetries\":" + std::to_string(homeResponseSettlingRetries) +
         ",\"lastHomeRefusal\":" +
         (lastHomeRefusal == nullptr ? std::string("null") : "\"" + std::string(lastHomeRefusal) + "\"") +
         ",\"lastDurableRefusal\":" +
@@ -5397,10 +5443,42 @@ class DurableSocketStream final: public kj::WebSocket {
   std::shared_ptr<server::DurableIdleLifecycle> idle;
 };
 
+// Count a fixed reply once its final write settles on the RPC transport.
+// Unknown-length replies are marked after the handler settles.
+class DurableReplyBody final: public kj::AsyncOutputStream {
+ public:
+  DurableReplyBody(kj::Own<kj::AsyncOutputStream> inner, uint64_t remaining,
+      kj::Function<void()>& mark)
+      : inner(kj::mv(inner)), remaining(remaining), mark(mark) {}
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
+    return trackWrite(inner->write(data), data.size());
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    uint64_t bytes = 0;
+    for (auto piece: pieces) bytes += piece.size();
+    return trackWrite(inner->write(pieces), bytes);
+  }
+  kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
+  void abortWrite(kj::Exception&& error) override { inner->abortWrite(kj::mv(error)); }
+
+ private:
+  kj::Own<kj::AsyncOutputStream> inner;
+  uint64_t remaining;
+  kj::Function<void()>& mark;
+  kj::Promise<void> trackWrite(kj::Promise<void> write, uint64_t bytes) {
+    if (remaining == 0) return write;
+    remaining -= kj::min(remaining, bytes);
+    if (remaining != 0) return write;
+    return write.then([&mark = mark] { mark(); });
+  }
+};
+
 class DurableHttp final: public kj::HttpService {
  public:
-  DurableHttp(kj::Own<WorkerInterface> worker, kj::Maybe<DurableSocketStart> socket)
-      : worker(kj::mv(worker)), socket(kj::mv(socket)) {}
+  DurableHttp(kj::Own<WorkerInterface> worker, kj::Maybe<DurableSocketStart> socket,
+      kj::Maybe<kj::Function<void()>> markResponse)
+      : worker(kj::mv(worker)), socket(kj::mv(socket)), markResponse(kj::mv(markResponse)) {}
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -5460,7 +5538,37 @@ class DurableHttp final: public kj::HttpService {
           unsupported("WebSockets in the durable test role");
         }
       }
-      co_await worker->request(method, url, headers, body, response);
+      KJ_IF_SOME(mark, markResponse) {
+        struct TrackingResponse final: Response {
+          TrackingResponse(Response& inner, kj::Function<void()>& mark, bool head)
+              : inner(inner), mark(mark), head(head) {}
+          kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text,
+              const kj::HttpHeaders& headers, kj::Maybe<uint64_t> size) override {
+            auto output = inner.send(status, text, headers, size);
+            answered = true;
+            if (head || status == 204 || status == 304) {
+              mark();
+              return output;
+            }
+            KJ_IF_SOME(length, size) {
+              if (length != 0) return kj::heap<DurableReplyBody>(kj::mv(output), length, mark);
+              mark();
+            }
+            return output;
+          }
+          kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+            return inner.acceptWebSocket(headers);
+          }
+          Response& inner;
+          kj::Function<void()>& mark;
+          bool head;
+          bool answered = false;
+        } tracked(response, mark, method == kj::HttpMethod::HEAD);
+        co_await worker->request(method, url, headers, body, tracked);
+        if (tracked.answered) mark();
+      } else {
+        co_await worker->request(method, url, headers, body, response);
+      }
     } catch (const kj::Exception &error) {
       reportDurableFailureForTest("HTTP event", error);
       throw;
@@ -5470,6 +5578,7 @@ class DurableHttp final: public kj::HttpService {
  private:
   kj::Own<WorkerInterface> worker;
   kj::Maybe<DurableSocketStart> socket;
+  kj::Maybe<kj::Function<void()>> markResponse;
 };
 
 struct DurableAlarmEvent {
@@ -5662,12 +5771,14 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       kj::String bindingIdentity = nullptr,
       kj::Maybe<DurableAlarmEvent> alarm = kj::none,
       kj::Maybe<DurableSocketStart> socket = kj::none,
-      kj::Maybe<DurableSocketEvent> socketEvent = kj::none)
+      kj::Maybe<DurableSocketEvent> socketEvent = kj::none,
+      kj::Maybe<kj::Function<void()>> markResponse = kj::none)
       : state(state),
         worker(kj::mv(worker)),
         bindingSlot(std::move(bindingSlot)),
         bindingIdentity(kj::mv(bindingIdentity)),
-        alarm(kj::mv(alarm)), socket(kj::mv(socket)), socketEvent(kj::mv(socketEvent)) {}
+        alarm(kj::mv(alarm)), socket(kj::mv(socket)), socketEvent(kj::mv(socketEvent)),
+        markResponse(kj::mv(markResponse)) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
     auto &http = state.http;
@@ -5678,7 +5789,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       context.getResults().setHttp(
           http.kjToCapnp(kj::heap<DurableSocketHttp>(kj::mv(worker), kj::mv(event), *state.headers)));
     } else if (state.durableHome) {
-      context.getResults().setHttp(http.kjToCapnp(kj::heap<DurableHttp>(kj::mv(worker), kj::mv(socket))));
+      context.getResults().setHttp(http.kjToCapnp(kj::heap<DurableHttp>(kj::mv(worker), kj::mv(socket), kj::mv(markResponse))));
     } else {
       context.getResults().setHttp(http.kjToCapnp(kj::mv(worker)));
     }
@@ -5695,6 +5806,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
   kj::Maybe<DurableAlarmEvent> alarm;
   kj::Maybe<DurableSocketStart> socket;
   kj::Maybe<DurableSocketEvent> socketEvent;
+  kj::Maybe<kj::Function<void()>> markResponse;
 };
 
 class ChannelBootstrap final: public rpc::WorkerdBootstrap::Server {
@@ -8256,8 +8368,15 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
       root.tree,
     };
   }
+  kj::Maybe<kj::Function<void()>> markResponse;
+  if (!platformDatabase && alarm == kj::none && socketEvent == kj::none) {
+    markResponse = kj::Function<void()>([&server = server, &state = state, ticket = ticket] {
+      server.markDurableResponse(state, ticket);
+    });
+  }
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
-      std::move(slot), kj::mv(identity), kj::mv(alarm), kj::mv(socket), kj::mv(socketEvent)));
+      std::move(slot), kj::mv(identity), kj::mv(alarm), kj::mv(socket), kj::mv(socketEvent),
+      kj::mv(markResponse)));
 }
 
 kj::Promise<void> DurableBootstrap::startEvent(StartEventContext context) {
