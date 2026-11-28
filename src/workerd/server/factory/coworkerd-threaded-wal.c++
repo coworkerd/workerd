@@ -238,7 +238,9 @@ struct Shared {
 
   void checkReservedOpen(const std::string& key) {
     std::lock_guard lock(openMutex);
-    KJ_REQUIRE(negotiated(), STORAGE_UNAVAILABLE);
+    if (!negotiated()) {
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+    }
     auto storage = openStorage.find(key);
     KJ_ASSERT(storage != openStorage.end());
     requireConfirmedClose(storage->second);
@@ -249,7 +251,9 @@ struct Shared {
       uint facet,
       kj::Own<kj::CrossThreadPromiseFulfiller<void>> changed) {
     std::lock_guard lock(openMutex);
-    KJ_REQUIRE(negotiated(), STORAGE_UNAVAILABLE);
+    if (!negotiated()) {
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+    }
     auto& storage = openStorage.try_emplace(key, tree).first->second;
     requireConfirmedClose(storage);
     if (storage.tree == tree && storage.facets.insert(facet).second) return true;
@@ -728,11 +732,14 @@ kj::Promise<ThreadedWalLog::PreparedOpen> ThreadedWalLog::prepareOpen(
     co_await changed.promise;
   }
   auto paf = kj::newPromiseAndCrossThreadFulfiller<DurableWalPosition>();
-  KJ_REQUIRE(ready() &&
-          impl->opens.push({directory, kj::mv(path), kj::mv(paf.fulfiller), reservation}, 1, 1024),
-      STORAGE_UNAVAILABLE);
+  if (!ready() ||
+      !impl->opens.push({directory, kj::mv(path), kj::mv(paf.fulfiller), reservation}, 1, 1024)) {
+    kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+  }
   auto position = co_await paf.promise;
-  KJ_REQUIRE(ready(), STORAGE_UNAVAILABLE);
+  if (!ready()) {
+    kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+  }
   co_return PreparedOpen(position, std::move(reservation));
 }
 
