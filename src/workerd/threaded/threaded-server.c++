@@ -2934,6 +2934,7 @@ struct ThreadedServer {
       uint64_t(std::numeric_limits<int>::max()) - (1ull << 20);
   const uint64_t ordinaryStartLimit = configuredCount(
       "COWORKERD_TEST_ORDINARY_START_LIMIT", ORDINARY_START_LIMIT);
+  const char* const ordinaryJoinGateForTest = getenv("COWORKERD_TEST_ORDINARY_JOIN_GATE");
   const uint64_t ordinaryRotateAt =
       ordinaryStartLimit - std::min<uint64_t>(1ull << 16, ordinaryStartLimit / 2);
   // Only accessed with durableRoutingMutex held. IDs are never reused.
@@ -3097,9 +3098,13 @@ struct ThreadedServer {
     reapRetired();
     for (uint32_t i = 0; i < 8 && evictOne(nullptr, true); ++i) {}
     std::vector<std::weak_ptr<Slot>> snapshot;
+    uint64_t exitedOwners = 0, descriptors = 0;
     {
       std::lock_guard lock(registryMutex);
       snapshot = residentSnapshot(registry, retiredSlots);
+      descriptors = ordinaryDescriptorsReserved;
+      for (const auto& [_, owner]: ordinaryOwners)
+        exitedOwners += owner->exited.load(std::memory_order_acquire);
     }
     auto quote = [](const std::string &value) {
       capnp::MallocMessageBuilder arena;
@@ -3149,9 +3154,15 @@ struct ThreadedServer {
     json += "],\"createdIsolates\":" + std::to_string(compilations.load()) +
         ",\"copyThreadStarts\":" + std::to_string(ordinaryOwnerStarts.load()) +
         ",\"copyThreads\":" + std::to_string(liveThreads.load()) +
+        ",\"copyThreadsExitedAwaitingJoin\":" + std::to_string(exitedOwners) +
+        ",\"copyCpuUsedPermille\":" + std::to_string(ordinaryCpuUsedPermille.load()) +
+        ",\"copyCpuCapacityPermille\":" + std::to_string(ordinaryCpuPermille) +
         ",\"rotateForThreadStarts\":" +
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
         ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
+        ",\"descriptors\":" + std::to_string(descriptors) +
+        ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
+        ",\"copyThreadChargeBytes\":" + std::to_string(ordinaryOwnerBytes) +
         ",\"memoryMaximum\":" + std::to_string(resources->memoryMaximum) +
         ",\"admissionMaximum\":" + std::to_string(resources->admissionMaximum) +
         ",\"pressureTerminations\":" + std::to_string(resources->pressureTerminations.load()) +
@@ -4583,6 +4594,8 @@ struct ThreadedServer {
   }
 
   void reapOrdinaryOwners() {
+    // Wait outside the directory lock so test traffic sees the real fence.
+    if (ordinaryJoinGateForTest != nullptr && access(ordinaryJoinGateForTest, F_OK) == 0) return;
     std::vector<OrdinaryOwner*> exited;
     {
       std::lock_guard lock(registryMutex);
