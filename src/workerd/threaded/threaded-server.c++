@@ -4933,7 +4933,9 @@ struct ThreadedServer {
         best = owner.inFlight;
       }
     }
-    const bool grow = loaded > 0 && !transitioning && busy >= loaded * ORDINARY_GROW_PERMILLE &&
+    // A recent busy window can outlast a burst. Grow only when each loaded
+    // owner still has work at this claim.
+    const bool grow = loaded > 0 && best > 0 && !transitioning && busy >= loaded * ORDINARY_GROW_PERMILLE &&
         nodeCpuHeadroom && ordinaryCpuUsedPermille.load() + ORDINARY_GROW_PERMILLE <= ordinaryCpuPermille;
     if (target == nullptr && bootstrap != nullptr) target = bootstrap;
     if (target == nullptr && transitioning) return ORDINARY_HANDOFF_PENDING;
