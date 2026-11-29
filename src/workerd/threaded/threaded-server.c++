@@ -2895,7 +2895,6 @@ struct ThreadedServer {
     std::shared_ptr<Slot> resident;
     struct Call {
       kj::AutoCloseFd socket;
-      uint64_t memory = 0;
       uint64_t routingAt = 0;
       uint64_t queuedAt = 0;
     };
@@ -2926,7 +2925,13 @@ struct ThreadedServer {
     return uint64_t(stack) + guard + (256ull << 10);
   }
   const uint64_t ordinaryOwnerBytes = ordinaryOwnerMemory();
-  static constexpr uint64_t ORDINARY_CALL_BYTES = 256ull << 10;
+  static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 100000000;
+  static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 500000000;
+  // The reader and writer share this whole-message ceiling. It includes the
+  // 32 MiB application payload and the existing space for RPC encoding.
+  static constexpr uint64_t ORDINARY_RPC_WORDS = (64ull << 20) / sizeof(capnp::word);
+  kj::AutoCloseFd ordinaryRssFd;
+  uint64_t ordinaryRssBytes = 0, ordinaryRssSampledAt = 0;  // registryMutex
   static constexpr uint64_t ORDINARY_OWNER_DESCRIPTORS = 6;
   // Keep room for process infrastructure, control connections and maintenance.
   static constexpr uint64_t ORDINARY_DESCRIPTOR_HEADROOM = 256;
@@ -3066,6 +3071,12 @@ struct ThreadedServer {
     registerRoleFatalHandler(durableAdmission.has_value(), &v8::V8::SetFatalErrorHandler);
     // With the V8 sandbox: a process whose sandbox is not secure never loads a Worker (exit 78).
     server::requireSecureSandbox();
+    if (!durableStorage) {
+      auto fd = configuredCount("COWORKERD_ORDINARY_RSS_FD", 0);
+      KJ_REQUIRE(fd <= INT_MAX, "invalid ordinary RSS descriptor");
+      ordinaryRssFd = kj::AutoCloseFd(fd == 0 ? open("/proc/self/statm", O_RDONLY | O_CLOEXEC) : int(fd));
+      KJ_REQUIRE(ordinaryRssFd.get() >= 0, "ordinary RSS measurement is unavailable");
+    }
     resources->reclaimWake = managerWake;
     server::coworkerdServing();
     fprintf(stderr, "[threaded-start] {\"event\":\"steady-start\"}\n");
@@ -3098,11 +3109,12 @@ struct ThreadedServer {
     reapRetired();
     for (uint32_t i = 0; i < 8 && evictOne(nullptr, true); ++i) {}
     std::vector<std::weak_ptr<Slot>> snapshot;
-    uint64_t exitedOwners = 0, descriptors = 0;
+    uint64_t exitedOwners = 0, descriptors = 0, residentBytes = 0;
     {
       std::lock_guard lock(registryMutex);
       snapshot = residentSnapshot(registry, retiredSlots);
       descriptors = ordinaryDescriptorsReserved;
+      residentBytes = ordinaryRssBytes;
       for (const auto& [_, owner]: ordinaryOwners)
         exitedOwners += owner->exited.load(std::memory_order_acquire);
     }
@@ -3160,6 +3172,8 @@ struct ThreadedServer {
         ",\"rotateForThreadStarts\":" +
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
         ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
+        ",\"processRssBytes\":" + std::to_string(residentBytes) +
+        ",\"claimHeadroomBytes\":" + std::to_string(resources->memoryMaximum - resources->admissionMaximum) +
         ",\"descriptors\":" + std::to_string(descriptors) +
         ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
         ",\"copyThreadChargeBytes\":" + std::to_string(ordinaryOwnerBytes) +
@@ -4624,12 +4638,19 @@ struct ThreadedServer {
     // duration of maintenance, independent of all ordinary execution owners.
     jsg::IsolateThreadExitScope isolateThreadExit;
     ThreadState state;
+    auto nextRssSample = nowNs();
+    sampleOrdinaryRss(nextRssSample);
+    nextRssSample += ORDINARY_RSS_SAMPLE_NS;
     ready.store(true, std::memory_order_release);
     auto measuredAt = nowNs();
     auto usedCpu = nowNs(CLOCK_PROCESS_CPUTIME_ID);
     for (;;) {
       reapOrdinaryOwners();
       const auto now = nowNs();
+      if (now >= nextRssSample) {
+        sampleOrdinaryRss(now);
+        nextRssSample = now + ORDINARY_RSS_SAMPLE_NS;
+      }
       if (now - measuredAt >= 250000000) {
         const auto cpu = nowNs(CLOCK_PROCESS_CPUTIME_ID);
         ordinaryCpuUsedPermille.store((cpu - usedCpu) * 1000 / (now - measuredAt));
@@ -4656,6 +4677,28 @@ struct ThreadedServer {
     }
   }
 
+  void sampleOrdinaryRss(uint64_t at) {
+    // The node reads the same statm resident field for process rotation.
+    char statm[128];
+    ssize_t size;
+    do {
+      size = pread(ordinaryRssFd.get(), statm, sizeof(statm), 0);
+    } while (size < 0 && errno == EINTR);
+    uint64_t pages = 0;
+    if (size > 0) {
+      const auto end = statm + size;
+      auto field = std::find(statm, end, ' ');
+      if (field < end) {
+        const auto parsed = std::from_chars(field + 1, end, pages);
+        if (parsed.ec != std::errc() || parsed.ptr == end || *parsed.ptr != ' ') pages = 0;
+      }
+    }
+    static const auto pageBytes = uint64_t(sysconf(_SC_PAGESIZE));
+    std::lock_guard lock(registryMutex);
+    ordinaryRssBytes = pages * pageBytes;
+    ordinaryRssSampledAt = at;
+  }
+
   uint64_t ordinaryBusy(const OrdinaryOwner& owner) const {
     if (!owner.resident || !owner.resident->complete.load()) return 0;
     return KJ_ASSERT_NONNULL(owner.resident->busy)->window.sample().permille();
@@ -4680,17 +4723,14 @@ struct ThreadedServer {
   // A prefix reaches this method before any capabilities or Worker code for
   // this call exist. The directory lock serializes the claim and idle fencing.
   const char* routeOrdinary(kj::AutoCloseFd& socket, std::string_view route,
-      uint32_t envelopeBytes = 0, bool nodeCpuHeadroom = true) {
+      bool nodeCpuHeadroom = true) {
     const auto routingAt = traceForTest() ? nowNs() : 0;
     if (!ready.load(std::memory_order_acquire)) return "startup";
     std::lock_guard lock(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return "descriptors";
-    // Hold the baseline RPC/I/O charge and the envelope's raw and decoded
-    // copies until its connection and background drain have ended.
-    const auto charge = ORDINARY_CALL_BYTES + uint64_t(envelopeBytes) * 2;
-    if (!reserveOrdinaryBytes(charge)) return "memory";
-    bool dispatched = false;
-    KJ_DEFER(if (!dispatched) resources->change(charge, 0, 0, 0));
+    if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
+      return "memory-sample-unavailable";
+    if (ordinaryRssBytes > resources->admissionMaximum) return "memory";
 
     const auto prefix = std::string(route) + "/";
     OrdinaryOwner* target = nullptr;
@@ -4727,12 +4767,10 @@ struct ThreadedServer {
       return nullptr;
     }
     call.socket = kj::mv(socket);
-    call.memory = charge;
     call.routingAt = routingAt;
     if (routingAt != 0) call.queuedAt = nowNs();
     ++target->inFlight;
     ++ordinaryDescriptorsReserved;
-    dispatched = true;
     wakeOwner(*target);
     return nullptr;
   }
@@ -4845,10 +4883,9 @@ struct ThreadedServer {
               (unsigned long long)call.routingAt, (unsigned long long)call.queuedAt,
               (unsigned long long)nowNs());
         }
-        state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::defer([&, memory = call.memory] {
+        state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::defer([&] {
           std::lock_guard lock(registryMutex);
           --ordinaryDescriptorsReserved;
-          resources->change(memory, 0, 0, 0);
           if (--owner.inFlight == 0) owner.idleSince = nowNs();
           wakeOwner(owner);
         })));
@@ -4938,8 +4975,12 @@ struct ThreadedServer {
     kj::TaskSet background(state.errors);
     try {
       auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(fd));
-      capnp::TwoPartyServer session(kj::heap<Bootstrap>(*this, state, background));
-      co_await session.accept(*stream);
+      capnp::ReaderOptions options;
+      options.traversalLimitInWords = ORDINARY_RPC_WORDS;
+      capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+      auto rpc = capnp::makeRpcServer(network,
+          capnp::Capability::Client(kj::heap<Bootstrap>(*this, state, background)));
+      co_await network.onDisconnect();
     } catch (const kj::Exception& exception) {
       // Never print the request or connection details.
       if (exception.getType() != kj::Exception::Type::DISCONNECTED)
@@ -8904,14 +8945,16 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         kj::AutoCloseFd socket(fd);
         const char* refusal = "loop-start";
         auto error = kj::runCatchingExceptions([&] {
-          refusal = server.routeOrdinary(socket, route, envelopeBytes, growth == 'g');
+          refusal = envelopeBytes < server.ORDINARY_RPC_WORDS * sizeof(capnp::word)
+              ? server.routeOrdinary(socket, route, growth == 'g')
+              : "memory";
         });
         if (error != kj::none) server.growthFailures.fetch_add(1);
         if (refusal != nullptr && socket.get() >= 0) {
           auto reason = std::string_view(refusal);
           char status = reason == "copy-detaching" ? 'I'
               : reason == "generation-draining" ? 'G'
-              : reason == "startup" || reason == "loop-start" ? 'S' : 'R';
+              : reason == "startup" || reason == "loop-start" || reason == "memory-sample-unavailable" ? 'S' : 'R';
           auto reply = kj::str(status, refusal);
           (void)!send(fd, reply.begin(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
         }

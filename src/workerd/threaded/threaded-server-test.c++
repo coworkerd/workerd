@@ -175,27 +175,29 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
   };
 
-  // Adjust the reservation ledger without actually allocating the memory.
+  // Inject observations at the claim boundary without allocating memory.
   auto [memoryRejected, memoryUnused] = socket();
-  auto charge = server.resources->admissionMaximum - base -
-      ThreadedServer::ORDINARY_CALL_BYTES + 1;
-  KJ_REQUIRE(server.resources->change(0, charge, 0, 0, true));
+  auto unavailable = server.routeOrdinary(memoryRejected, route);
+  KJ_REQUIRE(unavailable != nullptr);
+  KJ_EXPECT(kj::StringPtr(unavailable) == "memory-sample-unavailable");
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = server.resources->admissionMaximum + 1;
   auto refusal = server.routeOrdinary(memoryRejected, route);
   KJ_REQUIRE(refusal != nullptr);
   KJ_EXPECT(kj::StringPtr(refusal) == "memory");
+  KJ_EXPECT(memoryRejected.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
-  KJ_REQUIRE(server.resources->change(charge, 0, 0, 0));
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  server.ordinaryRssBytes = server.resources->admissionMaximum;
 
   auto [child, node] = socket();
-  constexpr uint32_t envelopeBytes = 4096;
-  if (auto* failure = server.routeOrdinary(child, route, envelopeBytes)) KJ_FAIL_REQUIRE(failure);
+  if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
   KJ_REQUIRE(child.get() == -1);
   char receipt;
   KJ_SYSCALL(read(node.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == base + ThreadedServer::ORDINARY_CALL_BYTES +
-      2 * envelopeBytes + server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -211,6 +213,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
 
   // This fixture owns reaping. The exit notification is the synchronization
   // point and the old owner is still fenced in the directory.
+  server.ordinaryRssSampledAt = nowNs();
   auto [retry, retryPeer] = socket();
   auto detaching = server.routeOrdinary(retry, route);
   KJ_REQUIRE(detaching != nullptr);
@@ -231,6 +234,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
 
   server.ordinaryOwnerStarts.store(server.ordinaryStartLimit);
+  server.ordinaryRssSampledAt = nowNs();
   auto [drained, drainedPeer] = socket();
   failure = server.routeOrdinary(drained, route);
   KJ_REQUIRE(failure != nullptr);
