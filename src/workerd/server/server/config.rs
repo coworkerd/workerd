@@ -65,7 +65,6 @@ use crate::worker::WorkerService;
 pub struct Factory {
     inner: KjOwn<ffi::WorkerFactory>,
     loopback: Loopback,
-    residency: Rc<crate::actor::ResidencyCoordinator>,
 }
 
 impl Factory {
@@ -74,7 +73,6 @@ impl Factory {
         Self {
             inner,
             loopback: Loopback::default(),
-            residency: crate::actor::ResidencyCoordinator::new(),
         }
     }
 
@@ -82,11 +80,6 @@ impl Factory {
     #[must_use]
     pub fn loopback(&self) -> &Loopback {
         &self.loopback
-    }
-
-    /// The one residency budget and report stream shared by this run's namespaces.
-    pub(crate) fn residency(&self) -> &Rc<crate::actor::ResidencyCoordinator> {
-        &self.residency
     }
 
     /// The factory, for the bridge functions.
@@ -424,7 +417,6 @@ pub enum Service {
     /// the rest of the config can be checked.
     Leaf(Rc<dyn Channel>),
     Disk(Rc<DiskDirectoryService>),
-    RootLoader(Rc<crate::root_loader::RootRegistry>),
 }
 
 impl Service {
@@ -435,7 +427,6 @@ impl Service {
             Self::Worker(worker) => worker.default_entrypoint(),
             Self::Leaf(channel) => Rc::clone(channel),
             Self::Disk(disk) => Rc::clone(disk) as Rc<dyn Channel>,
-            Self::RootLoader(loader) => Rc::clone(loader) as Rc<dyn Channel>,
         }
     }
 
@@ -620,11 +611,6 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        for service in self.services.0.values() {
-            if let Service::RootLoader(loader) = service {
-                loader.shutdown();
-            }
-        }
         // Actors may have background work, which aborting them cancels. The run's background
         // tasks (tasks.rs) go too: one may hold an actor, and so its class's worker.
         self.abort_all_actors(Some(&kj::disconnected!("Server shutting down.")));
@@ -1509,12 +1495,6 @@ impl Server {
         let handle = Box::new(ServerHandle(Rc::downgrade(&server)));
         ffi::factory_set_server(server.factory.raw(), handle);
 
-        for service in server.services.0.values() {
-            if let Service::RootLoader(roots) = service {
-                roots.set_server(Rc::downgrade(&server));
-            }
-        }
-
         // Third pass: the links.
         for (name, worker) in server.workers() {
             tolerate_deployment(&server.report, name, server.link_worker(name, worker))?;
@@ -1528,48 +1508,6 @@ impl Server {
         }
         server.report.report_broken();
         Ok(server)
-    }
-
-    /// Resolves a platform-supplied root bridge target. Native root creation stays private.
-    pub(crate) fn root_binding(
-        &self,
-        service: &str,
-        entrypoint: Option<&str>,
-        props: &serde_json::Value,
-    ) -> Result<Rc<dyn Channel>> {
-        let worker = self
-            .services
-            .0
-            .get(service)
-            .and_then(Service::as_worker)
-            .ok_or_else(|| {
-                kj::failed!("root bridge target must be a configured platform worker")
-            })?;
-        worker
-            .entrypoint(
-                entrypoint,
-                Some(ffi::frankenvalue_from_json(&props.to_string())),
-                false,
-            )
-            .ok_or_else(|| kj::failed!("root bridge entrypoint missing"))
-    }
-
-    pub(crate) fn root_platform_worker(
-        &self,
-        service: &str,
-        class: &str,
-    ) -> Result<Rc<WorkerService>> {
-        self.services
-            .0
-            .get(service)
-            .and_then(Service::as_worker)
-            .filter(|worker| worker.has_actor_class(class))
-            .cloned()
-            .ok_or_else(|| kj::failed!("root platform class must belong to a configured worker"))
-    }
-
-    pub(crate) fn has_configured_namespace_key(&self, key: &str) -> bool {
-        self.namespaces_by_unique_key.contains_key(key)
     }
 
     /// Resolves everything `worker`'s config names into its channel table.
@@ -1858,17 +1796,6 @@ async fn make_service(
                     .map(Service::Disk),
             ))
         }
-        Ok(service::Which::CoworkerdRootLoader(conf)) => {
-            let conf = conf.map_err(capnp_error)?;
-            if !factory.experimental() {
-                return Err(kj::failed!(
-                    "the private root loader requires --experimental"
-                ));
-            }
-            let storage = text(conf.get_storage_path())?;
-            crate::root_loader::RootRegistry::new(Rc::clone(factory), storage, conf.get_plain_only())
-                .map(Service::RootLoader)
-        }
         // Made once the cluster is joined (`make_bucket_services`).
         Ok(service::Which::Bucket(_)) => Ok(Service::Leaf(Rc::new(InvalidConfigChannel))),
         Err(capnp::NotInSchema(_)) => {
@@ -1912,19 +1839,6 @@ impl ServerHandle {
         persistent: bool,
     ) -> Result<Box<ActorClassChannel>> {
         let class_name: Option<&str> = class_name.into();
-        let server = self.server()?;
-        for service in server.services.0.values() {
-            if let Service::RootLoader(roots) = service {
-                if let Some(class) = roots.exported_class(
-                    service_name,
-                    class_name.unwrap_or("default"),
-                    Some(ffi::frankenvalue_clone(&props)),
-                    persistent,
-                ) {
-                    return Ok(ActorClassChannel::new(class));
-                }
-            }
-        }
         self.server()?
             .stub_worker(service_name)?
             .actor_class(class_name, Some(props), persistent)
@@ -1945,13 +1859,6 @@ impl ServerHandle {
         persistent: bool,
     ) -> Result<Box<SubrequestChannel>> {
         let server = self.server()?;
-        for service in server.services.0.values() {
-            if let Service::RootLoader(roots) = service {
-                if let Some(namespace) = roots.namespace_by_key(unique_key) {
-                    return Ok(SubrequestChannel::new(namespace.channel(id, persistent)));
-                }
-            }
-        }
         let namespace = server
             .namespaces_by_unique_key
             .get(unique_key)

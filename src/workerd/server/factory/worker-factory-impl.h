@@ -7,8 +7,6 @@
 // The private state behind worker-factory.h, shared by the factory's source files.
 
 #include "worker-factory.h"
-#include "coworkerd-cpu-limit.h"
-#include "coworkerd-idle-eviction.h"
 
 #include <workerd/api/bench.h>
 #include <workerd/io/actor-sqlite.h>
@@ -133,7 +131,6 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   // Background work no request owns: container cleanup, trace delivery, and the Rust server's
   // tasks (factory_spawn). Declared last, so that it is destroyed first: a task may hold anything
   // else here.
-  std::shared_ptr<IdleReaper> idleReaper;
   kj::TaskSet tasks;
   // How many tasks factory_spawn has added; factory_settle_tasks waits for it to stop growing.
   uint64_t spawnCount = 0;
@@ -176,7 +173,6 @@ class WorkerTimerChannel final: public TimerChannel {
 class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::ErrorHandler {
  public:
   Impl(const WorkerFactory& factory, kj::String name);
-  ~Impl() noexcept(false);
 
   const WorkerFactory& factory;
   kj::String name;
@@ -198,12 +194,6 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::Vector<kj::Rc<IoChannelFactory::RpcChannel>> rpcChannels;
   kj::Maybe<kj::String> accessBlobHeader;
   bool isDynamic = false;
-  kj::Maybe<CoworkerdWorkerIdentity> coworkerdIdentity;
-  IdleWorkerRef idleWorker;
-  bool idleReady = false;
-  // LinkedChannels owns loopback references; worker_unlink releases this copy first.
-  kj::Maybe<::rust::Box<ChannelFactory>> idleChannels;
-  kj::Own<CpuIsolateLimitEnforcer> cpuLimits;
 
   kj::Maybe<kj::Own<const Worker>> worker;
   // Held from compilation until `worker_set_ctx_exports()` fills the object in; none for a worker
@@ -240,7 +230,6 @@ class ActorStorage::Impl final: public kj::Refcounted {
   kj::Own<const kj::Directory> sqliteDirectory;
   SqliteDatabase::Vfs vfs;
   kj::String uniqueKey;
-  kj::Timer& timer;
   kj::Own<AlarmScheduler> alarmScheduler;
 
   // The facet index of the root actor `rootKey`, read from disk for one operation; none when it

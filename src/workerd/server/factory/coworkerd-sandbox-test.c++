@@ -1,7 +1,6 @@
 // The V8 sandbox in Coworkerd's build (--config=coworkerd-sandbox): its layout, V8's secure mode
 // for the process and for every isolate group, and the two places where the embedder must place
 // bytes in the right group's sandbox.
-#include "coworkerd-memory-limit.h"
 #include "coworkerd-sandbox.h"
 
 #include <workerd/jsg/sandbox.h>
@@ -123,24 +122,6 @@ KJ_TEST("every isolate group has its own secure sandbox") {
       KJ_EXPECT(bases[i] + 136 * GiB <= bases[j] || bases[j] + 136 * GiB <= bases[i], i, j);
     }
   }
-}
-
-KJ_TEST("a memory-limited isolate allocates its ArrayBuffers in its own sandbox") {
-  auto group = jsg::newIsolateGroup();
-  auto other = jsg::newIsolateGroup();
-  auto state = std::make_shared<std::atomic<IsolateLimitCause>>(IsolateLimitCause::NONE);
-  auto limit = std::make_shared<IsolateMemoryLimit>(64, state, group);
-  GroupIsolate entry(group, limit);
-  v8::Locker locker(entry.isolate);
-  v8::Isolate::Scope scope(entry.isolate);
-  // A backing store through the isolate's allocator; V8 checks that it lies in the isolate's sandbox.
-  auto store = v8::ArrayBuffer::NewBackingStore(entry.isolate, 1 << 20);
-  KJ_EXPECT(group.SandboxContains(store->Data()));
-  KJ_EXPECT(!other.SandboxContains(store->Data()));
-  KJ_EXPECT(limit->bufferBytes.load() >= size_t(1) << 20);
-  // V8's maximum is the group's pool, not the 64 MiB limit, which allocate() enforces itself
-  // (r50 §6.5 B2).
-  KJ_EXPECT(limit->MaxAllocationSize() == SANDBOX_POOL_BYTES);
 }
 
 KJ_TEST("a byte view of an ArrayBuffer decodes to the same bytes in its isolate's sandbox") {

@@ -35,27 +35,11 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <ctime>
 
 namespace workerd {
 
 namespace {
-uint64_t sqlLimitSetting(const char* key, uint64_t fallback) {
-  const char* value = std::getenv(key);
-  if (value == nullptr || *value == '\0') return fallback;
-  char* end;
-  auto result = std::strtoull(value, &end, 10);
-  return *end == '\0' && result > 0 && result <= 60000 ? result : fallback;
-}
-uint64_t sqlCpuLimitNs() {
-  static const auto value = sqlLimitSetting("COWORKERD_SQL_CPU_LIMIT_MS", 200) * 1000000;
-  return value;
-}
-uint64_t sqlWallLimitNs() {
-  static const auto value = sqlLimitSetting("COWORKERD_SQL_WALL_LIMIT_MS", 800) * 1000000;
-  return value;
-}
 uint64_t sqlWallNow() noexcept {
 #if defined(CLOCK_MONOTONIC_COARSE)
   struct timespec value;
@@ -75,13 +59,8 @@ uint64_t sqlCpuNow() noexcept {
 }
 constexpr int SQL_PROGRESS_INSTRUCTIONS = 1000;
 constexpr uint64_t SQL_CPU_SAMPLE_NS = 1000000;
-constexpr uint64_t SQL_CPU_SAMPLING_WEIGHT = 16;
-constexpr uint64_t SQL_CPU_SAMPLING_CAP_NS = 250000;
 }
 
-bool SqlExecutionBudget::isEnabled() { return sqlCpuLimitNs() != 0 || sqlWallLimitNs() != 0; }
-SqlExecutionBudget::SqlExecutionBudget()
-    : cpuLimitNs(sqlCpuLimitNs()), wallLimitNs(sqlWallLimitNs()) {}
 SqlExecutionBudget::SqlExecutionBudget(uint64_t eventCpuLimitNs, uint64_t threadCpuDeadlineNs)
     : cpuLimitNs(eventCpuLimitNs),
       wallLimitNs(kj::maxValue),
@@ -96,23 +75,7 @@ kj::String SqlExecutionBudget::describe() const {
   if (cause == Cause::DISCONNECTED) return kj::str("SQL client disconnected");
   const bool cpu = cause == Cause::CPU;
   return kj::str("SQL_LIMIT_EXCEEDED: ", cpu ? "cpu" : "wall", " limit ",
-      (cpu ? cpuLimitNs : wallLimitNs) / 1000000, "ms exceeded",
-      cpu && threadCpuDeadline == kj::none
-          ? " (short SQL CPU is sampled; long native segments are measured)"
-          : "");
-}
-
-bool SqliteDatabase::sampleSqlExecution() {
-  if (executionRandomState == 0) {
-    getEntropy(kj::asBytes(executionRandomState));
-    if (executionRandomState == 0) executionRandomState = 0x9e3779b97f4a7c15ull;
-  }
-  auto value = executionRandomState;
-  value ^= value >> 12;
-  value ^= value << 25;
-  value ^= value >> 27;
-  executionRandomState = value;
-  return ((value * 2685821657736338717ull) >> 32) % SQL_CPU_SAMPLING_WEIGHT == 0;
+      (cpu ? cpuLimitNs : wallLimitNs) / 1000000, "ms exceeded");
 }
 
 struct SqliteDatabase::ExecutionScope {
@@ -120,102 +83,35 @@ struct SqliteDatabase::ExecutionScope {
   SqliteDatabase& database;
   std::shared_ptr<SqlExecutionBudget> budget;
   ExecutionScope* previous;
-  uint64_t cpuStarted = 0, wallStarted = 0, lastCpuSampleWall = 0;
-  uint64_t measuredCpuNs = 0;
-  bool running = false;
-  bool sampled = false, sawCallback = false;
+  uint64_t lastCpuSampleWall = 0;
 
   ExecutionScope(SqliteDatabase& database, StaticRegulator regulator)
       : database(database), budget(regulator->getSqlExecutionBudget()),
         previous(database.activeExecutionScope) {
-    // Acquire entropy before installing this stack scope: the random source may throw.
-    const bool enter = budget && !check(CheckMode::BOUNDARY);
-    if (enter && !budget->hasDeadline() && budget->threadCpuDeadline == kj::none)
-      sampled = database.sampleSqlExecution();
-    if (previous != nullptr) previous->pause();
     database.activeExecutionScope = this;
-    if (enter && !check(CheckMode::BOUNDARY)) resume();
+    check(CheckMode::BOUNDARY);
   }
   ~ExecutionScope() noexcept {
-    pause();
-    if (budget) {
-      if (sawCallback) {
-        budget->cpuUsedNs += measuredCpuNs;
-      } else if (sampled) {
-        // A slow callback-free segment does not represent the other unsampled segments.
-        const auto weighted = kj::min(measuredCpuNs, SQL_CPU_SAMPLING_CAP_NS);
-        budget->cpuUsedNs += weighted * SQL_CPU_SAMPLING_WEIGHT + measuredCpuNs - weighted;
-      }
-    }
     database.activeExecutionScope = previous;
-    if (previous != nullptr) previous->resume();
-  }
-  void resume() noexcept {
-    if (!budget || budget->hasDeadline()) return;
-    wallStarted = lastCpuSampleWall = sqlWallNow();
-    cpuStarted = sampled || sawCallback ? sqlCpuNow() : 0;
-    running = true;
-  }
-  void pause() noexcept {
-    if (!running) return;
-    const auto wall = sqlWallNow();
-    if (cpuStarted) {
-      const auto cpu = sqlCpuNow();
-      if (cpu >= cpuStarted) measuredCpuNs += cpu - cpuStarted;
-    }
-    budget->wallUsedNs += wall - wallStarted;
-    running = false;
   }
   bool check(CheckMode mode = CheckMode::PROGRESS) noexcept {
     if (!budget) return false;
     if (budget->hasDeadline()) return budget->checkDeadline();
     if (budget->cause != SqlExecutionBudget::Cause::NONE) return true;
-    KJ_IF_SOME(deadline, budget->threadCpuDeadline) {
-      const auto wall = sqlWallNow();
-      if (mode == CheckMode::BOUNDARY || wall - lastCpuSampleWall >= SQL_CPU_SAMPLE_NS) {
-        lastCpuSampleWall = wall;
-        if (sqlCpuNow() >= deadline) budget->cause = SqlExecutionBudget::Cause::CPU;
-      }
-      return budget->cause != SqlExecutionBudget::Cause::NONE;
-    }
-    if (mode == CheckMode::BOUNDARY) {
-      if (budget->cpuUsedNs >= budget->cpuLimitNs) budget->cause = SqlExecutionBudget::Cause::CPU;
-      else if (budget->wallUsedNs >= budget->wallLimitNs) budget->cause = SqlExecutionBudget::Cause::WALL;
-      return budget->cause != SqlExecutionBudget::Cause::NONE;
-    }
     const auto wall = sqlWallNow();
-    if (budget->wallUsedNs + wall - wallStarted >= budget->wallLimitNs) {
-      budget->cause = SqlExecutionBudget::Cause::WALL;
-      return true;
-    }
-    if (wall - lastCpuSampleWall >= SQL_CPU_SAMPLE_NS) {
+    if (mode == CheckMode::BOUNDARY || wall - lastCpuSampleWall >= SQL_CPU_SAMPLE_NS) {
       lastCpuSampleWall = wall;
-      const auto cpu = sqlCpuNow();
-      if (budget->cpuUsedNs + measuredCpuNs + (cpuStarted && cpu >= cpuStarted ? cpu - cpuStarted : 0)
-          >= budget->cpuLimitNs) {
+      if (sqlCpuNow() >= KJ_ASSERT_NONNULL(budget->threadCpuDeadline)) {
         budget->cause = SqlExecutionBudget::Cause::CPU;
-        return true;
       }
     }
-    return false;
-  }
-  bool progress() noexcept {
-    if (!budget) return false;
-    if (budget->hasDeadline() || budget->threadCpuDeadline != kj::none) return check();
-    if (!sawCallback) {
-      sawCallback = true;
-      if (!sampled) {
-        cpuStarted = sqlCpuNow();
-        lastCpuSampleWall = sqlWallNow();
-      }
-    }
-    return check();
+    return budget->cause != SqlExecutionBudget::Cause::NONE;
   }
 };
 
 int SqliteDatabase::progressCallback(void* pointer) noexcept {
   const auto scope = static_cast<SqliteDatabase*>(pointer)->activeExecutionScope;
-  return scope != nullptr && scope->progress();
+  return scope != nullptr && scope->check();
 }
 
 kj::Exception SqliteDatabase::Regulator::sqlExecutionLimitException(

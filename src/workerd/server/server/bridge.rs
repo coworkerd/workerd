@@ -107,24 +107,8 @@ pub mod ffi {
         env_actor_classes: u32,
     }
 
-    /// Owned load-time input. Rust transports it without interpreting its identity or limits.
-    #[derive(Default)]
-    struct CoworkerdLoadIdentity {
-        startup_identity: String,
-        present: bool,
-        tenant: String,
-        worker_id: String,
-        version_id: String,
-        generation: u64,
-        cpu_limit_ms: u32,
-        memory_limit_mib: u32,
-    }
-
     struct WorkerSpec {
         name: String,
-        /// Owned configuration supplied by the private root loader; empty on existing paths.
-        runtime_config: Vec<u64>,
-        load_identity: CoworkerdLoadIdentity,
         /// The worker's inbound TCP listeners, for `Worker::Api::getInboundListeners()`.
         inbound_listeners: Vec<InboundListener>,
         /// The `env` object: an encoded `Globals` message (compiled-bindings.capnp), in words.
@@ -175,18 +159,6 @@ pub mod ffi {
         report: Vec<u64>,
     }
 
-    /// The node's unchanged residency message, aggregated for the whole process.
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    struct DurableResidencyReport {
-        resident: u64,
-        limit: u64,
-        evicted: u64,
-        woken: u64,
-        wakes: u64,
-        wake_us_total: u64,
-        wake_us_max: u64,
-    }
-
     /// Where an actor keeps its data.
     struct ActorStorageSpec {
         /// Durable: keep state across requests. Ephemeral: no storage at all.
@@ -199,14 +171,6 @@ pub mod ffi {
         facet_id: KjMaybe<u32>,
         /// The cluster replicates the actor's commits: each waits for `Committer::commit`.
         replicated: bool,
-        /// The node confirms WAL commits over its inherited log channel; excludes replicated.
-        shipped: bool,
-        /// The root's idFromName name, or empty when its id carries no name.
-        root_name: String,
-        /// Empty for the root, otherwise the facet's name in its parent's tree.
-        facet_name: String,
-        /// None for a root; a direct child of the root has parent id zero.
-        parent_facet_id: KjMaybe<u32>,
     }
 
     /// What an alarm does when another instance owns its object: runs again later, a retry
@@ -423,17 +387,6 @@ pub mod ffi {
         /// Compiles `ctx.exports` from an encoded `Globals` message. Called once, after the
         /// server has numbered the worker's loopback channels.
         fn worker_set_ctx_exports(worker: &CompiledWorker, globals: &[u64]) -> Result<()>;
-        /// Gives the C++ idle reaper the linked worker's existing abort path.
-        fn worker_idle_ready(worker: &CompiledWorker, channels: Box<ChannelFactory>) -> Result<()>;
-        type WorkerSelectionActivity;
-        fn worker_selection_activity(worker: &CompiledWorker) -> KjOwn<WorkerSelectionActivity>;
-        async fn factory_prepare_plain(
-            factory: &WorkerFactory,
-            request: KjOwn<WorkerInterface>,
-        ) -> Result<Vec<u8>>;
-        fn factory_thread_cpu_ns() -> u64;
-        fn factory_set_root_lifecycle(factory: &WorkerFactory, durable: bool);
-        fn worker_retire_when_idle(worker: &CompiledWorker) -> Result<()>;
         /// Cancels the worker's requests still in flight (background work past the response: a
         /// `waitUntil()`, a tail worker's event), each of which holds the worker and its I/O
         /// channels; and drops a dynamic worker's env channel tables and tails, which may refer
@@ -525,7 +478,6 @@ pub mod ffi {
         /// The actor's hibernation manager, to hand to the actor that replaces it after eviction.
         fn actor_hibernation_manager(actor: &ActorHandle) -> KjMaybe<KjRc<HibernationManager>>;
         type HibernationManager;
-        fn hibernation_manager_has_connections(manager: &HibernationManager) -> bool;
 
         /// A facet's start info, as the actor that owns the facet supplies it; resolving it
         /// yields the facet's id and class.
@@ -538,19 +490,7 @@ pub mod ffi {
         fn actor_id_clone(id: &ActorIdHandle) -> KjOwn<ActorIdHandle>;
         /// The key the server files the actor under: the hex id, or the name.
         fn actor_id_key(id: &ActorIdHandle) -> String;
-        /// The durable id's original name, or empty when no name was retained.
-        fn actor_id_name(id: &ActorIdHandle) -> String;
-        /// C++ owns the first read and validation of the inherited log descriptor.
-        fn factory_durable_log_enabled() -> Result<bool>;
-        /// C++ owns the first environment read: 4096 by default, zero means unlimited.
-        fn factory_durable_log_resident_objects() -> Result<u64>;
-        fn actor_namespace_durable_log_residency(
-            actors: &ActorNamespaceHandle,
-            report: &DurableResidencyReport,
-        ) -> Result<()>;
         fn actor_id_from_name(name: &str) -> KjOwn<ActorIdHandle>;
-        /// The native storage id for an explicitly selected root in its namespace.
-        fn actor_id_for_root(unique_key: &str, name: &str) -> KjOwn<ActorIdHandle>;
         /// The id of a durable namespace, from its hex text (a debug-port request).
         fn actor_id_from_hex(hex: &str) -> Result<KjOwn<ActorIdHandle>>;
 
@@ -633,7 +573,6 @@ pub mod ffi {
         ) -> KjOwn<RequestMetadata>;
         /// The cf blob the request carries, as JSON.
         fn request_metadata_cf_blob_json(metadata: &RequestMetadata) -> KjMaybe<String>;
-        fn request_metadata_set_cf_blob_json(metadata: Pin<&mut RequestMetadata>, json: &str);
         /// Marks the request as coming through a stub that was, or may be, stored durably.
         fn request_metadata_set_from_persistent_stub(
             metadata: Pin<&mut RequestMetadata>,
@@ -653,12 +592,6 @@ pub mod ffi {
             from_handoff: bool,
             caused_by: Vec<String>,
         );
-        /// Copies the reporting identity bound to a Coworkerd dynamic entrypoint.
-        fn request_metadata_set_coworkerd_invocation_identity(
-            metadata: Pin<&mut RequestMetadata>,
-            identity: &str,
-        );
-        fn coworkerd_current_invocation_identity() -> String;
         /// Makes stubs the request creates for the actor itself restorable: they encode the
         /// actor's namespace and id.
         fn request_metadata_set_actor_self_token(
@@ -685,12 +618,6 @@ pub mod ffi {
         #[namespace = "workerd"]
         type Frankenvalue;
         fn frankenvalue_from_json(json: &str) -> KjOwn<Frankenvalue>;
-        fn frankenvalue_plain_json(value: &Frankenvalue) -> Result<String>;
-        fn frankenvalue_set_value(
-            value: Pin<&mut Frankenvalue>,
-            name: &str,
-            child: KjOwn<Frankenvalue>,
-        );
         fn frankenvalue_clone(value: &Frankenvalue) -> KjOwn<Frankenvalue>;
         fn frankenvalue_is_empty(value: &Frankenvalue) -> bool;
         /// An empty object.
@@ -987,7 +914,6 @@ pub mod ffi {
             loader_channel: u32,
             name: KjMaybe<&str>,
             source: KjOwn<DynamicSource>,
-            load_identity: CoworkerdLoadIdentity,
         ) -> Result<Box<WorkerStub>>;
         /// Whether this worker has the workerd debug port binding.
         fn has_debug_port(self: &ChannelFactory) -> bool;
@@ -998,7 +924,6 @@ pub mod ffi {
             self: &WorkerStub,
             name: KjMaybe<&str>,
             props: KjOwn<Frankenvalue>,
-            invocation_identity: KjMaybe<&str>,
         ) -> Box<SubrequestChannel>;
         fn actor_class(
             self: &WorkerStub,
@@ -1038,9 +963,6 @@ pub mod ffi {
         ) -> Result<KjOwn<WorkerInterface>>;
         /// Whether the cluster replicates the namespace's actors.
         fn replicated(self: &ActorNamespaceHandle) -> bool;
-        /// The node's object name for a shipped root, including while deleting unopened facets.
-        fn durable_log_name(self: &ActorNamespaceHandle, root_key: &str)
-        -> Result<KjMaybe<String>>;
         /// Called as SQLite opens one of the namespace's files: fails once this instance's
         /// cluster lease has lapsed.
         fn check_open(self: &ActorNamespaceHandle) -> Result<()>;

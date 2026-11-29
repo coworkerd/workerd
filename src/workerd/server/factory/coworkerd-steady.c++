@@ -242,8 +242,7 @@ class SteadySupervisor final {
 };
 
 // Everything this process does once it serves: the dumpable bit the launcher cleared before it executed us
-// (the kernel sets it again for a readable, same-owner binary -- which is why v44's state endpoint reported
-// `nonDumpable` false and why this is done from here), and the steady-state filter.
+// (the kernel sets it again for a readable, same-owner binary), and the steady-state filter.
 void narrow() {
   const char* modeText = std::getenv("COWORKERD_SECCOMP_STEADY_MODE");
   const char* path = std::getenv("COWORKERD_SECCOMP_STEADY_FILE");
@@ -297,7 +296,7 @@ void narrow() {
       installed = true;
     }
   }
-  // Test only: a call this process no longer has (v49's acceptance 3.1). The startup table holds the calls only
+  // Test only: a call this process no longer has. The startup table holds the calls only
   // the startup needs -- execve above all, since the launcher has to execve this program -- and the steady table
   // does not; with the narrow filter in force, making one of them must end the process. Honoured in `enforce`
   // alone: in `observe` the call would be let through, and an execve of this process is not something to let

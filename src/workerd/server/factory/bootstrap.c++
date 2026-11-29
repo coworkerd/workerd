@@ -3,10 +3,6 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "bootstrap.h"
-#include "coworkerd-wal-shipper.h"
-#include "coworkerd-parent-death.h"
-#include "coworkerd-channels.h"
-#include "coworkerd-sandbox.h"
 
 #include "worker-factory.h"
 
@@ -150,11 +146,7 @@ class Bootstrap {
       kj::Maybe<const BenchOptions&> bench)
       : timer(loop.getTimer()),
         monotonicClock(kj::systemPreciseMonotonicClock()),
-        parentProvider(loop.getTimer()),
         provider(loop.getTimer()) {
-    initializeCoworkerdChannels();
-    followCoworkerdParent(parentProvider);
-    setDurableLogProvider(parentProvider);
     KJ_IF_SOME(path, serveOrTest.perfetto_trace_path) {
 #ifdef WORKERD_USE_PERFETTO
       perfettoSession = PerfettoSession(kj::str(path),
@@ -188,14 +180,11 @@ class Bootstrap {
     v8Platform = kj::heap<WorkerdPlatform>(*platform);
     v8System = kj::heap<jsg::V8System>(*v8Platform,
         KJ_MAP(flag, config.getV8Flags()) -> kj::StringPtr { return flag; }, platform.get());
-    // With the V8 sandbox: a process whose sandbox is not secure never loads a Worker.
-    requireSecureSandbox();
   }
 
   // Ends the --async-trace file. The factory is destroyed first, ending every context, so the exit
   // line follows their ends.
   ~Bootstrap() noexcept(false) {
-    shutdownDurableLog();
     KJ_IF_SOME(writer, asyncTraceWriter) {
       writer->finish();
     }
@@ -227,7 +216,6 @@ class Bootstrap {
   kj::Timer& timer;
   // The loop's monotonic clock, consistent with `timer`.
   const kj::MonotonicClock& monotonicClock;
-  kj_rs_io::TokioLowLevelAsyncIoProvider parentProvider;
   // The tokio-backed kj::Network over the Runtime's loop, for the factory.
   kj_rs_io::TokioAsyncIoProvider provider;
 

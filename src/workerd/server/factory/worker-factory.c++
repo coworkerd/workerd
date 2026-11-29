@@ -1,10 +1,8 @@
-#include "coworkerd-steady.h"
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "worker-factory-impl.h"
-#include "coworkerd-alarm-limit.h"
 
 #include <workerd/api/analytics-engine.capnp.h>
 #include <workerd/api/trace.h>
@@ -90,10 +88,7 @@ WorkerFactory::Impl::Impl(WorkerFactory& factory,
       channelTokenHandler(factory,
           this->config.hasCluster() ? kj::Maybe<kj::StringPtr>(this->config.getCluster().getKey())
                                     : kj::none),
-      idleReaper(server::idleReaper(timer)),
       tasks(*this) {
-  // Validate and cache the process default before any Worker is loaded.
-  (void)cpuLimitFromEnvironment();
   // The config's logging settings go on top of the caller's.
   auto& logging = this->options->loggingOptions;
   auto& root = this->config;
@@ -390,7 +385,7 @@ class NullLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
     return kj::NEVER_DONE;
   }
   kj::Duration getAlarmLimit() override {
-    return coworkerdAlarmLimit();
+    return 15 * kj::MINUTES;
   }
   size_t getBufferingLimit() override {
     return kj::maxValue;
@@ -636,10 +631,8 @@ class WorkerStubChannelHandle final: public WorkerStubChannel {
   explicit WorkerStubChannelHandle(::rust::Box<WorkerStub> stub): stub(kj::mv(stub)) {}
 
   kj::Rc<IoChannelFactory::SubrequestChannel> getEntrypointResolved(
-      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits,
-      kj::Maybe<kj::String> invocationIdentity) override {
-    return subrequest_channel_into_kj(
-        stub->entrypoint(toRust(name), toOwn(kj::mv(props)), toRust(invocationIdentity)));
+      kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
+    return subrequest_channel_into_kj(stub->entrypoint(toRust(name), toOwn(kj::mv(props))));
   }
   kj::Rc<IoChannelFactory::ActorClassChannel> getActorClassResolved(
       kj::Maybe<kj::String> name, Frankenvalue props, kj::Maybe<ResourceLimits> limits) override {
@@ -770,20 +763,9 @@ kj::Own<AccessInfo> parseAccessBlob(
 // C++ (a dynamic worker's env tables, channel tokens, the debug port).
 class RustIoChannelFactory final: public IoChannelFactory {
  public:
-  RustIoChannelFactory(kj::Own<CompiledWorker::Impl> worker, ::rust::Box<ChannelFactory> channels,
-      kj::Maybe<kj::String> coworkerdIdentity = kj::none,
-      std::weak_ptr<capnp::Capability::Client> budgetLifetime = {})
-      : coworkerdIdentity(kj::mv(coworkerdIdentity)),
-        budgetLifetime(std::move(budgetLifetime)),
-        worker(kj::mv(worker)),
+  RustIoChannelFactory(kj::Own<CompiledWorker::Impl> worker, ::rust::Box<ChannelFactory> channels)
+      : worker(kj::mv(worker)),
         channels(kj::mv(channels)) {}
-
-  kj::Maybe<kj::String> coworkerdIdentity;
-
-  capnp::Capability::Client getCoworkerdBudgetLifetime() override {
-    if (auto token = budgetLifetime.lock()) return capnp::Capability::Client(*token);
-    return nullptr;
-  }
 
   ~RustIoChannelFactory() noexcept(false) {
     // A request's drain task runs in the worker's own task set and may hold the worker's last
@@ -913,21 +895,15 @@ class RustIoChannelFactory final: public IoChannelFactory {
         .attach(kj::addRef(*this));
   }
   void abortIsolate(kj::StringPtr reason) noexcept override {
-    idleWorkerRemoved(worker->idleWorker, "cpu");
     channels->abort_isolate(toRustString(reason));
   }
 
   kj::Own<WorkerStubChannel> loadIsolate(uint loaderChannel,
       kj::Maybe<kj::String> name,
-      kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource,
-      workerd::CoworkerdLoadIdentity identity) override {
+      kj::Function<kj::Promise<DynamicWorkerSource>()> fetchSource) override {
     auto nameStr = name.map([](kj::String& n) { return toRust(n); });
     return kj::refcounted<WorkerStubChannelHandle>(channels->load_isolate(
-        loaderChannel, nameStr, kj::heap<DynamicSource>(kj::mv(fetchSource)),
-        CoworkerdLoadIdentity{toRustString(identity.startupIdentity), identity.present,
-            toRustString(identity.tenant), toRustString(identity.workerId),
-            toRustString(identity.versionId), identity.generation,
-            identity.cpuLimitMs, identity.memoryLimitMiB}));
+        loaderChannel, nameStr, kj::heap<DynamicSource>(kj::mv(fetchSource))));
   }
 
   kj::Network& getWorkerdDebugPortNetwork() override {
@@ -969,7 +945,6 @@ class RustIoChannelFactory final: public IoChannelFactory {
   }
 
  private:
-  std::weak_ptr<capnp::Capability::Client> budgetLifetime;
   kj::Own<CompiledWorker::Impl> worker;
   ::rust::Box<ChannelFactory> channels;
 
@@ -1161,7 +1136,6 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
 
   kj::Own<RequestObserver> observer =
       kj::refcounted<RequestObserverWithTracer>(workerTracer.clone());
-  auto budget = std::make_shared<capnp::Capability::Client>(kj::mv(metadata.coworkerdBudgetLifetime));
 
   kj::Maybe<tracing::InvocationSpanContext> triggerContext;
   KJ_IF_SOME(ctx, metadata.userSpanParent.toSpanContext()) {
@@ -1171,25 +1145,13 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
     }
   }
 
-  auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels),
-      metadata.coworkerdInvocationIdentity.map([](const auto& value) { return kj::str(value); }), budget);
-  // The factory can outlive the request through actor limits. Only the incoming request holds it strongly.
-  observer = kj::mv(observer).attachToThisReference(std::move(budget));
-  auto& invocationIdentity = metadata.coworkerdInvocationIdentity != kj::none
-      ? metadata.coworkerdInvocationIdentity : metadata.cfBlobJson;
-  auto requestLimits = wrapCpuRequestLimits(kj::refcounted<NullLimitEnforcer>(),
-      *worker.cpuLimits, invocationIdentity, [channel = ioChannelFactory.addRef()]() mutable {
-        channel->abortIsolate("CPU limit exceeded");
-      }, actor != kj::none);
-  auto entry = newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
-      entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::mv(requestLimits),
-      idleActivity(worker.idleWorker),
+  auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels));
+  return newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
+      entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::refcounted<NullLimitEnforcer>(), {},
       kj::mv(ioChannelFactory), kj::mv(observer), worker.waitUntilTasks, true, kj::mv(workerTracer),
       kj::mv(metadata.cfBlobJson), kj::none, kj::mv(triggerContext), IsDynamicDispatch::NO,
       kj::mv(accessInfo), kj::mv(metadata.restoredSelfTokenFactory), metadata.fromPersistentStub,
       kj::mv(metadata.clientAddress));
-  return wrapIdleWorkerInterface(
-      wrapCpuWorkerInterface(kj::mv(entry), *worker.cpuLimits), worker.idleWorker);
 }
 
 }  // namespace
@@ -1201,10 +1163,8 @@ kj::Own<WorkerInterface> worker_start_request(const CompiledWorker& worker,
     ::rust::Box<ChannelFactory> channels,
     kj::Own<RequestMetadata> metadata,
     ::rust::Box<WorkerInterfaceList> tails) {
-  coworkerdServing();
   TRACE_EVENT("workerd", "worker_start_request()");
   auto& impl = worker.getImpl();
-  idleWorkerObserveBackground(impl.idleWorker, [target = &impl]() { return target->waitUntilTasks.isEmpty(); });
   auto entrypointName = toKj(entrypoint);
   Frankenvalue propsValue;
   KJ_IF_SOME(p, props) propsValue = kj::mv(*p);
@@ -1294,9 +1254,6 @@ kj::Own<RequestMetadata> new_request_metadata(
 kj::Maybe<::rust::String> request_metadata_cf_blob_json(const RequestMetadata& metadata) {
   return metadata.cfBlobJson.map([](const kj::String& s) { return toRustString(s); });
 }
-void request_metadata_set_cf_blob_json(RequestMetadata& metadata, ::rust::Str json) {
-  metadata.cfBlobJson = kj::str(json);
-}
 
 void request_metadata_set_from_persistent_stub(RequestMetadata& metadata, bool persistent) {
   if (persistent) metadata.fromPersistentStub = Persistent::YES;
@@ -1325,29 +1282,6 @@ void request_metadata_set_cause(
     RequestMetadata& metadata, bool fromHandoff, ::rust::Vec<::rust::String> causedBy) {
   metadata.fromHandoff = FromHandoff(fromHandoff);
   metadata.causedBy = KJ_MAP(object, causedBy) { return kj::str(object); };
-}
-
-void request_metadata_set_coworkerd_invocation_identity(
-    RequestMetadata& metadata, ::rust::Str identity) {
-  metadata.coworkerdInvocationIdentity = kj::str(identity);
-}
-
-::rust::String coworkerd_current_invocation_identity() noexcept {
-  try {
-    KJ_IF_SOME(context, IoContext::tryCurrent()) {
-      if (context.hasCurrentIncomingRequest()) {
-        auto* channel = dynamic_cast<RustIoChannelFactory*>(&context.getIoChannelFactory());
-        if (channel != nullptr) {
-          KJ_IF_SOME(identity, channel->coworkerdIdentity) {
-            return ::rust::String(identity.begin(), identity.size());
-          }
-        }
-      }
-    }
-  } catch (...) {
-    // The Rust FFI returns a string, so unavailable identity stays on the Rust error path.
-  }
-  return {};
 }
 
 namespace {
@@ -1407,20 +1341,8 @@ void exception_throw(const kj::Exception& exception) {
 kj::Own<Frankenvalue> frankenvalue_from_json(::rust::Str json) {
   return kj::heap<Frankenvalue>(Frankenvalue::fromJson(kj::str(json)));
 }
-::rust::String frankenvalue_plain_json(const Frankenvalue& value) {
-  capnp::MallocMessageBuilder message;
-  const_cast<Frankenvalue&>(value).toCapnp(message.initRoot<rpc::Frankenvalue>());
-  auto root = message.getRoot<rpc::Frankenvalue>();
-  KJ_REQUIRE(root.which() == rpc::Frankenvalue::JSON && root.getProperties().size() == 0 &&
-          root.getCapTableSize() == 0,
-      "a private root selection must be plain JSON");
-  return toRustString(root.getJson());
-}
 kj::Own<Frankenvalue> frankenvalue_clone(const Frankenvalue& value) {
   return kj::heap<Frankenvalue>(const_cast<Frankenvalue&>(value).clone());
-}
-void frankenvalue_set_value(Frankenvalue& value, ::rust::Str name, kj::Own<Frankenvalue> child) {
-  value.setProperty(kj::str(name), kj::mv(*child));
 }
 bool frankenvalue_is_empty(const Frankenvalue& value) {
   return value.empty();
@@ -1452,10 +1374,6 @@ kj::Own<ActorIdHandle> actor_id_clone(const ActorIdHandle& id) {
 kj::Own<ActorIdHandle> actor_id_from_name(::rust::Str name) {
   return kj::heap<ActorIdHandle>(kj::str(name));
 }
-kj::Own<ActorIdHandle> actor_id_for_root(::rust::Str uniqueKey, ::rust::Str name) {
-  ActorIdFactoryImpl factory(kj::str(uniqueKey));
-  return kj::heap<ActorIdHandle>(factory.idFromName(kj::str(name)));
-}
 kj::Own<ActorIdHandle> actor_id_from_hex(::rust::Str hex) {
   auto decoded = kj::decodeHex(kj::str(hex));
   KJ_REQUIRE(decoded.size() == SHA256_DIGEST_LENGTH,
@@ -1472,22 +1390,6 @@ CompiledWorker::Impl::Impl(const WorkerFactory& factory, kj::String name)
       name(kj::mv(name)),
       timerChannel(factory.getImpl().timer, factory.getImpl().monotonicClock),
       waitUntilTasks(*this) {}
-
-CompiledWorker::Impl::~Impl() noexcept(false) {
-  idleChannels = kj::none;
-  if (idleWorker && !idleReady) {
-    // A failed startup destroys its compiled isolate before reporting load-failed,
-    // as the 0.5.3 startup promise did when unwinding its failed service.
-    KJ_IF_SOME(w, worker) {
-      w->runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock&) {
-        ctxExportsHandle = kj::none;
-      });
-    }
-    worker = kj::none;
-    idleWorkerFailed(idleWorker);
-  }
-  detachIdleWorker(idleWorker);
-}
 
 void CompiledWorker::Impl::taskFailed(kj::Exception&& exception) {
   KJ_LOG(ERROR, exception);
@@ -1716,29 +1618,6 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   TRACE_EVENT("workerd", "factory_new_worker()", "name", name.cStr());
   auto impl = kj::refcounted<CompiledWorker::Impl>(constFactory, kj::mv(name));
   impl->isDynamic = dynamicSource != kj::none;
-  if (spec.load_identity.present) {
-    const auto& identity = spec.load_identity;
-    impl->idleWorker = registerIdleWorker(factory.idleReaper, impl->name,
-        [target = impl.get()]() {
-      KJ_IF_SOME(channels, target->idleChannels) channels->abort_isolate("idle");
-    }, spec.load_identity.present, IdleWorkerLabels{
-        kj::str(identity.tenant), kj::str(identity.worker_id), kj::str(identity.version_id),
-        kj::str(spec.name), identity.generation});
-    impl->coworkerdIdentity = CoworkerdWorkerIdentity{kj::str(identity.tenant),
-      kj::str(identity.worker_id), kj::str(identity.version_id), identity.generation,
-      identity.cpu_limit_ms, identity.memory_limit_mib};
-  }
-  kj::Own<capnp::MallocMessageBuilder> runtimeConfig;
-  kj::Maybe<config::Worker::Reader> configWorker;
-  KJ_IF_SOME(index, configService) {
-    configWorker = factory.config.getServices()[index].getWorker();
-  } else if (!spec.runtime_config.empty()) {
-    capnp::FlatArrayMessageReader reader(
-        asWords(kj::from<Rust>(spec.runtime_config)), CONFIG_READER_OPTIONS);
-    runtimeConfig = kj::heap<capnp::MallocMessageBuilder>();
-    runtimeConfig->setRoot(reader.getRoot<config::Worker>());
-    configWorker = runtimeConfig->getRoot<config::Worker>();
-  }
   ErrorReporter errorReporter;
   auto& options = *factory.options;
   bool experimental = options.experimental;
@@ -1749,7 +1628,8 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   kj::Maybe<kj::StringPtr> moduleFallback;
   capnp::List<config::Extension>::Reader extensions;
   kj::Function<void(jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>)> compileBindings;
-  KJ_IF_SOME(conf, configWorker) {
+  KJ_IF_SOME(index, configService) {
+    auto conf = factory.config.getServices()[index].getWorker();
     extensions = factory.config.getExtensions();
     impl->flagsArena = kj::heap<capnp::MallocMessageBuilder>();
     featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
@@ -1818,21 +1698,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   // The isolate of the Worker, or of the zygote that snapshots its startup.
   auto makeIsolate = [&](kj::StringPtr isolateName, Worker::Isolate::InspectorPolicy policy,
                          kj::Maybe<jsg::SnapshotConfig> snapshotConfig) {
-    // The isolate's group first: with the V8 sandbox, each group has its own sandbox, in which the
-    // isolate's memory limit allocates its backing stores. When the address space has no room
-    // for another sandbox, this Worker is refused and the process keeps its other Workers.
-    auto group = KJ_UNWRAP_OR(tryNewIsolateGroup(), {
-      kj::throwFatalException(jsg::tagCoworkerdRpcError(
-          KJ_EXCEPTION(OVERLOADED,
-              "jsg.Error: OVERLOADED: no address space for another isolate's V8 sandbox in process"),
-          "OVERLOADED"));
-    });
-    impl->cpuLimits = kj::refcounted<CpuIsolateLimitEnforcer>(
-        kj::refcounted<NullIsolateLimitEnforcer>(), group, isolateName, impl->coworkerdIdentity,
-        kj::str(spec.load_identity.startup_identity), impl->idleWorker,
-        spec.runtime_config.size() != 0 ? &factory.timer : nullptr,
-        spec.runtime_config.size() != 0 ? &factory.tasks : nullptr);
-    auto limitEnforcer = kj::addRef(*impl->cpuLimits);
+    auto limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
     auto listeners = KJ_MAP(listener, spec.inbound_listeners) {
       return Worker::Api::InboundListener{
         .protocol = kj::str(listener.protocol),
@@ -1841,7 +1707,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
       };
     };
     auto api = kj::heap<WorkerdApi>(factory.v8System, featureFlags, extensions,
-        limitEnforcer->getCreateParams(), kj::mv(group),
+        limitEnforcer->getCreateParams(), jsg::newIsolateGroup(),
         kj::atomicRefcounted<JsgIsolateObserver>(), *factory.memoryCacheProvider,
         options.pythonConfig, kj::mv(listeners), kj::mv(snapshotConfig));
     Worker::LoggingOptions isolateLoggingOptions = options.loggingOptions;
@@ -1849,9 +1715,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
         workerSource.variant.is<WorkerSource::ScriptSource>() && !usingNewModuleRegistry
         ? Worker::ConsoleMode::INSPECTOR_ONLY
         : options.loggingOptions.consoleMode;
-    return kj::atomicRefcounted<Worker::Isolate>(kj::mv(api),
-        idleIsolateObserver(isolateName, impl->isDynamic, impl->idleWorker,
-            newIsolateObserver(options)),
+    return kj::atomicRefcounted<Worker::Isolate>(kj::mv(api), newIsolateObserver(options),
         isolateName, kj::mv(limitEnforcer), policy, kj::mv(isolateLoggingOptions));
   };
 
@@ -1969,34 +1833,17 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   }
 
   kj::Maybe<kj::Own<void>> ownContent;
-  if (runtimeConfig.get() != nullptr) {
-    ownContent = kj::mv(runtimeConfig);
-  }
   KJ_IF_SOME(dynamic, impl->dynamicSource) ownContent = kj::mv(dynamic.ownContent);
-  auto rootStartup = [&](auto&& operation) {
-    try {
-      return operation();
-    } catch (const kj::Exception&) {
-      if (!spec.runtime_config.empty() && spec.load_identity.present &&
-          impl->cpuLimits->outcome() != kj::none) {
-        auto cause = impl->cpuLimits->exception();
-        kj::throwFatalException(KJ_EXCEPTION(FAILED,
-            "ROOT_TENANT_CODE: tenant startup exceeded its execution limit",
-            cause.getDescription()));
-      }
-      throw;
-    }
-  };
   auto scriptStart = api::BenchTiming::now();
-  auto script = rootStartup([&]() { return isolate->newScript(impl->name, workerSource, IsolateObserver::StartType::COLD,
+  auto script = isolate->newScript(impl->name, workerSource, IsolateObserver::StartType::COLD,
       SpanParent(nullptr), workerFs.attach(kj::mv(ownContent)), errorReporter,
-      api::pyodide::ArtifactBundler::makeDisabledBundler(), kj::mv(newModuleRegistry)); });
+      api::pyodide::ArtifactBundler::makeDisabledBundler(), kj::mv(newModuleRegistry));
   timing.script = api::BenchTiming::now() - scriptStart;
 
   // `ctx.exports` is filled in once the validator has found the entrypoints, which needs the
   // Worker constructed first; the handle is held until then.
   auto workerStart = api::BenchTiming::now();
-  auto worker = rootStartup([&]() { return kj::atomicRefcounted<Worker>(kj::mv(script), kj::atomicRefcounted<WorkerObserver>(),
+  auto worker = kj::atomicRefcounted<Worker>(kj::mv(script), kj::atomicRefcounted<WorkerObserver>(),
       [&](jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target,
           v8::Local<v8::Object> ctxExports) {
     impl->ctxExportsHandle = lock.v8Ref(ctxExports);
@@ -2007,13 +1854,11 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     }
   },
       IsolateObserver::StartType::COLD, SpanParent(nullptr),
-      Worker::Lock::TakeSynchronously(kj::none), errorReporter); });
+      Worker::Lock::TakeSynchronously(kj::none), errorReporter);
   timing.worker = api::BenchTiming::now() - workerStart;
 
-  rootStartup([&]() {
-    worker->runInLockScope(Worker::Lock::TakeSynchronously(kj::none),
-        [&](Worker::Lock& lock) { lock.validateHandlers(errorReporter); });
-  });
+  worker->runInLockScope(Worker::Lock::TakeSynchronously(kj::none),
+      [&](Worker::Lock& lock) { lock.validateHandlers(errorReporter); });
   timing.total = api::BenchTiming::now() - startTime;
 
   impl->info = WorkerInfo{
@@ -2098,95 +1943,8 @@ void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const ui
   });
 }
 
-void worker_idle_ready(const CompiledWorker& worker, ::rust::Box<ChannelFactory> channels) {
-  auto& impl = worker.getImpl();
-  impl.idleChannels = kj::mv(channels);
-  impl.idleReady = true;
-  idleWorkerObserveBackground(impl.idleWorker, [target = &impl]() { return target->waitUntilTasks.isEmpty(); });
-  idleWorkerReady(impl.idleWorker);
-  if (impl.idleWorker && gcSettings().idleCollectMs) {
-    // The collector holds the Worker, not the Impl. Its observer holds idleWorker;
-    // ~Impl detaches the collector to break that cycle. An in-flight collection
-    // keeps its own Worker reference until its async lock and collection finish.
-    idleWorkerSetCollector(impl.idleWorker,
-        [ref = kj::atomicAddRef(impl.getWorker())](std::shared_ptr<IsolateGc> gc,
-            kj::Function<bool()> stillIdle) -> kj::Maybe<kj::Promise<IdleCollection>> {
-      return collectIdleIsolate(kj::atomicAddRef(*ref), kj::mv(gc), kj::mv(stillIdle));
-    });
-  }
-}
-
-namespace {
-class PlainPreparationBody final: public kj::AsyncOutputStream {
- public:
-  explicit PlainPreparationBody(kj::Vector<kj::byte>& body): body(body) {}
-  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
-    KJ_REQUIRE(body.size() + buffer.size() <= 32768, "ordinary preparation reply too large");
-    body.addAll(buffer);
-    return kj::READY_NOW;
-  }
-  kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
-  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
-    for (auto piece: pieces) {KJ_REQUIRE(body.size()+piece.size()<=32768);body.addAll(piece);}
-    return kj::READY_NOW;
-  }
- private:
-  kj::Vector<kj::byte>& body;
-};
-class PlainPreparationResponse final: public kj::HttpService::Response {
- public:
-  kj::Vector<kj::byte> body;
-  bool sent = false;
-  kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr,
-      const kj::HttpHeaders&, kj::Maybe<uint64_t> expected) override {
-    KJ_REQUIRE(!sent && status == 200, "private ordinary preparer failed", status);
-    sent = true;
-    KJ_IF_SOME(size, expected) {KJ_REQUIRE(size <= 32768, "ordinary preparation reply too large");}
-    return kj::heap<PlainPreparationBody>(body);
-  }
-  kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
-    KJ_FAIL_REQUIRE("ordinary preparation cannot upgrade");
-  }
-};
-}  // namespace
-
-kj::Promise<::rust::Vec<uint8_t>> factory_prepare_plain(
-    const WorkerFactory& factory, kj::Own<WorkerInterface> request) {
-  PlainPreparationResponse response;
-  kj::HttpHeaders headers(*factory.getImpl().headerTable);
-  auto pipe = kj::newOneWayPipe(); pipe.out = nullptr;
-  co_await request->request(kj::HttpMethod::POST, "http://coworkerd-plain-prepare/",
-      headers, *pipe.in, response);
-  KJ_REQUIRE(response.sent, "private ordinary preparer returned no reply");
-  ::rust::Vec<uint8_t> bytes;
-  for (auto byte: response.body) bytes.push_back(byte);
-  co_return bytes;
-}
-
-uint64_t factory_thread_cpu_ns() {
-  timespec time;
-  KJ_REQUIRE(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0);
-  return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
-}
-
-void factory_set_root_lifecycle(const WorkerFactory& factory, bool durable) {
-  idleReaperRootLifecycle(factory.getImpl().idleReaper, durable);
-}
-
-kj::Own<WorkerSelectionActivity> worker_selection_activity(const CompiledWorker& worker) {
-  return kj::heap<WorkerSelectionActivity>(idleActivity(worker.getImpl().idleWorker));
-}
-
-void worker_retire_when_idle(const CompiledWorker& worker) {
-  auto& impl = worker.getImpl();
-  idleWorkerRetireWhenIdle(impl.idleWorker, [target = &impl]() {
-    return target->waitUntilTasks.isEmpty();
-  });
-}
-
 void worker_unlink(const CompiledWorker& worker) {
   auto& impl = worker.getImpl();
-  impl.idleChannels = kj::none;
   impl.waitUntilTasks.clear();
   impl.subrequestChannels.clear();
   impl.actorClassChannels.clear();
