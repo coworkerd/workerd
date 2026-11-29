@@ -159,47 +159,45 @@ KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
   });
 }
 
-KJ_TEST("a normal call loop discards its V8 thread entry on STOP") {
-  RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
-  auto* v8Isolate = isolate.getIsolate();
-  bool enteredDuringMaintenance = false;
+KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
+  constexpr auto route = "test-definition";
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
-  // Releasing a slot during the real maintenance pass can enter JSG. Keep the fixture isolate
-  // alive across that pass and the call thread's subsequent STOP.
-  server.retiredSlots.emplace_back(new Slot, [&](Slot* retired) {
-    delete retired;
-    isolate.runInLockScope([](RetirementTestIsolate::Lock&) {});
-    enteredDuringMaintenance = threaded::test::findThreadData(v8Isolate) != nullptr;
-  });
-
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC));
   KJ_REQUIRE(managerWake.get() >= 0);
   server.managerWake = managerWake.get();
-  server.liveThreads = 1;
-  ThreadedServer::Thread thread(false, false);
-  kj::AutoCloseFd threadWake(thread.wake);
-  std::promise<bool> startup;
-  auto started = startup.get_future();
-  {
-    kj::Thread retiring([&] {
-      KJ_DEFER(ThreadedServer::wake(server.managerWake));
-      server.runThread(thread, &startup);
-      KJ_EXPECT(threaded::test::findThreadData(v8Isolate) == nullptr);
-    });
-    KJ_REQUIRE(started.get());
-    thread.descriptor.store(ThreadedServer::MAINTAIN);
-    ThreadedServer::wake(thread.wake);
+  server.ready = true;
+  server.ordinaryDescriptorBudget = ThreadedServer::ORDINARY_OWNER_DESCRIPTORS + 1;
+  const auto base = server.resources->memoryReserved.load();
 
-    // A completed maintenance pass publishes its idle descriptor and wakes the manager.
-    uint64_t notification;
-    KJ_SYSCALL(read(managerWake.get(), &notification, sizeof(notification)));
-    KJ_EXPECT(thread.descriptor.exchange(ThreadedServer::STOP) == -1);
-    ThreadedServer::wake(thread.wake);
-  }
-  KJ_EXPECT(enteredDuringMaintenance);
-  KJ_EXPECT(thread.descriptor.load() == ThreadedServer::STOPPED);
+  auto socket = [] {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
+  };
+  auto [child, node] = socket();
+  if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
+  KJ_REQUIRE(child.get() == -1);
+  char receipt;
+  KJ_SYSCALL(read(node.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A');
+  KJ_EXPECT(server.liveThreads.load() == 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base + ThreadedServer::ORDINARY_CALL_BYTES +
+      ThreadedServer::ORDINARY_OWNER_BYTES);
+
+  auto [rejected, unused] = socket();
+  auto failure = server.routeOrdinary(rejected, route);
+  KJ_REQUIRE(failure != nullptr);
+  KJ_EXPECT(kj::StringPtr(failure) == "descriptors");
+  KJ_EXPECT(rejected.get() >= 0);
+  node = nullptr;
+
+  pollfd exited{server.managerWake, POLLIN, 0};
+  KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the quiet owner should exit");
+  server.reapOrdinaryOwners();
   KJ_EXPECT(server.liveThreads.load() == 0);
-  KJ_EXPECT(threaded::test::findThreadData(v8Isolate) != nullptr);
+  KJ_EXPECT(server.ordinaryOwners.empty());
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
 }
 
 KJ_TEST("platform durable plans pin the class and copy to the tenant") {
@@ -475,7 +473,7 @@ struct ObjectAdmissionFixture {
       .mailboxBytes = 64,
     }, 1);
     for (uint64_t id = 1; id <= 3; ++id) {
-      auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+      auto thread = std::make_unique<ThreadedServer::Thread>();
       thread->homeId = id;
       thread->home.emplace();
       server.durableHomes.emplace(id, std::move(thread));
@@ -952,7 +950,7 @@ struct DatabaseAdmissionFixture {
       .mailboxBytes = 64,
     }, 1);
     for (auto id: {1u, 2u, 3u}) {
-      auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+      auto thread = std::make_unique<ThreadedServer::Thread>();
       thread->homeId = id;
       thread->home.emplace();
       server.durableHomes.emplace(id, std::move(thread));
@@ -1024,7 +1022,7 @@ KJ_TEST("an exited database home leaves its brief placement preference with the 
   }, 1);
   KJ_REQUIRE(server.durableAdmission->reserveAuxiliary(ThreadedServer::HOME_RESERVATION));
   const auto now = Admission::Clock::now();
-  auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+  auto thread = std::make_unique<ThreadedServer::Thread>();
   thread->home.emplace();
   thread->homeId = 1;
   thread->home->databasePreferredUntil = now + DATABASE_ADMISSION_GRACE;
@@ -1653,44 +1651,6 @@ KJ_TEST("a startup entry opens the fatal scope of its Worker and closes it") {
       KJ_EXPECT(FatalInvocation::forIsolate(lock.v8Isolate) == nullptr);
     }
   });
-}
-
-KJ_TEST("descriptor queue: empty, full, FIFO, SPSC handoff and close") {
-  DescriptorQueue queue(2);
-  KJ_EXPECT(queue.pop() == -1 && queue.hasSpace());
-  int a = open("/dev/null", O_RDONLY | O_CLOEXEC);
-  int b = open("/dev/null", O_RDONLY | O_CLOEXEC);
-  KJ_ASSERT(a >= 0 && b >= 0);
-  KJ_EXPECT(queue.push(a) && queue.push(b));
-  KJ_EXPECT(!queue.hasSpace() && !queue.push(1000000));
-  KJ_EXPECT(queue.pop() == a);
-  ::close(a);
-  queue.close();
-  KJ_EXPECT(fcntl(b, F_GETFD) == -1 && errno == EBADF);
-  KJ_EXPECT(queue.pop() == -1 && !queue.hasSpace() && !queue.push(1000000));
-
-  DescriptorQueue concurrent(8);
-  std::atomic<bool> done{false};
-  std::thread producer([&] {
-    for (unsigned i = 0; i < 2000; ++i) {
-      int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      while (!concurrent.push(fd)) std::this_thread::yield();
-    }
-    done.store(true, std::memory_order_release);
-  });
-  unsigned received = 0;
-  while (!done.load(std::memory_order_acquire) || received < 2000) {
-    int fd = concurrent.pop();
-    if (fd < 0) {
-      std::this_thread::yield();
-      continue;
-    }
-    KJ_EXPECT(fcntl(fd, F_GETFD) >= 0);
-    ::close(fd);
-    ++received;
-  }
-  producer.join();
-  KJ_EXPECT(received == 2000 && concurrent.pop() == -1);
 }
 
 KJ_TEST("resident durable event preparation uses its existing charge above the admission ceiling") {
@@ -3320,7 +3280,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
     1, "", "retirement:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   server.managerWake = managerWake.get();
-  auto home = std::make_unique<ThreadedServer::Thread>(false, false);
+  auto home = std::make_unique<ThreadedServer::Thread>();
   kj::AutoCloseFd homeWake(home->wake);
   home->homeId = 1;
   home->home.emplace();

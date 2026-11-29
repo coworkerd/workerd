@@ -2043,8 +2043,11 @@ struct ThreadState {
   ThreadContext context{io.provider->getTimer(), entropy, ids, http, bytes};
   Timer timer{io.provider->getTimer()};
   Errors errors;
+  // Set on stateless owners. The directory owns both the key and the resident
+  // reference until this loop exits and its native thread is joined.
+  std::string_view ordinaryCopy;
+  std::shared_ptr<Slot>* ordinaryResident = nullptr;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
-  bool rejectOnly = false;
   uint64_t durableHome = 0;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
@@ -2344,6 +2347,22 @@ std::string digest(kj::ArrayPtr<const kj::byte> value) {
   return kj::encodeHex(result).cStr();
 }
 
+std::string ordinaryRouteKey(Json::Reader descriptor) {
+  auto plan = field(descriptor, "rootPlan");
+  auto selection = field(descriptor, "rootSelection");
+  auto fingerprint = field(plan, "versionFingerprint");
+  auto identity = kj::str(
+      encode(field(descriptor, "workerId")), "\n",
+      encode(field(descriptor, "versionId")), "\n",
+      encode(field(descriptor, "definitionHash")), "\n",
+      fingerprint.isString() ? encode(fingerprint)
+                             : kj::str(encode(field(descriptor, "variables")), "\n",
+                                   encode(field(descriptor, "secrets"))),
+      "\n", encode(field(selection, "durableObjectBindings")),
+      "\n", encode(field(descriptor, "nativeNamespaces")));
+  return digest(identity.asBytes());
+}
+
 bool productPlatformPlan(Json::Reader plan) {
   auto kind = field(plan, "kind");
   auto name = field(plan, "definitionName");
@@ -2484,48 +2503,6 @@ class ObjectIdFactory final: public ActorIdFactory {
   kj::Maybe<kj::Own<ActorIdFactory>> cloneForSnapshot() const override {
     return kj::heap<ObjectIdFactory>(space);
   }
-};
-
-// Raw descriptors and atomic queue positions are the accept loop's only shared
-// state.
-class DescriptorQueue {
- public:
-  explicit DescriptorQueue(size_t limit): entries(limit + 1) {}
-  ~DescriptorQueue() {
-    close();
-  }
-  // Called only after producer and consumer have stopped. Pending descriptors
-  // are owned by this queue until pop() transfers them to a call loop.
-  void close() {
-    closed.store(true, std::memory_order_release);
-    for (int fd; (fd = pop()) >= 0;) ::close(fd);
-  }
-  bool hasSpace() const {
-    return !closed.load(std::memory_order_acquire) &&
-        (tail.load(std::memory_order_relaxed) + 1) % entries.size() !=
-        head.load(std::memory_order_acquire);
-  }
-  bool push(int fd) {
-    if (closed.load(std::memory_order_acquire)) return false;
-    auto position = tail.load(std::memory_order_relaxed);
-    auto next = (position + 1) % entries.size();
-    if (next == head.load(std::memory_order_acquire)) return false;
-    entries[position] = fd;
-    tail.store(next, std::memory_order_release);
-    return true;
-  }
-  int pop() {
-    auto position = head.load(std::memory_order_relaxed);
-    if (position == tail.load(std::memory_order_acquire)) return -1;
-    auto fd = entries[position];
-    head.store((position + 1) % entries.size(), std::memory_order_release);
-    return fd;
-  }
-
- private:
-  std::vector<int> entries;
-  std::atomic<size_t> head{0}, tail{0};
-  std::atomic<bool> closed{false};
 };
 
 struct ThreadedServer;
@@ -2866,21 +2843,15 @@ struct ThreadedServer {
   std::mutex registryMutex;
   std::map<std::string, std::shared_ptr<Slot>> registry;
   std::vector<std::shared_ptr<Slot>> retiredSlots;
-  DescriptorQueue pending;
   const uint limit, maxDurableHomes;
-  static constexpr uint CONTROL_THREADS = 8;
-  static constexpr int MAINTAIN = -3, STOP = -4, STOPPED = -5;
+  static constexpr int STOPPED = -5;
   std::shared_ptr<ResourceBudget> resources;
   LifecycleChannel lifecycle;
   std::shared_ptr<TenantBudget> tenantBudget;
   std::atomic<uint64_t> nextInstance{0};
   struct Thread {
-    const bool control;
-    const bool maintenanceOnly;
     int wake;
     std::atomic<int> descriptor{-2};  // -2 initializes/runs; -1 is idle
-    std::atomic<bool> invocation{false};
-    std::atomic<uint64_t> idleSince{nowNs()};
     std::thread thread;
     struct DurableHome {
       std::string definition;
@@ -2907,14 +2878,43 @@ struct ThreadedServer {
     };
     std::optional<DurableHome> home;
     uint64_t homeId = 0;
-    Thread(bool control, bool maintenanceOnly)
-        : control(control),
-          maintenanceOnly(maintenanceOnly),
-          wake(eventfd(0, EFD_CLOEXEC)) {
+    Thread(): wake(eventfd(0, EFD_CLOEXEC)) {
       KJ_REQUIRE(wake >= 0);
     }
   };
-  std::vector<std::unique_ptr<Thread>> threads;
+  struct OrdinaryOwner {
+    explicit OrdinaryOwner(std::string key): key(std::move(key)) {}
+
+    const std::string key;
+    kj::AutoCloseFd notify;
+    kj::AutoCloseFd mailbox;
+    std::thread thread;
+    std::atomic<bool> exited{false};
+    // The directory and these fields are guarded by registryMutex. An accepted
+    // call counts from handoff until its socket and background tasks drain.
+    std::shared_ptr<Slot> resident;
+    std::vector<kj::AutoCloseFd> incoming;
+    uint64_t inFlight = 0;
+    uint64_t idleSince = nowNs();
+    bool detaching = false;
+  };
+  std::map<std::string, std::unique_ptr<OrdinaryOwner>> ordinaryOwners;
+  uint64_t nextOrdinaryCopy = 0;
+  std::atomic<uint64_t> ordinaryOwnerStarts{0};
+  uint64_t ordinaryDescriptorsReserved = 0;
+  uint64_t ordinaryDescriptorBudget = 0;
+  const uint64_t ordinaryLingerNs =
+      configuredCount("COWORKERD_ORDINARY_COPY_LINGER_MS", 1000) * 1000000;
+  const uint64_t ordinaryCpuPermille = configuredCount("COWORKERD_ORDINARY_CPU_PERMILLE",
+      uint64_t(std::max(1u, std::thread::hardware_concurrency())) * 1000);
+  static constexpr uint64_t ORDINARY_OWNER_BYTES = 256ull << 10;
+  static constexpr uint64_t ORDINARY_CALL_BYTES = 256ull << 10;
+  static constexpr uint64_t ORDINARY_OWNER_DESCRIPTORS = 6;
+  // Keep room for process infrastructure, control connections and maintenance.
+  static constexpr uint64_t ORDINARY_DESCRIPTOR_HEADROOM = 256;
+  static constexpr uint64_t ORDINARY_START_LIMIT =
+      uint64_t(std::numeric_limits<int>::max()) - (1ull << 20);
+  static constexpr uint64_t ORDINARY_ROTATE_AT = ORDINARY_START_LIMIT - (1ull << 16);
   // Only accessed with durableRoutingMutex held. IDs are never reused.
   std::map<uint64_t, std::unique_ptr<Thread>> durableHomes;
   uint64_t nextDurableHome = 0;
@@ -2971,7 +2971,6 @@ struct ThreadedServer {
         durableCommitDelayMs(
             this->durableStorage && !this->durableLog
                 ? configuredCount("COWORKERD_DO_TEST_COMMIT_DELAY_MS", 0) : 0),
-        pending(this->durableStorage ? 0 : limit * 2),
         limit(limit),
         maxDurableHomes(this->durableStorage
             ? uint(boundedDurableSetting("COWORKERD_DO_MAX_HOMES",
@@ -2985,7 +2984,7 @@ struct ThreadedServer {
                         ? configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8
                         : 0),
             configuredCount("COWORKERD_THREADED_RESIDENT_LIMIT", 1840),
-            this->durableStorage ? 0 : limit,
+            0,
             this->durableStorage ? ResourceBudget::ReclaimMode::NONE
                                  : ResourceBudget::ReclaimMode::BACKGROUND)),
         tenantBudget(std::make_shared<TenantBudget>(
@@ -2993,6 +2992,12 @@ struct ThreadedServer {
         parent(parent),
         subrequestBudget(limit, tenantBudget->limit) {
     KJ_REQUIRE(limit > 0 && limit <= 16384);
+    if (!this->durableStorage) {
+      rlimit files;
+      KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &files));
+      ordinaryDescriptorBudget = files.rlim_cur > ORDINARY_DESCRIPTOR_HEADROOM
+          ? files.rlim_cur - ORDINARY_DESCRIPTOR_HEADROOM : 0;
+    }
     if (this->durableStorage) {
       KJ_REQUIRE(durableCommitDelayMs <= 1000, "invalid durable test commit delay");
       const auto refuseGroup = configuredCount("COWORKERD_DO_TEST_REFUSE_GROUP", 0);
@@ -3040,7 +3045,7 @@ struct ThreadedServer {
     server::requireSecureSandbox();
     resources->reclaimWake = managerWake;
     server::coworkerdServing();
-    fprintf(stderr, "[threaded-start] {\"event\":\"steady-start\",\"threadLimit\":%u}\n", limit);
+    fprintf(stderr, "[threaded-start] {\"event\":\"steady-start\"}\n");
     manager = std::thread([this]() { manage(); });
   }
 
@@ -3120,6 +3125,10 @@ struct ThreadedServer {
       json += "}";
     }
     json += "],\"createdIsolates\":" + std::to_string(compilations.load()) +
+        ",\"copyThreadStarts\":" + std::to_string(ordinaryOwnerStarts.load()) +
+        ",\"copyThreads\":" + std::to_string(liveThreads.load()) +
+        ",\"rotateForThreadStarts\":" +
+        (ordinaryOwnerStarts.load() >= ORDINARY_ROTATE_AT ? "true" : "false") +
         ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
         ",\"memoryMaximum\":" + std::to_string(resources->memoryMaximum) +
         ",\"admissionMaximum\":" + std::to_string(resources->admissionMaximum) +
@@ -3353,12 +3362,6 @@ struct ThreadedServer {
       while (read(managerWake, &count, sizeof(count)) > 0) {}
     }
   }
-  bool enqueue(int fd) {
-    if (!pending.push(fd)) return false;
-    wake(managerWake);
-    return true;
-  }
-
   // Called with durableRoutingMutex held. The home still rechecks all the
   // prerequisites locally before it fences admission to the selected tree.
   bool requestDatabaseRetirement(server::DurableAdmission::Time now, bool needsPreparationBudget,
@@ -4531,7 +4534,7 @@ struct ThreadedServer {
       refusal = "home-loop-start";
     });
     try {
-      auto item = std::make_unique<Thread>(false, false);
+      auto item = std::make_unique<Thread>();
       kj::AutoCloseFd wakeFd(item->wake);
       item->home.emplace();
       item->homeId = ++nextDurableHome;
@@ -4557,203 +4560,284 @@ struct ThreadedServer {
     }
   }
 
+  void reapOrdinaryOwners() {
+    std::vector<OrdinaryOwner*> exited;
+    {
+      std::lock_guard lock(registryMutex);
+      for (auto& [_, owner]: ordinaryOwners) {
+        if (owner->exited.load(std::memory_order_acquire)) exited.push_back(owner.get());
+      }
+    }
+    for (auto* owner: exited) {
+      owner->thread.join();
+      std::lock_guard lock(registryMutex);
+      // Keep the copy fenced and strongly referenced until join has completed.
+      ordinaryOwners.erase(owner->key);
+      ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
+      resources->change(ORDINARY_OWNER_BYTES, 0, 0, 0);
+      liveThreads.fetch_sub(1);
+    }
+  }
+
   void manage() {
     pthread_setname_np(pthread_self(), "cwkd-pool");
     if (durableAdmission) {
       ready.store(true, std::memory_order_release);
       return manageDurable();
     }
-    // The initial high watermark is the in-flight limit. Readiness waits for
-    // all native loops, so a cold burst never makes the accept thread
-    // initialize one.
-    try {
-      threads.reserve(limit + CONTROL_THREADS);
-      for (uint i = 0; i < limit + CONTROL_THREADS; ++i) {
-        auto item = std::make_unique<Thread>(i >= limit, i == limit + CONTROL_THREADS - 1);
-        auto *pointer = item.get();
-        liveThreads.fetch_add(1);
-        item->thread = std::thread([this, pointer]() { runThread(*pointer); });
-        threads.push_back(std::move(item));
-      }
-    } catch (...) {
-      fprintf(stderr,
-          "[threaded-start] "
-          "{\"event\":\"startup-rejected\",\"resource\":\"call-"
-          "thread-pool\"}\n");
-      _exit(70);
-    }
-    for (auto &item: threads)
-      while (item->descriptor.load(std::memory_order_acquire) != -1) usleep(1000);
+    // Idle-slot eviction can enter V8. Keep its ThreadContext alive for the
+    // duration of maintenance, independent of all ordinary execution owners.
+    jsg::IsolateThreadExitScope isolateThreadExit;
+    ThreadState state;
     ready.store(true, std::memory_order_release);
-    int held = -1;
-    auto nextMaintenance = nowNs();
-    auto idleMs = configuredCount("COWORKERD_THREADED_THREAD_IDLE_MS", 60000);
     for (;;) {
-      for (auto &item: threads) {
-        if (item->descriptor.load() == STOPPED && item->thread.joinable()) item->thread.join();
-      }
-      auto now = nowNs();
-      if (now >= nextMaintenance) {
-        nextMaintenance = now + 100000000;
-        for (auto &item: threads) {
-          if (!item->maintenanceOnly) continue;
-          int idle = -1;
-          if (item->descriptor.compare_exchange_strong(idle, MAINTAIN)) {
-            wake(item->wake);
-            break;
-          }
-        }
-        auto remaining = liveThreads.load();
-        if (idleMs != 0)
-          for (auto &item: threads) {
-            if (item->control || remaining <= std::min(limit, 32u) + CONTROL_THREADS ||
-                now - kj::min(now, item->idleSince.load()) < idleMs * 1000000)
-              continue;
-            int idle = -1;
-            if (item->descriptor.compare_exchange_strong(idle, STOP)) {
-              --remaining;
-              wake(item->wake);
-            }
-          }
-      }
-      if (held < 0) held = pending.pop();
-      if (held >= 0) {
-        bool assigned = false;
-        for (auto &item: threads) {
-          if (item->control) continue;
-          int idle = -1;
-          if (item->descriptor.compare_exchange_strong(idle, held)) {
-            item->invocation.store(true);
-            wake(item->wake);
-            held = -1;
-            assigned = true;
-            break;
-          }
-        }
-        if (assigned) continue;
-        uint growing = 0;
-        for (auto &item: threads) {
-          if (item->control || item->descriptor.load() != STOPPED || growing == 16) continue;
-          if (item->thread.joinable()) item->thread.join();
-          item->descriptor.store(-2);
-          liveThreads.fetch_add(1);
-          try {
-            item->thread = std::thread([this, pointer = item.get()] { runThread(*pointer); });
-            ++growing;
-          } catch (...) {
-            liveThreads.fetch_sub(1);
-            item->descriptor.store(STOPPED);
-            growthFailures.fetch_add(1);
-          }
-        }
-        // Dedicated control loops can decode a descriptor and confirm a refusal
-        // even while every execution loop owns an invocation's background work.
-        const bool warming = std::any_of(threads.begin(), threads.end(), [](const auto &item) {
-          const auto descriptor = item->descriptor.load();
-          return !item->control && (descriptor == -2 || descriptor == STOP);
-        });
-        if (growing == 0 && !warming)
-          for (auto &item: threads) {
-            if (!item->control || item->maintenanceOnly) continue;
-            int idle = -1;
-            if (item->descriptor.compare_exchange_strong(idle, held)) {
-              item->invocation.store(true);
-              wake(item->wake);
-              held = -1;
-              assigned = true;
-              break;
-            }
-          }
-        if (assigned) continue;
-      }
+      reapOrdinaryOwners();
+      maintain();
       pollfd wait{managerWake, POLLIN, 0};
-      int result;
-      do {
-        result = poll(&wait, 1, held >= 0 ? 1 : 100);
-      } while (result < 0 && errno == EINTR);
-      if (result < 0) {
+      if (poll(&wait, 1, 100) < 0 && errno != EINTR) {
         growthFailures.fetch_add(1);
         usleep(1000);
-        continue;
       }
       uint64_t count;
       while (read(managerWake, &count, sizeof(count)) > 0) {}
     }
   }
-  void runThread(Thread &thread, std::promise<bool>* startup = nullptr) {
+
+  uint64_t ordinaryBusy(const OrdinaryOwner& owner) const {
+    if (!owner.resident || !owner.resident->complete.load()) return 0;
+    return KJ_ASSERT_NONNULL(owner.resident->busy)->window.sample().permille();
+  }
+
+  static void wakeOwner(OrdinaryOwner& owner) {
+    char notification = 0;
+    ssize_t sent;
+    do {
+      sent = send(owner.notify.get(), &notification, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    KJ_REQUIRE(sent == 1 || (sent < 0 && errno == EAGAIN));
+  }
+
+  // A prefix reaches this method before any capabilities or Worker code for
+  // this call exist. The directory lock serializes the claim and idle fencing.
+  const char* routeOrdinary(kj::AutoCloseFd& socket, std::string_view route) {
+    if (!ready.load(std::memory_order_acquire)) return "startup";
+    std::lock_guard lock(registryMutex);
+    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return "descriptors";
+    if (!resources->change(0, ORDINARY_CALL_BYTES, 0, 0, true)) return "memory";
+    bool dispatched = false;
+    KJ_DEFER(if (!dispatched) resources->change(ORDINARY_CALL_BYTES, 0, 0, 0));
+
+    const auto prefix = std::string(route) + "/";
+    OrdinaryOwner* target = nullptr;
+    uint64_t leastBusy = 1001;
+    bool detaching = false;
+    for (auto at = ordinaryOwners.lower_bound(prefix);
+         at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
+      auto& owner = *at->second;
+      if (owner.detaching) {
+        detaching = true;
+        continue;
+      }
+      const auto busy = ordinaryBusy(owner);
+      if (busy < leastBusy) {
+        target = &owner;
+        leastBusy = busy;
+      }
+    }
+    if (target == nullptr && detaching) return "copy-detaching";
+    if (target == nullptr || leastBusy >= 750) {
+      uint64_t busy = 0;
+      if (target != nullptr) {
+        for (const auto& [_, owner]: ordinaryOwners) busy += ordinaryBusy(*owner);
+      }
+      if (target == nullptr || busy + 750 < ordinaryCpuPermille) {
+        const char* refusal = nullptr;
+        if (auto* started = startOrdinaryOwner(prefix, refusal)) target = started;
+        else if (target == nullptr) return refusal;
+      }
+    }
+    KJ_ASSERT(target != nullptr);
+    // Allocate the queue cell before committing the acknowledgement.
+    target->incoming.push_back(nullptr);
+    const char accepted = 'A';
+    if (send(socket.get(), &accepted, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) {
+      target->incoming.pop_back();
+      return nullptr;
+    }
+    target->incoming.back() = kj::mv(socket);
+    ++target->inFlight;
+    ++ordinaryDescriptorsReserved;
+    dispatched = true;
+    wakeOwner(*target);
+    return nullptr;
+  }
+
+  OrdinaryOwner* startOrdinaryOwner(const std::string& prefix, const char*& refusal) {
+    if (ordinaryOwnerStarts.load() >= ORDINARY_START_LIMIT) {
+      refusal = "generation-draining";
+      return nullptr;
+    }
+    if (ORDINARY_OWNER_DESCRIPTORS >= ordinaryDescriptorBudget - ordinaryDescriptorsReserved) {
+      refusal = "descriptors";
+      return nullptr;
+    }
+    if (!resources->change(0, ORDINARY_OWNER_BYTES, 0, 0, true)) {
+      refusal = "memory";
+      return nullptr;
+    }
+    bool started = false;
+    KJ_DEFER(if (!started) resources->change(ORDINARY_OWNER_BYTES, 0, 0, 0));
+    for (auto at = registry.lower_bound(prefix);
+         at != registry.end() && at->first.starts_with(prefix); ++at) {
+      auto& slot = at->second;
+      if (!ordinaryOwners.contains(at->first) && slot->complete.load() && slot->worker != kj::none &&
+          slot->limits->memoryState->load() == LimitCause::NONE) {
+        return launchOrdinaryOwner(at->first, slot, started, refusal);
+      }
+    }
+    return launchOrdinaryOwner(prefix + std::to_string(++nextOrdinaryCopy), nullptr, started, refusal);
+  }
+
+  OrdinaryOwner* launchOrdinaryOwner(const std::string& key,
+      std::shared_ptr<Slot> resident, bool& started, const char*& refusal) {
+    auto moved = std::make_unique<OrdinaryOwner>(key);
+    // Both KJ and Tokio providers can poll a Unix socket. The Tokio provider
+    // only accepts socket descriptors, including for wrapInputFd().
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) < 0) {
+      refusal = errno == EMFILE || errno == ENFILE ? "descriptors" : "loop-start";
+      return nullptr;
+    }
+    moved->notify = kj::AutoCloseFd(pair[0]);
+    moved->mailbox = kj::AutoCloseFd(pair[1]);
+    moved->resident = std::move(resident);
+    auto* owner = moved.get();
+    KJ_ASSERT(ordinaryOwners.emplace(key, std::move(moved)).second);
+    KJ_DEFER(if (!started) ordinaryOwners.erase(key));
+    try {
+      std::promise<bool> startup;
+      auto initialized = startup.get_future();
+      ++ordinaryOwnerStarts;
+      owner->thread = std::thread([this, owner, startup = std::move(startup)]() mutable {
+        runOrdinaryOwner(*owner, startup);
+        owner->exited.store(true, std::memory_order_release);
+        wake(managerWake);
+      });
+      if (initialized.get()) {
+        started = true;
+        ordinaryDescriptorsReserved += ORDINARY_OWNER_DESCRIPTORS;
+        liveThreads.fetch_add(1);
+        return owner;
+      }
+    } catch (const std::system_error& error) {
+      if (error.code().value() == EAGAIN) refusal = "threads";
+    }
+    if (owner->thread.joinable()) owner->thread.join();
+    growthFailures.fetch_add(1);
+    if (refusal == nullptr) refusal = "loop-start";
+    return nullptr;
+  }
+
+  void runOrdinaryOwner(OrdinaryOwner& owner, std::promise<bool>& startup) {
     jsg::IsolateThreadExitScope isolateThreadExit;
-    pthread_setname_np(pthread_self(), thread.home ? "cwkd-home" :
-        thread.control ? "cwkd-refuse" : "cwkd-call");
+    pthread_setname_np(pthread_self(), "cwkd-copy");
+    std::unique_ptr<ThreadState> storage;
+    kj::Own<kj::AsyncInputStream> signal;
+    try {
+      storage = std::make_unique<ThreadState>();
+      signal = storage->io.lowLevelProvider->wrapInputFd(
+          owner.mailbox.get(), kj::LowLevelAsyncIoProvider::ALREADY_NONBLOCK);
+    } catch (const kj::Exception& error) {
+      KJ_LOG(ERROR, "ordinary copy event-loop initialization failed", error.getDescription());
+      signal = nullptr;
+      storage.reset();
+      startup.set_value(false);
+      return;
+    }
+    auto& state = *storage;
+    state.ordinaryCopy = owner.key;
+    state.ordinaryResident = &owner.resident;
+    startup.set_value(true);
+    auto& timer = state.io.provider->getTimer();
+    for (;;) {
+      std::vector<kj::AutoCloseFd> incoming;
+      kj::Maybe<kj::Duration> idleRemaining;
+      {
+        std::lock_guard lock(registryMutex);
+        incoming.swap(owner.incoming);
+        if (owner.inFlight == 0) {
+          auto age = nowNs() - owner.idleSince;
+          if (age >= ordinaryLingerNs) {
+            owner.detaching = true;
+            break;
+          }
+          idleRemaining = (ordinaryLingerNs - age) * kj::NANOSECONDS;
+        }
+      }
+      for (auto& socket: incoming) {
+        state.tasks.add(startOrdinarySession(state, kj::mv(socket)).attach(kj::defer([&] {
+          std::lock_guard lock(registryMutex);
+          --ordinaryDescriptorsReserved;
+          resources->change(ORDINARY_CALL_BYTES, 0, 0, 0);
+          if (--owner.inFlight == 0) owner.idleSince = nowNs();
+          wakeOwner(owner);
+        })));
+      }
+      kj::byte notifications[256];
+      auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
+      KJ_IF_SOME(remaining, idleRemaining) {
+        wait = kj::mv(wait).exclusiveJoin(timer.afterDelay(remaining));
+      }
+      wait.wait(state.io.waitScope);
+    }
+  }
+
+  void runThread(Thread& thread, std::promise<bool>* startup) {
+    jsg::IsolateThreadExitScope isolateThreadExit;
+    pthread_setname_np(pthread_self(), "cwkd-home");
     std::unique_ptr<ThreadState> storage;
     kj::Own<kj::AsyncInputStream> signal;
     try {
       storage = std::make_unique<ThreadState>();
       auto& state = *storage;
-      state.rejectOnly = thread.control;
       state.durableHome = thread.homeId;
-      if (thread.home) {
-        KJ_REQUIRE(state.decisionSpare.get() >= 0, "could not reserve the home decision descriptor");
-        signal = state.io.lowLevelProvider->wrapInputFd(thread.wake);
-        attachDurableHomeWal(thread, state);
-      }
+      KJ_REQUIRE(state.decisionSpare.get() >= 0, "could not reserve the home decision descriptor");
+      signal = state.io.lowLevelProvider->wrapInputFd(thread.wake);
+      attachDurableHomeWal(thread, state);
     } catch (...) {
-      if (startup != nullptr) {
-        signal = nullptr;
-        storage.reset();
-        startup->set_value(false);
-        return;
-      }
-      fprintf(stderr,
-          "[threaded-start] "
-          "{\"event\":\"startup-rejected\",\"resource\":\"call-"
-          "event-loop\"}\n");
-      if (!ready.load()) _exit(70);
-      growthFailures.fetch_add(1);
-      liveThreads.fetch_sub(1);
-      thread.descriptor.store(STOPPED);
-      wake(managerWake);
-      return;
-    }
-    auto &state = *storage;
-    thread.idleSince.store(nowNs());
-    thread.descriptor.store(-1, std::memory_order_release);
-    if (startup != nullptr) startup->set_value(true);
-    else wake(managerWake);
-    if (thread.home) {
-      // The mailbox wait pumps this home's event loop and its idle maintenance.
-      for (;;) {
-        kj::byte notifications[sizeof(uint64_t)];
-        signal->read(kj::arrayPtr(notifications))
-            .exclusiveJoin(state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS))
-            .wait(state.io.waitScope);
-        std::vector<DurableIncoming> incoming;
-        {
-          std::lock_guard lock(durableRoutingMutex);
-          incoming.swap(thread.home->incoming);
-        }
-        for (auto &call: incoming) {
-          state.tasks.add(startDurableSession(state, std::move(call)));
-        }
-        retireIdleDurableRoots(state);
-        std::lock_guard lock(durableRoutingMutex);
-        if (!state.durableSlot && !state.durableLoad && state.durableSessions.empty() &&
-            state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
-            (!state.wal || !state.wal->hasRegistrations()) &&
-            !(databaseVictim && databaseVictim->home == thread.homeId)) {
-          thread.home->stopping = true;
-          break;
-        }
-      }
       signal = nullptr;
       storage.reset();
-      thread.descriptor.store(STOPPED, std::memory_order_release);
+      startup->set_value(false);
       return;
     }
-    runOrdinaryThread(thread, state);
+    auto& state = *storage;
+    thread.descriptor.store(-1, std::memory_order_release);
+    startup->set_value(true);
+    // The mailbox wait pumps this home's event loop and its idle maintenance.
+    for (;;) {
+      kj::byte notifications[sizeof(uint64_t)];
+      signal->read(kj::arrayPtr(notifications))
+          .exclusiveJoin(state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS))
+          .wait(state.io.waitScope);
+      std::vector<DurableIncoming> incoming;
+      {
+        std::lock_guard lock(durableRoutingMutex);
+        incoming.swap(thread.home->incoming);
+      }
+      for (auto& call: incoming) state.tasks.add(startDurableSession(state, std::move(call)));
+      retireIdleDurableRoots(state);
+      std::lock_guard lock(durableRoutingMutex);
+      if (!state.durableSlot && !state.durableLoad && state.durableSessions.empty() &&
+          state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
+          (!state.wal || !state.wal->hasRegistrations()) &&
+          !(databaseVictim && databaseVictim->home == thread.homeId)) {
+        thread.home->stopping = true;
+        break;
+      }
+    }
+    signal = nullptr;
     storage.reset();
-    liveThreads.fetch_sub(1);
-    thread.descriptor.store(STOPPED);
-    wake(managerWake);
+    thread.descriptor.store(STOPPED, std::memory_order_release);
   }
 
   void attachDurableHomeWal(Thread& thread, ThreadState& state) {
@@ -4775,34 +4859,6 @@ struct ThreadedServer {
           break;
         }
       }, thread.home->walFull);
-    }
-  }
-
-  void runOrdinaryThread(Thread& thread, ThreadState& state) {
-    for (;;) {
-      uint64_t count;
-      ssize_t n;
-      do {
-        n = read(thread.wake, &count, sizeof(count));
-      } while (n < 0 && errno == EINTR);
-      KJ_REQUIRE(n == sizeof(count));
-      auto fd = thread.descriptor.exchange(-2);
-      if (fd == STOP) break;
-      if (fd == MAINTAIN) {
-        auto ignored = kj::runCatchingExceptions([&] { maintain(); });
-        thread.descriptor.store(-1, std::memory_order_release);
-        wake(managerWake);
-        continue;
-      }
-      KJ_REQUIRE(fd >= 0);
-      // The idle mailbox wait is outside KJ. Refresh its cached I/O time before
-      // an already-buffered RPC can enter JavaScript without another OS poll.
-      state.io.unixEventPort.poll();
-      startOrdinarySession(state, kj::AutoCloseFd(fd)).wait(state.io.waitScope);
-      thread.invocation.store(false);
-      thread.idleSince.store(nowNs());
-      thread.descriptor.store(-1, std::memory_order_release);
-      wake(managerWake);
     }
   }
 
@@ -5272,17 +5328,13 @@ struct ThreadedServer {
       kj::throwRecoverableException(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__,
           kj::str("Missing trusted ordinary worker plan")));
     }
-    auto fingerprint = field(field(descriptor, "rootPlan"), "versionFingerprint");
-    auto key = str(descriptor, "workerId") + "@" + str(descriptor, "versionId") + ":" +
-        str(descriptor, "definitionHash") + ":" +
-        (fingerprint.isString() ? std::string(fingerprint.getString().cStr())
-                                : digest(kj::str(encode(field(descriptor, "variables")),
-                                      encode(field(descriptor, "secrets")))
-                                             .asBytes()));
-    key += ":" +
-        digest(
-            encode(field(field(descriptor, "rootSelection"), "durableObjectBindings")).asBytes());
-    key += ":" + digest(encode(field(descriptor, "nativeNamespaces")).asBytes());
+    auto fingerprint = field(plan, "versionFingerprint");
+    const auto route = ordinaryRouteKey(descriptor);
+    auto key = route;
+    if (state.ordinaryResident != nullptr) {
+      KJ_REQUIRE(state.ordinaryCopy.substr(0, 64) == route, "ordinary routing identity changed");
+      key = state.ordinaryCopy;
+    }
     for (;;) {
       std::shared_ptr<Slot> slot;
       bool creator = false;
@@ -5322,6 +5374,7 @@ struct ThreadedServer {
               creator = true;
             }
           }
+          if (slot && state.ordinaryResident != nullptr) *state.ordinaryResident = slot;
         }
         if (condemned) {
           resources->evictions.fetch_add(1);
@@ -8421,7 +8474,6 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
   bool tenantCapacity = false;
   kj::Maybe<kj::Exception> loadFailure;
   try {
-    if (state.rejectOnly) kj::throwRecoverableException(capacityError());
     tenant = server.admitTenant(input);
     slot = co_await server.getWorker(input, state, coldLoaded);
     preparation = server.prepareSlot(slot);
@@ -8506,7 +8558,6 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   std::shared_ptr<ResourcePreparation> preparation;
   std::shared_ptr<TenantPermit> tenant;
   try {
-    if (state.rejectOnly) kj::throwRecoverableException(capacityError());
     tenant = server.admitTenant(input);
     slot = co_await server.getWorker(input, state, coldLoaded);
     if (!trial) preparation = server.prepareSlot(slot);
@@ -8734,22 +8785,48 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         }
         continue;
       }
+      char prefix = 0;
       if (connection.input.empty() && connection.output.empty()) {
-        char prefix;
         auto size = recv(fd, &prefix, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (size == 1 && prefix == 'T') {
-          (void)!recv(fd, &prefix, 1, MSG_DONTWAIT);
-          epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-          connections.erase(found);
-          char admission = !server.durableStorage && server.pending.hasSpace() ? 'A' : 'R';
-          auto sent = send(fd, &admission, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-          if (sent != 1 || admission == 'R')
-            ::close(fd);
-          else if (!server.enqueue(fd))
-            ::close(fd);
+        if (size == 0) close = true;
+      }
+      if (prefix == 'T' || connection.input.starts_with('T')) {
+        // Consume only the fixed-size header, including if it arrives split.
+        // The node waits for a receipt before sending Cap'n Proto bytes.
+        char bytes[66];
+        const auto size = recv(fd, bytes, sizeof(bytes) - connection.input.size(), MSG_DONTWAIT);
+        if (size > 0) connection.input.append(bytes, size);
+        if (connection.input.size() < sizeof(bytes)) {
+          if (size == 0 || (size < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+              (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR))) {
+            closeConnection(found);
+          }
           continue;
         }
-        if (size == 0) close = true;
+        auto frame = std::move(connection.input);
+        const auto route = std::string_view(frame).substr(1, sizeof(bytes) - 2);
+        if (server.durableStorage || frame.back() != '\n' || !std::all_of(
+            route.begin(), route.end(), [](char c) {
+              return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            })) {
+          closeConnection(found);
+          continue;
+        }
+        epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
+        connections.erase(found);
+        kj::AutoCloseFd socket(fd);
+        const char* refusal = "loop-start";
+        auto error = kj::runCatchingExceptions([&] { refusal = server.routeOrdinary(socket, route); });
+        if (error != kj::none) server.growthFailures.fetch_add(1);
+        if (refusal != nullptr && socket.get() >= 0) {
+          auto reason = std::string_view(refusal);
+          char status = reason == "copy-detaching" ? 'I'
+              : reason == "generation-draining" ? 'G'
+              : reason == "startup" || reason == "loop-start" ? 'S' : 'R';
+          auto reply = kj::str(status, refusal);
+          (void)!send(fd, reply.begin(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        }
+        continue;
       }
       if (connection.output.empty() && !close) {
         char bytes[2048];
@@ -8807,20 +8884,13 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         if (connection.input.find("\r\n\r\n") != std::string::npos) {
           auto body = server.identity;
           if (connection.input.starts_with("GET /__coworkerd/threaded ")) {
-            uint busy = 0;
-            if (!server.durableAdmission && server.ready.load(std::memory_order_acquire))
-              for (auto &thread: server.threads)
-                if (!thread->control && thread->invocation.load()) ++busy;
-            body = "{\"threadLimit\":" + std::to_string(server.limit) +
-                ",\"busyThreads\":" + std::to_string(busy) +
+            body = "{\"copyThreadStarts\":" + std::to_string(server.ordinaryOwnerStarts.load()) +
                 ",\"idleConnections\":" + std::to_string(connections.size() - 1) +
                 ",\"compilations\":" + std::to_string(server.compilations.load()) +
                 ",\"isolateCreationAttempts\":" +
                 std::to_string(server.isolateCreationAttempts.load()) +
                 ",\"canceledLoads\":" + std::to_string(server.canceledLoads.load()) +
                 ",\"liveThreads\":" + std::to_string(server.liveThreads.load()) +
-                ",\"controlThreads\":" +
-                std::to_string(server.durableAdmission ? 0 : server.CONTROL_THREADS) +
                 ",\"threadGrowthFailures\":" + std::to_string(server.growthFailures.load()) +
                 ",\"acceptFailures\":" + std::to_string(server.acceptFailures.load()) +
                 ",\"subrequestsActive\":" + std::to_string(server.subrequestBudget.active.load()) +
@@ -8843,7 +8913,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
                    "does not implement this control request\"}";
           }
           connection.output = "HTTP/1.1 " + std::string(status) +
-              "\r\nX-Coworkerd-Threaded-Protocol: 3" +
+              (server.durableStorage ? "\r\nX-Coworkerd-Threaded-Protocol: 3"
+                                     : "\r\nX-Coworkerd-Threaded-Protocol: 4") +
               (server.durableLog
                       ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 1"
                       : server.durableStorage ? "\r\nX-Coworkerd-Threaded-Role: durable-test" : "") +
