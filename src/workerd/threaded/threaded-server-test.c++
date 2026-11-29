@@ -379,6 +379,98 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   KJ_EXPECT(!first.detaching && second.detaching && second.inFlight == 2);
 }
 
+KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
+  enum class Transition { KEEP, FENCE, EXITED, REPLACE };
+  for (auto transition: {Transition::KEEP, Transition::FENCE, Transition::EXITED, Transition::REPLACE}) {
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    server.ready = true;
+    server.ordinaryRssSampledAt = nowNs();
+    server.ordinaryRssBytes = 1;
+    server.ordinaryDescriptorBudget = 64;
+    server.ordinaryDescriptorsReserved = 7;
+    server.nextOrdinaryCopy = 1;
+
+    auto socket = [] {
+      int pair[2];
+      KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+      return std::pair(kj::AutoCloseFd(pair[0]), kj::AutoCloseFd(pair[1]));
+    };
+    auto [notify, mailbox] = socket();
+    auto original = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+    original->notify = kj::mv(notify);
+    original->published = true;
+    original->loaded = true;
+    original->inFlight = 1;
+    original->busyPermille = 900;
+    auto* previous = original.get();
+    server.ordinaryOwners.emplace(original->key, std::move(original));
+
+    auto [replacementNotify, replacementMailbox] = socket();
+    auto replacement = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+    replacement->notify = kj::mv(replacementNotify);
+    replacement->published = true;
+    replacement->loaded = true;
+    auto* current = replacement.get();
+    std::unique_ptr<ThreadedServer::OrdinaryOwner> retired;
+    uint failures = 0;
+    server.ordinaryLaunchFailureForTest = [&]() {
+      ++failures;
+      std::unique_lock directory(server.registryMutex, std::try_to_lock);
+      KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
+      if (transition == Transition::FENCE || transition == Transition::REPLACE) {
+        std::lock_guard lock(previous->mailboxMutex);
+        previous->detaching = true;
+      }
+      if (transition == Transition::EXITED) previous->exited = true;
+      if (transition == Transition::REPLACE) {
+        // Keep the old incarnation alive so the test can inspect both mailboxes.
+        auto at = server.ordinaryOwners.find("route/1");
+        retired = std::move(at->second);
+        at->second = std::move(replacement);
+      }
+    };
+
+    auto [node, child] = socket();
+    const auto* refusal = server.routeOrdinary(child, "route");
+    KJ_EXPECT(failures == 1);
+    KJ_EXPECT(server.ordinaryOwners.size() == 1);
+    char receipt = 0;
+    const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
+    if (transition == Transition::FENCE || transition == Transition::EXITED) {
+      KJ_EXPECT(refusal == ThreadedServer::ORDINARY_HANDOFF_PENDING);
+      KJ_EXPECT(received == -1 && errno == EAGAIN && child.get() >= 0);
+      KJ_EXPECT(server.ordinaryDescriptorsReserved == 7);
+    } else {
+      KJ_EXPECT(refusal == nullptr && received == 1 && receipt == 'A' && child.get() == -1);
+      KJ_EXPECT(server.ordinaryDescriptorsReserved == 8);
+    }
+    KJ_EXPECT(previous->incoming.size() == (transition == Transition::KEEP ? 1 : 0));
+    KJ_EXPECT(current->incoming.size() == (transition == Transition::REPLACE ? 1 : 0));
+  }
+}
+
+KJ_TEST("ordinary mailbox failure leaves the socket unacknowledged") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  auto owner = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+  owner->published = true;
+  owner->loaded = true;
+  auto& target = *owner;
+  server.ordinaryOwners.emplace(owner->key, std::move(owner));
+
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd node(pair[0]), child(pair[1]);
+  KJ_EXPECT(kj::runCatchingExceptions([&] { server.routeOrdinary(child, "route"); }) != kj::none);
+  KJ_EXPECT(target.detaching && target.incoming.empty() && target.inFlight == 0);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0 && child.get() >= 0);
+  char receipt;
+  const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
+  KJ_EXPECT(received == -1 && errno == EAGAIN);
+}
+
 KJ_TEST("platform durable plans pin the class and copy to the tenant") {
   JsonDoc input(kj::str(R"({"workerId":"alpha/:platform","format":"v2","versionId":"build-a",
       "definitionHash":"definition","contentHash":"package","cpuLimitMs":200,"memoryLimitMiB":64})"));

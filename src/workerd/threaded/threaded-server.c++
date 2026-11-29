@@ -2915,6 +2915,11 @@ struct ThreadedServer {
     uint64_t inFlight = 0;
     uint64_t idleSince = nowNs();
     bool detaching = false;
+
+    // Read with the directory and mailbox locks held.
+    bool accepting() const {
+      return published && !detaching && !exited.load(std::memory_order_acquire);
+    }
   };
   std::map<std::string, std::unique_ptr<OrdinaryOwner>, std::less<>> ordinaryOwners;
   uint64_t nextOrdinaryCopy = 0;
@@ -2964,6 +2969,7 @@ struct ThreadedServer {
   const uint64_t ordinaryStartLimit = configuredCount(
       "COWORKERD_TEST_ORDINARY_START_LIMIT", ORDINARY_START_LIMIT);
   const char* const ordinaryJoinGateForTest = getenv("COWORKERD_TEST_ORDINARY_JOIN_GATE");
+  kj::Maybe<kj::Function<void()>> ordinaryLaunchFailureForTest;
 #else
   const uint64_t ordinaryStartLimit = ORDINARY_START_LIMIT;
 #endif
@@ -4908,59 +4914,80 @@ struct ThreadedServer {
     ) return "descriptors";
 
     const auto prefix = std::string(route) + "/";
-    OrdinaryOwner* target = nullptr;
-    OrdinaryOwner* bootstrap = nullptr;
-    uint64_t best = 0, busy = 0, loaded = 0;
-    bool transitioning = false;
-    for (auto at = ordinaryOwners.lower_bound(prefix);
-         at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
-      auto& owner = *at->second;
-      std::lock_guard ownerLock(owner.mailboxMutex);
-      if (!owner.published || owner.detaching) {
-        transitioning = true;
-        continue;
+    bool attemptedStart = false;
+    const char* startRefusal = nullptr;
+    for (;;) {
+      OrdinaryOwner* target = nullptr;
+      OrdinaryOwner* bootstrap = nullptr;
+      uint64_t best = 0, busy = 0, loaded = 0;
+      bool transitioning = false;
+      for (auto at = ordinaryOwners.lower_bound(prefix);
+           at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
+        auto& owner = *at->second;
+        std::lock_guard ownerLock(owner.mailboxMutex);
+        if (!owner.accepting()) {
+          transitioning = true;
+          continue;
+        }
+        if (!owner.loaded.load(std::memory_order_acquire)) {
+          transitioning = true;
+          if (owner.inFlight == 0) bootstrap = &owner;
+          continue;
+        }
+        busy += owner.busyPermille;
+        ++loaded;
+        if (target == nullptr || owner.inFlight < best ||
+            (owner.inFlight == best && owner.assigned < target->assigned)) {
+          target = &owner;
+          best = owner.inFlight;
+        }
       }
-      if (!owner.loaded.load(std::memory_order_acquire)) {
-        transitioning = true;
-        if (owner.inFlight == 0) bootstrap = &owner;
-        continue;
+      // A recent busy window can outlast a burst. Grow only when each loaded
+      // owner still has work at this claim.
+      const bool grow = loaded > 0 && best > 0 && !transitioning &&
+          busy >= loaded * ORDINARY_GROW_PERMILLE && nodeCpuHeadroom &&
+          ordinaryCpuUsedPermille.load() + ORDINARY_GROW_PERMILLE <= ordinaryCpuPermille;
+      if (target == nullptr && bootstrap != nullptr) target = bootstrap;
+      if (target == nullptr && transitioning) return ORDINARY_HANDOFF_PENDING;
+      if (!attemptedStart && (target == nullptr || grow)) {
+        attemptedStart = true;
+        // Starting can drop the directory lock. Keep no selected owner
+        // across that transition. A failed start must reselect from the
+        // current directory, which may contain a new owner for the same slot.
+        target = nullptr;
+        bootstrap = nullptr;
+        target = startOrdinaryOwner(lock, prefix, startRefusal);
+        if (target == nullptr) continue;
       }
-      busy += owner.busyPermille;
-      ++loaded;
-      if (target == nullptr || owner.inFlight < best ||
-          (owner.inFlight == best && owner.assigned < target->assigned)) {
-        target = &owner;
-        best = owner.inFlight;
+      if (target == nullptr)
+        return startRefusal == nullptr ? ORDINARY_HANDOFF_PENDING : startRefusal;
+      std::lock_guard ownerLock(target->mailboxMutex);
+      // The directory lock protects identity. The mailbox lock serializes
+      // the ACK with asynchronous failure and ordinary retirement.
+      if (!target->accepting() ||
+          (!target->loaded.load(std::memory_order_acquire) && target->inFlight != 0)) continue;
+
+      auto& call = target->incoming.emplace_back();
+      KJ_ON_SCOPE_FAILURE({
+        target->incoming.pop_back();
+        target->detaching = true;
+      });
+      // Wake before ACK so a failed notification cannot commit a call. The
+      // owner takes the mailbox lock before consuming the queue.
+      wakeOwner(*target);
+      const char accepted = 'A';
+      if (send(socket.get(), &accepted, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) {
+        target->incoming.pop_back();
+        return nullptr;
       }
-    }
-    // A recent busy window can outlast a burst. Grow only when each loaded
-    // owner still has work at this claim.
-    const bool grow = loaded > 0 && best > 0 && !transitioning && busy >= loaded * ORDINARY_GROW_PERMILLE &&
-        nodeCpuHeadroom && ordinaryCpuUsedPermille.load() + ORDINARY_GROW_PERMILLE <= ordinaryCpuPermille;
-    if (target == nullptr && bootstrap != nullptr) target = bootstrap;
-    if (target == nullptr && transitioning) return ORDINARY_HANDOFF_PENDING;
-    if (target == nullptr || grow) {
-      const char* refusal = nullptr;
-      if (auto* started = startOrdinaryOwner(lock, prefix, refusal)) target = started;
-      else if (target == nullptr) return refusal;
-    }
-    std::lock_guard ownerLock(target->mailboxMutex);
-    // The directory lock keeps an owner from being fenced until this claim
-    // has acquired its mailbox. Acknowledgement transfers socket ownership.
-    auto& call = target->incoming.emplace_back();
-    const char accepted = 'A';
-    if (send(socket.get(), &accepted, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) {
-      target->incoming.pop_back();
+      call.socket = kj::mv(socket);
+      call.routingAt = routingAt;
+      if (routingAt != 0) call.queuedAt = nowNs();
+      ++target->inFlight;
+      target->assigned = ++nextOrdinaryAssignment;
+      ++ordinaryDescriptorsReserved;
       return nullptr;
     }
-    call.socket = kj::mv(socket);
-    call.routingAt = routingAt;
-    if (routingAt != 0) call.queuedAt = nowNs();
-    ++target->inFlight;
-    target->assigned = ++nextOrdinaryAssignment;
-    ++ordinaryDescriptorsReserved;
-    wakeOwner(*target);
-    return nullptr;
   }
 
   OrdinaryOwner* startOrdinaryOwner(std::unique_lock<std::mutex>& directory,
@@ -5023,6 +5050,12 @@ struct ThreadedServer {
 
   bool launchOrdinaryOwner(OrdinaryOwner& owner, const char*& refusal) {
     refusal = "loop-start";
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    KJ_IF_SOME(fail, ordinaryLaunchFailureForTest) {
+      fail();
+      return false;
+    }
+#endif
     // Both I/O providers can poll a Unix socket.
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) < 0) {
@@ -5042,12 +5075,14 @@ struct ThreadedServer {
           // An exception after publication disconnects this owner's calls.
           // Their senders have no proof to replay. Other owners keep running.
           growthFailures.fetch_add(1);
+          {
+            std::lock_guard lock(owner.mailboxMutex);
+            owner.detaching = true;
+            ordinaryDescriptorsReserved -= owner.incoming.size();
+            owner.inFlight -= owner.incoming.size();
+            owner.incoming.clear();
+          }
           try { startup.set_value("loop-start"); } catch (...) {}
-          std::lock_guard lock(owner.mailboxMutex);
-          owner.detaching = true;
-          ordinaryDescriptorsReserved -= owner.incoming.size();
-          owner.inFlight -= owner.incoming.size();
-          owner.incoming.clear();
         }
         owner.exited.store(true, std::memory_order_release);
         wake(managerWake);
@@ -5104,8 +5139,8 @@ struct ThreadedServer {
       owner.cpuAt = nowNs();
       owner.cpuNs = nowNs(CLOCK_THREAD_CPUTIME_ID);
     }
-    startup.set_value(nullptr);
     auto& timer = state.io.provider->getTimer();
+    startup.set_value(nullptr);
     for (;;) {
       std::vector<OrdinaryOwner::Call> incoming;
       KJ_DEFER({
@@ -5117,6 +5152,12 @@ struct ThreadedServer {
           owner.inFlight -= abandoned;
           ordinaryDescriptorsReserved -= abandoned;
         }
+      });
+      // A failure in the published loop fences claims before the abandoned
+      // queue and the thread-local I/O state are torn down.
+      KJ_ON_SCOPE_FAILURE({
+        std::lock_guard lock(owner.mailboxMutex);
+        owner.detaching = true;
       });
       kj::Maybe<kj::Duration> idleRemaining;
       bool checkRetirement = false;
