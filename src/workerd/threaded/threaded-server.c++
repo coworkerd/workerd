@@ -39,7 +39,6 @@
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/sqlite-metering.h>
-#include <workerd/util/stream-utils.h>
 
 #include <absl/time/time.h>
 #include <arpa/inet.h>
