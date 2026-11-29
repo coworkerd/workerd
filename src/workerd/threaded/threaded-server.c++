@@ -4901,8 +4901,9 @@ struct ThreadedServer {
     OomReportScope oom(
         limits->identity, limits->memoryMiB, limits->memory ? &limits->memory->heap : nullptr);
     isolateCreationAttempts.fetch_add(1);
-    const api::pyodide::PythonConfig python{
-      .packageDiskCacheRoot = kj::none, .createSnapshot = false, .createBaselineSnapshot = false};
+    // WorkerdApi retains the configuration for the isolate's lifetime.
+    static const api::pyodide::PythonConfig python{
+      .createSnapshot = false, .createBaselineSnapshot = false};
     kj::Own<JsgIsolateObserver> jsgObserver;
     KJ_IF_SOME(busy, slot.busy) {
       jsgObserver = kj::atomicAddRef(*busy);
@@ -6594,7 +6595,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       KJ_IF_SOME(context, IoContext::tryCurrent()) {
         auto* active = dynamic_cast<Channels*>(&context.getIoChannelFactory());
         if (active != nullptr && active->state.durableHome != 0 && active->slot == owner->slot) {
-          current = kj::addRef(*active);
+          current = active->addRefToThis();
         }
       }
       KJ_IF_SOME(id, object) {
@@ -6618,7 +6619,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       uint channel, kj::Maybe<Frankenvalue> props, kj::Maybe<VersionRequest>, Persistent) override {
     auto base = IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT + count(services()) + count(objects());
     KJ_REQUIRE(props == kj::none || channel >= base, "props require a loopback channel");
-    return kj::rc<Bound>(kj::addRef(*this), channel, kj::none, kj::mv(props));
+    return kj::rc<Bound>(addRefToThis(), channel, kj::none, kj::mv(props));
   }
   kj::Rc<ActorClassChannel> getActorClassResolved(
       uint channel, kj::Maybe<Frankenvalue> props, Persistent) override {
@@ -6655,7 +6656,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto route = objectRoute(channel);
     JSG_REQUIRE(
         object.space == route.space, TypeError, "ID is not for this Durable Object namespace.");
-    return kj::rc<Bound>(kj::addRef(*this), channel, id.toString());
+    return kj::rc<Bound>(addRefToThis(), channel, id.toString());
   }
   kj::Rc<ActorChannel> getColoLocalActor(uint, kj::StringPtr, SpanParent) override {
     unsupported("local actor");
@@ -7076,7 +7077,13 @@ kj::Maybe<StagedDurableUpgrade> findDurableUpgrade(
     DurableTreeContext &tree, kj::StringPtr token, kj::StringPtr invocation) {
   for (const auto &[facet, socket]: tree.socketManagers) {
     if (socket.manager->hasStagedNodeSocket(token, invocation)) {
-      return StagedDurableUpgrade{facet, socket.manager->addRefToThis()};
+      auto manager = KJ_ASSERT_NONNULL(socket.actor->getHibernationManager());
+      KJ_ASSERT(manager.get() == socket.manager);
+      return StagedDurableUpgrade{facet,
+        kj::mv(manager).project([](Worker::Actor::HibernationManager& value)
+                -> LegacyHibernationManagerImpl& {
+          return kj::downcast<LegacyHibernationManagerImpl>(value);
+        })};
     }
   }
   return kj::none;
