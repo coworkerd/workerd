@@ -175,6 +175,9 @@ def update_body(body, plan):
         )
     lines = [
         BODY_START, "## Upstream merge attempt", "", status, "",
+        "Use **Create a merge commit** to preserve the upstream tag commit in the fork's history. "
+        "A squash merge drops that ancestry, so later runs can retry the same release and "
+        "encounter the same conflicts.", "",
         f"- Fork default `{plan.base_ref}` at `{plan.base}`",
         f"- Upstream release [{plan.tag}](https://github.com/{UPSTREAM}/releases/tag/{plan.tag}) "
         f"at `{plan.upstream}`",
