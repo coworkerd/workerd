@@ -359,6 +359,12 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   }
   KJ_EXPECT(first.inFlight == 2 && second.inFlight == 2 && loading.inFlight == 1);
   server.ordinaryOwners.erase(loading.key);
+  first.inFlight = 0;
+  first.idleSince = 0;
+  second.inFlight = 0;
+  second.idleSince = nowNs();
+  KJ_EXPECT(!server.retireOrdinaryIfQuiet(first));
+  first.inFlight = second.inFlight = 2;
   first.busyPermille = 701;
   second.busyPermille = 701;
   const auto at = nowNs();

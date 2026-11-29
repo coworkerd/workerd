@@ -5065,13 +5065,16 @@ struct ThreadedServer {
     std::lock_guard lock(owner.mailboxMutex);
     if (!owner.published || owner.inFlight != 0) return false;
     if (!owner.detaching) {
-      if (nowNs() - owner.idleSince < ordinaryLingerNs) return false;
+      const auto now = nowNs();
+      if (now - owner.idleSince < ordinaryLingerNs) return false;
       const auto prefix = std::string_view(owner.key).substr(0, owner.key.find('/') + 1);
       for (auto at = ordinaryOwners.lower_bound(prefix);
            at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
         if (at->second.get() == &owner) continue;
         std::lock_guard sibling(at->second->mailboxMutex);
-        if (at->second->published && !at->second->detaching && at->second->inFlight > 0)
+        if (at->second->published && !at->second->detaching &&
+            (at->second->inFlight > 0 ||
+                now - std::min(now, at->second->idleSince) < ordinaryLingerNs))
           return false;
       }
       owner.detaching = true;
