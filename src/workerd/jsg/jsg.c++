@@ -10,9 +10,11 @@
 #include <workerd/jsg/modules-new.h>
 #include <workerd/jsg/modules.h>
 #include <workerd/jsg/util.h>
+#include <workerd/util/autogate.h>
 #include <workerd/util/thread-scopes.h>
 
 #include <v8-cppgc.h>
+#include <v8-exception.h>
 
 #if defined(V8_ENABLE_SANDBOX) && defined(WORKERD_V8_ISOLATE_MEMORY_PROTECTION_KEY)
 #include <sys/mman.h>
@@ -20,48 +22,8 @@
 
 namespace workerd::jsg {
 
-namespace {
-// As V8 describes an error whose name and message are `name` and `message`, except that a name
-// and message too long to join into one string are described by the name, where V8 abbreviates
-// the message.
-v8::Local<v8::String> describeError(
-    v8::Isolate* isolate, v8::Local<v8::String> name, v8::Local<v8::String> message) {
-  if (name->Length() == 0) return message;
-  if (message->Length() == 0) return name;
-  auto prefix = v8::String::Concat(isolate, name, v8::String::NewFromUtf8Literal(isolate, ": "));
-  if (prefix.IsEmpty()) return name;
-  auto description = v8::String::Concat(isolate, prefix, message);
-  return description.IsEmpty() ? name : description;
-}
-
-v8::Local<v8::Private> privateKey(v8::Isolate* isolate, kj::StringPtr name) {
-  return v8::Private::ForApi(isolate,
-      v8::String::NewFromUtf8(isolate, name.begin(), v8::NewStringType::kInternalized, name.size())
-          .ToLocalChecked());
-}
-}  // namespace
-
 v8::MaybeLocal<v8::String> toDetailString(v8::Isolate* isolate, v8::Local<v8::Value> value) {
-  auto context = isolate->GetCurrentContext();
-  if (value->IsObject()) {
-    // Reading a private symbol runs no JavaScript: it skips interceptors, Proxy traps and the
-    // prototype chain.
-    auto object = value.As<v8::Object>();
-    v8::Local<v8::Value> name;
-    if (!object->GetPrivate(context, privateKey(isolate, ERROR_NAME_KEY)).ToLocal(&name)) {
-      return {};
-    }
-    if (name->IsString()) {
-      v8::Local<v8::Value> message;
-      if (!object->GetPrivate(context, privateKey(isolate, ERROR_MESSAGE_KEY)).ToLocal(&message)) {
-        return {};
-      }
-      if (message->IsString()) {
-        return describeError(isolate, name.As<v8::String>(), message.As<v8::String>());
-      }
-    }
-  }
-  return value->ToDetailString(context);
+  return value->ToDetailString(isolate->GetCurrentContext());
 }
 
 kj::String stringifyHandle(v8::Local<v8::Value> value) {
@@ -228,6 +190,30 @@ void Lock::maybeAllocGcStress() {
   }
 }
 #endif  // WORKERD_ASAN
+
+JsObject Lock::domException(kj::String name, kj::String message, kj::Maybe<kj::String> stackValue) {
+  if (!util::Autogate::isEnabled(util::AutogateKey::V8_DOM_EXCEPTION)) {
+    return newCppDomException(kj::mv(name), kj::mv(message), kj::mv(stackValue));
+  }
+  return JsObject(withinHandleScope([&]() -> v8::Local<v8::Object> {
+    // Given a stack, V8 captures none.
+    v8::Local<v8::String> stack;
+    KJ_IF_SOME(value, stackValue) {
+      stack = str(value);
+    }
+    return v8::Exception::DOMException(str(message), str(name), stack).As<v8::Object>();
+  }));
+}
+
+kj::Maybe<Lock::DomExceptionInfo> Lock::tryGetDomExceptionInfo(const JsValue& value) {
+  v8::Local<v8::Value> handle = value;
+  if (!handle->IsDOMException()) return tryGetCppDomExceptionInfo(value);
+  auto domException = handle.As<v8::DOMException>();
+  return DomExceptionInfo{
+    .name = JsString(domException->Name()).toString(*this),
+    .message = JsString(domException->Message()).toString(*this),
+  };
+}
 
 Value Lock::parseJson(kj::ArrayPtr<const char> data) {
   return withinHandleScope(
@@ -584,11 +570,16 @@ void ExternalMemoryTarget::maybeDeferAdjustment(ssize_t amount) const {
     // making such a change, and that's us, and we're not.
     KJ_ASSERT(v8::Locker::IsLocked(target));
 
+    if (amount < 0) {
+      decreaseNow(target, amount);
+      return;
+    }
+
     // We use AdjustAmountOfExternalAllocatedMemoryImpl() instead of ExternalMemoryAccounter
     // because we explicitly want external memory to be allowed to live beyond the isolate
     // in some cases. The Impl variant bypasses the destructor check that
     // ExternalMemoryAccounter enforces (requiring adjustment to return to zero).
-    // See patches/v8/0031-Expose-AdjustAmountOfExternalAllocatedMemoryImpl.patch
+    // See patches/v8/2025-01-15-Expose-AdjustAmountOfExternalAllocatedMemoryImpl-as-public-API.patch
     target->AdjustAmountOfExternalAllocatedMemoryImpl(amount);
   } else {
     // We don't hold the isolate lock. Instead, record the adjustment to be applied the next time
@@ -598,15 +589,52 @@ void ExternalMemoryTarget::maybeDeferAdjustment(ssize_t amount) const {
 }
 
 void ExternalMemoryTarget::adjustNow(Lock& js, ssize_t amount) const {
-#ifdef KJ_DEBUG
-  v8::Isolate* target = isolate.load(std::memory_order_relaxed);
-  if (target != nullptr) {
-    KJ_ASSERT(target == js.v8Isolate);
-  }
-#endif
   if (amount == 0) return;
+  if (isolate.load(std::memory_order_relaxed) != js.v8Isolate) {
+    // The memory was counted against another isolate, or one already destroyed, so it must not
+    // reach this one. maybeDeferAdjustment() treats it as made without that isolate's lock.
+    maybeDeferAdjustment(amount);
+    return;
+  }
   checkReasonableExternalMemoryDelta(amount);
+  if (amount < 0) {
+    decreaseNow(js.v8Isolate, amount);
+    return;
+  }
   js.v8Isolate->AdjustAmountOfExternalAllocatedMemoryImpl(amount);
+}
+
+void ExternalMemoryTarget::decreaseNow(v8::Isolate* target, int64_t amount) const {
+  // V8 aborts if its total would fall below zero. A decrease can release memory whose increase is
+  // still pending: an adjustment made without the lock and moved to this thread. So a pending
+  // rise is netted into the decrease. Every adjustment's reported changes sum to zero or more, so
+  // V8's total plus the pending total plus this decrease is zero or more too.
+  //
+  // V8 never gets a rise from here: a rise can make it start or force a GC, and a decrease often
+  // runs in a destructor, including a cppgc finalizer while V8 sweeps. If the pending rise exceeds
+  // the decrease, the net rise goes back to the pending total for the next lock, and V8's total,
+  // which is zero or more, is left as it is.
+  //
+  // A pending fall is left for the next lock: V8's total plus this decrease is zero or more
+  // without it, and leaving it out keeps the call within the bound that
+  // checkReasonableExternalMemoryDelta() checked, which V8 checks too.
+  int64_t net = amount;
+  // A moved adjustment's increase happened before the move, so this load sees it.
+  if (pendingExternalMemoryUpdate.load(std::memory_order_relaxed) > 0) {
+    int64_t pending = pendingExternalMemoryUpdate.exchange(0, std::memory_order_relaxed);
+    if (pending < 0) {
+      // Another thread lowered the pending total after the load.
+      pendingExternalMemoryUpdate.fetch_add(pending, std::memory_order_relaxed);
+    } else {
+      net += pending;
+    }
+  }
+  if (net > 0) {
+    pendingExternalMemoryUpdate.fetch_add(net, std::memory_order_relaxed);
+  } else if (net < 0) {
+    // We use AdjustAmountOfExternalAllocatedMemoryImpl(); see maybeDeferAdjustment().
+    target->AdjustAmountOfExternalAllocatedMemoryImpl(net);
+  }
 }
 
 ExternalMemoryAdjustment ExternalMemoryTarget::getAdjustment(size_t amount) const {
@@ -719,6 +747,12 @@ const capnp::SchemaLoader& ContextGlobal::getSchemaLoader() {
 
 void ContextGlobal::setSchemaLoader(const capnp::SchemaLoader& schemaLoader) {
   this->schemaLoader = schemaLoader;
+}
+
+void ContextGlobal::jsgGetContextGlobalMemoryInfo(MemoryTracker& tracker) const {
+  KJ_IF_SOME(registry, legacyModuleRegistry) {
+    tracker.trackField("moduleRegistry", registry);
+  }
 }
 
 // v8::Isolate::GetMemoryProtectionKey() is not part of upstream V8: with upstream V8 and the

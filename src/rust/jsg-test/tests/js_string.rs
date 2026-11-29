@@ -53,7 +53,7 @@ fn coerces_method_arguments() {
         assert!(ctx.eval::<bool>(lock, "strings.optional() === undefined").unwrap());
         assert!(ctx.eval::<bool>(lock, "strings.optional(null) === 'null'").unwrap());
         assert!(ctx.eval::<bool>(lock, "strings.optional(42) === '42'").unwrap());
-        assert!(ctx.eval::<bool>(lock, "try { strings.echo(); false } catch (e) { e instanceof TypeError && e.message.includes('string') }").unwrap());
+        assert!(ctx.eval::<bool>(lock, "try { strings.echo(); false } catch (e) { e instanceof TypeError && e.message.endsWith(\"parameter 1 is not of type 'String'.\") }").unwrap());
         Ok(())
     });
 }
@@ -74,11 +74,8 @@ fn preserves_utf16_and_exposes_string_operations() {
         let round_tripped: v8::Local<'_, v8::Value> = v8::Local::<v8::String>::from(string).into();
         assert_eq!(round_tripped, value);
         assert_eq!(v8::Local::<v8::Value>::from(JsString::from(handle)), value);
-        assert_eq!(JsString::class_name(), "string");
-        assert_eq!(JsString::type_name(), "string");
-        assert!(JsString::is_exact(value));
-        let number = 42_u32.to_js(lock)?;
-        assert!(!JsString::is_exact(number));
+        assert_eq!(JsString::class_name(), "String");
+        assert_eq!(JsString::type_name(), "String");
 
         let strings = jsg::Rc::new(lock, Strings);
 
@@ -90,6 +87,55 @@ fn preserves_utf16_and_exposes_string_operations() {
             )
             .unwrap()
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn utf8_uninitialized_storage_exposes_only_written_bytes() {
+    use std::mem::MaybeUninit;
+
+    crate::Harness::new().run_in_context(|lock, _ctx| {
+        for units in [
+            vec![],
+            vec![0x61, 0, 0x62],
+            vec![0x20ac, 0xd800, 0xdc00, 0xdfff],
+        ] {
+            let string = v8::String::new_from_two_byte(lock, &units).unwrap();
+            for flags in [
+                v8::WriteFlags::None,
+                v8::WriteFlags::ReplaceInvalidUtf8,
+                v8::WriteFlags::NullTerminate,
+                v8::WriteFlags::NullTerminateAndReplaceInvalidUtf8,
+            ] {
+                // V8 aborts unless there is room for a requested terminator.
+                let terminates = matches!(
+                    flags,
+                    v8::WriteFlags::NullTerminate
+                        | v8::WriteFlags::NullTerminateAndReplaceInvalidUtf8
+                );
+                for capacity in usize::from(terminates)..20 {
+                    let mut initialized = vec![0xee; capacity];
+                    let written = string.write_utf8(lock, &mut initialized, flags);
+                    let mut uninitialized = vec![MaybeUninit::uninit(); capacity];
+                    assert_eq!(
+                        string.write_utf8_uninit(lock, &mut uninitialized, flags),
+                        &initialized[..written],
+                        "units={units:?}, flags={flags:?}, capacity={capacity}",
+                    );
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+#[should_panic(expected = "buffer too small for the null terminator")]
+fn utf8_uninitialized_storage_needs_room_for_a_terminator() {
+    crate::Harness::new().run_in_context(|lock, _ctx| {
+        let string = v8::String::new_from_utf8(lock, b"a").unwrap();
+        string.write_utf8_uninit(lock, &mut [], v8::WriteFlags::NullTerminate);
         Ok(())
     });
 }

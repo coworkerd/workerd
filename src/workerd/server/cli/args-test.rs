@@ -75,6 +75,7 @@ fn serve_options() {
         "--async-trace-promises",
         "--cluster-addr=0.0.0.0:7000",
         "--cluster-advertise=10.0.0.4:7000",
+        "--data-dir=/var/lib/workerd",
     ])
     .command
     else {
@@ -97,6 +98,7 @@ fn serve_options() {
     assert_eq!(serve.control_fd, Some(3));
     assert_eq!(serve.cluster_address.as_deref(), Some("0.0.0.0:7000"));
     assert_eq!(serve.cluster_advertise.as_deref(), Some("10.0.0.4:7000"));
+    assert_eq!(serve_or_test.data_dir.as_deref(), Some("/var/lib/workerd"));
     assert_eq!(
         serve.socket_addr_overrides,
         [Override {
@@ -386,4 +388,119 @@ fn compiled_binary_has_no_config_arguments() {
     let main = CompiledMain::try_parse_from(["workerd", "-s", "http=*:8080"]).unwrap();
     assert_eq!(main.serve.socket_addr_overrides.len(), 1);
     assert!(CompiledMain::try_parse_from(["workerd", "config.capnp"]).is_err());
+}
+
+/// Every help page fits 80 columns and lists each of its command's options, and `workerd -h`
+/// names every command, so the hand-written pages in help.rs cannot drift from the parser.
+#[test]
+fn help_pages_are_complete() {
+    // `flag` as a whole word, so that `-d` is not found in `--directory-path`.
+    fn has(page: &str, flag: &str) -> bool {
+        page.split([' ', ',', '\n']).any(|word| word == flag)
+    }
+    fn check(cmd: &mut clap::Command, path: &str) {
+        let page = cmd.render_help().to_string();
+        for line in page.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "{path}: over 80 columns: {line}"
+            );
+            assert!(
+                !(line.len() > 37 && line[..37].trim().is_empty()),
+                "{path}: a row wraps: {line}"
+            );
+            assert!(!line.starts_with('-'), "{path}: unindented: {line}");
+        }
+        for arg in cmd.get_arguments() {
+            let long = arg.get_long().map(|l| format!("--{l}"));
+            let short = arg.get_short().map(|s| format!("-{s}"));
+            for flag in long.iter().chain(short.iter()) {
+                let shared =
+                    page.contains(crate::help::SHARED_NOTE) && has(crate::help::SHARED, flag);
+                assert!(shared || has(&page, flag), "{path}: no {flag}");
+            }
+        }
+    }
+    let mut main = Main::command();
+    main.build();
+    let page = main.render_help().to_string();
+    check(&mut main, "workerd");
+    for sub in main.get_subcommands_mut() {
+        let name = sub.get_name().to_owned();
+        if !sub.is_hide_set() && name != "help" {
+            assert!(
+                page.contains(&format!("workerd {name} ")),
+                "workerd -h: no {name}"
+            );
+        }
+        if name != "help" {
+            check(sub, &format!("workerd {name}"));
+        }
+    }
+    let mut compiled = CompiledMain::command();
+    compiled.build();
+    check(&mut compiled, "compiled");
+}
+
+#[test]
+fn repl_config_to_load() {
+    let repl = |args: &[&str]| {
+        let Command::Repl { repl } = parse(args).command else {
+            panic!("not repl: {args:?}");
+        };
+        repl
+    };
+    let none = repl(&["repl", "--experimental"]);
+    assert_eq!(none.config_file, None);
+    let config = repl(&["repl", "--experimental", "config.capnp", "dev"]);
+    assert_eq!(config.config_file.as_deref(), Some("config.capnp"));
+    assert_eq!(config.const_name.as_deref(), Some("dev"));
+}
+
+#[test]
+fn repl_input_timeout() {
+    let timeout = |args: &[&str]| {
+        let Command::Repl { repl } = parse(args).command else {
+            panic!("not repl: {args:?}");
+        };
+        repl.input_timeout
+    };
+    assert_eq!(timeout(&["repl", "--experimental"]), None);
+    assert_eq!(
+        timeout(&["repl", "--experimental", "--input-timeout=30"]),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        timeout(&["repl", "--experimental", "--input-timeout", "0.5"]),
+        Some(Duration::from_millis(500))
+    );
+    for seconds in ["0", "-1", "NaN", "inf", "soon"] {
+        let arg = format!("--input-timeout={seconds}");
+        assert!(
+            Main::try_parse_from(["workerd", "repl", "--experimental", &arg]).is_err(),
+            "{arg}"
+        );
+    }
+}
+
+#[test]
+fn repl_process_wide_settings() {
+    let main = parse(&[
+        "repl",
+        "--experimental",
+        "--autogate=compression-rs",
+        "--autogate",
+        "ts-url",
+        "--v8-flag=--expose-gc",
+        // A V8 flag looks like an option of its own.
+        "--v8-flag",
+        "--jitless",
+        "config.capnp",
+    ]);
+    let Command::Repl { repl } = main.command else {
+        panic!("not repl");
+    };
+    assert_eq!(repl.autogates, ["compression-rs", "ts-url"]);
+    assert_eq!(repl.v8_flags, ["--expose-gc", "--jitless"]);
+    assert_eq!(repl.config_file.as_deref(), Some("config.capnp"));
 }
