@@ -194,7 +194,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == base + ThreadedServer::ORDINARY_CALL_BYTES +
-      ThreadedServer::ORDINARY_OWNER_BYTES);
+      server.ordinaryOwnerBytes);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -205,6 +205,24 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
 
   pollfd exited{server.managerWake, POLLIN, 0};
   KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the quiet owner should exit");
+  uint64_t notification;
+  KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));
+
+  // This fixture owns reaping. The exit notification is the synchronization
+  // point and the old owner is still fenced in the directory.
+  auto [retry, retryPeer] = socket();
+  auto detaching = server.routeOrdinary(retry, route);
+  KJ_REQUIRE(detaching != nullptr);
+  KJ_EXPECT(kj::StringPtr(detaching) == "copy-detaching");
+  KJ_EXPECT(retry.get() >= 0);
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
+  server.reapOrdinaryOwners();
+  if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
+  KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A');
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 2);
+  retryPeer = nullptr;
+  KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the replacement owner should also exit");
   server.reapOrdinaryOwners();
   KJ_EXPECT(server.liveThreads.load() == 0);
   KJ_EXPECT(server.ordinaryOwners.empty());
