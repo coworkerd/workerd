@@ -54,9 +54,28 @@ wd_cc_library(
     ],
 )
 
+wd_cc_library(
+    name = "otlp-export-queue",
+    srcs = ["otlp-export-queue.c++"],
+    hdrs = ["otlp-export-queue.h"],
+    deps = [
+        "//src/workerd/util:ring-buffer",
+        "//src/workerd/util:sentry",
+        "@capnp-cpp//src/kj:kj-async-core",
+    ],
+)
+
 kj_test(
     src = "coworkerd-durable-test-storage-test.c++",
     deps = [":coworkerd-durable-test-storage"],
+)
+
+kj_test(
+    src = "otlp-export-queue-test.c++",
+    deps = [
+        ":otlp-export-queue",
+        "@capnp-cpp//src/kj:kj-async-core",
+    ],
 )
 
 # The declarations the server crate's bridge header needs. Header-only: the bridge library depends
@@ -67,11 +86,10 @@ wd_cc_library(
     deps = [
         "//src/rust/cxx/kj-rs",
         "//src/rust/worker:bridge",
-        "//src/workerd/api:memory-cache",
         "//src/workerd/api:pyodide",
         "//src/workerd/io",
+        "//src/workerd/io:otlp-span-submitter",
         "//src/workerd/server:channel-token",
-        "//src/workerd/server:workerd_capnp",
         "@capnp-cpp//src/capnp:capnp-rpc",
         "@capnp-cpp//src/kj:kj-async-io",
         "@capnp-cpp//src/kj/compat:kj-http",
@@ -145,6 +163,17 @@ wd_cc_library(
     deps = ["@capnp-cpp//src/kj"],
 )
 
+# The policy objects of a single-tenant runtime: no limits, and the clock JavaScript sees. Shared by
+# the factory and `workerd repl`.
+wd_cc_library(
+    name = "single-tenant-policy",
+    hdrs = ["single-tenant-policy.h"],
+    deps = [
+        "//src/workerd/io",
+        "@capnp-cpp//src/kj",
+    ],
+)
+
 # The C++ side of the Rust server: compiles workers, starts requests, builds actors and their
 # storage, serves the capnp RPC protocols, encodes channel tokens, runs the inspector.
 wd_cc_library(
@@ -164,11 +193,17 @@ wd_cc_library(
         "worker-factory-actor.c++",
         "worker-factory-impl.h",
         "worker-factory-listen.c++",
+        "worker-factory-otlp.c++",
         "worker-factory-rpc.c++",
     ],
     hdrs = ["coworkerd-channels.h"],
+    implementation_deps = [
+        "//src/workerd/util:stream-utils",
+    ],
     linkstatic = CC_LIBRARY_LINKSTATIC,
     deps = [
+        ":otlp-export-queue",
+        ":single-tenant-policy",
         ":coworkerd-alarm-limit",
         ":coworkerd-sandbox",
         ":coworkerd-wal",
@@ -179,6 +214,7 @@ wd_cc_library(
         "//src/workerd/api:pyodide",
         "//src/workerd/io",
         "//src/workerd/io:bundle-fs",
+        "//src/workerd/io:otlp-span-submitter",
         "//src/workerd/io:worker-entrypoint",
         "//src/workerd/jsg",
         "//src/workerd/server:actor-id-impl",
@@ -191,8 +227,12 @@ wd_cc_library(
         "//src/workerd/server:workerd-api",
         "//src/workerd/server:workerd_capnp",
         "//src/workerd/server/server:bridge.rs@cxx",
+        "//src/workerd/util",
         "//src/workerd/util:autogate",
+        "//src/workerd/util:http-util",
         "//src/workerd/util:perfetto",
+        "//src/workerd/util:ring-buffer",
+        "//src/workerd/util:sentry",
         "//src/workerd/util:sqlite",
         "//src/workerd/util:websocket-error-handler",
         "@capnp-cpp//src/capnp:capnp-rpc",
@@ -221,6 +261,11 @@ wd_cc_library(
     name = "bootstrap",
     srcs = ["bootstrap.c++", "coworkerd-parent-death.h"],
     linkstatic = CC_LIBRARY_LINKSTATIC,
+    # Bootstrap starts tcmalloc's background thread when the binary links tcmalloc.
+    local_defines = select({
+        "//src/workerd/server:really_use_tcmalloc": ["WORKERD_USE_TCMALLOC"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":bootstrap-hdrs",
         ":coworkerd-sandbox",
@@ -242,7 +287,10 @@ wd_cc_library(
         "//src/workerd/util:thread-scopes",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
-    ],
+    ] + select({
+        "//src/workerd/server:really_use_tcmalloc": ["@tcmalloc//tcmalloc:malloc_extension"],
+        "//conditions:default": [],
+    }),
     # The C++ root of the workerd binary is linked eagerly, as a cc_binary's own sources would be.
     # Bazel places it ahead of everything it depends on, and from an eager object the linker
     # resolves the rest of the C++ in that order. Left lazy, the Rust side's references would reach
@@ -289,5 +337,20 @@ kj_test(
         "//src/workerd/server:v8-platform-impl",
         # The factory's bridge reaches the Rust server, which links the bootstrap.
         "//src/workerd/server/server:workerd-server",
+    ],
+)
+
+# Links the Rust server, whose bridge the factory calls, as server-test does.
+kj_test(
+    src = "worker-factory-rpc-test.c++",
+    deps = [
+        ":worker-factory",
+        "//src/rust/cxx/kj-rs",
+        "//src/rust/cxx/kj-rs-io:kj-rs-io-lib",
+        "//src/workerd/jsg",
+        "//src/workerd/server:workerd_capnp",
+        "//src/workerd/server/server:workerd-server",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/kj:kj-async-io",
     ],
 )

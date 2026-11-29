@@ -231,8 +231,7 @@ tracing::ErrorInfo getErrorInfoForTrace(jsg::Lock& js,
     }
   }
 
-  return tracing::ErrorInfo::fromErrorProperties(kj::mv(name), kj::mv(message),
-      error.stack.map([](kj::String& stack) -> kj::StringPtr { return stack; }));
+  return tracing::ErrorInfo::fromErrorProperties(kj::mv(name), kj::mv(message), error.stack);
 }
 
 void addExceptionToTrace(jsg::Lock& js,
@@ -530,8 +529,20 @@ jsg::Optional<jsg::Ref<api::CacheContext>> Worker::Api::getCtxCacheProperty(jsg:
   return kj::none;
 }
 
-const jsg::TypeHandler<api::BenchExportedHandler>& Worker::Api::getBenchTypeHandler(
-    jsg::Lock& lock) const {
+jsg::Optional<api::RustCacheContext> Worker::Api::getCtxCacheRustProperty(jsg::Lock& js) const {
+  return kj::none;
+}
+
+kj::Maybe<bool> Worker::Api::isCtxCacheRustInstance(
+    v8::Isolate* isolate, v8::Local<v8::Value> value) const {
+  return false;
+}
+
+v8::Local<v8::Promise> Worker::Api::runBench(jsg::Lock& lock,
+    v8::Local<v8::Value> handler,
+    v8::Local<v8::Value> env,
+    v8::Local<v8::Value> ctx,
+    kj::ArrayPtr<const capnp::word> params) const {
   KJ_UNIMPLEMENTED("bench handlers are only supported under `workerd bench`");
 }
 
@@ -773,6 +784,7 @@ struct Worker::Isolate::Impl {
       auto featureFlagsWords = capnp::canonicalize(featureFlags);
       realm = ::workerd::rust::jsg::realm_create(
           lock->v8Isolate, featureFlagsWords.asBytes().as<kj_rs::Rust>());
+      ::workerd::rust::jsg::restoreResourceTemplatesFromSnapshot(lock->v8Isolate);
 
       limitEnforcer.customizeIsolate(lock->v8Isolate);
 
@@ -928,6 +940,10 @@ struct Worker::Script::Impl {
 
   kj::Maybe<jsg::JsContext<api::ServiceWorkerGlobalScope>> moduleContext;
 
+  // A service worker script is compiled in the context that its first Worker then takes, so
+  // that no throwaway context is deserialized before it.
+  kj::Maybe<jsg::JsContext<api::ServiceWorkerGlobalScope>> firstWorkerContext;
+
   // If set, then any attempt to use this script shall throw this exception.
   kj::Maybe<kj::Exception> permanentException;
 
@@ -974,18 +990,9 @@ struct Worker::Script::Impl {
           v8::TryCatch tryCatch(js.v8Isolate);
           ExceptionOrDuration limitErrorOrTime = 0 * kj::NANOSECONDS;
           try {
-            kj::Maybe<jsg::Value> result;
-            {
-              auto limitScope = worker->getIsolate().getLimitEnforcer().enterDynamicImportJs(
-                  lock, limitErrorOrTime);
-              result = handler();
-            }
-            // The limit may have been hit in a microtask, which throws nothing.
-            KJ_IF_SOME(limitError, limitErrorOrTime.tryGet<kj::Exception>()) {
-              kj::throwException(kj::mv(limitError));
-            } else {
-            }  // Squash the compile warning/error
-            return DynamicImportResult(KJ_ASSERT_NONNULL(kj::mv(result)));
+            auto limitScope = worker->getIsolate().getLimitEnforcer().enterDynamicImportJs(
+                lock, limitErrorOrTime);
+            return DynamicImportResult(handler());
           } catch (jsg::JsExceptionThrown&) {
             // Handled below...
           } catch (kj::Exception& ex) {
@@ -1235,9 +1242,20 @@ Worker::Isolate::Isolate(kj::Own<Api> apiParam,
     KJ_DASSERT(lock->v8Isolate->GetData(jsg::SET_DATA_ISOLATE) == nullptr);
     lock->v8Isolate->SetData(jsg::SET_DATA_ISOLATE, this);
 
-    // Never in multi-tenant processes: the hook slows down every promise in the isolate.
+    if (!util::Autogate::isEnabled(util::AutogateKey::NO_LOADING_MODE)) {
+      // Lets the heap grow past its allocation limit instead of running a full GC during startup
+      // and an early first request. V8 drops the mode by itself after 7 seconds;
+      // completedRequest() ends it sooner.
+      lock->v8Isolate->SetIsLoading(true);
+      v8Loading.store(true);
+    }
+
+    // Never in multi-tenant processes: the hook slows down every promise in the isolate. Never in
+    // a zygote either: it runs no traced turn, the hook would only leave a V8 handle (the private
+    // symbol promise IDs are stored under) for CreateBlob() to reject, and the Worker started from
+    // the snapshot installs a hook of its own.
     KJ_IF_SOME(config, asyncTraceConfig) {
-      if (config.promises && asyncTraceIsolate != kj::none) {
+      if (config.promises && asyncTraceIsolate != kj::none && !lock->isPreparingSnapshot()) {
         if (isMultiTenantProcess()) {
           KJ_LOG(ERROR, "ignoring AsyncTraceConfig::promises in a multi-tenant process");
         } else {
@@ -1289,12 +1307,10 @@ Worker::Isolate::Isolate(kj::Own<Api> apiParam,
     jsg::isolateRegisterExternalReference(
         lock->v8Isolate, reinterpret_cast<intptr_t>(&messageCallback));
 
-    // By default, V8's memory pressure level is "none". This tells V8 that no one else on the
-    // machine is competing for memory so it might as well use all it wants and be lazy about GC.
-    //
-    // In our production environment, however, we can safely assume that there is always memory
-    // pressure, because every machine is handling thousands of tenants all the time. So we might
-    // as well just throw the switch to "moderate" right away.
+    // This notification has no lasting effect: V8 handles it synchronously because we hold the
+    // lock, then resets the level to "none" before returning. Its only GC action at "moderate" is
+    // starting incremental marking, which we disable. What it does do is empty the isolate group's
+    // memory pools, which the whole process shares.
     lock->v8Isolate->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
 
     // Register GC prologue and epilogue callbacks so that the current lock can release tracked
@@ -1563,6 +1579,11 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
       } else {
         // Else block to avoid dangling else clang warning.
       }
+      KJ_IF_SOME(c, implToDestroy->firstWorkerContext) {
+        recordedLock.disposeContext(kj::mv(c));
+      } else {
+        // Else block to avoid dangling else clang warning.
+      }
       discardDeferredCodeCaches(lock);
     });
 
@@ -1583,11 +1604,7 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
       v8::Local<v8::Context> context;
       if (modular) {
         // Modules can't be compiled for multiple contexts. We need to create the real context now.
-        auto& mContext = impl->moduleContext.emplace(isolate->getApi().newContext(lock,
-            {
-              .newModuleRegistry = impl->tryGetNewModuleRegistry(),
-              .schemaLoader = getSchemaLoader(),
-            }));
+        auto& mContext = impl->moduleContext.emplace(newContext(lock));
         mContext->enableWarningOnSpecialEvents();
         context = mContext.getHandle(lock);
         recordedLock.setupContext(context);
@@ -1634,16 +1651,10 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
           }
         }
       } else {
-        // Although we're going to compile a script independent of context, V8 requires that
-        // there be an active context, otherwise it will segfault, I guess. So we create a
-        // dummy context. (Undocumented, as usual.)
-        context =
-            v8::Context::New(lock.v8Isolate, nullptr, v8::ObjectTemplate::New(lock.v8Isolate));
-        // We need to set the highest used index in every context we create to be a nullptr
-        // This is because we might later on call GetAlignedPointerFromEmbedderData which fails with
-        // a fatal error if the array is smaller than the given index.
-        jsg::setAlignedPointerInEmbedderData(
-            context, jsg::ContextPointerSlot::MAX_POINTER_SLOT, nullptr);
+        // The script is compiled independent of any context, but V8 requires an active one.
+        // Compile in the context that the first Worker will run in, rather than deserializing
+        // a throwaway context first.
+        context = impl->firstWorkerContext.emplace(newContext(lock)).getHandle(lock);
       }
 
       JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
@@ -1789,6 +1800,14 @@ void Worker::Script::installVirtualFileSystemOnContext(v8::Local<v8::Context> co
       const_cast<VirtualFileSystem*>(impl->vfs.get()));
 }
 
+jsg::JsContext<api::ServiceWorkerGlobalScope> Worker::Script::newContext(jsg::Lock& lock) const {
+  return isolate->getApi().newContext(lock,
+      {
+        .newModuleRegistry = impl->tryGetNewModuleRegistry(),
+        .schemaLoader = getSchemaLoader(),
+      });
+}
+
 const capnp::SchemaLoader& Worker::Script::getSchemaLoader() const {
   KJ_IF_SOME(moduleRegistry, impl->maybeNewModuleRegistry) {
     return moduleRegistry->getSchemaLoader();
@@ -1855,6 +1874,9 @@ Worker::Script::~Script() noexcept(false) {
     Isolate::Impl::Lock recordedLock(
         *isolate, Worker::Lock::TakeSynchronously(kj::none), stackScope);
     KJ_IF_SOME(c, impl->moduleContext) {
+      recordedLock.disposeContext(kj::mv(c));
+    }
+    KJ_IF_SOME(c, impl->firstWorkerContext) {
       recordedLock.disposeContext(kj::mv(c));
     }
     impl = nullptr;
@@ -2302,15 +2324,6 @@ kj::Maybe<jsg::JsObject> tryResolveMainModule(jsg::Lock& js,
     jsg::JsContext<api::ServiceWorkerGlobalScope>& jsContext,
     const Worker::Script& script,
     ExceptionOrDuration& limitErrorOrTime) {
-  // Declared before limitScope so that it runs after limitScope has recorded the limit error.
-  KJ_ON_SCOPE_SUCCESS({
-    if (limitErrorOrTime.is<kj::Exception>()) {
-      // If we hit the limit in PerformMicrotaskCheckpoint() we may not have actually
-      // thrown an exception.
-      throw jsg::JsExceptionThrown();
-    }
-  });
-
   kj::Own<void> limitScope;
   if (script.isPython()) {
     limitScope = script.getIsolate().getLimitEnforcer().enterStartupPython(js, limitErrorOrTime);
@@ -2318,28 +2331,15 @@ kj::Maybe<jsg::JsObject> tryResolveMainModule(jsg::Lock& js,
     limitScope = script.getIsolate().getLimitEnforcer().enterStartupJs(js, limitErrorOrTime);
   }
 
-  // Before resolving the main module, if both nodejs_compat_v2 and the new
-  // module registry are enabled, let's pre-resolve the process and buffer modules.
-  // Why? Great question! Resolving these modules synchronously causes the microtask
-  // queue to be pumped, which we don't actually want to do while resolving the main
-  // module until we are ready. Both process and buffer are exposed via globalThis
-  // when the nodejs_compat_v2 flag is used, and if the top-level scope is accessing
-  // either globalThis.process or globalThis.buffer, then we need to make sure that
-  // the modules are already resolved so we don't pump the microtask queue while
-  // synchronously accessing those globals. Resolving them here ensures that they are
-  // ready to go before we begin evaluating the main module.
-  //
-  // The process global reads the process object's own module, not node:process, whose
-  // named exports include the stdio streams and so force them to be built.
+  KJ_DEFER({
+    if (limitErrorOrTime.is<kj::Exception>()) {
+      // If we hit the limit in PerformMicrotaskCheckpoint() we may not have actually
+      // thrown an exception.
+      throw jsg::JsExceptionThrown();
+    }
+  });
+
   auto featureFlags = FeatureFlags::get(js);
-  if (featureFlags.getNodeJsCompatV2() && isNewModuleRegistryEnabled(featureFlags)) {
-    auto processSpec = featureFlags.getEnableNodeJsProcessV2() ? "node-internal:public_process"_kj
-                                                               : "node-internal:legacy_process"_kj;
-    JSG_REQUIRE_NONNULL(js.resolveInternalModule(processSpec), Error, "Failed to initialize ",
-        processSpec, " module");
-    JSG_REQUIRE_NONNULL(js.resolveModule("node:buffer", jsg::RequireEsm::YES), Error,
-        "Failed to initialize node:buffer module");
-  }
 
   // When enable_nodejs_global_timers is enabled, load the module that makes all 6 timer
   // functions (setTimeout, setInterval, clearTimeout, clearInterval, setImmediate,
@@ -2421,12 +2421,15 @@ Worker::Worker(kj::Own<const Script> scriptParam,
         jsContext = const_cast<jsg::JsContext<api::ServiceWorkerGlobalScope>*>(&c);
         currentSpan.setTag("module_context"_kjc, true);
       } else {
-        // Create a new context.
-        jsContext = &this->impl->context.emplace(script->isolate->getApi().newContext(lock,
-            {
-              .newModuleRegistry = script->impl->tryGetNewModuleRegistry(),
-              .schemaLoader = script->getSchemaLoader(),
-            }));
+        // Take the context the script was compiled in, if no other Worker has, or else create
+        // a new one. const_cast OK because guarded by `lock`.
+        auto& scriptImpl = *const_cast<Script&>(*script).impl;
+        KJ_IF_SOME(c, scriptImpl.firstWorkerContext) {
+          jsContext = &this->impl->context.emplace(kj::mv(c));
+          scriptImpl.firstWorkerContext = kj::none;
+        } else {
+          jsContext = &this->impl->context.emplace(script->newContext(lock));
+        }
         freshContext = true;
       }
 
@@ -2478,6 +2481,13 @@ Worker::Worker(kj::Own<const Script> scriptParam,
             currentSpan = maybeMakeSpan("lw:globals_instantiation"_kjc);
 
             auto& isolateBase = jsg::IsolateBase::from(lock.v8Isolate);
+            if (isolateBase.isStartingFromSnapshot()) {
+              // Objects restored from the snapshot were built before the context existed. Its
+              // embedder-data slots are all populated now, the VFS above being the last, and
+              // none of the Worker's JavaScript has run in it yet, so they bind to what the
+              // context carries (api::FileSystemHandle to the VFS).
+              isolateBase.notifySnapshotContextReady(js);
+            }
             v8::Local<v8::Object> bindingsScope;
             if (script->isModular()) {
               // Use `env` variable.
@@ -2524,23 +2534,16 @@ Worker::Worker(kj::Own<const Script> scriptParam,
 
             KJ_SWITCH_ONEOF(script->impl->unboundScriptOrMainModule) {
               KJ_CASE_ONEOF(unboundScript, jsg::NonModuleScript) {
-                {
-                  auto limitScope =
-                      script->isolate->getLimitEnforcer().enterStartupJs(lock, limitErrorOrTime);
-                  unboundScript.run(lock);
-                  // Flush microtasks enqueued during top-level script evaluation.
-                  // Without this flush, microtasks (e.g. promise continuations from async
-                  // initialization) remain on the per-isolate microtask queue and can leak
-                  // across V8 contexts when multiple Workers share an isolate (same script,
-                  // different zones). The leaked microtasks then execute under the wrong
-                  // IoContext, making things go boom.
-                  lock.runMicrotasks();
-                }
-                if (limitErrorOrTime.is<kj::Exception>()) {
-                  // If we hit the limit in runMicrotasks() we may not have actually thrown an
-                  // exception.
-                  throw jsg::JsExceptionThrown();
-                }
+                auto limitScope =
+                    script->isolate->getLimitEnforcer().enterStartupJs(lock, limitErrorOrTime);
+                unboundScript.run(lock);
+                // Flush microtasks enqueued during top-level script evaluation.
+                // Without this flush, microtasks (e.g. promise continuations from async
+                // initialization) remain on the per-isolate microtask queue and can leak across
+                // V8 contexts when multiple Workers share an isolate (same script, different
+                // zones). The leaked microtasks then execute under the wrong IoContext, making
+                // things go boom.
+                lock.runMicrotasks();
               }
               KJ_CASE_ONEOF(mainModule, kj::Path) {
                 if (lock.isPreparingSnapshot() && script->isModular()) {
@@ -2743,20 +2746,11 @@ Worker::Worker(kj::Own<const Script> scriptParam,
             "the zygote's top level failed; no startup snapshot was created", e.getDescription());
       }
 
-      // Rust JSG resource templates (e.g. node-internal:dns) are cached as v8::Globals
-      // inside the Rust Realm, invisible to the C++ template slots and reset passes — each
-      // one would trip CreateBlob's CheckGlobalAndEternalHandles. Drain them here (ownership
-      // of each persistent handle transfers to this vector) and hand them to
-      // createSnapshotBlob() to reset like any other isolate handle. Templates are recreated
-      // lazily on demand and a START_FROM_SNAPSHOT isolate starts with an empty cache.
-      kj::Vector<v8::Global<v8::FunctionTemplate>> rustTemplateHandles;
-      {
-        auto* realm = ::workerd::rust::jsg::realm_from_isolate(lock.v8Isolate);
-        for (auto& handle: ::workerd::rust::jsg::realm_take_resource_templates(*realm)) {
-          rustTemplateHandles.add(
-              ::workerd::rust::jsg::global_from_ffi<v8::FunctionTemplate>(kj::mv(handle)));
-        }
-      }
+      // The templates of Rust JSG resource types (e.g. node-internal:dns) are v8::Globals in the
+      // Rust Realm, invisible to the C++ template slots. They are pinned into the snapshot, and
+      // their handles reset with the other isolate handles before CreateBlob().
+      auto rustTemplateHandles =
+          ::workerd::rust::jsg::pinResourceTemplatesIntoSnapshot(lock.v8Isolate);
       auto contextGlobal = jsContext->extractContextGlobalForSnapshot();
       (*jsContext)->clear();
       const_cast<Script&>(*script).impl->moduleContext = kj::none;
@@ -4210,10 +4204,14 @@ struct Worker::Actor::Impl {
                          public ActorCache::Hooks,
                          private kj::TaskSet::ErrorHandler {
    public:
-    HooksImpl(kj::Own<Loopback> loopback, TimerChannel& timerChannel, ActorObserver& metrics)
+    HooksImpl(kj::Own<Loopback> loopback,
+        TimerChannel& timerChannel,
+        ActorObserver& metrics,
+        kj::Duration outputGateTimeout)
         : loopback(kj::mv(loopback)),
           timerChannel(timerChannel),
-          metrics(metrics) {}
+          metrics(metrics),
+          outputGateTimeout(outputGateTimeout) {}
 
     void inputGateLocked() override {
       metrics.inputGateLocked();
@@ -4229,12 +4227,12 @@ struct Worker::Actor::Impl {
     }
     // Implements InputGate::Hooks.
 
-    kj::Duration outputGateTimeout = 30 * kj::SECONDS;
+    void setOutputGateTimeout(kj::Duration timeout) {
+      outputGateTimeout = timeout;
+    }
 
     kj::Promise<void> makeTimeoutPromise() override {
-      // This really only protects against total hangs. Lowering the timeout drastically is risky,
-      // since low timeouts can spuriously fire when under heavy CPU load, failing requests that
-      // would otherwise succeed.
+      // See IsolateLimitEnforcer::getOutputGateTimeout() for why this is long.
       co_await timerChannel.afterLimitTimeout(outputGateTimeout);
 
       auto e = KJ_EXCEPTION(OVERLOADED,
@@ -4277,6 +4275,7 @@ struct Worker::Actor::Impl {
     kj::Own<Loopback> loopback;  // only for updateAlarmInMemory()
     TimerChannel& timerChannel;  // only for afterLimitTimeout() and updateAlarmInMemory()
     ActorObserver& metrics;
+    kj::Duration outputGateTimeout;
 
     kj::Maybe<kj::Promise<void>> maybeAlarmPreviewTask;
 
@@ -4319,7 +4318,7 @@ struct Worker::Actor::Impl {
   // websocket. We eventually move the HibernationManager into the DeferredProxy task
   // (since it's long lived), but can still refer to the HibernationManager by passing a reference
   // in each CustomEvent.
-  kj::Maybe<kj::Own<HibernationManager>> hibernationManager;
+  kj::Maybe<kj::Rc<HibernationManager>> hibernationManager;
   kj::Maybe<uint16_t> hibernationEventType;
 
   struct ScheduledAlarm {
@@ -4366,7 +4365,7 @@ struct Worker::Actor::Impl {
       kj::Own<Loopback> loopback,
       TimerChannel& timerChannel,
       kj::Own<ActorObserver> metricsParam,
-      kj::Maybe<kj::Own<HibernationManager>> manager,
+      kj::Maybe<kj::Rc<HibernationManager>> manager,
       kj::Maybe<uint16_t>& hibernationEventType,
       kj::Maybe<rpc::Container::Client> container,
       jsg::Dict<kj::String> containerImages,
@@ -4379,7 +4378,10 @@ struct Worker::Actor::Impl {
         container(kj::mv(container)),
         containerImages(kj::mv(containerImages)),
         facetManager(facetManager),
-        hooks(loopback->addRef(), timerChannel, *metrics),
+        hooks(loopback->addRef(),
+            timerChannel,
+            *metrics,
+            self.worker->getIsolate().getLimitEnforcer().getOutputGateTimeout()),
         inputGate(hooks),
         outputGate(hooks),
         loopback(kj::mv(loopback)),
@@ -4423,7 +4425,7 @@ Worker::Actor::Actor(const Worker& worker,
     kj::Own<Loopback> loopback,
     TimerChannel& timerChannel,
     kj::Own<ActorObserver> metrics,
-    kj::Maybe<kj::Own<HibernationManager>> manager,
+    kj::Maybe<kj::Rc<HibernationManager>> manager,
     kj::Maybe<uint16_t> hibernationEventType,
     kj::Maybe<rpc::Container::Client> container,
     jsg::Dict<kj::String> containerImages,
@@ -4868,6 +4870,10 @@ kj::Maybe<kj::Promise<WorkerInterface::AlarmOutcome>> Worker::Actor::getAlarm(
   return kj::none;
 }
 
+kj::Maybe<kj::Date> Worker::Actor::getRunningAlarmTime() {
+  return impl->maybeRunningAlarm.map([](Impl::RunningAlarm& alarm) { return alarm.scheduledTime; });
+}
+
 kj::Promise<WorkerInterface::ScheduleAlarmResult> Worker::Actor::scheduleAlarm(
     kj::Date scheduledTime) {
   KJ_IF_SOME(runningAlarm, impl->maybeRunningAlarm) {
@@ -5000,7 +5006,7 @@ OutputGate& Worker::Actor::getOutputGate() {
 }
 
 void Worker::Actor::setOutputGateTimeout(kj::Duration timeout) {
-  impl->hooks.outputGateTimeout = timeout;
+  impl->hooks.setOutputGateTimeout(timeout);
 }
 
 kj::Maybe<IoContext&> Worker::Actor::getIoContext() {
@@ -5028,9 +5034,8 @@ jsg::JsValue Worker::Actor::getEnv(jsg::Lock& js) {
   return jsg::JsValue(KJ_REQUIRE_NONNULL(worker->impl->env).getHandle(js));
 }
 
-kj::Maybe<Worker::Actor::HibernationManager&> Worker::Actor::getHibernationManager() {
-  return impl->hibernationManager.map(
-      [](kj::Own<HibernationManager>& hib) -> HibernationManager& { return *hib; });
+kj::Maybe<kj::Rc<Worker::Actor::HibernationManager>> Worker::Actor::getHibernationManager() {
+  return impl->hibernationManager.map([](kj::Rc<HibernationManager>& hib) { return hib.addRef(); });
 }
 
 kj::Maybe<uint64_t> Worker::Actor::getHolderToken() {
@@ -5075,7 +5080,7 @@ void Worker::Actor::attachHibernationManager(HibernationManager& manager) {
   manager.setLoopback(impl->loopback->addRef());
 }
 
-void Worker::Actor::setHibernationManager(kj::Own<HibernationManager> hib) {
+void Worker::Actor::setHibernationManager(kj::Rc<HibernationManager> hib) {
   KJ_REQUIRE(impl->hibernationManager == kj::none);
 
   // A manager built by acceptWebSocket() already points here, but an adopted one still carries the
@@ -5157,16 +5162,18 @@ kj::Promise<void> Worker::Actor::runOnHibernate(HibernationReason reason,
     kj::Rc<IoChannelFactory> ioChannelFactory,
     kj::Own<RequestObserver> observer,
     kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
+    kj::Maybe<tracing::InvocationSpanContext> triggerContext,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory) {
   // abort() relies on this canceler to destroy every IncomingRequest, including the handler's.
   return impl->abortCanceler.wrap(runOnHibernateImpl(reason, kj::mv(ioChannelFactory),
-      kj::mv(observer), kj::mv(workerTracer), kj::mv(selfTokenFactory)));
+      kj::mv(observer), kj::mv(workerTracer), kj::mv(triggerContext), kj::mv(selfTokenFactory)));
 }
 
 kj::Promise<void> Worker::Actor::runOnHibernateImpl(HibernationReason reason,
     kj::Rc<IoChannelFactory> ioChannelFactory,
     kj::Own<RequestObserver> observer,
     kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
+    kj::Maybe<tracing::InvocationSpanContext> triggerContext,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory) {
   // The embedder can drop its reference to the actor while the handler runs. This keeps it alive,
   // without the request tracking that addRef() adds.
@@ -5182,10 +5189,9 @@ kj::Promise<void> Worker::Actor::runOnHibernateImpl(HibernationReason reason,
   });
 
   RequestObserver& observerRef = *observer;
-  auto incomingRequest =
-      kj::heap<IoContext::IncomingRequest>(kj::addRef(context), kj::mv(ioChannelFactory),
-          kj::mv(observer), kj::mv(workerTracer), kj::none /* maybeTriggerInvocationSpan */,
-          kj::none /* accessInfo */, kj::mv(selfTokenFactory));
+  auto incomingRequest = kj::heap<IoContext::IncomingRequest>(kj::addRef(context),
+      kj::mv(ioChannelFactory), kj::mv(observer), kj::mv(workerTracer), kj::mv(triggerContext),
+      kj::none /* accessInfo */, kj::mv(selfTokenFactory));
   KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
     t.setEventInfo(*incomingRequest, tracing::OnHibernateEventInfo(reason));
   }
@@ -5272,8 +5278,55 @@ kj::Own<const Worker::Script> Worker::Isolate::newScript(kj::StringPtr scriptId,
       kj::mv(maybeNewModuleRegistry));
 }
 
-void Worker::Isolate::completedRequest() const {
+void Worker::Isolate::startedRequest() const {
+  inFlightRequests.fetch_add(1);
+}
+
+kj::Maybe<kj::Promise<void>> Worker::Isolate::completedRequest() const {
   limitEnforcer->completedRequest(id);
+  if (inFlightRequests.fetch_sub(1) == 1 &&
+      (v8Loading.load() || !util::Autogate::isEnabled(util::AutogateKey::NO_IDLE_GC)) &&
+      !idleNotificationPending.exchange(true)) {
+    return notifyV8WhenIdle(getWeakRef());
+  }
+  return kj::none;
+}
+
+kj::Promise<void> Worker::Isolate::notifyV8WhenIdle(kj::Own<const WeakIsolateRef> weakIsolate) {
+  {
+    // Cleared before `inFlightRequests` is read, so that a request completing after the read
+    // starts a new task, and on cancellation, so that the isolate's other threads still can.
+    auto clearPending = kj::defer([&weakIsolate]() {
+      KJ_IF_SOME(isolate, weakIsolate->tryAddStrongRef()) {
+        isolate->idleNotificationPending.store(false);
+      }
+    });
+    co_await AsyncLock::whenThreadIdle();
+  }
+
+  auto isolate = KJ_UNWRAP_OR(weakIsolate->tryAddStrongRef(), co_return);
+  if (isolate->inFlightRequests.load() != 0) co_return;
+
+  // A thread queued for the lock means the isolate is in use by something that is not a request,
+  // such as a prewarm or a dynamic import, so it is not idle. Waiting behind it would also keep
+  // this thread from taking any other isolate's lock.
+  auto queueLock =
+      KJ_UNWRAP_OR(isolate->asyncLockQueue.tryLock(kj::atomicAddRef(*isolate)), co_return);
+  auto lockTiming = isolate->getMetrics().tryCreateLockTiming(SpanParent(nullptr));
+  KJ_IF_SOME(lt, lockTiming) {
+    lt->reportAsyncInfo(0, false, 0);
+  }
+  AsyncLock asyncLock(kj::mv(queueLock), kj::mv(lockTiming));
+  isolate->runInLockScope(asyncLock, [&](jsg::Lock& js) {
+    // A request delivered in the meantime gets its own notification when it completes.
+    if (isolate->inFlightRequests.load() == 0) {
+      js.v8Isolate->SetIsLoading(false);
+      isolate->v8Loading.store(false);
+      // Lets the enforcer account for memory that a GC just freed. Condemnation is left for the
+      // next request to act on.
+      (void)isolate->getLimitEnforcer().exitJs(js);
+    }
+  });
 }
 
 bool Worker::Isolate::isInspectorEnabled() const {
