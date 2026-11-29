@@ -1997,14 +1997,6 @@ uint32_t readDurableLifecycleSetting(kj::StringPtr name) {
   return parsed.ec == std::errc() ? value : 0;
 }
 
-// The cluster fixture can hold the response and its settling clock while it
-// observes the next admission. Admission leases still use the real clock.
-server::DurableAdmission::Time responseSettlingNow(server::DurableAdmission::Time now) {
-  const auto testTimeMs = readDurableLifecycleSetting("hold-response-session");
-  if (testTimeMs == 0) return now;
-  return server::DurableAdmission::Time{} + std::chrono::milliseconds(testTimeMs);
-}
-
 bool refuseCopyReservationForTest() {
   const auto request = readDurableLifecycleSetting("copy-reservation-refusal");
   static std::atomic<uint32_t> lastRefusal = 0;
@@ -3571,14 +3563,13 @@ struct ThreadedServer {
   }
 
   bool hasSettlingObjectHome(server::DurableAdmission::Time now) const {
-    const auto settlingNow = responseSettlingNow(now);
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
       if (now < home.databasePreferredUntil || !homeRetirementCandidate(*thread) ||
           home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) continue;
       bool settling = false;
       const bool all = std::ranges::all_of(home.resident, [&](uint64_t tree) {
-        if (durableAdmission->isSettlingTree(tree, id, settlingNow)) {
+        if (durableAdmission->isSettlingTree(tree, id, now)) {
           settling = true;
           return true;
         }
@@ -3967,9 +3958,12 @@ struct ThreadedServer {
   void markDurableResponse(ThreadState& state, server::DurableAdmission::Ticket ticket) {
     auto root = state.durableRoots.find(ticket.tree);
     if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return;
+    // The fixture releases its gate before the home removes the event. Keep
+    // the test mark on the event until finishDurable removes it under this lock.
+    const bool holdResponseForTest = readDurableLifecycleSetting("hold-response-session") != 0;
     std::lock_guard lock(durableRoutingMutex);
-    durableAdmission->markResponseComplete(
-        ticket, state.durableHome, responseSettlingNow(server::DurableAdmission::Clock::now()));
+    durableAdmission->markResponseComplete(ticket, state.durableHome,
+        server::DurableAdmission::Clock::now(), holdResponseForTest);
   }
 
   // The caller holds the routing lock across the last check and the stop.

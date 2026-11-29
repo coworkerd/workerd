@@ -279,13 +279,15 @@ bool DurableAdmission::isIdleTree(uint64_t tree, uint64_t home) const {
       !entry->second.closing && entry->second.events.empty();
 }
 
-void DurableAdmission::markResponseComplete(Ticket ticket, uint64_t home, Time now) {
+void DurableAdmission::markResponseComplete(
+    Ticket ticket, uint64_t home, Time now, bool holdResponseForTest) {
   auto tree = trees.find(ticket.tree);
   if (tree == trees.end() || home == 0 || tree->second.home != home || tree->second.closing) return;
   auto event = tree->second.events.find(ticket.event);
   if (event != tree->second.events.end() && event->second.phase == Phase::ACTIVE &&
       !event->second.socket && !event->second.responseCompletedAt) {
     event->second.responseCompletedAt = now;
+    event->second.holdResponseForTest = holdResponseForTest;
   }
 }
 
@@ -297,8 +299,8 @@ bool DurableAdmission::isSettlingTree(uint64_t tree, uint64_t home, Time now) co
   return std::all_of(events.begin(), events.end(), [&](const auto& row) {
     const auto& event = row.second;
     return event.phase == Phase::ACTIVE && !event.socket && event.responseCompletedAt &&
-        *event.responseCompletedAt <= now &&
-        now - *event.responseCompletedAt < std::chrono::seconds(1);
+        (event.holdResponseForTest || (*event.responseCompletedAt <= now &&
+            now - *event.responseCompletedAt < std::chrono::seconds(1)));
   });
 }
 
