@@ -3956,15 +3956,16 @@ struct ThreadedServer {
     return true;
   }
 
-  void markDurableResponse(ThreadState& state, server::DurableAdmission::Ticket ticket) {
+  bool markDurableResponse(ThreadState& state, server::DurableAdmission::Ticket ticket,
+      server::DurableAdmission::Time completed) {
     auto root = state.durableRoots.find(ticket.tree);
-    if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return;
+    if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return false;
     // The fixture releases its gate before the home removes the event. Keep
     // the test mark on the event until finishDurable removes it under this lock.
     const bool holdResponseForTest = readDurableLifecycleSetting("hold-response-session") != 0;
     std::lock_guard lock(durableRoutingMutex);
-    durableAdmission->markResponseComplete(ticket, state.durableHome,
-        server::DurableAdmission::Clock::now(), holdResponseForTest);
+    durableAdmission->markResponseComplete(ticket, state.durableHome, completed, holdResponseForTest);
+    return true;
   }
 
   // The caller holds the routing lock across the last check and the stop.
@@ -4437,7 +4438,13 @@ struct ThreadedServer {
         ",\"copyAddressMaximum\":" + std::to_string(resources->addressMaximum) +
         ",\"copyResidentMaximum\":" + std::to_string(resources->residentMaximum.load()) +
         ",\"overloaded\":" + std::to_string(state.overloads) +
-        ",\"expired\":" + std::to_string(state.expired) + "}}";
+        ",\"expired\":" + std::to_string(state.expired);
+    if (readDurableLifecycleSetting("hold-response-session") != 0) {
+      row += hasSettlingObjectHome(server::DurableAdmission::Clock::now())
+          ? ",\"homeResponseSettlingReadyForTest\":true"
+          : ",\"homeResponseSettlingReadyForTest\":false";
+    }
+    row += "}}";
     if (publish) {
       const std::string role = durableLog ? "threaded" : "threaded-test";
       lifecycle.publish("{\"durableServer\":\"" + role + "\"" + row, state.active,
@@ -5450,10 +5457,12 @@ class DurableSocketStream final: public kj::WebSocket {
   std::shared_ptr<server::DurableIdleLifecycle> idle;
 };
 
+using DurableResponseMark = kj::Function<bool(server::DurableAdmission::Time)>;
+
 class DurableHttp final: public kj::HttpService {
  public:
   DurableHttp(kj::Own<WorkerInterface> worker, kj::Maybe<DurableSocketStart> socket,
-      kj::Maybe<kj::Function<void()>> markResponse)
+      kj::Maybe<DurableResponseMark> markResponse)
       : worker(kj::mv(worker)), socket(kj::mv(socket)), markResponse(kj::mv(markResponse)) {}
 
   kj::Promise<void> request(kj::HttpMethod method,
@@ -5515,9 +5524,20 @@ class DurableHttp final: public kj::HttpService {
         }
       }
       KJ_IF_SOME(mark, markResponse) {
-        threaded::DurableReplyResponse tracked(response, mark, method == kj::HttpMethod::HEAD);
+        std::optional<server::DurableAdmission::Time> completed;
+        kj::Function<void()> observeResponse([&] {
+          const auto now = server::DurableAdmission::Clock::now();
+          if (!mark(now)) completed = now;
+        });
+        threaded::DurableReplyResponse tracked(response, observeResponse, method == kj::HttpMethod::HEAD);
         co_await worker->request(method, url, headers, body, tracked);
-        tracked.finish();
+        if (completed) {
+          // The final write can resolve before the handler releases its pending
+          // I/O. Recheck eligibility with the original completion timestamp.
+          mark(*completed);
+        } else {
+          tracked.finish();
+        }
       } else {
         co_await worker->request(method, url, headers, body, response);
       }
@@ -5530,7 +5550,7 @@ class DurableHttp final: public kj::HttpService {
  private:
   kj::Own<WorkerInterface> worker;
   kj::Maybe<DurableSocketStart> socket;
-  kj::Maybe<kj::Function<void()>> markResponse;
+  kj::Maybe<DurableResponseMark> markResponse;
 };
 
 struct DurableAlarmEvent {
@@ -5724,7 +5744,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       kj::Maybe<DurableAlarmEvent> alarm = kj::none,
       kj::Maybe<DurableSocketStart> socket = kj::none,
       kj::Maybe<DurableSocketEvent> socketEvent = kj::none,
-      kj::Maybe<kj::Function<void()>> markResponse = kj::none)
+      kj::Maybe<DurableResponseMark> markResponse = kj::none)
       : state(state),
         worker(kj::mv(worker)),
         bindingSlot(std::move(bindingSlot)),
@@ -5758,7 +5778,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
   kj::Maybe<DurableAlarmEvent> alarm;
   kj::Maybe<DurableSocketStart> socket;
   kj::Maybe<DurableSocketEvent> socketEvent;
-  kj::Maybe<kj::Function<void()>> markResponse;
+  kj::Maybe<DurableResponseMark> markResponse;
 };
 
 class ChannelBootstrap final: public rpc::WorkerdBootstrap::Server {
@@ -8320,11 +8340,12 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
       root.tree,
     };
   }
-  kj::Maybe<kj::Function<void()>> markResponse;
+  kj::Maybe<DurableResponseMark> markResponse;
   // Database homes have their own retirement eligibility and reservation handoff.
   if (!platformDatabase && alarm == kj::none && socketEvent == kj::none) {
-    markResponse = kj::Function<void()>([&server = server, &state = state, ticket = ticket] {
-      server.markDurableResponse(state, ticket);
+    markResponse = DurableResponseMark(
+        [&server = server, &state = state, ticket = ticket](auto completed) {
+      return server.markDurableResponse(state, ticket, completed);
     });
   }
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
