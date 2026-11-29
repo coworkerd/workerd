@@ -1120,11 +1120,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     }, this);
     // V8 takes the first object of the young large-object space without a
     // collection, so no tenant check sees it until the next one, and the next
-    // large allocation can then meet the fixed ceiling with that object live
-    // (for example, a 500 MB string followed by a maximum string). Near the
-    // ceiling the isolate is over its limit: it is
-    // terminated as such, and its ceiling is raised by one maximum object so
-    // that the allocation in progress finishes; its call ends with
+    // large allocation can then meet the fixed ceiling with that object live.
+    // A 500 MB string followed by a maximum-size string previously ended
+    // the process at that ceiling. The isolate is over its limit there.
+    // The callback requests termination and raises the ceiling by one maximum
+    // object so the allocation in progress can finish. Its call ends with
     // MEMORY_LIMIT_EXCEEDED and the isolate is retired, as any isolate over
     // its limit.
     //
@@ -8852,6 +8852,7 @@ int main(int argc, char **argv) {
       auto filesystem = kj::newDiskFilesystem();
       directory = filesystem->getRoot().openSubdir(filesystem->getCurrentPath().evalNative(path),
           kj::WriteMode::MODIFY);
+      // The node passes the replicator socket in COWORKERD_DO_WAL_FD.
       const auto descriptor = configuredCount("COWORKERD_DO_WAL_FD", 0);
       KJ_REQUIRE(descriptor > STDERR_FILENO && descriptor <= INT_MAX,
           "persistent durable storage requires an inherited WAL socket");
@@ -8861,6 +8862,7 @@ int main(int argc, char **argv) {
       auto colon = identity.rfind(':');
       KJ_REQUIRE(colon != std::string_view::npos, "invalid durable child identity");
       const auto generation = durableNumber(identity.substr(colon + 1));
+      // COWORKERD_DO_CONFIRM_TIMEOUT_MS bounds open and frame confirmation waits.
       const auto confirm = boundedDurableSetting("COWORKERD_DO_CONFIRM_TIMEOUT_MS", 5000, 29000);
       wal = kj::heap<server::ThreadedWalLog>(fd, generation, confirm * kj::MILLISECONDS);
     } else if (disposable) {

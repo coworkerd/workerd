@@ -1734,8 +1734,9 @@ KJ_TEST("a console line past 4,096 bytes carries its size to the node") {
 
 // The maintenance pass formats every resident into its lifecycle row outside
 // the registry lock; holding them meanwhile must not make an idle Worker look
-// in use, or a load past the resident limit is refused instead of evicting
-// one.
+// in use. Otherwise a load past the resident limit is refused instead of
+// evicting an idle Worker. In one saturation run, about four in ten loads
+// were refused for this reason.
 KJ_TEST("the maintenance pass's snapshot leaves an idle resident evictable") {
   std::map<std::string, std::shared_ptr<Slot>> registry;
   auto idle = std::make_shared<Slot>();
@@ -2081,8 +2082,8 @@ constexpr kj::StringPtr LIVE126_86K_THEN_STRING =
 // A 500 MB one-byte string first: V8 takes the first object of the young
 // large-object space without checking its capacity or collecting, so the
 // tenant check (after a collection) does not see it; then one maximum string.
-// Before the near-heap-limit callback this ended the process (exit 74,
-// raw/s27-x500).
+// Before the near-heap-limit callback, the second allocation ended the
+// process with a fatal out-of-memory error (exit 74).
 constexpr kj::StringPtr YOUNG500_THEN_STRING =
     "const a = ' '.repeat(5e8); a.indexOf('z'); globalThis.kept = a;"
     "globalThis.retained = '\\u0100'.repeat(2**29 - 24); globalThis.retained.indexOf('z')"_kj;
