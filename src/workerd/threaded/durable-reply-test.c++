@@ -85,5 +85,51 @@ KJ_TEST("durable HTTP completion distinguishes fixed writes and unknown-length E
   }
 }
 
+KJ_TEST("durable fixed replies forward optimized pumps and count successful bytes") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  struct Destination final: kj::AsyncOutputStream {
+    kj::Promise<void> write(kj::ArrayPtr<const kj::byte>) override { return kj::READY_NOW; }
+    kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+      KJ_FAIL_REQUIRE("unexpected vector write");
+    }
+    kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(kj::AsyncInputStream&, uint64_t amount) override {
+      requested = amount;
+      return kj::mv(next);
+    }
+    kj::Promise<void> whenWriteDisconnected() override { return kj::NEVER_DONE; }
+    kj::Maybe<kj::Promise<uint64_t>> next;
+    uint64_t requested = 0;
+  };
+  kj::NullStream source;
+  unsigned marks = 0;
+  kj::Function<void()> mark([&] { ++marks; });
+  auto destination = kj::heap<Destination>();
+  auto& control = *destination;
+  DurableReplyBody body(kj::mv(destination), 3, mark);
+  KJ_EXPECT(body.tryPumpFrom(source, 3) == kj::none, "a declined pump falls back to writes");
+  KJ_EXPECT(control.requested == 3);
+
+  control.next = kj::Promise<uint64_t>(1);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(body.tryPumpFrom(source, 3)).wait(wait) == 1);
+  KJ_EXPECT(marks == 0, "a short optimized pump counts only its prefix");
+
+  {
+    auto pending = kj::newPromiseAndFulfiller<uint64_t>();
+    control.next = kj::mv(pending.promise);
+    auto canceled = KJ_ASSERT_NONNULL(body.tryPumpFrom(source, 2)).eagerlyEvaluate(nullptr);
+    KJ_EXPECT(!canceled.poll(wait));
+  }
+  control.next = kj::Promise<uint64_t>(KJ_EXCEPTION(DISCONNECTED, "test pump failed"));
+  KJ_EXPECT_THROW(DISCONNECTED, KJ_ASSERT_NONNULL(body.tryPumpFrom(source, 2)).wait(wait));
+  KJ_EXPECT(marks == 0);
+
+  const auto byte = kj::arrayPtr(reinterpret_cast<const kj::byte*>("a"), 1);
+  body.write(byte).wait(wait);
+  control.next = kj::Promise<uint64_t>(1);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(body.tryPumpFrom(source, 1)).wait(wait) == 1);
+  KJ_EXPECT(marks == 1, "the final successful byte completes the reply");
+}
+
 }  // namespace
 }  // namespace workerd::threaded

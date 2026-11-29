@@ -23,6 +23,16 @@ class DurableReplyBody final: public kj::AsyncOutputStream {
     for (auto piece: pieces) bytes += piece.size();
     return trackWrite(inner->write(pieces), bytes);
   }
+  kj::Maybe<kj::Promise<uint64_t>> tryPumpFrom(kj::AsyncInputStream& input, uint64_t amount) override {
+    auto pump = inner->tryPumpFrom(input, amount);
+    if (remaining == 0 || amount == 0) return pump;
+    return kj::mv(pump).map([this](kj::Promise<uint64_t> result) {
+      return result.then([this](uint64_t transferred) {
+        recordWritten(transferred);
+        return transferred;
+      });
+    });
+  }
   kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
   void abortWrite(kj::Exception&& error) override { inner->abortWrite(kj::mv(error)); }
 
@@ -32,14 +42,17 @@ class DurableReplyBody final: public kj::AsyncOutputStream {
   kj::Function<void()>& mark;
   kj::Promise<void> trackWrite(kj::Promise<void> write, uint64_t bytes) {
     if (remaining == 0 || bytes == 0) return write;
-    return write.then([this, bytes] {
-      if (bytes > remaining) {
-        remaining = 0;
-        return;
-      }
-      remaining -= bytes;
-      if (remaining == 0) mark();
-    });
+    return write.then([this, bytes] { recordWritten(bytes); });
+  }
+
+  void recordWritten(uint64_t bytes) {
+    if (bytes == 0 || remaining == 0) return;
+    if (bytes > remaining) {
+      remaining = 0;
+      return;
+    }
+    remaining -= bytes;
+    if (remaining == 0) mark();
   }
 };
 
