@@ -71,25 +71,50 @@ KJ_TEST("answered events can settle without releasing the home or its credits ea
   const auto firstCall = queued(table.queue(first, open, 0, deadline, now), true);
   KJ_REQUIRE(table.publishHome(firstCall.tree, 1));
   KJ_REQUIRE(table.begin(firstCall, 1, first, open, now) == Delivery::ACCEPTED);
-  table.markResponseComplete(firstCall, 2);
-  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1));
-  table.markResponseComplete(firstCall, 1);
-  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1));
+  table.markResponseComplete(firstCall, 2, now);
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(firstCall, 1, now);
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(!table.stopIdleTree(firstCall.tree, 1));
   KJ_EXPECT(table.state().active == 1);
 
   const auto secondCall = queued(table.queue(first, open, 0, deadline, now), false);
-  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1));
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_REQUIRE(table.begin(secondCall, 1, first, open, now) == Delivery::ACCEPTED);
-  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1));
-  table.markResponseComplete(secondCall, 1);
-  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1));
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(secondCall, 1, now);
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(table.cancel(secondCall) == Cancellation::SIGNAL_HOME);
-  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1));
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(table.complete(secondCall, 1));
-  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1));
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(table.complete(firstCall, 1));
   KJ_EXPECT(table.stopIdleTree(firstCall.tree, 1));
+}
+
+KJ_TEST("an answered session expires from settling without returning its active credit") {
+  Admission table(limits, 1);
+  const auto call = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(call.tree, 1));
+  KJ_REQUIRE(table.begin(call, 1, first, open, now) == Delivery::ACCEPTED);
+  const auto completed = now + 2s;
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed));
+  table.markResponseComplete(call, 1, completed);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed));
+  for (auto elapsed = 50ms; elapsed < 1s; elapsed += 50ms) {
+    KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed + elapsed));
+  }
+  table.markResponseComplete(call, 1, completed + 900ms);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed + 1s - 1ns));
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed + 1s));
+  table.markResponseComplete(call, 1, completed + 1100ms);
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed + 5s));
+  KJ_EXPECT(!table.isIdleTree(call.tree, 1));
+  KJ_EXPECT(!table.stopIdleTree(call.tree, 1));
+  KJ_EXPECT(table.state().active == 1);
+  KJ_EXPECT(table.state().waiting == 0);
+  KJ_REQUIRE(table.complete(call, 1));
+  KJ_EXPECT(table.isIdleTree(call.tree, 1));
 }
 
 KJ_TEST("retiring idle sockets fences admission and waits for their session credits") {

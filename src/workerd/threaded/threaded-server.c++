@@ -1997,6 +1997,14 @@ uint32_t readDurableLifecycleSetting(kj::StringPtr name) {
   return parsed.ec == std::errc() ? value : 0;
 }
 
+// The cluster fixture can hold the response and its settling clock while it
+// observes the next admission. Admission leases still use the real clock.
+server::DurableAdmission::Time responseSettlingNow(server::DurableAdmission::Time now) {
+  const auto testTimeMs = readDurableLifecycleSetting("hold-response-session");
+  if (testTimeMs == 0) return now;
+  return server::DurableAdmission::Time{} + std::chrono::milliseconds(testTimeMs);
+}
+
 bool refuseCopyReservationForTest() {
   const auto request = readDurableLifecycleSetting("copy-reservation-refusal");
   static std::atomic<uint32_t> lastRefusal = 0;
@@ -3563,13 +3571,14 @@ struct ThreadedServer {
   }
 
   bool hasSettlingObjectHome(server::DurableAdmission::Time now) const {
+    const auto settlingNow = responseSettlingNow(now);
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
       if (now < home.databasePreferredUntil || !homeRetirementCandidate(*thread) ||
           home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) continue;
       bool settling = false;
       const bool all = std::ranges::all_of(home.resident, [&](uint64_t tree) {
-        if (durableAdmission->isSettlingTree(tree, id)) {
+        if (durableAdmission->isSettlingTree(tree, id, settlingNow)) {
           settling = true;
           return true;
         }
@@ -3713,10 +3722,10 @@ struct ThreadedServer {
       if (retiringTree || (lackingHome && requestHomeRetirement(now, database, needsCopyCredit))) {
         return {.status = Admission::Status::RETIRING, .refusal = result.refusal};
       }
-      if (!database && lackingHome && refusal != nullptr &&
+      if (lackingHome && refusal != nullptr &&
           std::string_view(refusal) == "home-ceiling" && hasSettlingObjectHome(now)) {
-        // Try again on the original lease. The next placement still has to
-        // fence the home and wait for its normal confirmed retirement.
+        // Object and database placements can wait for an answered object home
+        // on their original lease. The home still needs confirmed retirement.
         ++homeResponseSettlingRetries;
         return {.status = Admission::Status::RETIRING, .refusal = "home-response-settling"};
       }
@@ -3896,13 +3905,13 @@ struct ThreadedServer {
       // The membrane keeps streams and capabilities alive independently of
       // the timer for the unanswered open.
       co_await scope->transport.wrap(kj::mv(serving));
-      if (const auto* directory = durableLifecycleTestDirectory()) {
-        const auto path = kj::str(directory, "/hold-response-session");
-        const auto fd = open(path.cStr(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd >= 0) {
-          close(fd);
-          co_await state.io.provider->getTimer().afterDelay(500 * kj::MILLISECONDS);
-        }
+      if (readDurableLifecycleSetting("hold-response-session") != 0) {
+        auto& timer = state.io.provider->getTimer();
+        const auto testDeadline = timer.now() + 10 * kj::SECONDS;
+        do {
+          co_await timer.afterDelay(5 * kj::MILLISECONDS);
+        } while (timer.now() < testDeadline &&
+            readDurableLifecycleSetting("hold-response-session") != 0);
       }
     } catch (const kj::Exception &error) {
       reportDurableFailureForTest("session", error);
@@ -3959,7 +3968,8 @@ struct ThreadedServer {
     auto root = state.durableRoots.find(ticket.tree);
     if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return;
     std::lock_guard lock(durableRoutingMutex);
-    durableAdmission->markResponseComplete(ticket, state.durableHome);
+    durableAdmission->markResponseComplete(
+        ticket, state.durableHome, responseSettlingNow(server::DurableAdmission::Clock::now()));
   }
 
   // The caller holds the routing lock across the last check and the stop.
@@ -8315,6 +8325,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
     };
   }
   kj::Maybe<kj::Function<void()>> markResponse;
+  // Database homes have their own retirement eligibility and reservation handoff.
   if (!platformDatabase && alarm == kj::none && socketEvent == kj::none) {
     markResponse = kj::Function<void()>([&server = server, &state = state, ticket = ticket] {
       server.markDurableResponse(state, ticket);
