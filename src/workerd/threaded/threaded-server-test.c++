@@ -113,7 +113,8 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   // The first lock taken while serving the request lasts 200 ms on the controlled clock.
   clock.time = 2875 * kj::MILLISECONDS;
   clock.advanceAfterRead = 200 * kj::MILLISECONDS;
-  Invocation invocation(server, state, kj::mv(descriptor), Frankenvalue(), {}, kj::none);
+  kj::TaskSet background(state.errors);
+  Invocation invocation(server, state, background, kj::mv(descriptor), Frankenvalue(), {}, kj::none);
   auto client = kj::newHttpClient(invocation);
   auto response =
       client->request(kj::HttpMethod::GET, "http://test/busy", kj::HttpHeaders(*state.headers))
@@ -132,6 +133,31 @@ struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
   JSG_RESOURCE_TYPE(RetirementTestGlobal) {}
 };
 JSG_DECLARE_ISOLATE_TYPE(RetirementTestIsolate, RetirementTestGlobal);
+
+KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
+  RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
+  std::atomic<LimitCause> outgoing = LimitCause::NONE;
+  std::atomic<LimitCause> neighbor = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  constexpr uint32_t allowanceMs = 1000;
+  constexpr uint64_t allowanceNs = uint64_t(allowanceMs) * 1000000;
+
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, outgoing, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    // The completed total crosses the deadline before the watchdog samples it.
+    turn.finish(allowanceNs);
+    KJ_EXPECT(outgoing.load() == LimitCause::CPU);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, neighbor, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    turn.finish(allowanceNs - 1);
+    KJ_EXPECT(neighbor.load() == LimitCause::NONE);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+}
 
 KJ_TEST("a normal call loop discards its V8 thread entry on STOP") {
   RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
@@ -3114,7 +3140,7 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   KJ_EXPECT(drain.poll(waitScope), "the nested invocation must not get a new 30-second drain");
 }
 
-KJ_TEST("a call thread cancels background work that outlives the drain limit") {
+KJ_TEST("an invocation drain cancels its own background work and leaves its neighbor") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
   kj::TimerImpl clock(kj::origin<kj::TimePoint>());
@@ -3133,6 +3159,10 @@ KJ_TEST("a call thread cancels background work that outlives the drain limit") {
   KJ_EXPECT(tasks.isEmpty());
   // A task that never ends (a timer loop the drain failed to cancel) holds
   // the thread only until the backstop, then it is canceled.
+  kj::TaskSet neighbor(errors);
+  auto wakeNeighbor = kj::newPromiseAndFulfiller<void>();
+  bool neighborFinished = false;
+  neighbor.add(wakeNeighbor.promise.then([&] { neighborFinished = true; }));
   bool canceled = false;
   tasks.add(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&canceled] { canceled = true; })));
   auto start = clock.now();
@@ -3144,6 +3174,10 @@ KJ_TEST("a call thread cancels background work that outlives the drain limit") {
   KJ_EXPECT(returned, "the call thread must return at the backstop");
   if (returned) backstop.wait(waitScope);
   KJ_EXPECT(canceled && tasks.isEmpty());
+  KJ_EXPECT(!neighbor.isEmpty() && !neighborFinished);
+  wakeNeighbor.fulfiller->fulfill();
+  neighbor.onEmpty().wait(waitScope);
+  KJ_EXPECT(neighborFinished);
   KJ_EXPECT(BACKGROUND_BACKSTOP > WAIT_UNTIL_LIMIT);
 }
 

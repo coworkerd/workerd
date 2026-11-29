@@ -1228,10 +1228,16 @@ class CpuWatchdog {
     entries.push_back(&entry);
     changed.notify_one();
   }
-  void remove(Entry &entry) {
+  void remove(Entry &entry, kj::Maybe<uint64_t> completedCallCpu) {
     std::lock_guard lock(mutex);
     auto found = std::find(entries.begin(), entries.end(), &entry);
     KJ_REQUIRE(found != entries.end());
+    KJ_IF_SOME(cpu, completedCallCpu) {
+      if (entry.cpuMs != 0 && cpu >= uint64_t(entry.cpuMs) * 1000000) {
+        auto expected = LimitCause::NONE;
+        entry.cause.compare_exchange_strong(expected, LimitCause::CPU);
+      }
+    }
     entries.erase(found);
   }
   bool switchAccount(Entry &entry, uint64_t started, uint64_t used, kj::StringPtr identity,
@@ -1345,11 +1351,11 @@ struct CpuExecution {
       }
     }
   }
-  void finish() {
+  void finish(kj::Maybe<uint64_t> completedCallCpu = kj::none) {
     if (finished) return;
     finished = true;
     if (registered) {
-      CpuWatchdog::instance().remove(entry);
+      CpuWatchdog::instance().remove(entry, completedCallCpu);
       registered = false;
     }
     // remove() synchronizes with the watchdog before a new invocation can take
@@ -1673,12 +1679,18 @@ struct RequestLimits final: LimitEnforcer {
       KJ_DEFER(if (slot.homeTurn) slot.homeTurn(false));
       observer.reset();
       owner.scope = nullptr;
+      uint64_t used;
       if (slot.resetDurableRoot) {
         charge(nowNs(CLOCK_THREAD_CPUTIME_ID));
         if (measurement.limitCause.load() == LimitCause::CPU) owner.failedEvent = event;
+        execution.finish();
+        used = nowNs(CLOCK_THREAD_CPUTIME_ID) - cpu;
+      } else {
+        // The checkpoint ran inside this scope. Its CPU belongs to this
+        // IoContext even if one of the reactions came from another call.
+        used = nowNs(CLOCK_THREAD_CPUTIME_ID) - cpu;
+        execution.finish(measurement.totalCpu + used);
       }
-      execution.finish();
-      auto used = nowNs(CLOCK_THREAD_CPUTIME_ID) - cpu;
       measurement.totalCpu += used;
       if (owner.sqlBudget && owner.sqlBudget->getCause() == SqlExecutionBudget::Cause::CPU) {
         auto expected = LimitCause::NONE;
@@ -1856,11 +1868,6 @@ struct RequestLimits final: LimitEnforcer {
                                                                   : measurement.limitCause.load();
   }
   void publish(IoContext &context) {
-    if (!slot.resetDurableRoot && slot.limits->cpuMs != 0 &&
-        measurement.totalCpu >= uint64_t(slot.limits->cpuMs) * 1000000) {
-      auto expected = LimitCause::NONE;
-      measurement.limitCause.compare_exchange_strong(expected, LimitCause::CPU);
-    }
     auto value = cause();
     if (value == LimitCause::NONE || published) return;
     published = true;
@@ -1966,9 +1973,8 @@ struct Errors final: kj::TaskSet::ErrorHandler {
   }
 };
 
-// The drain limit above normally ends every waitUntil task. A call thread
-// still never waits longer for background work after its invocation ended:
-// past this bound the remaining tasks are canceled and the thread returns.
+// The drain limit above normally ends every waitUntil task. After an invocation
+// ends, this backstop cancels only its own background tasks.
 kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks) {
   return timer.timeoutAfter(BACKGROUND_BACKSTOP, tasks.onEmpty())
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
@@ -2557,11 +2563,13 @@ struct InvocationState: kj::Refcounted {
 
 class Invocation final: public kj::HttpService {
  public:
-  Invocation(ThreadedServer &server, ThreadState &state, kj::String descriptor, Frankenvalue props,
+  Invocation(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
+      kj::String descriptor, Frankenvalue props,
       BudgetLifetime budgetLifetime,
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease)
       : server(server),
         state(state),
+        background(background),
         descriptor(kj::mv(descriptor)),
         props(kj::mv(props)),
         budgetLifetime(kj::mv(budgetLifetime)),
@@ -2575,6 +2583,7 @@ class Invocation final: public kj::HttpService {
  private:
   ThreadedServer &server;
   ThreadState &state;
+  kj::TaskSet& background;
   kj::String descriptor;
   Frankenvalue props;
   BudgetLifetime budgetLifetime;
@@ -2584,11 +2593,13 @@ class Invocation final: public kj::HttpService {
 
 class Dispatcher final: public rpc::EventDispatcher::Server {
  public:
-  Dispatcher(ThreadedServer &server, ThreadState &state, kj::String descriptor, Frankenvalue props,
+  Dispatcher(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
+      kj::String descriptor, Frankenvalue props,
       BudgetLifetime budgetLifetime,
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease = kj::none)
       : server(server),
         state(state),
+        background(background),
         descriptor(kj::mv(descriptor)),
         props(kj::mv(props)),
         budgetLifetime(kj::mv(budgetLifetime)),
@@ -2597,7 +2608,8 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
     context.initResults().setHttp(state.http.kjToCapnp(
-        kj::heap<Invocation>(server, state, kj::mv(descriptor), kj::mv(props), kj::mv(budgetLifetime), kj::mv(lease))));
+        kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
+            kj::mv(budgetLifetime), kj::mv(lease))));
     return kj::READY_NOW;
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override;
@@ -2605,6 +2617,7 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
  private:
   ThreadedServer &server;
   ThreadState &state;
+  kj::TaskSet& background;
   kj::String descriptor;
   Frankenvalue props;
   BudgetLifetime budgetLifetime;
@@ -2614,14 +2627,15 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
 
 class Bootstrap final: public threaded::rpc::Bootstrap::Server {
  public:
-  Bootstrap(ThreadedServer &server, ThreadState &state): server(server), state(state) {}
+  Bootstrap(ThreadedServer &server, ThreadState &state, kj::TaskSet& background)
+      : server(server), state(state), background(background) {}
   kj::Promise<void> startEvent(StartEventContext context) override {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one startEvent per connection");
     used = true;
     auto params = context.getParams();
     KJ_REQUIRE(!params.getFromPersistentStub() && !params.getFromHandoff(),
         "NOT_SUPPORTED: persistent objects and handoff");
-    context.initResults().setDispatcher(kj::heap<Dispatcher>(server, state,
+    context.initResults().setDispatcher(kj::heap<Dispatcher>(server, state, background,
         kj::str(params.getCfBlobJson()), Frankenvalue(),
         std::make_shared<capnp::Capability::Client>(params.getBudgetLifetime())));
     return kj::READY_NOW;
@@ -2633,7 +2647,7 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
     auto params = context.getParams();
     kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
     if (params.hasLease()) lease = params.getLease();
-    context.getResults().setDispatcher(kj::heap<Dispatcher>(server, state,
+    context.getResults().setDispatcher(kj::heap<Dispatcher>(server, state, background,
         kj::str(params.getCfBlobJson()), readNativeProps(state, params.getCoworkerdProps()),
         std::make_shared<capnp::Capability::Client>(params.getBudgetLifetime()), kj::mv(lease)));
     return kj::READY_NOW;
@@ -2642,6 +2656,7 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
  private:
   ThreadedServer &server;
   ThreadState &state;
+  kj::TaskSet& background;
   bool used = false;
 };
 
@@ -4783,27 +4798,28 @@ struct ThreadedServer {
       // The idle mailbox wait is outside KJ. Refresh its cached I/O time before
       // an already-buffered RPC can enter JavaScript without another OS poll.
       state.io.unixEventPort.poll();
-      auto error = kj::runCatchingExceptions([&]() {
-        auto stream = state.io.lowLevelProvider->wrapSocketFd(
-            fd, kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP);
-        capnp::TwoPartyServer session(kj::heap<Bootstrap>(*this, state));
-        session.accept(*stream).wait(state.io.waitScope);
-      });
-      KJ_IF_SOME(exception, error) {
-        // Never print the descriptor, variables, secret values, or request
-        // body.
-        if (exception.getType() != kj::Exception::Type::DISCONNECTED)
-          KJ_LOG(INFO, "threaded invocation connection failed");
-      }
-      auto backgroundError = kj::runCatchingExceptions([&]() {
-        settleBackground(state.io.provider->getTimer(), state.tasks).wait(state.io.waitScope);
-      });
-      if (backgroundError != kj::none) state.tasks.clear();
+      startOrdinarySession(state, kj::AutoCloseFd(fd)).wait(state.io.waitScope);
       thread.invocation.store(false);
       thread.idleSince.store(nowNs());
       thread.descriptor.store(-1, std::memory_order_release);
       wake(managerWake);
     }
+  }
+
+  kj::Promise<void> startOrdinarySession(ThreadState& state, kj::AutoCloseFd fd) {
+    // Dropping the RPC system can cancel an invocation and enqueue its final
+    // drain. Keep the task set alive through both disconnect and that drain.
+    kj::TaskSet background(state.errors);
+    try {
+      auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(fd));
+      capnp::TwoPartyServer session(kj::heap<Bootstrap>(*this, state, background));
+      co_await session.accept(*stream);
+    } catch (const kj::Exception& exception) {
+      // Never print the request or connection details.
+      if (exception.getType() != kj::Exception::Type::DISCONNECTED)
+        KJ_LOG(INFO, "threaded invocation connection failed");
+    }
+    co_await settleBackground(state.io.provider->getTimer(), background);
   }
 
   kj::Promise<kj::String> fetchSource(Json::Reader descriptor, ThreadState &state, Slot &slot) {
@@ -7033,6 +7049,7 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
 }
 
 PreparedInvocation prepareInvocation(ThreadState &state,
+    kj::TaskSet& background,
     ThreadedServer &server,
     std::shared_ptr<Slot> slot,
     Json::Reader input,
@@ -7092,7 +7109,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
           ? kj::Maybe<kj::String>(kj::none)
           : kj::Maybe<kj::String>(kj::str(entrypoint.c_str())),
       kj::mv(props), kj::mv(actor), kj::mv(limits), kj::addRef(*invocation), kj::mv(channels),
-      kj::mv(observer), state.tasks, true, kj::mv(tracer), kj::mv(cf), kj::none);
+      kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none);
   return {kj::mv(entry), kj::mv(invocation)};
 }
 
@@ -7948,7 +7965,7 @@ kj::Promise<kj::Own<WorkerInterface>> LocalFacet::open(
   auto slot = tree->slot.lock();
   KJ_REQUIRE(slot != nullptr, "durable test facet lost its isolate copy");
   JsonDoc input(descriptor);
-  auto prepared = prepareInvocation(tree->state, tree->server, std::move(slot), input.get(),
+  auto prepared = prepareInvocation(tree->state, tree->state.tasks, tree->server, std::move(slot), input.get(),
       descriptor, kj::mv(budgetLifetime), Frankenvalue(), nullptr, nullptr, kj::refcounted<RequestObserver>(),
       kj::addRef(*KJ_ASSERT_NONNULL(actor).value), className.asPtr());
   co_return kj::mv(prepared.entry).attach(kj::mv(invocation));
@@ -8323,7 +8340,7 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
   }
   if (entry.get() == nullptr) {
     checkSqlDeadline();
-    entry = prepareInvocation(state, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props), std::move(preparation),
+    entry = prepareInvocation(state, state.tasks, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props), std::move(preparation),
         nullptr, kj::refcounted<RequestObserver>(), kj::addRef(*root.actor), kj::none, std::move(sqlDeadline))
                 .entry;
   }
@@ -8429,7 +8446,7 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
     co_await server.confirmDecision(input, state, "load-rejected", error.getDescription(), stage);
     kj::throwRecoverableException(error.clone());
   }
-  auto prepared = prepareInvocation(state, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
+  auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
       std::move(preparation), std::move(tenant));
   watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
   auto identity = invocationIdentity(*slot, input);
@@ -8571,7 +8588,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     co_await output->write(report.asBytes());
     co_return;
   }
-  auto prepared = prepareInvocation(state, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
+  auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
       std::move(preparation), std::move(tenant),
       httpEntryObserver(input, entrypoint.c_str(), headers, state.placementCallId));
   auto &invocation = prepared.invocation;
@@ -8604,7 +8621,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   // its budget capability while background work runs. The connection keeps
   // pumping the call thread and its teardown still has a bounded backstop.
   if (invocation->measurement.requestLeaseEnded == kj::none) {
-    co_await settleBackground(state.io.provider->getTimer(), state.tasks);
+    co_await settleBackground(state.io.provider->getTimer(), background);
   }
 }
 
