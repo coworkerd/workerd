@@ -297,6 +297,15 @@ struct StorageSession {
   }
 };
 
+void expectStorageUnavailable(kj::Function<void()> call) {
+  auto result = kj::runCatchingExceptions(call);
+  const auto& error = KJ_ASSERT_NONNULL(result);
+  KJ_EXPECT(error.getType() == kj::Exception::Type::FAILED);
+  KJ_EXPECT(error.getDescription() ==
+      "jsg.Error: Durable Object storage is unavailable: the node's replicator is not reachable "
+      "(STORAGE_UNAVAILABLE)"_kj, error);
+}
+
 KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
   StorageSession test;
   auto oldPreparation = test.link.wait(test.prepare(1, 0));
@@ -329,7 +338,7 @@ KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
   facet.database = nullptr;
   auto prepared = test.link.wait(kj::mv(reopening));
   test.link.receive(MSG_CLOSED, facetId);
-  KJ_EXPECT_THROW_MESSAGE("storage preparation was already used", oldPreparation.positionForOpen());
+  expectStorageUnavailable([&] { oldPreparation.positionForOpen(); });
   auto reopened = test.open(*test.nextHome, prepared, 0);
   KJ_EXPECT(reopened.shipper->getOpenId() != rootId);
 }
@@ -417,15 +426,6 @@ KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
    private:
     std::atomic<bool>& seen;
   };
-  auto expectUnavailable = [](auto&& call) {
-    auto result = kj::runCatchingExceptions(call);
-    const auto& error = KJ_ASSERT_NONNULL(result);
-    KJ_EXPECT(error.getType() == kj::Exception::Type::FAILED);
-    KJ_EXPECT(error.getDescription() ==
-        "jsg.Error: Durable Object storage is unavailable: the node's replicator is not reachable "
-        "(STORAGE_UNAVAILABLE)"_kj, error);
-  };
-
   auto disk = kj::newDiskFilesystem();
   const auto* tmpDir = getenv("TEST_TMPDIR");
   auto temp = kj::str(tmpDir != nullptr ? tmpDir : "/tmp", "/threaded-wal.XXXXXX");
@@ -460,7 +460,7 @@ KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
     for (auto i: kj::zeroTo(1025u)) {
       auto pending = test.prepare(3, i + 1, StorageSession::OTHER);
       if (pending.poll(test.link.io.waitScope)) {
-        expectUnavailable([&] { test.link.wait(kj::mv(pending)); });
+        expectStorageUnavailable([&] { test.link.wait(kj::mv(pending)); });
         break;
       }
       queued.add(kj::mv(pending));
@@ -469,11 +469,11 @@ KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
     queued.clear();
 
     test.link.node = nullptr;
-    expectUnavailable([&] { test.link.wait(kj::mv(reopening)); });
-    expectUnavailable([&] { prepared.positionForOpen(); });
+    expectStorageUnavailable([&] { test.link.wait(kj::mv(reopening)); });
+    expectStorageUnavailable([&] { prepared.positionForOpen(); });
 
     releaseScan();
-    expectUnavailable([&] { test.link.wait(kj::mv(scanning)); });
+    expectStorageUnavailable([&] { test.link.wait(kj::mv(scanning)); });
   }
   KJ_EXPECT(sawDisconnect.load());
 }

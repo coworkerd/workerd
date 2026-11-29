@@ -638,8 +638,9 @@ struct ThreadedWalLog::OpenReservation {
 };
 
 DurableWalPosition ThreadedWalLog::PreparedOpen::positionForOpen() const {
-  KJ_REQUIRE(reservation->state == OpenReservation::State::RESERVED,
-      "jsg.Error: Durable Object storage preparation was already used (STORAGE_UNAVAILABLE)");
+  if (reservation->state != OpenReservation::State::RESERVED) {
+    kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+  }
   reservation->shared->checkReservedOpen(reservation->key);
   return position;
 }
