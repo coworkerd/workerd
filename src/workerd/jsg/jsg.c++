@@ -4,6 +4,7 @@
 
 #include "jsg.h"
 
+#include "isolate-thread-exit.h"
 #include "setup.h"
 #include "simdutf.h"
 
@@ -190,6 +191,7 @@ Lock::Lock(v8::Isolate* v8Isolate)
       isolateScope(v8Isolate),
       previousData(v8Isolate->GetData(SET_DATA_LOCK)),
       warningsLogged(IsolateBase::from(v8Isolate).areWarningsLogged()) {
+  IsolateThreadExitScope::record(v8Isolate);
   if (previousData != nullptr) {
     // Hmm, there's already a current lock. It must be a recursive lock (i.e. a second lock taken
     // on the same isolate in the same thread), otherwise `locker`'s constructor would have blocked

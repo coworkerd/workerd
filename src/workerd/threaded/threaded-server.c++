@@ -25,6 +25,7 @@
 #include <workerd/io/worker-interface.h>
 #include <workerd/jsg/async-context.h>
 #include <workerd/jsg/coworkerd-rpc-code.h>
+#include <workerd/jsg/isolate-thread-exit.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/server/factory/coworkerd-alarm-limit.h>
 #include <workerd/server/factory/coworkerd-durable-admission.h>
@@ -4658,6 +4659,7 @@ struct ThreadedServer {
     }
   }
   void runThread(Thread &thread, std::promise<bool>* startup = nullptr) {
+    jsg::IsolateThreadExitScope isolateThreadExit;
     pthread_setname_np(pthread_self(), thread.home ? "cwkd-home" :
         thread.control ? "cwkd-refuse" : "cwkd-call");
     std::unique_ptr<ThreadState> storage;
