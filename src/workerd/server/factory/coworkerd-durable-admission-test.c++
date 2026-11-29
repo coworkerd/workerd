@@ -66,6 +66,81 @@ Admission::Ticket queued(Admission::Result result, bool needsHome) {
   return *result.ticket;
 }
 
+KJ_TEST("answered events can settle without releasing the home or its credits early") {
+  Admission table(limits, 1);
+  const auto firstCall = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(firstCall.tree, 1));
+  KJ_REQUIRE(table.begin(firstCall, 1, first, open, now) == Delivery::ACCEPTED);
+  table.markResponseComplete(firstCall, 2, now);
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(firstCall, 1, now);
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
+  KJ_EXPECT(!table.stopIdleTree(firstCall.tree, 1));
+  KJ_EXPECT(table.state().active == 1);
+
+  const auto secondCall = queued(table.queue(first, open, 0, deadline, now), false);
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  KJ_REQUIRE(table.begin(secondCall, 1, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(secondCall, 1, now);
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
+  KJ_EXPECT(table.cancel(secondCall) == Cancellation::SIGNAL_HOME);
+  KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
+  KJ_EXPECT(table.complete(secondCall, 1));
+  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
+  KJ_EXPECT(table.complete(firstCall, 1));
+  KJ_EXPECT(table.stopIdleTree(firstCall.tree, 1));
+}
+
+KJ_TEST("an answered session expires from settling without returning its active credit") {
+  Admission table(limits, 1);
+  const auto call = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(call.tree, 1));
+  KJ_REQUIRE(table.begin(call, 1, first, open, now) == Delivery::ACCEPTED);
+  const auto completed = now + 2s;
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed));
+  table.markResponseComplete(call, 1, completed);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed));
+  for (auto elapsed = 50ms; elapsed < 1s; elapsed += 50ms) {
+    KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed + elapsed));
+  }
+  table.markResponseComplete(call, 1, completed + 900ms);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, completed + 1s - 1ns));
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed + 1s));
+  table.markResponseComplete(call, 1, completed + 1100ms);
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, completed + 5s));
+  KJ_EXPECT(!table.isIdleTree(call.tree, 1));
+  KJ_EXPECT(!table.stopIdleTree(call.tree, 1));
+  KJ_EXPECT(table.state().active == 1);
+  KJ_EXPECT(table.state().waiting == 0);
+  KJ_REQUIRE(table.complete(call, 1));
+  KJ_EXPECT(table.isIdleTree(call.tree, 1));
+}
+
+KJ_TEST("the held response fixture settles through release until event removal") {
+  Admission table(limits, 1);
+  const auto call = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(call.tree, 1));
+  KJ_REQUIRE(table.begin(call, 1, first, open, now) == Delivery::ACCEPTED);
+  table.markResponseComplete(call, 1, now, true);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, now + 2s));
+
+  // The gate is gone. Observe admission in the gap before the session
+  // removes its event, even if the completion notification arrives again.
+  table.markResponseComplete(call, 1, now + 3s);
+  KJ_EXPECT(table.isSettlingTree(call.tree, 1, now + 3s));
+  KJ_EXPECT(!table.isIdleTree(call.tree, 1));
+  KJ_REQUIRE(table.complete(call, 1));
+  KJ_EXPECT(!table.isSettlingTree(call.tree, 1, now + 3s));
+  KJ_EXPECT(table.isIdleTree(call.tree, 1));
+
+  const auto next = queued(table.queue(first, open, 0, deadline, now + 3s), false);
+  KJ_REQUIRE(table.begin(next, 1, first, open, now + 3s) == Delivery::ACCEPTED);
+  table.markResponseComplete(next, 1, now + 3s);
+  KJ_EXPECT(table.isSettlingTree(next.tree, 1, now + 4s - 1ns));
+  KJ_EXPECT(!table.isSettlingTree(next.tree, 1, now + 4s));
+}
+
 KJ_TEST("retiring idle sockets fences admission and waits for their session credits") {
   Admission table(limits, 1);
   const auto socket = queued(table.queue(first, open, 0, deadline, now), true);
