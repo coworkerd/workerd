@@ -1,0 +1,61 @@
+name: Sync upstream workerd
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Update the upstream sync PR
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: coworkerd-upstream-sync
+
+jobs:
+  sync:
+    if: github.repository == 'coworkerd/workerd' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || vars.COWORKERD_UPSTREAM_SYNC_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    # Scope the App key to this environment and restrict deployments to the default branch.
+    environment: coworkerd-upstream-sync
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Try the upstream merge
+        id: plan
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/coworkerd-upstream-sync.py plan "$RUNNER_TEMP/upstream-sync.json"
+          if jq -e '. != null' "$RUNNER_TEMP/upstream-sync.json" >/dev/null; then
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Get the upstream sync App token
+        id: app
+        if: steps.plan.outputs.pending == 'true' &&
+          vars.COWORKERD_UPSTREAM_SYNC_ENABLED == 'true' &&
+          (github.event_name == 'schedule' || inputs.publish)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.COWORKERD_UPSTREAM_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COWORKERD_UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Update the upstream sync PR
+        if: steps.app.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 .github/scripts/coworkerd-upstream-sync.py publish "$RUNNER_TEMP/upstream-sync.json"
