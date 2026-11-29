@@ -8867,6 +8867,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
           continue;
         }
         auto frame = std::move(connection.input);
+        const auto parseAt = traceForTest() ? nowNs() : 0;
         const auto route = std::string_view(frame).substr(1, 64);
         const auto length = std::string_view(frame).substr(65, 8);
         const auto growth = frame[73];
@@ -8880,6 +8881,10 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
             })) {
           closeConnection(found);
           continue;
+        }
+        if (parseAt != 0) {
+          fprintf(stderr, "[ordinary-preface-parse] {\"parseNs\":%llu}\n",
+              static_cast<unsigned long long>(nowNs() - parseAt));
         }
         epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
         connections.erase(found);
