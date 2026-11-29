@@ -125,6 +125,19 @@ wd_cc_binary(
     deps = THREADED_DEPS,
 )
 
+wd_cc_binary(
+    name = "coworkerd-threaded-ordinary-test",
+    testonly = True,
+    srcs = [
+        "protocol.h",
+        "threaded-server.c++",
+    ],
+    local_defines = ["COWORKERD_ORDINARY_TEST_BUILD"],
+    malloc = "//src/workerd/server:malloc",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = THREADED_DEPS,
+)
+
 wd_capnp_library(
     src = "protocol.capnp",
     deps = [

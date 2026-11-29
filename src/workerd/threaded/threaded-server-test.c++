@@ -1,5 +1,6 @@
 // Test the production implementation, including its private ownership types.
 // The executable's main is renamed; KJ supplies this target's test main.
+#define COWORKERD_ORDINARY_TEST_BUILD
 #define main coworkerdThreadedExecutableMain
 #include "threaded-server.c++"
 #undef main
@@ -188,6 +189,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(memoryRejected.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  KJ_EXPECT(server.ordinaryRssReclaim.exchange(false));
+  uint64_t notification;
+  KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));
   server.ordinaryRssBytes = server.resources->admissionMaximum;
 
   auto [child, node] = socket();
@@ -208,7 +212,6 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
 
   pollfd exited{server.managerWake, POLLIN, 0};
   KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the quiet owner should exit");
-  uint64_t notification;
   KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));
 
   // This fixture owns reaping. The exit notification is the synchronization
@@ -217,7 +220,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   auto [retry, retryPeer] = socket();
   auto detaching = server.routeOrdinary(retry, route);
   KJ_REQUIRE(detaching != nullptr);
-  KJ_EXPECT(kj::StringPtr(detaching) == "copy-detaching");
+  KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
   KJ_EXPECT(retry.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
   server.reapOrdinaryOwners();
@@ -242,6 +245,52 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(drained.get() >= 0);
   KJ_EXPECT(server.ordinaryOwners.empty());
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
+}
+
+KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dwell") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  std::vector<kj::AutoCloseFd> receivers;
+  auto publish = [&](std::string key, uint64_t startedAt, bool loaded) -> auto& {
+    auto owner = std::make_unique<ThreadedServer::OrdinaryOwner>(key);
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    owner->notify = kj::AutoCloseFd(pair[0]);
+    receivers.emplace_back(pair[1]);
+    owner->loaded = loaded;
+    owner->published = true;
+    owner->startedAt = startedAt;
+    return *server.ordinaryOwners.emplace(key, std::move(owner)).first->second;
+  };
+  auto& first = publish("route/1", 1, true);
+  auto& second = publish("route/2", 2, true);
+  auto& loading = publish("route/3", 3, false);
+  loading.inFlight = 1;  // The sole bootstrap invocation is already assigned.
+  for (uint i = 0; i < 4; ++i) {
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+    KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+    char receipt;
+    KJ_SYSCALL(read(receiver.get(), &receipt, 1));
+    KJ_EXPECT(receipt == 'A');
+  }
+  KJ_EXPECT(first.inFlight == 2 && second.inFlight == 2 && loading.inFlight == 1);
+  server.ordinaryOwners.erase(loading.key);
+  first.busyPermille = 701;
+  second.busyPermille = 701;
+  const auto at = nowNs();
+  server.sampleOrdinaryOwners(at);
+  KJ_EXPECT(!second.detaching);
+  first.busyPermille = 240;
+  second.busyPermille = 240;
+  server.sampleOrdinaryOwners(at + 1);
+  server.sampleOrdinaryOwners(at + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(!second.detaching);
+  server.sampleOrdinaryOwners(at + 1 + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(!first.detaching && second.detaching && second.inFlight == 2);
 }
 
 KJ_TEST("platform durable plans pin the class and copy to the tenant") {
@@ -3003,7 +3052,7 @@ KJ_TEST("descriptor preflight raises a low soft limit and rejects a low hard lim
       limits.rlim_cur = hardLow ? 128 : 1024;
       if (hardLow) limits.rlim_max = 128;
       if (setrlimit(RLIMIT_NOFILE, &limits) != 0) _exit(3);
-      auto accepted = prepareDescriptors(512);
+      auto accepted = prepareDescriptors(512, false);
       if (getrlimit(RLIMIT_NOFILE, &limits) != 0) _exit(4);
       _exit(hardLow ? (accepted ? 5 : 0) : (accepted && limits.rlim_cur >= 4352 ? 0 : 6));
     }
