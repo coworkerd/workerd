@@ -174,6 +174,18 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
     return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
   };
+
+  // Adjust the reservation ledger without actually allocating the memory.
+  auto [memoryRejected, memoryUnused] = socket();
+  auto charge = server.resources->admissionMaximum - base -
+      ThreadedServer::ORDINARY_CALL_BYTES + 1;
+  KJ_REQUIRE(server.resources->change(0, charge, 0, 0, true));
+  auto refusal = server.routeOrdinary(memoryRejected, route);
+  KJ_REQUIRE(refusal != nullptr);
+  KJ_EXPECT(kj::StringPtr(refusal) == "memory");
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
+  KJ_REQUIRE(server.resources->change(charge, 0, 0, 0));
+
   auto [child, node] = socket();
   if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
   KJ_REQUIRE(child.get() == -1);

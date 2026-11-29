@@ -4592,6 +4592,15 @@ struct ThreadedServer {
     ready.store(true, std::memory_order_release);
     for (;;) {
       reapOrdinaryOwners();
+      if (resources->reclaimRequested.load()) {
+        std::lock_guard lock(registryMutex);
+        for (auto& [_, owner]: ordinaryOwners) {
+          if (owner->inFlight == 0 && !owner->detaching) {
+            owner->detaching = true;
+            wakeOwner(*owner);
+          }
+        }
+      }
       maintain();
       pollfd wait{managerWake, POLLIN, 0};
       if (poll(&wait, 1, 100) < 0 && errno != EINTR) {
@@ -4617,13 +4626,20 @@ struct ThreadedServer {
     KJ_REQUIRE(sent == 1 || (sent < 0 && errno == EAGAIN));
   }
 
+  bool reserveOrdinaryBytes(uint64_t bytes) {
+    if (resources->change(0, bytes, 0, 0, true)) return true;
+    std::lock_guard lock(resources->mutex);
+    resources->requestReclaimLocked(bytes);
+    return false;
+  }
+
   // A prefix reaches this method before any capabilities or Worker code for
   // this call exist. The directory lock serializes the claim and idle fencing.
   const char* routeOrdinary(kj::AutoCloseFd& socket, std::string_view route) {
     if (!ready.load(std::memory_order_acquire)) return "startup";
     std::lock_guard lock(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return "descriptors";
-    if (!resources->change(0, ORDINARY_CALL_BYTES, 0, 0, true)) return "memory";
+    if (!reserveOrdinaryBytes(ORDINARY_CALL_BYTES)) return "memory";
     bool dispatched = false;
     KJ_DEFER(if (!dispatched) resources->change(ORDINARY_CALL_BYTES, 0, 0, 0));
 
@@ -4681,7 +4697,7 @@ struct ThreadedServer {
       refusal = "descriptors";
       return nullptr;
     }
-    if (!resources->change(0, ORDINARY_OWNER_BYTES, 0, 0, true)) {
+    if (!reserveOrdinaryBytes(ORDINARY_OWNER_BYTES)) {
       refusal = "memory";
       return nullptr;
     }
@@ -4767,7 +4783,7 @@ struct ThreadedServer {
         incoming.swap(owner.incoming);
         if (owner.inFlight == 0) {
           auto age = nowNs() - owner.idleSince;
-          if (age >= ordinaryLingerNs) {
+          if (owner.detaching || age >= ordinaryLingerNs) {
             owner.detaching = true;
             break;
           }
