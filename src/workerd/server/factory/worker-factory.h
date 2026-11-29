@@ -73,8 +73,6 @@ using ActorIdHandle = Worker::Actor::Id;
 // The source of a dynamic worker, as `IoChannelFactory::loadIsolate()` receives it: the function
 // that fetches it. `factory_new_worker()` fetches the source and compiles the worker from it; the
 // capabilities in its `env` become the worker's own channel tables (`CompiledWorker::Impl`).
-// The loading request's creation identity travels separately in WorkerSpec, captured before this
-// callback runs and owned until the factory copies it into the isolate's limit enforcer.
 using DynamicSource = kj::Function<kj::Promise<DynamicWorkerSource>()>;
 // One request's metadata.
 using RequestMetadata = IoChannelFactory::SubrequestMetadata;
@@ -220,21 +218,6 @@ class CompiledWorker final {
 
 WorkerInfo worker_info(const CompiledWorker& worker);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
-void worker_idle_ready(const CompiledWorker& worker, ::rust::Box<ChannelFactory> channels);
-// A private selection owns ordinary idle activity until its channel is released.
-class WorkerSelectionActivity final {
- public:
-  explicit WorkerSelectionActivity(kj::Own<void> activity): activity(kj::mv(activity)) {}
- private:
-  kj::Own<void> activity;
-};
-kj::Own<WorkerSelectionActivity> worker_selection_activity(const CompiledWorker& worker);
-// A registry-owned request to the configured runtime's private ordinary preparer.
-kj::Promise<::rust::Vec<uint8_t>> factory_prepare_plain(
-    const WorkerFactory& factory, kj::Own<WorkerInterface> request);
-uint64_t factory_thread_cpu_ns();
-void factory_set_root_lifecycle(const WorkerFactory& factory, bool durable);
-void worker_retire_when_idle(const CompiledWorker& worker);
 void worker_unlink(const CompiledWorker& worker);
 kj::Own<WorkerInterface> worker_start_request(const CompiledWorker& worker,
     kj::Maybe<::rust::Str> entrypoint,
@@ -298,19 +281,11 @@ bool actor_shutdown(
     const ActorHandle& actor, ::rust::Str reason, kj::Maybe<kj::Own<ActorLock>> lock);
 void actor_reset_storage(const ActorHandle& actor);
 kj::Maybe<kj::Rc<HibernationManager>> actor_hibernation_manager(const ActorHandle& actor);
-bool hibernation_manager_has_connections(const HibernationManager& manager);
 kj::Promise<FacetStartInfo> facet_start_resolve(kj::Own<FacetStart> start);
 
 kj::Own<ActorIdHandle> actor_id_clone(const ActorIdHandle& id);
 ::rust::String actor_id_key(const ActorIdHandle& id);
-::rust::String actor_id_name(const ActorIdHandle& id);
-bool factory_durable_log_enabled();
-uint64_t factory_durable_log_resident_objects();
-struct DurableResidencyReport;
-void actor_namespace_durable_log_residency(
-    const ActorNamespaceHandle& actors, const DurableResidencyReport& report);
 kj::Own<ActorIdHandle> actor_id_from_name(::rust::Str name);
-kj::Own<ActorIdHandle> actor_id_for_root(::rust::Str uniqueKey, ::rust::Str name);
 kj::Own<ActorIdHandle> actor_id_from_hex(::rust::Str hex);
 
 // The storage of one Durable Object namespace: its directory (or none, for in-memory storage),
@@ -363,7 +338,6 @@ void stamp_current_actor_cause(RequestMetadata& metadata);
 kj::Own<RequestMetadata> new_request_metadata(
     kj::Maybe<::rust::Str> cfBlobJson, kj::Maybe<::rust::Str> clientAddress);
 kj::Maybe<::rust::String> request_metadata_cf_blob_json(const RequestMetadata& metadata);
-void request_metadata_set_cf_blob_json(RequestMetadata& metadata, ::rust::Str json);
 void request_metadata_set_from_persistent_stub(RequestMetadata& metadata, bool persistent);
 kj::Maybe<::rust::String> request_metadata_forwarded_by(const RequestMetadata& metadata);
 void request_metadata_set_forwarded_by(RequestMetadata& metadata, ::rust::Str node);
@@ -371,9 +345,6 @@ bool request_metadata_from_handoff(const RequestMetadata& metadata);
 ::rust::Vec<::rust::String> request_metadata_caused_by(const RequestMetadata& metadata);
 void request_metadata_set_cause(
     RequestMetadata& metadata, bool fromHandoff, ::rust::Vec<::rust::String> causedBy);
-void request_metadata_set_coworkerd_invocation_identity(
-    RequestMetadata& metadata, ::rust::Str identity);
-::rust::String coworkerd_current_invocation_identity() noexcept;
 void request_metadata_set_actor_self_token(const WorkerFactory& factory,
     RequestMetadata& metadata,
     ::rust::Str uniqueKey,
@@ -384,8 +355,6 @@ void exception_throw(const kj::Exception& exception);
 ::rust::String exception_text(const AbortReason& error);
 
 kj::Own<Frankenvalue> frankenvalue_from_json(::rust::Str json);
-::rust::String frankenvalue_plain_json(const Frankenvalue& value);
-void frankenvalue_set_value(Frankenvalue& value, ::rust::Str name, kj::Own<Frankenvalue> child);
 kj::Own<Frankenvalue> frankenvalue_clone(const Frankenvalue& value);
 bool frankenvalue_is_empty(const Frankenvalue& value);
 kj::Own<Frankenvalue> frankenvalue_new();

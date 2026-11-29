@@ -21,7 +21,6 @@
 use std::cell::Cell;
 use std::cell::OnceCell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::pin::Pin;
@@ -96,173 +95,6 @@ const STOPS_AT_ONCE: usize = 64;
 
 const EVICT_TIMEOUT_MESSAGE: &str =
     "jsg.Error: Timed out waiting to evict Durable Object: it still has active references.";
-const RESIDENT_LIMIT_REASON: &str = "broken.dropped; Actor evicted for the resident object limit";
-
-/// Storage fences belong to a loader, rather than a namespace incarnation. An old namespace's
-/// detached closer keeps this table alive until dropping the last SQLite handle queues CLOSED.
-#[derive(Default)]
-pub(crate) struct RootCloseFences {
-    closing: RefCell<HashMap<(String, String), Shared<LocalBoxFuture<'static, ()>>>>,
-}
-
-impl RootCloseFences {
-    pub(crate) fn pending(&self) -> usize {
-        self.closing.borrow().len()
-    }
-}
-
-/// Bound a caller's wait without cancelling the teardown that owns the storage fence.
-pub(crate) async fn wait_for_root<T>(
-    factory: &Factory,
-    namespace: &str,
-    key: &str,
-    stage: &str,
-    future: impl Future<Output = T>,
-) -> Result<T> {
-    let started = factory.now();
-    let future = std::pin::pin!(future);
-    let timeout = std::pin::pin!(factory.sleep(EVICT_TIMEOUT));
-    match futures::future::select(future, timeout).await {
-        Either::Left((value, _)) => Ok(value),
-        Either::Right(_) => {
-            tracing::warn!(
-                namespace,
-                storage_key = key,
-                stage,
-                waited_ms = factory.now().saturating_sub(started).as_millis() as u64,
-                "root storage wait timed out; replacement remains fenced"
-            );
-            Err(not_delivered(kj::disconnected!(
-                "jsg.Error: Durable Object storage is still closing; retry the request."
-            )))
-        }
-    }
-}
-
-struct ResidencyEntry {
-    namespace: Weak<ActorNamespace>,
-    report: ffi::DurableResidencyReport,
-}
-
-/// One budget and cumulative report for the factory's shipped namespaces. Slots identify a
-/// namespace incarnation, so destroying and recreating a namespace never re-adds old counters.
-pub(crate) struct ResidencyCoordinator {
-    this: Weak<Self>,
-    next_id: Cell<u64>,
-    namespaces: RefCell<BTreeMap<u64, ResidencyEntry>>,
-    total: Cell<ffi::DurableResidencyReport>,
-    reported: Cell<ffi::DurableResidencyReport>,
-    enforcing: Cell<bool>,
-    task: RefCell<Option<TaskHandle>>,
-}
-
-impl ResidencyCoordinator {
-    pub(crate) fn new() -> Rc<Self> {
-        Rc::new_cyclic(|this| Self {
-            this: this.clone(),
-            next_id: Cell::new(0),
-            namespaces: RefCell::new(BTreeMap::new()),
-            total: Cell::new(ffi::DurableResidencyReport::default()),
-            reported: Cell::new(ffi::DurableResidencyReport::default()),
-            enforcing: Cell::new(false),
-            task: RefCell::new(None),
-        })
-    }
-
-    fn register(&self, namespace: Weak<ActorNamespace>, limit: u64) -> u64 {
-        let id = self.next_id.get();
-        self.next_id
-            .set(id.checked_add(1).expect("namespace incarnation overflow"));
-        let mut total = self.total.get();
-        total.limit = limit;
-        self.total.set(total);
-        self.namespaces.borrow_mut().insert(
-            id,
-            ResidencyEntry {
-                namespace,
-                report: ffi::DurableResidencyReport::default(),
-            },
-        );
-        id
-    }
-
-    fn update(&self, id: u64, report: ffi::DurableResidencyReport) {
-        let mut namespaces = self.namespaces.borrow_mut();
-        let Some(entry) = namespaces.get_mut(&id) else {
-            return;
-        };
-        let old = entry.report;
-        entry.report = report;
-        drop(namespaces);
-        let mut total = self.total.get();
-        total.resident = total
-            .resident
-            .saturating_sub(old.resident)
-            .saturating_add(report.resident);
-        total.evicted = total
-            .evicted
-            .saturating_add(report.evicted.saturating_sub(old.evicted));
-        total.woken = total
-            .woken
-            .saturating_add(report.woken.saturating_sub(old.woken));
-        total.wakes = total
-            .wakes
-            .saturating_add(report.wakes.saturating_sub(old.wakes));
-        total.wake_us_total = total
-            .wake_us_total
-            .saturating_add(report.wake_us_total.saturating_sub(old.wake_us_total));
-        total.wake_us_max = total.wake_us_max.max(report.wake_us_max);
-        self.total.set(total);
-        self.emit();
-    }
-
-    fn unregister(&self, id: u64) {
-        let removed = self.namespaces.borrow_mut().remove(&id);
-        if let Some(removed) = removed {
-            let mut total = self.total.get();
-            total.resident = total.resident.saturating_sub(removed.report.resident);
-            self.total.set(total);
-            self.emit();
-        }
-    }
-
-    fn emit(&self) {
-        let report = self.total.get();
-        if report == self.reported.get() {
-            return;
-        }
-        // The legacy bridge's namespace argument is unused in C++; it has no routing role.
-        let handle = ActorNamespaceHandle(Weak::new());
-        match ffi::actor_namespace_durable_log_residency(&handle, &report) {
-            Ok(()) => self.reported.set(report),
-            Err(error) => tracing::error!("reporting Durable Object residency: {}", error),
-        }
-    }
-
-    fn namespaces(&self) -> Vec<Rc<ActorNamespace>> {
-        self.namespaces
-            .borrow()
-            .values()
-            .filter_map(|entry| entry.namespace.upgrade())
-            .collect()
-    }
-
-    fn refresh(&self) {
-        for namespace in self.namespaces() {
-            namespace.count_resident();
-        }
-    }
-
-    fn enforce(&self, factory: &Factory) {
-        let total = self.total.get();
-        if total.limit == 0 || total.resident <= total.limit || self.enforcing.replace(true) {
-            return;
-        }
-        // A start triggers one bounded pass. Busy roots cause no timer or retry loop.
-        let task = factory.spawn(enforce_resident_limit(Weak::clone(&self.this)));
-        *self.task.borrow_mut() = Some(task);
-    }
-}
 
 /// The namespace of one Durable Object class: its actors and their shared storage. The runtime's
 /// `ActorNamespace`.
@@ -286,24 +118,17 @@ pub struct ActorNamespace {
     actors: RefCell<LinkedHashMap<String, Rc<ActorContainer>>>,
     /// The cleanup loop, started by the first request; dropped with the namespace.
     cleanup_task: RefCell<Option<TaskHandle>>,
-    /// This incarnation's slot in the factory's process-wide coordinator, if shipped.
-    residency_id: Cell<Option<u64>>,
-    residency: Cell<ffi::DurableResidencyReport>,
     /// Set in cluster mode for a namespace on disk: its actors are owned by one instance of
     /// the cluster at a time, and replicated.
     cluster: OnceCell<Rc<ClusterNode>>,
     /// The namespace's directory, once linked on disk.
     directory: OnceCell<String>,
-    /// Durable disk storage whose commits are confirmed by the node, rather than a cluster.
-    shipped: Cell<bool>,
     /// Actors being resolved in the cluster, each woken when its first resolution ends.
     resolving: RefCell<HashMap<String, Rc<Notify>>>,
     /// Set for the namespace of a worker that cannot handle requests (`set_broken`).
     broken: Cell<bool>,
     /// Actors a stop left as they were at its deadline: they end as the process exits.
     left_behind: RefCell<Vec<Rc<ActorContainer>>>,
-    /// A retired runtime root owns these fences until every old native handle is released.
-    closing_roots: OnceCell<Rc<RootCloseFences>>,
 }
 
 /// The first resolution of an actor: its end, however it ends, wakes the requests that waited.
@@ -345,15 +170,11 @@ impl ActorNamespace {
             storage: OnceCell::new(),
             actors: RefCell::new(LinkedHashMap::new()),
             cleanup_task: RefCell::new(None),
-            residency_id: Cell::new(None),
-            residency: Cell::new(ffi::DurableResidencyReport::default()),
             cluster: OnceCell::new(),
             directory: OnceCell::new(),
-            shipped: Cell::new(false),
             resolving: RefCell::new(HashMap::new()),
             broken: Cell::new(false),
             left_behind: RefCell::new(Vec::new()),
-            closing_roots: OnceCell::new(),
         })
     }
 
@@ -470,13 +291,10 @@ impl ActorNamespace {
                 if cluster.cluster.is_draining() {
                     return Err(moved(&format!("{key}: this node is draining")));
                 }
-                let container = ActorContainer::new_root(key.clone(), self, id)?;
+                let container = ActorContainer::new_root(key.clone(), self, id);
                 let owned = Owned::new(Rc::clone(cluster), &unique_key, &key, epoch);
                 *container.owned.borrow_mut() = Some(owned);
                 let replaced = self.actors.borrow_mut().insert(key, Rc::clone(&container));
-                if let Some(replaced) = &replaced {
-                    replaced.namespace_removed();
-                }
                 drop(replaced);
                 Ok(Resolved::Here(Client(container)))
             }
@@ -507,9 +325,6 @@ impl ActorNamespace {
             .is_some_and(|c| std::ptr::eq(Rc::as_ptr(c), container))
         {
             actors.remove(&container.key);
-            drop(actors);
-            self.forget_resident_root(container);
-            container.namespace_removed();
         }
     }
 
@@ -555,15 +370,15 @@ impl ActorNamespace {
     }
 
     /// The container of the actor with `id`, created if the namespace has none.
-    fn container_for(&self, id: KjOwn<ActorIdHandle>) -> Result<Rc<ActorContainer>> {
+    fn container_for(&self, id: KjOwn<ActorIdHandle>) -> Rc<ActorContainer> {
         let key = ffi::actor_id_key(&id);
         let mut actors = self.actors.borrow_mut();
         if let Some(container) = actors.get(&key) {
-            return Ok(Rc::clone(container));
+            return Rc::clone(container);
         }
-        let container = ActorContainer::new_root(key.clone(), self, id)?;
+        let container = ActorContainer::new_root(key.clone(), self, id);
         actors.insert(key, Rc::clone(&container));
-        Ok(container)
+        container
     }
 
     /// Starts the cleanup loop if it is not running. A namespace with `preventEviction` never
@@ -589,148 +404,7 @@ impl ActorNamespace {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let removed: Vec<_> = keys.iter().filter_map(|key| actors.remove(key)).collect();
-        drop(actors);
-        for container in &removed {
-            container.namespace_removed();
-        }
-        self.count_resident();
-        removed
-    }
-
-    /// Counts root trees, not actors: a live facet keeps its root tree resident.
-    fn count_resident(&self) {
-        if !self.shipped.get() {
-            return;
-        }
-        let mut report = self.residency.get();
-        report.resident = self
-            .actors
-            .borrow()
-            .values()
-            .filter(|container| {
-                let resident = container.is_resident();
-                container.resident_counted.set(resident);
-                resident
-            })
-            .count() as u64;
-        self.residency.set(report);
-        if let Some(id) = self.residency_id.get() {
-            self.factory.residency().update(id, report);
-        }
-    }
-
-    /// Update only the root whose actor changed, rather than scanning all dormant containers.
-    fn refresh_resident_root(&self, container: &ActorContainer) {
-        if !self.actor_class.runtime_root() { self.count_resident(); return; }
-        let Some(root) = container.this.upgrade().map(|container| container.root()) else { return; };
-        let present = self.actors.borrow().get(&root.key).is_some_and(|current| Rc::ptr_eq(current, &root));
-        if !present { root.resident_counted.set(false); return; }
-        let resident = root.is_resident();
-        let previous = root.resident_counted.replace(resident);
-        let mut report = self.residency.get();
-        if resident && !previous { report.resident += 1; }
-        if !resident && previous { report.resident = report.resident.saturating_sub(1); }
-        self.residency.set(report);
-        if let Some(id) = self.residency_id.get() { self.factory.residency().update(id, report); }
-    }
-
-    /// A removed runtime root no longer contributes, even while old references retain it.
-    fn forget_resident_root(&self, container: &ActorContainer) {
-        if !self.actor_class.runtime_root() { self.count_resident(); return; }
-        if !container.resident_counted.replace(false) { return; }
-        let mut report = self.residency.get();
-        report.resident = report.resident.saturating_sub(1);
-        self.residency.set(report);
-        if let Some(id) = self.residency_id.get() { self.factory.residency().update(id, report); }
-    }
-
-    fn object_resident(&self, container: &ActorContainer) {
-        if !self.shipped.get() || (!container.is_root() && !self.actor_class.runtime_root()) {
-            return;
-        }
-        self.refresh_resident_root(container);
-        self.factory.residency().enforce(&self.factory);
-    }
-
-    fn object_evicted(&self, container: &ActorContainer) {
-        if !self.shipped.get() {
-            return;
-        }
-        let mut report = self.residency.get();
-        report.evicted += 1;
-        self.residency.set(report);
-        self.refresh_resident_root(container);
-    }
-
-    fn object_woken(&self, took: Duration) {
-        if !self.shipped.get() {
-            return;
-        }
-        let mut report = self.residency.get();
-        report.woken += 1;
-        report.wakes += 1;
-        // Preserve the existing wire's microsecond precision for sub-millisecond wakes.
-        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        report.wake_us_total = report.wake_us_total.saturating_add(us);
-        report.wake_us_max = report.wake_us_max.max(us);
-        self.residency.set(report);
-        self.count_resident();
-    }
-}
-
-/// Clears the pass flag on completion, error or cancellation without owning its namespace.
-struct ResidentPass(Weak<ResidencyCoordinator>);
-
-impl Drop for ResidentPass {
-    fn drop(&mut self) {
-        if let Some(coordinator) = self.0.upgrade() {
-            coordinator.enforcing.set(false);
-        }
-    }
-}
-
-async fn enforce_resident_limit(coordinator: Weak<ResidencyCoordinator>) {
-    let _release = ResidentPass(Weak::clone(&coordinator));
-    let Some(process) = coordinator.upgrade() else {
-        return;
-    };
-    let mut order = Vec::new();
-    for namespace in process.namespaces() {
-        if namespace.is_evictable() {
-            order.extend(
-                namespace
-                    .actors
-                    .borrow()
-                    .values()
-                    .filter(|root| root.is_resident())
-                    .cloned(),
-            );
-        }
-    }
-    order.sort_by_key(|root| root.last_access.get());
-    // Roots and the task only have weak namespace/coordinator links across awaits.
-    drop(process);
-    for root in order {
-        let Some(process) = coordinator.upgrade() else {
-            return;
-        };
-        process.refresh();
-        let report = process.total.get();
-        if report.limit == 0 || report.resident <= report.limit {
-            break;
-        }
-        drop(process);
-        if let Err(error) = root.evict_for_resident_limit().await {
-            tracing::error!(
-                "the resident object limit could not be enforced: {}",
-                error.description()
-            );
-            break;
-        }
-    }
-    if let Some(process) = coordinator.upgrade() {
-        process.refresh();
+        keys.iter().filter_map(|key| actors.remove(key)).collect()
     }
 }
 
@@ -756,55 +430,6 @@ impl ActorNamespace {
         self.channel_for(id, persistent, false)
     }
 
-    /// A selected runtime root must report constructor rejection before publishing its record.
-    pub(crate) fn root_channel(&self, id: KjOwn<ActorIdHandle>, nonce: String) -> Result<Rc<dyn Channel>> {
-        assert!(self.actor_class.runtime_root() && self.cluster().is_none());
-        Ok(Rc::new(RootActorChannel {
-            container: Client(self.container_for(id)?),
-            nonce,
-        }))
-    }
-
-    pub(crate) fn has_root_container(&self, key: &str) -> bool {
-        self.actors.borrow().contains_key(key)
-    }
-
-    pub(crate) fn has_resident_root(&self, key: &str) -> bool {
-        self.actors.borrow().get(key).is_some_and(|container| container.is_resident())
-    }
-
-    /// A node-selected alarm of a root or an already registered facet of that root.
-    pub(crate) fn root_alarm_channel(
-        &self,
-        id: KjOwn<ActorIdHandle>,
-        facet: u32,
-        nonce: String,
-    ) -> Result<Rc<dyn Channel>> {
-        assert!(self.actor_class.runtime_root() && self.cluster().is_none());
-        let root = self.container_for(id)?;
-        fn find(root: &Rc<ActorContainer>, facet: u32) -> Option<Rc<ActorContainer>> {
-            if root.facet_id.get() == Some(facet) {
-                return Some(Rc::clone(root));
-            }
-            root.facets
-                .borrow()
-                .values()
-                .find_map(|child| find(child, facet))
-        }
-        let target = if facet == 0 {
-            Some(root)
-        } else {
-            find(&root, facet)
-        }
-        .ok_or_else(|| {
-            kj::disconnected!("the root alarm facet is not registered in this process")
-        })?;
-        Ok(Rc::new(RootActorChannel {
-            container: Client(target),
-            nonce,
-        }))
-    }
-
     /// The channel of the actor with `id` for a peer's or the debug port's request.
     pub fn peer_channel(&self, id: KjOwn<ActorIdHandle>) -> Rc<dyn Channel> {
         self.channel_for(id, false, true)
@@ -825,13 +450,10 @@ impl ActorNamespace {
                 bound: Rc::default(),
             });
         }
-        match self.container_for(id) {
-            Ok(container) => Rc::new(ActorChannel {
-                container: Client(container),
-                persistent,
-            }),
-            Err(error) => Rc::new(RejectedActorChannel(error)),
-        }
+        Rc::new(ActorChannel {
+            container: Client(self.container_for(id)),
+            persistent,
+        })
     }
 
     /// The channel of the ephemeral actor named `name`.
@@ -852,225 +474,9 @@ impl ActorNamespace {
     /// `reason` becomes the error of the actors' in-flight requests.
     pub fn abort_all(&self, reason: Option<&crate::Error>) {
         let actors = std::mem::take(&mut *self.actors.borrow_mut());
-        self.count_resident();
         for container in actors.values() {
             container.abort(reason.cloned());
-            container.namespace_removed();
         }
-        self.count_resident();
-    }
-
-    /// Namespace deletion detaches all runtime roots before closing them in bounded batches.
-    pub(crate) fn abort_runtime_roots(self: &Rc<Self>, reason: crate::Error) -> LocalBoxFuture<'static, ()> {
-        assert!(self.actor_class.runtime_root());
-        let actors = std::mem::take(&mut *self.actors.borrow_mut());
-        self.count_resident();
-        let namespace = Rc::clone(self);
-        async move {
-            for (index, (_, container)) in actors.into_iter().enumerate() {
-                container.abort(Some(reason.clone()));
-                container.namespace_removed();
-                if (index + 1) % 16 == 0 {
-                    namespace.factory.sleep(Duration::from_millis(1)).await;
-                }
-            }
-        }.boxed_local()
-    }
-
-    /// Retires one runtime-selected root while retaining the namespace and its storage.
-    pub fn abort_root(&self, key: &str, reason: &crate::Error) {
-        let actor = self.actors.borrow_mut().remove(key);
-        if let Some(actor) = actor {
-            self.forget_resident_root(&actor);
-            actor.abort(Some(reason.clone()));
-            actor.namespace_removed();
-        }
-    }
-
-    /// No replacement may open this root's files before its old ActorSqlites and shippers die.
-    pub(crate) fn set_root_close_fences(&self, fences: Rc<RootCloseFences>) {
-        assert!(self.closing_roots.set(fences).is_ok());
-    }
-
-    fn root_closing(&self, key: &str) -> Option<Shared<LocalBoxFuture<'static, ()>>> {
-        self.closing_roots
-            .get()?
-            .closing
-            .borrow()
-            .get(&(self.unique_key()?.to_owned(), key.to_owned()))
-            .cloned()
-    }
-
-    pub async fn wait_root_closed(&self, key: &str) -> Result<()> {
-        let closing = self.root_closing(key);
-        if let Some(closing) = closing {
-            wait_for_root(
-                &self.factory,
-                self.unique_key().unwrap_or_default(),
-                key,
-                "storage close",
-                closing,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn root_closed(&self, key: &str) -> LocalBoxFuture<'static, ()> {
-        let closing = self.root_closing(key);
-        async move {
-            if let Some(closing) = closing {
-                closing.await;
-            }
-        }
-        .boxed_local()
-    }
-
-    pub(crate) fn roots_closed(&self) -> LocalBoxFuture<'static, ()> {
-        let closing: Vec<_> = self
-            .closing_roots
-            .get()
-            .map(|fences| {
-                fences
-                    .closing
-                    .borrow()
-                    .iter()
-                    .filter(|((namespace, _), _)| Some(namespace.as_str()) == self.unique_key())
-                    .map(|(_, wait)| wait.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        async move {
-            futures::future::join_all(closing).await;
-        }
-        .boxed_local()
-    }
-
-    fn close_root_handles(&self, key: &str, handles: Vec<Rc<KjOwn<ffi::ActorHandle>>>) {
-        if handles.is_empty() || !self.actor_class.runtime_root() {
-            return;
-        }
-        let fences = Rc::clone(self.closing_roots.get().expect("runtime root fences"));
-        let index = (
-            self.unique_key()
-                .expect("runtime root namespace")
-                .to_owned(),
-            key.to_owned(),
-        );
-        assert!(
-            !fences.closing.borrow().contains_key(&index),
-            "root storage already closing"
-        );
-        let (done, wait) = futures::channel::oneshot::channel::<()>();
-        fences.closing.borrow_mut().insert(
-            index.clone(),
-            async move {
-                let _ = wait.await;
-            }
-            .boxed_local()
-            .shared(),
-        );
-        let factory = Rc::clone(&self.factory);
-        self.factory.spawn_detached(async move {
-            // Rust handles and native request references both count. The last handle's drop
-            // destroys ActorSqlite and its shipper synchronously, queueing CLOSED before OPEN.
-            let started = factory.now();
-            let mut timed_out = false;
-            while handles
-                .iter()
-                .any(|actor| Rc::strong_count(actor) != 1 || ffi::actor_is_shared(actor))
-            {
-                if !timed_out && factory.now().saturating_sub(started) >= EVICT_TIMEOUT {
-                    timed_out = true;
-                    tracing::warn!(
-                        namespace = index.0,
-                        storage_key = index.1,
-                        waited_ms = factory.now().saturating_sub(started).as_millis() as u64,
-                        "root handles still held; storage fence retained"
-                    );
-                }
-                factory
-                    .sleep(if timed_out {
-                        Duration::from_millis(100)
-                    } else {
-                        EVICT_RETRY_DELAY
-                    })
-                    .await;
-            }
-            drop(handles);
-            fences.closing.borrow_mut().remove(&index);
-            let _ = done.send(());
-        });
-    }
-
-    /// Releases one idle root's actor tree, retaining its storage and hibernation managers.
-    pub async fn evict_root_for_unload(&self, key: &str) -> Result<()> {
-        let actor = self.actors.borrow().get(key).cloned();
-        if let Some(actor) = actor {
-            actor.evict_tree_if_running(true).await?;
-        }
-        Ok(())
-    }
-
-    /// The namespace-local count, for the private loader's diagnostic snapshot.
-    pub fn resident_roots(&self) -> usize {
-        self.actors
-            .borrow()
-            .values()
-            .filter(|actor| actor.is_resident())
-            .count()
-    }
-
-    pub fn container_count(&self) -> usize {
-        self.actors.borrow().len()
-    }
-
-    /// Runtime-only sweep after idle unload; containers with connections or clients stay.
-    pub fn prune_idle_roots(&self) {
-        if !self.actor_class.runtime_root() {
-            return;
-        }
-        let mut actors = self.actors.borrow_mut();
-        let keys: Vec<_> = actors
-            .iter()
-            .filter(|(_, root)| {
-                !root.is_resident() && !root.tree_has_managers() && !root.has_clients()
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        let removed: Vec<_> = keys.iter().filter_map(|key| actors.remove(key)).collect();
-        if actors.is_empty() { actors.shrink_to_fit(); }
-        drop(actors);
-        for root in &removed {
-            root.namespace_removed();
-        }
-        drop(removed);
-        self.count_resident();
-    }
-
-    /// Releasing many containers also cancels their background tasks. Bound that fanout.
-    pub(crate) async fn prune_idle_roots_in_batches(&self) {
-        if !self.actor_class.runtime_root() { return; }
-        let keys: Vec<_> = self.actors.borrow().iter().filter(|(_, root)| {
-            !root.is_resident() && !root.tree_has_managers() && !root.has_clients()
-        }).map(|(key, _)| key.clone()).collect();
-        for chunk in keys.chunks(64) {
-            let mut actors = self.actors.borrow_mut();
-            let mut removed = Vec::new();
-            for key in chunk {
-                if actors.get(key).is_some_and(|root| {
-                    !root.is_resident() && !root.tree_has_managers() && !root.has_clients()
-                }) {
-                    if let Some(root) = actors.remove(key) { removed.push(root); }
-                }
-            }
-            drop(actors);
-            for root in &removed { root.namespace_removed(); }
-            drop(removed);
-            self.factory.sleep(Duration::from_millis(1)).await;
-        }
-        if self.actors.borrow().is_empty() { self.actors.borrow_mut().shrink_to_fit(); }
-        self.count_resident();
     }
 
     /// Stops every actor that is left as this instance's handoff ends; peers take them over
@@ -1092,10 +498,6 @@ impl ActorNamespace {
     /// are left as they are, for the process's exit to end.
     async fn stop_all(&self, until: Option<Instant>, stop: impl Fn(&str, &ActorContainer)) {
         let actors = std::mem::take(&mut *self.actors.borrow_mut());
-        for container in actors.values() {
-            container.namespace_removed();
-        }
-        self.count_resident();
         let mut actors = actors.into_iter().collect::<Vec<_>>().into_iter();
         while actors.len() > 0 {
             if until.is_some_and(|until| Instant::now() >= until) {
@@ -1152,7 +554,7 @@ impl ActorNamespace {
         let containers: Vec<Rc<ActorContainer>> = self.actors.borrow().values().cloned().collect();
         let evictions = containers
             .iter()
-            .map(|container| container.evict_tree_if_running(hibernate));
+            .map(|container| container.evict_tree_for_test_if_running(hibernate));
         futures::future::join_all(evictions)
             .await
             .into_iter()
@@ -1176,18 +578,6 @@ impl ActorNamespace {
             }
             ActorConfig::Ephemeral { .. } => ("", ""),
         };
-        let shipped = !path.is_empty() && ffi::factory_durable_log_enabled()?;
-        if shipped && self.cluster.get().is_some() {
-            return Err(kj::failed!(
-                "cluster mode and the node's Durable Object log are mutually exclusive"
-            ));
-        }
-        self.shipped.set(shipped);
-        if shipped {
-            let mut report = self.residency.get();
-            report.limit = ffi::factory_durable_log_resident_objects()?;
-            self.residency.set(report);
-        }
         if !path.is_empty() {
             let directory = format!("{path}/{unique_key}");
             if self.cluster.get().is_some() {
@@ -1216,13 +606,6 @@ impl ActorNamespace {
         }
         // Checked above; nothing else sets it.
         let _ = self.storage.set(storage);
-        if shipped {
-            self.residency_id.set(Some(
-                self.factory
-                    .residency()
-                    .register(Weak::clone(&self.this), self.residency.get().limit),
-            ));
-        }
         Ok(())
     }
 
@@ -1276,17 +659,6 @@ impl ActorNamespace {
     }
 }
 
-impl Drop for ActorNamespace {
-    fn drop(&mut self) {
-        for root in self.actors.get_mut().values() {
-            root.namespace_removed();
-        }
-        if let Some(id) = self.residency_id.get() {
-            self.factory.residency().unregister(id);
-        }
-    }
-}
-
 /// Marks a namespace's `directory` as the cluster's. The cluster replaces an
 /// object's database with the bucket's copy, so a directory holding Durable
 /// Objects from before cluster mode is refused rather than deleted.
@@ -1322,16 +694,9 @@ impl ActorNamespaceHandle {
             .0
             .upgrade()
             .ok_or_else(|| kj::disconnected!("the Durable Object namespace is gone"))?;
-        if namespace.shipped.get() {
-            // Persisted entries from an older build can wake before the database is opened
-            // and removes them. They must never execute a second alarm beside the node's.
-            return Err(kj::disconnected!(
-                "the node schedules this shipped database's alarm"
-            ));
-        }
         let metadata = ffi::new_request_metadata(KjMaybe::None, KjMaybe::None);
         let Some(node) = namespace.cluster().map(Rc::clone) else {
-            return namespace.container_for(id)?.start_request(metadata);
+            return namespace.container_for(id).start_request(metadata);
         };
         // A draining instance starts nothing: the alarm runs where the object goes, once peers
         // adopt this instance's alarms as it leaves, or the next owner opens the object.
@@ -1406,25 +771,6 @@ impl ActorNamespaceHandle {
 
     pub(crate) fn replicated(&self) -> bool {
         self.namespace().is_some_and(|ns| ns.cluster().is_some())
-    }
-
-    pub(crate) fn durable_log_name(&self, root_key: &str) -> Result<KjMaybe<String>> {
-        let ns = self
-            .namespace()
-            .ok_or_else(|| kj::disconnected!("the namespace is gone"))?;
-        if !ns.shipped.get() {
-            return Ok(None.into());
-        }
-        let actors = ns.actors.borrow();
-        let root = actors
-            .get(root_key)
-            .ok_or_else(|| kj::failed!("the shipped root is gone"))?;
-        let name = if root.root_name.is_empty() {
-            &root.root_key
-        } else {
-            &root.root_name
-        };
-        Ok(Some(name.clone()).into())
     }
 
     pub(crate) fn check_open(&self) -> Result<()> {
@@ -1690,8 +1036,6 @@ pub struct ActorContainer {
     parent: Option<Weak<Self>>,
     /// The key of the root actor whose storage this one shares: its own for a root.
     root_key: String,
-    /// The root's idFromName name, shared by every database sent to the node's log.
-    root_name: String,
     /// Shared by the whole facet tree: the namespace expires the tree as one.
     last_access: Rc<Cell<Duration>>,
     class_and_id: RefCell<ClassState>,
@@ -1699,9 +1043,6 @@ pub struct ActorContainer {
     /// is for the on-broken monitor and a request being started, which borrow the handle; it
     /// counts no request, so it does not block the actor's shutdown.
     actor: RefCell<Option<Rc<KjOwn<ffi::ActorHandle>>>>,
-    /// Only a real actor-to-empty eviction makes the next successful start a wake.
-    was_evicted: Cell<bool>,
-    resident_counted: Cell<bool>,
     /// The hibernation manager of the evicted actor, for the actor that replaces it.
     manager: RefCell<Option<KjRc<ffi::HibernationManager>>>,
     /// Set once the actor broke or was aborted; every later use of the container fails with it.
@@ -1731,56 +1072,19 @@ pub struct ActorContainer {
 }
 
 impl ActorContainer {
-    fn namespace_removed(&self) {
-        if let ClassState::Ready { class, .. } = &*self.class_and_id.borrow() {
-            class.container_removed();
-        }
-    }
-
-    fn tree_has_managers(&self) -> bool {
-        self.has_hibernating_connections()
-            || self
-                .facets
-                .borrow()
-                .values()
-                .any(|child| child.tree_has_managers())
-    }
-
-    fn has_hibernating_connections(&self) -> bool {
-        self.manager
-            .borrow()
-            .as_ref()
-            .is_some_and(|manager| ffi::hibernation_manager_has_connections(manager))
-    }
-
-    fn new_root(key: String, ns: &ActorNamespace, id: KjOwn<ActorIdHandle>) -> Result<Rc<Self>> {
-        if ns.root_closing(&key).is_some() {
-            return Err(not_delivered(kj::disconnected!(
-                "jsg.Error: Durable Object storage is still closing; retry the request."
-            )));
-        }
-        let class = match ns.actor_class.for_root(&id) {
-            Some(class) => class,
-            None if ns.actor_class.runtime_root() => {
-                return Err(kj::failed!(
-                    "jsg.Error: the root has no explicit node selection"
-                ));
-            }
-            None => Rc::clone(&ns.actor_class),
-        };
-        let root_name = ffi::actor_id_name(&id);
-        Ok(Rc::new_cyclic(|this| {
+    fn new_root(key: String, ns: &ActorNamespace, id: KjOwn<ActorIdHandle>) -> Rc<Self> {
+        let class = Rc::clone(&ns.actor_class);
+        Rc::new_cyclic(|this| {
             Self::init(
                 Weak::clone(this),
                 key.clone(),
                 Weak::clone(&ns.this),
                 None,
                 key,
-                root_name,
                 Rc::new(Cell::new(ns.factory.now())),
                 ClassState::Ready { class, id },
             )
-        }))
+        })
     }
 
     /// A facet of `parent`, whose class and id `start` resolves.
@@ -1795,7 +1099,6 @@ impl ActorContainer {
                 Weak::clone(&parent.namespace),
                 Some(Weak::clone(&parent.this)),
                 parent.root_key.clone(),
-                parent.root_name.clone(),
                 Rc::clone(&parent.last_access),
                 ClassState::Pending(pending),
             )
@@ -1808,7 +1111,6 @@ impl ActorContainer {
         namespace: Weak<ActorNamespace>,
         parent: Option<Weak<Self>>,
         root_key: String,
-        root_name: String,
         last_access: Rc<Cell<Duration>>,
         class_and_id: ClassState,
     ) -> Self {
@@ -1818,12 +1120,9 @@ impl ActorContainer {
             namespace,
             parent,
             root_key,
-            root_name,
             last_access,
             class_and_id: RefCell::new(class_and_id),
             actor: RefCell::new(None),
-            was_evicted: Cell::new(false),
-            resident_counted: Cell::new(false),
             manager: RefCell::new(None),
             broken_reason: RefCell::new(None),
             facets: RefCell::new(LinkedHashMap::new()),
@@ -1861,59 +1160,6 @@ impl ActorContainer {
 
     fn is_root(&self) -> bool {
         self.parent.is_none()
-    }
-
-    fn is_resident(&self) -> bool {
-        self.is_running()
-            || self
-                .facets
-                .borrow()
-                .values()
-                .any(|child| child.is_resident())
-    }
-
-    fn class_root_is_runtime(&self) -> bool {
-        self.namespace
-            .upgrade()
-            .is_some_and(|ns| ns.actor_class.runtime_root())
-    }
-
-    fn tree_has_requests(&self) -> bool {
-        self.active.get()
-            || self
-                .actor
-                .borrow()
-                .as_ref()
-                .is_some_and(|actor| ffi::actor_is_shared(actor))
-            || self
-                .facets
-                .borrow()
-                .values()
-                .any(|child| child.tree_has_requests())
-    }
-
-    fn pin_facets_first(self: &Rc<Self>, order: &mut Vec<Rc<Self>>) {
-        for child in self.facets.borrow().values() {
-            child.pin_facets_first(order);
-        }
-        order.push(Rc::clone(self));
-    }
-
-    async fn evict_for_resident_limit(self: &Rc<Self>) -> Result<()> {
-        let root = Rc::downgrade(self);
-        let mut order = Vec::new();
-        self.pin_facets_first(&mut order);
-        for container in order {
-            if !resident_tree_idle(Some(&root)) {
-                break;
-            }
-            if container.is_running() {
-                container
-                    .try_evict_guarded(RESIDENT_LIMIT_REASON, true, Some(Weak::clone(&root)))
-                    .await?;
-            }
-        }
-        Ok(())
     }
 
     /// The root of the facet tree; a facet whose parent is gone stands for it.
@@ -2046,58 +1292,21 @@ impl ActorContainer {
         drop(self.shutdown_task.borrow_mut().take());
     }
 
-    fn require_root_not_retiring(&self) -> Result<()> {
-        if self.namespace()?.actor_class.runtime_root() {
-            let mut parent = self.parent.as_ref().and_then(Weak::upgrade);
-            while let Some(container) = parent {
-                if container.retirement.borrow().is_some() {
-                    return Err(kj::failed!("jsg.Error: Child facets cannot be called while their root is running onHibernate"));
-                }
-                parent = container.parent.as_ref().and_then(Weak::upgrade);
-            }
-        }
-        Ok(())
-    }
-
     /// The running actor, started first if it is not running.
     async fn get_actor(&self) -> Result<Rc<KjOwn<ffi::ActorHandle>>> {
         loop {
-            let ns = self.namespace()?;
-            self.require_root_not_retiring()?;
             let retirement = self.retirement.borrow().clone();
             if let Some(retirement) = retirement {
                 // A request that the onHibernate handler makes to its own object waits here too,
                 // until the handler's wall-clock budget cuts it off. A successor may have started
                 // and begun retiring while this waited.
-                if ns.actor_class.runtime_root() {
-                    wait_for_root(
-                        &ns.factory,
-                        ns.unique_key().unwrap_or_default(),
-                        &self.root_key,
-                        "actor retirement",
-                        retirement,
-                    )
-                    .await??;
-                } else {
-                    retirement.await?;
-                }
+                retirement.await?;
                 continue;
             }
             self.require_not_broken()?;
-            let wake_started = ns.factory.now();
-            if self.pending_class().is_none() {
-                let class = self.class()?;
-                if !class.request_ready() {
-                    class.when_ready().await?;
-                    self.require_not_broken()?;
-                }
-            }
             if let Some(actor) = self.actor.borrow().clone() {
                 return Ok(actor);
             }
-            ns.wait_root_closed(&self.root_key).await?;
-            self.require_not_broken()?;
-            let woke_from = self.was_evicted.get().then_some(wake_started);
             if let Some(pending) = self.pending_class() {
                 pending.await?;
                 self.require_not_broken()?;
@@ -2113,11 +1322,6 @@ impl ActorContainer {
             // A concurrent request may have started the actor meanwhile.
             if !self.is_running() {
                 self.start(&class)?;
-                if let Some(from) = woke_from {
-                    self.was_evicted.set(false);
-                    ns.object_woken(ns.factory.now().saturating_sub(from));
-                }
-                ns.object_resident(self);
             }
             return self
                 .actor
@@ -2190,18 +1394,6 @@ impl ActorContainer {
             root_key: self.root_key.clone(),
             facet_id: self.facet_id()?.into(),
             replicated: ns.cluster().is_some(),
-            shipped: ns.shipped.get(),
-            root_name: self.root_name.clone(),
-            facet_name: if self.is_root() {
-                String::new()
-            } else {
-                self.key.clone()
-            },
-            parent_facet_id: match self.parent()? {
-                Some(parent) => Some(parent.facet_id()?.unwrap_or(0)),
-                None => None,
-            }
-            .into(),
         };
         let actor = Rc::new(class.new_actor(NewActor {
             id,
@@ -2226,16 +1418,12 @@ impl ActorContainer {
         self: &Rc<Self>,
         metadata: KjOwn<RequestMetadata>,
     ) -> Result<KjOwn<WorkerInterface>> {
-        self.require_root_not_retiring()?;
         self.require_not_broken()?;
         if let Some(ns) = self.namespace.upgrade() {
             ns.ensure_cleanup_loop();
         }
         let client = Client(Rc::clone(self));
-        let running = if self.retirement.borrow().is_none()
-            && self.pending_class().is_none()
-            && self.class()?.request_ready()
-        {
+        let running = if self.retirement.borrow().is_none() {
             self.actor.borrow().clone()
         } else {
             None
@@ -2342,18 +1530,6 @@ impl ActorContainer {
     /// the container leaves its map, dropping the hibernation manager (which disconnects the
     /// hibernated WebSockets).
     fn broken(self: &Rc<Self>, reason: &crate::Error) {
-        if self.is_root()
-            && self
-                .namespace
-                .upgrade()
-                .is_some_and(|ns| ns.actor_class.runtime_root())
-        {
-            self.abort(Some(reason.clone()));
-            if let Some(ns) = self.namespace.upgrade() {
-                ns.remove_container(self);
-            }
-            return;
-        }
         *self.broken_reason.borrow_mut() = Some(reason.clone());
         let facets = std::mem::take(&mut *self.facets.borrow_mut());
         for facet in facets.values() {
@@ -2417,15 +1593,6 @@ impl ActorContainer {
         if self.broken_reason.borrow().is_some() {
             return None;
         }
-        let mut closing = Vec::new();
-        if self.is_root()
-            && self
-                .namespace
-                .upgrade()
-                .is_some_and(|ns| ns.actor_class.runtime_root())
-        {
-            self.pin_actor_handles(&mut closing);
-        }
         let actor = self.actor.borrow_mut().take();
         if let Some(actor) = &actor {
             // Only an error cancels a committed hook, which must stop before ownership is released.
@@ -2451,20 +1618,7 @@ impl ActorContainer {
         );
         let owned = self.release(actor.as_deref());
         drop(actor);
-        if let Some(ns) = self.namespace.upgrade() {
-            ns.close_root_handles(&self.root_key, closing);
-            ns.refresh_resident_root(self);
-        }
         owned
-    }
-
-    fn pin_actor_handles(&self, handles: &mut Vec<Rc<KjOwn<ffi::ActorHandle>>>) {
-        for facet in self.facets.borrow().values() {
-            facet.pin_actor_handles(handles);
-        }
-        if let Some(actor) = self.actor.borrow().as_ref() {
-            handles.push(Rc::clone(actor));
-        }
     }
 
     /// Whether this actor or a facet of it has a request in flight.
@@ -2555,7 +1709,7 @@ impl ActorContainer {
 
     /// Test hook: evicts the actor and its facets, those that are running; the bulk eviction
     /// must not fail on actors that are not.
-    fn evict_tree_if_running(
+    fn evict_tree_for_test_if_running(
         self: &Rc<Self>,
         hibernate: bool,
     ) -> LocalBoxFuture<'static, Result<()>> {
@@ -2565,7 +1719,7 @@ impl ActorContainer {
             let facets: Vec<Rc<Self>> = this.facets.borrow().values().cloned().collect();
             let mut evictions: Vec<LocalBoxFuture<'static, Result<()>>> = facets
                 .iter()
-                .map(|facet| facet.evict_tree_if_running(hibernate))
+                .map(|facet| facet.evict_tree_for_test_if_running(hibernate))
                 .collect();
             if this.is_running() {
                 let this = Rc::clone(&this);
@@ -2588,7 +1742,7 @@ impl ActorContainer {
         let deadline = factory.now() + EVICT_TIMEOUT;
         loop {
             if self
-                .try_evict("broken.dropped; Actor evicted while idle", hibernate)
+                .try_evict("broken.dropped; Actor evicted by test", hibernate)
                 .await?
             {
                 return Ok(());
@@ -2612,35 +1766,10 @@ impl ActorContainer {
     /// Starts a root's hook only once it has no requests. Once committed, retirement belongs to
     /// the container, so canceling a test eviction or the idle timer cannot interrupt it.
     async fn try_evict(&self, reason: &str, hibernate: bool) -> Result<bool> {
-        self.try_evict_guarded(reason, hibernate, None).await
-    }
-
-    async fn try_evict_guarded(
-        &self,
-        reason: &str,
-        hibernate: bool,
-        resident_root: Option<Weak<Self>>,
-    ) -> Result<bool> {
-        let resident_pass = resident_root.is_some();
         let retirement = self.retirement.borrow().clone();
         if let Some(retirement) = retirement {
-            let ns = self.namespace()?;
-            if ns.actor_class.runtime_root() {
-                wait_for_root(
-                    &ns.factory,
-                    ns.unique_key().unwrap_or_default(),
-                    &self.root_key,
-                    "eviction retirement",
-                    retirement,
-                )
-                .await??;
-            } else {
-                retirement.await?;
-            }
-            return Ok(!resident_pass || !self.is_running());
-        }
-        if !resident_tree_idle(resident_root.as_ref()) {
-            return Ok(false);
+            retirement.await?;
+            return Ok(true);
         }
         let current = self.actor.borrow().clone();
         // The handler may be read only while the actor is idle.
@@ -2665,36 +1794,15 @@ impl ActorContainer {
             let retirement = ns
                 .factory
                 .spawn(async move {
-                    retire_actor(
-                        container,
-                        actor,
-                        class,
-                        metadata,
-                        reason,
-                        hibernate,
-                        resident_root,
-                    )
-                    .await
+                    retire_actor(container, actor, class, metadata, reason, hibernate).await
                 })
                 .shared();
             *self.retirement.borrow_mut() = Some(retirement.clone());
             self.cancel_shutdown();
-            if ns.actor_class.runtime_root() {
-                wait_for_root(
-                    &ns.factory,
-                    ns.unique_key().unwrap_or_default(),
-                    &self.root_key,
-                    "hibernate retirement",
-                    retirement,
-                )
-                .await??;
-            } else {
-                retirement.await?;
-            }
-            return Ok(!resident_pass || !self.is_running());
+            retirement.await?;
+            return Ok(true);
         }
-        self.finish_eviction(reason, hibernate, resident_root.as_ref())
-            .await
+        self.finish_eviction(reason, hibernate).await
     }
 
     /// Shuts the actor down, keeping its storage. Returns false without evicting if the actor
@@ -2704,19 +1812,11 @@ impl ActorContainer {
     /// the shutdown and the clearing of the slot after it are one step, so no request finds a
     /// shut-down actor in the slot. The on-broken monitor is cancelled only once the shutdown
     /// is committed, so that an early `false` leaves the actor watched.
-    async fn finish_eviction(
-        &self,
-        reason: &str,
-        hibernate: bool,
-        resident_root: Option<&Weak<Self>>,
-    ) -> Result<bool> {
+    async fn finish_eviction(&self, reason: &str, hibernate: bool) -> Result<bool> {
         let current = self.actor.borrow().clone();
         if let Some(actor) = &current {
             if hibernate {
                 self.save_manager();
-                if self.class_root_is_runtime() && !self.has_hibernating_connections() {
-                    *self.manager.borrow_mut() = None;
-                }
             }
             let lock = if hibernate && self.manager.borrow().is_some() {
                 Some(ffi::actor_lock(actor).await?)
@@ -2729,11 +1829,6 @@ impl ActorContainer {
                 Some(_) => return Ok(false),
                 None => return Ok(true),
             }
-            // A different actor in the same root tree may have acquired a request while
-            // this actor awaited its isolate lock. Leave the rest of that tree alone.
-            if !resident_tree_idle(resident_root) {
-                return Ok(false);
-            }
             if !ffi::actor_shutdown(actor, reason, lock.into())? {
                 return Ok(false);
             }
@@ -2744,24 +1839,8 @@ impl ActorContainer {
         if !hibernate {
             *self.manager.borrow_mut() = None;
         }
-        if current.is_some() {
-            self.was_evicted.set(true);
-            if let Some(ns) = self.namespace.upgrade() {
-                ns.object_evicted(self);
-            }
-        }
         Ok(true)
     }
-}
-
-/// No guard for upstream idle/test evictions; a resident pass checks the whole root tree.
-fn resident_tree_idle(root: Option<&Weak<ActorContainer>>) -> bool {
-    root.is_none_or(|root| {
-        root.upgrade().is_some_and(|root| {
-            root.namespace.upgrade().is_some_and(|ns| ns.is_evictable())
-                && !root.tree_has_requests()
-        })
-    })
 }
 
 async fn retire_actor(
@@ -2771,7 +1850,6 @@ async fn retire_actor(
     metadata: KjOwn<RequestMetadata>,
     reason: String,
     hibernate: bool,
-    resident_root: Option<Weak<ActorContainer>>,
 ) -> Result<()> {
     let hook = class.run_on_hibernate(metadata, &actor).await;
     let container = container
@@ -2780,16 +1858,7 @@ async fn retire_actor(
     let result = async {
         hook?;
         container.require_not_broken()?;
-        if !resident_tree_idle(resident_root.as_ref()) {
-            return Ok(());
-        }
-        if !container
-            .finish_eviction(&reason, hibernate, resident_root.as_ref())
-            .await?
-        {
-            if resident_root.is_some() {
-                return Ok(());
-            }
+        if !container.finish_eviction(&reason, hibernate).await? {
             return Err(kj::failed!("a retiring actor acquired a strong reference"));
         }
         Ok(())
@@ -2918,13 +1987,7 @@ async fn resolve_facet_start(
 ) -> Result<()> {
     let ffi::FacetStartInfo { id, actor_class } = ffi::facet_start_resolve(start).await?;
     if let Some(container) = container.upgrade() {
-        let mut class = actor_class.0;
-        let root_class = container.root().class()?;
-        if let Some(plan) = root_class.root_plan() {
-            if let Some(bound) = class.for_root_plan(plan)? {
-                class = bound;
-            }
-        }
+        let class = actor_class.0;
         *container.class_and_id.borrow_mut() = ClassState::Ready { class, id };
     }
     Ok(())
@@ -2932,10 +1995,6 @@ async fn resolve_facet_start(
 
 impl Drop for ActorContainer {
     fn drop(&mut self) {
-        let mut closing = Vec::new();
-        if self.is_root() && self.class_root_is_runtime() {
-            self.pin_actor_handles(&mut closing);
-        }
         for facet in self.facets.get_mut().values() {
             facet.abort(None);
         }
@@ -2944,10 +2003,6 @@ impl Drop for ActorContainer {
             ffi::actor_abort(actor, &AbortReason(None));
         }
         drop(self.release(actor.as_deref()));
-        drop(actor);
-        if let Some(namespace) = self.namespace.upgrade() {
-            namespace.close_root_handles(&self.root_key, closing);
-        }
     }
 }
 
@@ -3061,11 +2116,6 @@ impl ActorContainer {
     }
 
     fn clone_facet(&self, src: &str, dst: &str) -> Result<()> {
-        if self.namespace()?.shipped.get() {
-            return Err(kj::failed!(
-                "jsg.Error: cloneFacet() is not supported for Durable Objects on this platform."
-            ));
-        }
         let ns = self.namespace()?;
         // Replacing a facet implies aborting it.
         self.abort_facet(dst, kj::failed!("jsg.Error: Facet was cloned-over."));
@@ -3244,51 +2294,6 @@ impl Drop for Client {
 }
 
 /// A stub's channel to an actor.
-struct RejectedActorChannel(crate::Error);
-
-impl Channel for RejectedActorChannel {
-    fn start_request(&self, _metadata: KjOwn<RequestMetadata>) -> Result<KjOwn<WorkerInterface>> {
-        Err(self.0.clone())
-    }
-
-    fn token(&self, _usage: TokenUsage) -> Result<KjOwn<PendingToken>> {
-        Err(self.0.clone())
-    }
-}
-
-/// Private runtime-root setup. Errors are marked before an actor event is handed off.
-struct RootActorChannel {
-    container: Client,
-    nonce: String,
-}
-impl Channel for RootActorChannel {
-    fn start_request(&self, metadata: KjOwn<RequestMetadata>) -> Result<KjOwn<WorkerInterface>> {
-        let client = Client(Rc::clone(&self.container.0));
-        let nonce = self.nonce.clone();
-        client.require_root_not_retiring().map_err(|error| crate::root_loader::preparation_error(&nonce, error))?;
-        client.require_not_broken().map_err(|error| crate::root_loader::preparation_error(&nonce, error))?;
-        if let Some(ns) = client.namespace.upgrade() { ns.ensure_cleanup_loop(); }
-        let running = if client.retirement.borrow().is_none()
-            && client.pending_class().is_none()
-            && client.class().map_err(|error| crate::root_loader::preparation_error(&nonce, error))?.request_ready()
-        {
-            client.actor.borrow().clone()
-        } else { None };
-        if let Some(actor) = running {
-            return client.request_on(metadata, &actor)
-                .map_err(|error| crate::root_loader::preparation_error(&nonce, error));
-        }
-        Ok(PromisedInterface::new(async move {
-            let actor = client.get_actor().await
-                .map_err(|error| crate::root_loader::preparation_error(&nonce, error))?;
-            client.request_on(metadata, &actor)
-                .map_err(|error| crate::root_loader::preparation_error(&nonce, error))
-        }).into_kj())
-    }
-    fn require_allows_transfer(&self) -> Result<()> { self.container.require_transferable() }
-    fn token(&self, usage: TokenUsage) -> Result<KjOwn<PendingToken>> { self.container.token(usage, false) }
-}
-
 struct ActorChannel {
     container: Client,
     /// Whether the channel was restored from a stored stub, or may be stored.

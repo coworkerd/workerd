@@ -22,11 +22,8 @@ class WorkerStub: public jsg::Object {
   struct EntrypointOptions {
     jsg::Optional<jsg::JsRef<jsg::JsObject>> props;
     jsg::Optional<ResourceLimits> limits;
-    // Coworkerd platform runtime only: its LOADER capability is never given to tenant code.
-    // An owned JSON identity of this entrypoint, independent of request cf and mutable props.
-    jsg::Optional<kj::String> coworkerdInvocationIdentity;
 
-    JSG_STRUCT(props, limits, coworkerdInvocationIdentity);
+    JSG_STRUCT(props, limits);
   };
 
   jsg::Ref<Fetcher> getEntrypoint(jsg::Lock& js,
@@ -138,24 +135,8 @@ class WorkerLoader: public jsg::Object {
     });
   };
 
-  // Only the platform runtime holds the loader capability that supplies this record.
-  struct CoworkerdWorker {
-    jsg::NonCoercible<kj::String> workerId;
-    jsg::NonCoercible<kj::String> versionId;
-    jsg::Optional<jsg::NonCoercible<double>> generation;
-    jsg::Optional<jsg::NonCoercible<double>> cpuLimitMs;
-    jsg::Optional<jsg::NonCoercible<double>> memoryLimitMiB;
-
-    JSG_STRUCT(workerId, versionId, generation, cpuLimitMs, memoryLimitMiB);
-  };
-
-  struct GetOptions {
-    jsg::Optional<CoworkerdWorker> coworkerdWorker;
-    JSG_STRUCT(coworkerdWorker);
-  };
-
-  jsg::Ref<WorkerStub> get(jsg::Lock& js, kj::Maybe<kj::String> name,
-      jsg::Function<jsg::Promise<WorkerCode>()> getCode, jsg::Optional<GetOptions> options);
+  jsg::Ref<WorkerStub> get(
+      jsg::Lock& js, kj::Maybe<kj::String> name, jsg::Function<jsg::Promise<WorkerCode>()> getCode);
 
   // Shortcut for `get(null, () => code)`.
   jsg::Ref<WorkerStub> load(jsg::Lock& js, WorkerCode code);
@@ -189,7 +170,6 @@ class WorkerLoader: public jsg::Object {
 
 #define EW_WORKER_LOADER_ISOLATE_TYPES                                                             \
   api::WorkerStub, api::WorkerStub::EntrypointOptions, api::WorkerLoader,                          \
-      api::WorkerLoader::Module, api::WorkerLoader::WorkerCode, api::WorkerLoader::CoworkerdWorker, \
-      api::WorkerLoader::GetOptions, workerd::ResourceLimits
+      api::WorkerLoader::Module, api::WorkerLoader::WorkerCode, workerd::ResourceLimits
 
 }  // namespace workerd::api

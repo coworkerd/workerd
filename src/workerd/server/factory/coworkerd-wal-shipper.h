@@ -7,9 +7,6 @@
 // only frames it has handed on, and never lets SQLite checkpoint or truncate the WAL on its own.
 //
 // What the node sets for a durable process:
-//   COWORKERD_DO_WAL_FD                the replicator's end of the socket, inherited (nothing is opened by path)
-//   COWORKERD_DO_CONFIRM_TIMEOUT_MS    how long a commit waits for its confirmation (default 5000, below workerd's
-//                                      own 30 s output gate timeout) before the write fails with STORAGE_UNAVAILABLE
 //   COWORKERD_DO_CHECKPOINT_BYTES      the WAL size at which a checkpoint is attempted (default 4 MiB)
 #pragma once
 
@@ -24,35 +21,8 @@
 
 namespace workerd::server {
 
-// Registered by Bootstrap before serving; the inherited descriptor uses this provider.
-void setDurableLogProvider(kj::LowLevelAsyncIoProvider& provider);
-
-// Release the channel and its tasks while Bootstrap's provider and event loop still exist.
-void shutdownDurableLog();
-
-// Whether the actor storage factory ships what it opens: the descriptor is there.
-bool durableLogEnabled();
-
-// A facet's files were removed outside its own transactions (deleteFacet(), or the parent's deleteAll()).
-void durableLogFacetDeleted(kj::StringPtr objectName, uint facetId);
-
-// The alarm of one database, as that database itself holds it (_cf_METADATA): the node schedules the firing, so it
-// is told at every change (ActorSqlite's scheduleRun hook) and whenever a database is opened -- which is how a node
-// that took the shard over learns, from the object's own files, what is still due and what has already run.
-void durableLogAlarm(kj::StringPtr objectName, uint facetId, kj::Maybe<kj::Date> scheduledTime);
+// Reads an alarm already stored in the cold database.
 kj::Maybe<kj::Date> readDurableAlarm(SqliteDatabase& db);
-
-// How many objects this process holds resident, how many it has evicted for the resident limit and how many it has
-// woken again, with the time the wakes took. Sent when the numbers change, at most once a second.
-struct DurableResidency {
-  uint64_t resident = 0, limit = 0, evicted = 0, woken = 0, wakes = 0;
-  // Microseconds: waking an object whose class is still loaded takes well under a millisecond.
-  uint64_t wakeUsTotal = 0, wakeUsMax = 0;
-};
-void durableLogResidency(const DurableResidency& residency);
-
-// The resident object limit of this process (COWORKERD_DO_RESIDENT_OBJECTS; 0: no limit).
-uint64_t durableResidentLimit();
 
 // Which database this is, in the node's terms. `objectName` is the name the object's Host was made with --
 // "<namespace>/<object>/<data epoch>" -- so the node needs no map from a path to an object; `storageId` is the
@@ -99,12 +69,6 @@ class DurableWalChannel {
 
 class DurableLogShipper {
  public:
-  DurableLogShipper(const kj::Directory& directory,
-      kj::Path walPath,
-      kj::Path databasePath,
-      DurableObjectName name,
-      SqliteDatabase& db,
-      kj::Timer& timer);
   DurableLogShipper(const kj::Directory& directory,
       kj::Path walPath,
       kj::Path databasePath,

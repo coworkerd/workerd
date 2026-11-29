@@ -37,7 +37,7 @@ struct Writer {
     out.addAll(b);
   }
   // The threaded revision prefixes per-database payloads with the open ID.
-  // A zero ID emits the original private wire format.
+  // Connection-level messages have no open ID.
   kj::Array<kj::byte> finish(uint64_t openId = 0) {
     auto body = out.releaseAsArray();
     const size_t prefix = openId ? 8 : 0;
@@ -56,7 +56,7 @@ struct Writer {
 // To the replicator.
 constexpr uint8_t MSG_HELLO = 1, MSG_FRAMES = 2, MSG_OPEN = 3, MSG_CHECKPOINT = 4, MSG_RESET = 5,
                   MSG_DELETED = 6, MSG_CLOSED = 7, MSG_GAVE_UP = 8, MSG_ALARM = 9,
-                  MSG_RESIDENCY = 10, MSG_ACTOR_RESET = 11;
+                  MSG_ACTOR_RESET = 11;
 // From the replicator.
 constexpr uint8_t MSG_ACK = 1, MSG_SEALED = 2, MSG_BREAK = 3, MSG_CHECKPOINT_ASKED = 4;
 constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_FOR_CODE_UPDATE = 8;

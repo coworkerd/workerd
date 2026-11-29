@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <kj/test.h>
 
@@ -296,6 +297,15 @@ struct StorageSession {
   }
 };
 
+void expectStorageUnavailable(kj::Function<void()> call) {
+  auto result = kj::runCatchingExceptions(call);
+  const auto& error = KJ_ASSERT_NONNULL(result);
+  KJ_EXPECT(error.getType() == kj::Exception::Type::FAILED);
+  KJ_EXPECT(error.getDescription() ==
+      "jsg.Error: Durable Object storage is unavailable: the node's replicator is not reachable "
+      "(STORAGE_UNAVAILABLE)"_kj, error);
+}
+
 KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
   StorageSession test;
   auto oldPreparation = test.link.wait(test.prepare(1, 0));
@@ -328,7 +338,7 @@ KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
   facet.database = nullptr;
   auto prepared = test.link.wait(kj::mv(reopening));
   test.link.receive(MSG_CLOSED, facetId);
-  KJ_EXPECT_THROW_MESSAGE("storage preparation was already used", oldPreparation.positionForOpen());
+  expectStorageUnavailable([&] { oldPreparation.positionForOpen(); });
   auto reopened = test.open(*test.nextHome, prepared, 0);
   KJ_EXPECT(reopened.shipper->getOpenId() != rootId);
 }
@@ -388,7 +398,7 @@ KJ_TEST("dropping a reserved WAL preparation allows the same identity to reopen"
   auto reopened = test.open(*test.nextHome, test.link.wait(test.prepare(2, 0)), 0);
 }
 
-KJ_TEST("stopping threaded WAL wakes preparations waiting for close") {
+KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
   // The peer disconnect is reported on the WAL owner thread.
   class ExpectedDisconnect final: public kj::ExceptionCallback {
    public:
@@ -416,16 +426,54 @@ KJ_TEST("stopping threaded WAL wakes preparations waiting for close") {
    private:
     std::atomic<bool>& seen;
   };
+  auto disk = kj::newDiskFilesystem();
+  const auto* tmpDir = getenv("TEST_TMPDIR");
+  auto temp = kj::str(tmpDir != nullptr ? tmpDir : "/tmp", "/threaded-wal.XXXXXX");
+  KJ_REQUIRE(mkdtemp(temp.begin()) != nullptr);
+  KJ_DEFER(disk->getRoot().remove(disk->getCurrentPath().evalNative(temp)));
+  auto wal = kj::str(temp, "/pending-wal");
+  KJ_SYSCALL(mkfifo(wal.cStr(), 0600));
+
   std::atomic<bool> sawDisconnect = false;
   {
     ExpectedDisconnect expected(sawDisconnect);
+    kj::AutoCloseFd writer;
     StorageSession test;
+    auto releaseScan = [&] {
+      int fd;
+      // Keep the FIFO open until the scanner joins, including during unwinding.
+      KJ_SYSCALL(fd = open(wal.cStr(), O_RDWR | O_CLOEXEC));
+      writer = kj::AutoCloseFd(fd);
+    };
+    KJ_ON_SCOPE_FAILURE(releaseScan());
+
     auto old = test.open(*test.oldHome, test.link.wait(test.prepare(1, 0)), 0);
+    auto prepared = test.link.wait(test.prepare(3, 0, StorageSession::OTHER));
     auto reopening = test.prepare(2, 0).eagerlyEvaluate(nullptr);
-    KJ_EXPECT(!reopening.poll(test.link.io.waitScope));
+    KJ_REQUIRE(!reopening.poll(test.link.io.waitScope));
+
+    // The scanner blocks in the FIFO open while subsequent preparations fill its queue.
+    auto scanning = test.log.prepareOpen(disk->getRoot(), disk->getCurrentPath().evalNative(wal),
+        kj::str("pending-scan"), 4, 0);
+    KJ_REQUIRE(!scanning.poll(test.link.io.waitScope));
+    kj::Vector<kj::Promise<ThreadedWalLog::PreparedOpen>> queued;
+    for (auto i: kj::zeroTo(1025u)) {
+      auto pending = test.prepare(3, i + 1, StorageSession::OTHER);
+      if (pending.poll(test.link.io.waitScope)) {
+        expectStorageUnavailable([&] { test.link.wait(kj::mv(pending)); });
+        break;
+      }
+      queued.add(kj::mv(pending));
+    }
+    KJ_REQUIRE(queued.size() < 1025, "expected the preparation queue to refuse an open");
+    queued.clear();
+
     test.link.node = nullptr;
-    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE(
-        "replicator is not reachable", test.link.wait(kj::mv(reopening)));
+    expectStorageUnavailable([&] { test.link.wait(kj::mv(reopening)); });
+    expectStorageUnavailable([&] { prepared.positionForOpen(); });
+
+    releaseScan();
+    expectStorageUnavailable([&] { test.link.wait(kj::mv(scanning)); });
   }
   KJ_EXPECT(sawDisconnect.load());
 }

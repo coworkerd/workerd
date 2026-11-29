@@ -124,8 +124,8 @@ wd_cc_library(
 )
 
 kj_test(
-    # About 20 s on cwkd-p40 (seven children that each make near-GiB allocations): over the 15 s
-    # that .bazelrc gives a medium test.
+    # A run with seven child processes making near-GiB allocations took about
+    # 20 seconds, past the 15-second timeout for a medium test.
     size = "large",
     src = "threaded-server-test.c++",
     malloc = "//src/workerd/server:malloc",
