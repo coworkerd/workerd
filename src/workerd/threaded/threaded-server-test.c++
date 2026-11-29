@@ -4,7 +4,10 @@
 #include "threaded-server.c++"
 #undef main
 
+#include "isolate-thread-metadata-for-test.h"
+
 #include <workerd/jsg/coworkerd-rpc-code.h>
+#include <workerd/jsg/type-wrapper.h>
 #include <workerd/server/factory/coworkerd-wal-wire.h>
 
 #include <spawn.h>
@@ -123,6 +126,54 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   const auto served = window.sample();
   KJ_EXPECT(served.busyNs == 200000000);
   KJ_EXPECT(served.permille() == 66);
+}
+
+struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
+  JSG_RESOURCE_TYPE(RetirementTestGlobal) {}
+};
+JSG_DECLARE_ISOLATE_TYPE(RetirementTestIsolate, RetirementTestGlobal);
+
+KJ_TEST("a normal call loop discards its V8 thread entry on STOP") {
+  RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
+  auto* v8Isolate = isolate.getIsolate();
+  bool enteredDuringMaintenance = false;
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  // Releasing a slot during the real maintenance pass can enter JSG. Keep the fixture isolate
+  // alive across that pass and the call thread's subsequent STOP.
+  server.retiredSlots.emplace_back(new Slot, [&](Slot* retired) {
+    delete retired;
+    isolate.runInLockScope([](RetirementTestIsolate::Lock&) {});
+    enteredDuringMaintenance = threaded::test::findThreadData(v8Isolate) != nullptr;
+  });
+
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC));
+  KJ_REQUIRE(managerWake.get() >= 0);
+  server.managerWake = managerWake.get();
+  server.liveThreads = 1;
+  ThreadedServer::Thread thread(false, false);
+  kj::AutoCloseFd threadWake(thread.wake);
+  std::promise<bool> startup;
+  auto started = startup.get_future();
+  {
+    kj::Thread retiring([&] {
+      KJ_DEFER(ThreadedServer::wake(server.managerWake));
+      server.runThread(thread, &startup);
+      KJ_EXPECT(threaded::test::findThreadData(v8Isolate) == nullptr);
+    });
+    KJ_REQUIRE(started.get());
+    thread.descriptor.store(ThreadedServer::MAINTAIN);
+    ThreadedServer::wake(thread.wake);
+
+    // A completed maintenance pass publishes its idle descriptor and wakes the manager.
+    uint64_t notification;
+    KJ_SYSCALL(read(managerWake.get(), &notification, sizeof(notification)));
+    KJ_EXPECT(thread.descriptor.exchange(ThreadedServer::STOP) == -1);
+    ThreadedServer::wake(thread.wake);
+  }
+  KJ_EXPECT(enteredDuringMaintenance);
+  KJ_EXPECT(thread.descriptor.load() == ThreadedServer::STOPPED);
+  KJ_EXPECT(server.liveThreads.load() == 0);
+  KJ_EXPECT(threaded::test::findThreadData(v8Isolate) != nullptr);
 }
 
 KJ_TEST("platform durable plans pin the class and copy to the tenant") {

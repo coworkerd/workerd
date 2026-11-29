@@ -49,13 +49,22 @@ kj_test(
     deps = [":isolate-busy"],
 )
 
+wd_cc_library(
+    name = "isolate-thread-metadata-for-test",
+    testonly = True,
+    hdrs = ["isolate-thread-metadata-for-test.h"],
+)
+
 kj_test(
     size = "small",
     src = "isolate-thread-exit-test.c++",
     local_defines = ["JSG_IMPLEMENTATION"],
     tags = ["no-downstream"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//src/workerd/jsg"],
+    deps = [
+        ":isolate-thread-metadata-for-test",
+        "//src/workerd/jsg",
+    ],
 )
 
 wd_cc_library(
@@ -130,5 +139,8 @@ kj_test(
     src = "threaded-server-test.c++",
     malloc = "//src/workerd/server:malloc",
     target_compatible_with = ["@platforms//os:linux"],
-    deps = [":server-source"],
+    deps = [
+        ":isolate-thread-metadata-for-test",
+        ":server-source",
+    ],
 )

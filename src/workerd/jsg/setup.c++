@@ -53,12 +53,15 @@ IsolateThreadExitScope::IsolateThreadExitScope() {
   threadExitScope = this;
 }
 
-IsolateThreadExitScope::~IsolateThreadExitScope() noexcept {
+IsolateThreadExitScope::~IsolateThreadExitScope() noexcept(false) {
   threadExitScope = nullptr;
+  KJ_ASSERT(v8::Isolate::TryGetCurrent() == nullptr,
+      "thread-exit cleanup requires the thread to leave its current isolate");
   for (auto& liveness: isolates) {
     std::lock_guard guard(threadExitMutex);
     if (auto* isolate = liveness->tryGetIsolate()) {
-      isolate->DiscardThreadSpecificMetadata();
+      // A thread can still hold a Locker after exiting the isolate.
+      if (!v8::Locker::IsLocked(isolate)) isolate->DiscardThreadSpecificMetadata();
     }
   }
 }

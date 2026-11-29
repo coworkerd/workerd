@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
+#include "isolate-thread-metadata-for-test.h"
+
 #include <workerd/jsg/isolate-thread-exit.h>
 #include <workerd/jsg/jsg-test.h>
 
@@ -12,11 +14,7 @@
 namespace workerd::jsg::test {
 namespace {
 
-// The pinned Linux V8 exports this private lookup. Use the symbol directly in the test so we
-// can observe the real table without exposing V8 implementation headers to JSG. The V8 public
-// API only provides the discard operation.
-extern "C" const void* findThreadData(v8::Isolate*) asm(
-    "_ZN2v88internal7Isolate30FindPerThreadDataForThisThreadEv");
+using threaded::test::findThreadData;
 
 V8System v8System;
 
@@ -91,6 +89,40 @@ KJ_TEST("retiring thread covers isolate initialization and skips a disposed isol
   KJ_DEFER(destroyed.count_down());
   entered.wait();
   disposed = nullptr;
+}
+
+KJ_TEST("thread-exit cleanup rejects a current isolate") {
+  ThreadExitIsolate isolate(v8System, kj::heap<IsolateObserver>());
+  auto* ptr = isolate.getIsolate();
+  v8::Locker locker(ptr);
+  v8::Isolate::Scope entered(ptr);
+
+  // The tracker has no entries, so even a missing guard cannot discard the current record here.
+  KJ_EXPECT_THROW_MESSAGE("thread-exit cleanup requires the thread to leave its current isolate",
+      [] { IsolateThreadExitScope scope; }());
+}
+
+KJ_TEST("thread-exit cleanup skips a Locker still held by this thread") {
+  ThreadExitIsolate locked(v8System, kj::heap<IsolateObserver>());
+  ThreadExitIsolate unlocked(v8System, kj::heap<IsolateObserver>());
+  auto* lockedPtr = locked.getIsolate();
+  auto* unlockedPtr = unlocked.getIsolate();
+
+  kj::Thread retiring([&] {
+    // Declare the Locker first so that it outlives the tracker, without leaving an isolate entered.
+    kj::Maybe<v8::Locker> locker;
+    {
+      IsolateThreadExitScope scope;
+      enter(locked);
+      enter(unlocked);
+      locker.emplace(lockedPtr);
+      KJ_REQUIRE(v8::Isolate::TryGetCurrent() == nullptr);
+      KJ_REQUIRE(findThreadData(lockedPtr) != nullptr);
+      KJ_REQUIRE(findThreadData(unlockedPtr) != nullptr);
+    }
+    KJ_EXPECT(findThreadData(lockedPtr) != nullptr);
+    KJ_EXPECT(findThreadData(unlockedPtr) == nullptr);
+  });
 }
 
 }  // namespace

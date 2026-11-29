@@ -21,7 +21,7 @@ class IsolateLiveness;
 class IsolateThreadExitScope {
  public:
   IsolateThreadExitScope();
-  ~IsolateThreadExitScope() noexcept;
+  ~IsolateThreadExitScope() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(IsolateThreadExitScope);
 
   // Called after entering a JSG isolate. Does nothing on threads without a scope.
