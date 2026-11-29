@@ -90,11 +90,13 @@ class UpstreamSyncTest(unittest.TestCase):
             self.pull = {
                 "number": 17, "state": "open", "html_url": "https://example.test/pull/17",
                 "base": {"ref": data["base"]},
-                "head": {"ref": data["head"], "repo": {"full_name": sync.FORK}},
+                "head": {"ref": data["head"], "repo": {"full_name": sync.FORK},
+                         "sha": sync.remote_head(data["head"])},
                 "body": data["body"], "draft": data["draft"],
             }
             return self.pull
         if endpoint == pulls_url + "/17":
+            self.pull["head"]["sha"] = sync.remote_head(self.pull["head"]["ref"])
             if args == ("--method", "PATCH"):
                 self.pull.update(data)
             return self.pull
@@ -103,6 +105,14 @@ class UpstreamSyncTest(unittest.TestCase):
     def set_draft(self, number, draft):
         self.assertEqual(number, 17)
         self.pull["draft"] = draft
+
+    def push_manual_change(self, branch):
+        git("fetch", "origin", f"refs/heads/{branch}")
+        git("switch", "-c", "manual-publication", "FETCH_HEAD")
+        head = self.write("manual-edit", "changed during publishing")
+        git("push", "origin", f"{head}:refs/heads/{branch}")
+        git("switch", BASE)
+        return head
 
     def conflicting_release(self):
         self.base = self.write("shared", "fork changes the same line")
@@ -223,6 +233,68 @@ class UpstreamSyncTest(unittest.TestCase):
             sync.publish(plan)
         self.assertEqual(sync.remote_head(first.branch), manual)
         self.assertIn(FIRST, self.pull["body"])
+
+
+    def test_manual_push_after_bot_push_leaves_draft_and_body_intact(self):
+        self.conflicting_release()
+        first = sync.prepare(BASE)
+        sync.publish(first)
+        self.release(NEXT, "shared", "fork changes the same line")
+        clean = sync.prepare(BASE)
+        self.assertFalse(clean.conflicts)
+        previous_body = self.pull["body"]
+
+        def push_before_read(endpoint, *args, data=None):
+            if endpoint.endswith("/pulls/17") and not args:
+                self.assertEqual(sync.remote_head(clean.branch), clean.head)
+                self.push_manual_change(clean.branch)
+            return self.github_api(endpoint, *args, data=data)
+
+        with patch.object(sync, "github_api", push_before_read):
+            with self.assertRaisesRegex(RuntimeError, "changed during publication"):
+                sync.publish(clean)
+        self.assertTrue(self.pull["draft"])
+        self.assertEqual(self.pull["body"], previous_body)
+
+    def test_stale_pr_api_head_does_not_allow_conflict_metadata(self):
+        self.release(FIRST, "upstream-only", "upstream")
+        ready = sync.prepare(BASE)
+        sync.publish(ready)
+        self.write("shared", "fork changes the same line")
+        git("push", "origin", BASE)
+        self.release(NEXT, "shared", "upstream changes the same line")
+        conflict = sync.prepare(BASE)
+        self.assertEqual(conflict.conflicts, ["shared"])
+        previous_body = self.pull["body"]
+
+        def return_stale_head(endpoint, *args, data=None):
+            pull = self.github_api(endpoint, *args, data=data)
+            if endpoint.endswith("/pulls/17") and not args:
+                self.push_manual_change(conflict.branch)
+            return pull
+
+        with patch.object(sync, "github_api", return_stale_head):
+            with self.assertRaisesRegex(RuntimeError, "head moved during publication"):
+                sync.publish(conflict)
+        self.assertFalse(self.pull["draft"])
+        self.assertEqual(self.pull["body"], previous_body)
+
+    def test_manual_push_after_body_update_blocks_ready_transition(self):
+        self.conflicting_release()
+        sync.publish(sync.prepare(BASE))
+        self.release(NEXT, "shared", "fork changes the same line")
+        clean = sync.prepare(BASE)
+
+        def push_after_edit(endpoint, *args, data=None):
+            pull = self.github_api(endpoint, *args, data=data)
+            if endpoint.endswith("/pulls/17") and args == ("--method", "PATCH"):
+                self.push_manual_change(clean.branch)
+            return pull
+
+        with patch.object(sync, "github_api", push_after_edit):
+            with self.assertRaisesRegex(RuntimeError, "head moved during publication"):
+                sync.publish(clean)
+        self.assertTrue(self.pull["draft"])
 
 
 if __name__ == "__main__":

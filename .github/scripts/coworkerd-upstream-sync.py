@@ -194,6 +194,24 @@ def update_body(body, plan):
     return before + block + after
 
 
+def require_live_head(plan, pull=None):
+    if pull is not None:
+        head = pull["head"]
+        if (pull["state"] != "open" or pull["base"]["ref"] != plan.base_ref
+                or (head.get("repo") or {}).get("full_name") != FORK
+                or head["ref"] != plan.branch or head["sha"] != plan.head):
+            raise RuntimeError("The upstream PR changed during publication. Run the workflow again.")
+    # The PR API can lag behind a Git push. Also check the branch itself before using its metadata.
+    if remote_head(plan.branch) != plan.head:
+        raise RuntimeError("The upstream PR head moved during publication. Run the workflow again.")
+
+
+def read_published_pull(endpoint, plan):
+    pull = github_api(endpoint)
+    require_live_head(plan, pull)
+    return pull
+
+
 def publish(plan):
     if plan is None:
         return
@@ -215,24 +233,29 @@ def publish(plan):
     if plan.head != plan.old_head:
         git("push", "origin", f"{plan.head}:refs/heads/{plan.branch}", authenticate=True)
     if not pull:
+        require_live_head(plan)
         new_pull = github_api(endpoint, "--method", "POST", data={
             "head": plan.branch, "base": plan.base_ref, "title": TITLE, "draft": draft,
             "body": update_body("Refs coworkerd/coworkerd#185.", plan),
         })
+        require_live_head(plan, new_pull)
         print(new_pull["html_url"])
         return
 
     endpoint += f"/{plan.pull_number}"
-    current = github_api(endpoint)
-    if current["state"] != "open" or current["base"]["ref"] != plan.base_ref:
-        raise RuntimeError("The upstream PR was closed or retargeted during publication.")
+    current = read_published_pull(endpoint, plan)
     if draft and not current["draft"]:
         set_draft(plan.pull_number, True)
+        current = read_published_pull(endpoint, plan)
     new_body = update_body(current["body"] or "", plan)
     if new_body != current["body"]:
-        github_api(endpoint, "--method", "PATCH", data={"body": new_body})
+        updated = github_api(endpoint, "--method", "PATCH", data={"body": new_body})
+        require_live_head(plan, updated)
     if not draft and current["draft"]:
-        set_draft(plan.pull_number, False)
+        current = read_published_pull(endpoint, plan)
+        if current["draft"]:
+            set_draft(plan.pull_number, False)
+            read_published_pull(endpoint, plan)
     print(current["html_url"])
 
 
