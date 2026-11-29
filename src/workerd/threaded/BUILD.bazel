@@ -4,6 +4,7 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    ":durable-reply",
     ":fatal-attribution",
     ":isolate-busy",
     ":protocol_capnp",
@@ -36,6 +37,18 @@ THREADED_DEPS = [
     "@ssl",
     "@tcmalloc//tcmalloc:malloc_extension",
 ]
+
+wd_cc_library(
+    name = "durable-reply",
+    hdrs = ["durable-reply.h"],
+    deps = ["@capnp-cpp//src/kj/compat:kj-http"],
+)
+
+kj_test(
+    size = "small",
+    src = "durable-reply-test.c++",
+    deps = [":durable-reply"],
+)
 
 wd_cc_library(
     name = "isolate-busy",

@@ -4,6 +4,7 @@
 
 #include "fatal-attribution.h"
 #include "isolate-busy.h"
+#include "durable-reply.h"
 #include "protocol.h"
 
 #include <workerd/api/actor-state.h>
@@ -5443,37 +5444,6 @@ class DurableSocketStream final: public kj::WebSocket {
   std::shared_ptr<server::DurableIdleLifecycle> idle;
 };
 
-// Count a fixed reply once its final write settles on the RPC transport.
-// Unknown-length replies are marked after the handler settles.
-class DurableReplyBody final: public kj::AsyncOutputStream {
- public:
-  DurableReplyBody(kj::Own<kj::AsyncOutputStream> inner, uint64_t remaining,
-      kj::Function<void()>& mark)
-      : inner(kj::mv(inner)), remaining(remaining), mark(mark) {}
-
-  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> data) override {
-    return trackWrite(inner->write(data), data.size());
-  }
-  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
-    uint64_t bytes = 0;
-    for (auto piece: pieces) bytes += piece.size();
-    return trackWrite(inner->write(pieces), bytes);
-  }
-  kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
-  void abortWrite(kj::Exception&& error) override { inner->abortWrite(kj::mv(error)); }
-
- private:
-  kj::Own<kj::AsyncOutputStream> inner;
-  uint64_t remaining;
-  kj::Function<void()>& mark;
-  kj::Promise<void> trackWrite(kj::Promise<void> write, uint64_t bytes) {
-    if (remaining == 0) return write;
-    remaining -= kj::min(remaining, bytes);
-    if (remaining != 0) return write;
-    return write.then([&mark = mark] { mark(); });
-  }
-};
-
 class DurableHttp final: public kj::HttpService {
  public:
   DurableHttp(kj::Own<WorkerInterface> worker, kj::Maybe<DurableSocketStart> socket,
@@ -5539,33 +5509,9 @@ class DurableHttp final: public kj::HttpService {
         }
       }
       KJ_IF_SOME(mark, markResponse) {
-        struct TrackingResponse final: Response {
-          TrackingResponse(Response& inner, kj::Function<void()>& mark, bool head)
-              : inner(inner), mark(mark), head(head) {}
-          kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text,
-              const kj::HttpHeaders& headers, kj::Maybe<uint64_t> size) override {
-            auto output = inner.send(status, text, headers, size);
-            answered = true;
-            if (head || status == 204 || status == 304) {
-              mark();
-              return output;
-            }
-            KJ_IF_SOME(length, size) {
-              if (length != 0) return kj::heap<DurableReplyBody>(kj::mv(output), length, mark);
-              mark();
-            }
-            return output;
-          }
-          kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-            return inner.acceptWebSocket(headers);
-          }
-          Response& inner;
-          kj::Function<void()>& mark;
-          bool head;
-          bool answered = false;
-        } tracked(response, mark, method == kj::HttpMethod::HEAD);
+        threaded::DurableReplyResponse tracked(response, mark, method == kj::HttpMethod::HEAD);
         co_await worker->request(method, url, headers, body, tracked);
-        if (tracked.answered) mark();
+        tracked.finish();
       } else {
         co_await worker->request(method, url, headers, body, response);
       }
