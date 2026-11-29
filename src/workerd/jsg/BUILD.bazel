@@ -115,6 +115,7 @@ wd_cc_library(
         "compilation.h",
         "dom-exception.h",
         "fast-api.h",
+        "isolate-thread-exit.h",
         "jsg.h",
         "jsvalue.h",
         "jsvalue-defs.h",

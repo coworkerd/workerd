@@ -105,6 +105,10 @@ class DurableAdmission {
   void recordOverload() { ++counters.overloads; }
   bool complete(Ticket ticket, uint64_t home);
   bool markSocket(Ticket ticket, uint64_t home);
+  // A complete reply still owns its session and actor. Give those sessions a
+  // brief chance to settle before treating the home as ordinarily busy again.
+  void markResponseComplete(Ticket ticket, uint64_t home, Time now, bool holdResponseForTest = false);
+  bool isSettlingTree(uint64_t tree, uint64_t home, Time now) const;
   std::vector<Ticket> expire(Time now);
 
   // Reset closes admission immediately, releases waiting calls, and retains active credits
@@ -139,6 +143,8 @@ class DurableAdmission {
     Time deadline;
     Phase phase = Phase::WAITING;
     bool socket = false;
+    bool holdResponseForTest = false;
+    std::optional<Time> responseCompletedAt;
   };
 
   struct Tree {

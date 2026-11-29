@@ -4,6 +4,7 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    ":durable-reply",
     ":fatal-attribution",
     ":isolate-busy",
     ":protocol_capnp",
@@ -38,6 +39,18 @@ THREADED_DEPS = [
 ]
 
 wd_cc_library(
+    name = "durable-reply",
+    hdrs = ["durable-reply.h"],
+    deps = ["@capnp-cpp//src/kj/compat:kj-http"],
+)
+
+kj_test(
+    size = "small",
+    src = "durable-reply-test.c++",
+    deps = [":durable-reply"],
+)
+
+wd_cc_library(
     name = "isolate-busy",
     hdrs = ["isolate-busy.h"],
     deps = ["@capnp-cpp//src/kj"],
@@ -47,6 +60,24 @@ kj_test(
     size = "small",
     src = "isolate-busy-test.c++",
     deps = [":isolate-busy"],
+)
+
+wd_cc_library(
+    name = "isolate-thread-metadata-for-test",
+    testonly = True,
+    hdrs = ["isolate-thread-metadata-for-test.h"],
+)
+
+kj_test(
+    size = "small",
+    src = "isolate-thread-exit-test.c++",
+    local_defines = ["JSG_IMPLEMENTATION"],
+    tags = ["no-downstream"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":isolate-thread-metadata-for-test",
+        "//src/workerd/jsg",
+    ],
 )
 
 wd_cc_library(
@@ -121,5 +152,8 @@ kj_test(
     src = "threaded-server-test.c++",
     malloc = "//src/workerd/server:malloc",
     target_compatible_with = ["@platforms//os:linux"],
-    deps = [":server-source"],
+    deps = [
+        ":isolate-thread-metadata-for-test",
+        ":server-source",
+    ],
 )
