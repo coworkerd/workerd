@@ -9,13 +9,16 @@
 
 #include "setup.h"
 
-#include "sandbox.h"
-
+#include "isolate-thread-exit.h"
 #include "libplatform/libplatform.h"
 #include "modules-new.h"
+#include "sandbox.h"
 
 #include <v8-cppgc.h>
 #include <v8-initialization.h>
+
+#include <algorithm>
+#include <mutex>
 
 #if !_WIN32
 #include <cxxabi.h>
@@ -33,6 +36,52 @@
 #endif
 
 namespace workerd::jsg {
+
+namespace {
+
+thread_local IsolateThreadExitScope* threadExitScope = nullptr;
+
+// Serialize the liveness check and discard with IsolateBase detaching its V8 pointer. Never take
+// the V8 Locker here: DiscardThreadSpecificMetadata requires the current thread to have released
+// it and synchronizes access to the per-thread table itself.
+constinit std::mutex threadExitMutex;
+
+}  // namespace
+
+IsolateThreadExitScope::IsolateThreadExitScope() {
+  KJ_REQUIRE(threadExitScope == nullptr);
+  threadExitScope = this;
+}
+
+IsolateThreadExitScope::~IsolateThreadExitScope() noexcept {
+  threadExitScope = nullptr;
+  for (auto& liveness: isolates) {
+    std::lock_guard guard(threadExitMutex);
+    if (auto* isolate = liveness->tryGetIsolate()) {
+      isolate->DiscardThreadSpecificMetadata();
+    }
+  }
+}
+
+void IsolateThreadExitScope::record(v8::Isolate* isolate) {
+  if (threadExitScope == nullptr) return;
+  auto& isolates = threadExitScope->isolates;
+  // Compare the liveness token, since an isolate may reuse a disposed isolate's address.
+  auto& target = IsolateBase::from(isolate).externalMemoryTarget;
+  if (!isolates.empty() && isolates.back().get() == target.get()) return;
+
+  auto found = std::find_if(isolates.begin(), isolates.end(),
+      [&](const auto& liveness) { return liveness.get() == target.get(); });
+  if (found != isolates.end()) {
+    // Keep the most recently used isolate on the fast path.
+    std::iter_swap(found, isolates.end() - 1);
+    return;
+  }
+  // An isolate may have been retired while the call thread was idle. Trim dead registrations
+  // as new isolates are added, so a reused thread doesn't collect them over its lifetime.
+  std::erase_if(isolates, [](const auto& liveness) { return !liveness->isIsolateAlive(); });
+  isolates.push_back(target.addRef());
+}
 
 static bool v8Initialized = false;
 static V8System::FatalErrorCallback* v8FatalErrorCallback = nullptr;
@@ -568,6 +617,7 @@ IsolateBase::IsolateBase(V8System& system,
       // We don't need a v8::Locker here since there's no way another thread could be using the
       // isolate yet, but we do need v8::Isolate::Scope.
       v8::Isolate::Scope isolateScope(ptr);
+      IsolateThreadExitScope::record(ptr);
       v8::HandleScope scope(ptr);
 
       // Create opaqueTemplate
@@ -1228,7 +1278,10 @@ void IsolateBase::finishWrappableDeserializeMetadata(WrappableDeserializeMetadat
 IsolateBase::~IsolateBase() noexcept(false) {
   // Ensure objects that outlive the isolate won't attempt to modify external memory
   // on the now-destroyed isolate.
-  externalMemoryTarget->detach();
+  {
+    std::lock_guard guard(threadExitMutex);
+    externalMemoryTarget->detach();
+  }
 
   jsg::runInV8Stack([&](jsg::V8StackScope& stackScope) {
     // Terminate the v8::platform's task queue associated with this isolate

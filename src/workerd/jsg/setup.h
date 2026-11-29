@@ -1115,6 +1115,7 @@ class IsolateBase {
   friend class Wrappable;
   friend class HeapTracer;
   friend class ExternalMemoryTarget;
+  friend class IsolateThreadExitScope;
 
   friend bool getCaptureThrowsAsRejections(v8::Isolate* isolate);
   friend kj::Maybe<kj::StringPtr> getJsStackTrace(void* ucontext, kj::ArrayPtr<char> scratch);
