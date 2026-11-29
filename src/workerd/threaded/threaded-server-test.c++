@@ -60,18 +60,40 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
     mutable kj::Duration advanceAfterRead = 2850 * kj::MILLISECONDS;
   } clock;
 
-  constexpr auto source = "export default { fetch() { return new Response('served'); } };"_kj;
+  constexpr auto source = R"(
+    const entered = new Set();
+    export default {
+      async fetch(request) {
+        const call = new URL(request.url).searchParams.get('call');
+        if (call === null) return new Response('served');
+        entered.add(call);
+        for (let i = 0; i < 200 && entered.size < 2; ++i) await scheduler.wait(1);
+        if (entered.size !== 2) return new Response('calls did not interleave', { status: 500 });
+        if (call === 'b') await scheduler.wait(25);
+        let result = 13;
+        const iterations = call === 'a' ? 50_000 : 4_000_000;
+        for (let i = 0; i < iterations; ++i) result = Math.imul(result ^ i, 1664525) | 0;
+        return new Response(String(result));
+      },
+    };
+  )"_kj;
   const auto hash = digest(source.asBytes());
-  auto descriptor = kj::str(R"({
-    "workerId":"test/busy","versionId":"v1","format":"v1","definitionHash":"definition",
-    "invocationId":"request","processId":"process","processGeneration":1,"lease":null,
-    "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
-      hash.c_str(), R"(","rootPlan":{"kind":"tenant","namespaces":[]},
-    "rootSelection":{"kind":"plain","dispatchChecked":true}
-  })");
+  auto describe = [&](kj::StringPtr id) {
+    return kj::str(R"({
+      "workerId":"test/busy","versionId":"v1","format":"v1","definitionHash":"definition",
+      "invocationId":")", id, R"(","processId":"process","processGeneration":1,"lease":null,
+      "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
+        hash.c_str(), R"(","rootPlan":{"kind":"tenant","namespaces":[]},
+      "rootSelection":{"kind":"plain","dispatchChecked":true}
+    })");
+  };
+  auto descriptor = describe("request");
   JsonDoc input(descriptor);
+  capnp::MallocMessageBuilder sourceText;
+  auto encoded = sourceText.initRoot<Json>();
+  encoded.setString(source);
   auto sourceReply = kj::str(R"({"workerId":"test/busy","versionId":"v1","contentHash":")",
-      hash.c_str(), R"(","source":")", source, R"("})");
+      hash.c_str(), R"(","source":)", encode(encoded.asReader()), "}");
   ThreadState state;
   struct SourceService final: kj::HttpService {
     SourceService(const kj::HttpHeaderTable& headers, kj::StringPtr reply)
@@ -115,7 +137,7 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   clock.time = 2875 * kj::MILLISECONDS;
   clock.advanceAfterRead = 200 * kj::MILLISECONDS;
   kj::TaskSet background(state.errors);
-  Invocation invocation(server, state, background, kj::mv(descriptor), Frankenvalue(), {}, kj::none);
+  Invocation invocation(server, state, background, kj::str(descriptor), Frankenvalue(), {}, kj::none);
   auto client = kj::newHttpClient(invocation);
   auto response =
       client->request(kj::HttpMethod::GET, "http://test/busy", kj::HttpHeaders(*state.headers))
@@ -128,6 +150,38 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   const auto served = window.sample();
   KJ_EXPECT(served.busyNs == 200000000);
   KJ_EXPECT(served.permille() == 66);
+
+  // Two real IoContexts use the same loaded Worker. Each waits until both
+  // first turns ran, and the second call does its CPU-heavy turn later.
+  struct EntryService final: kj::HttpService {
+    explicit EntryService(WorkerInterface& entry): entry(entry) {}
+    WorkerInterface& entry;
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      return entry.request(method, url, headers, body, response);
+    }
+  };
+  auto aDescriptor = describe("call-a");
+  auto bDescriptor = describe("call-b");
+  JsonDoc aInput(aDescriptor), bInput(bDescriptor);
+  auto a = prepareInvocation(state, background, server, slot, aInput.get(), aDescriptor,
+      {}, Frankenvalue(), nullptr, nullptr);
+  auto b = prepareInvocation(state, background, server, slot, bInput.get(), bDescriptor,
+      {}, Frankenvalue(), nullptr, nullptr);
+  EntryService aService(*a.entry), bService(*b.entry);
+  auto aClient = kj::newHttpClient(aService), bClient = kj::newHttpClient(bService);
+  auto startedA = aClient->request(kj::HttpMethod::GET, "http://test/busy?call=a", kj::HttpHeaders(*state.headers));
+  auto startedB = bClient->request(kj::HttpMethod::GET, "http://test/busy?call=b", kj::HttpHeaders(*state.headers));
+  auto replyA = startedA.response.wait(waitScope);
+  KJ_EXPECT(replyA.statusCode == 200);
+  KJ_EXPECT(replyA.body->readAllText().wait(waitScope).size() > 0);
+  const auto billedA = a.invocation->measurement.totalCpu;
+  auto replyB = startedB.response.wait(waitScope);
+  KJ_EXPECT(replyB.statusCode == 200);
+  KJ_EXPECT(replyB.body->readAllText().wait(waitScope).size() > 0);
+  KJ_EXPECT(billedA > 0 && a.invocation->measurement.totalCpu == billedA);
+  KJ_EXPECT(b.invocation->measurement.totalCpu > billedA * 2);
+  KJ_EXPECT(server.compilations.load() == 1);
 }
 
 struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
@@ -149,6 +203,19 @@ KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
     // The completed total crosses the deadline before the watchdog samples it.
     turn.finish(allowanceNs);
     KJ_EXPECT(outgoing.load() == LimitCause::CPU);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    std::atomic<LimitCause> ended = LimitCause::NONE;
+    memory->store(LimitCause::MEMORY);
+    CpuExecution turn(lock.v8Isolate, ended, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    const auto until = nowNs() + 1000000000;
+    while (ended.load() == LimitCause::NONE && nowNs() < until)
+      std::this_thread::yield();
+    turn.finish(uint64_t{0});
+    memory->store(LimitCause::NONE);
+    KJ_EXPECT(turn.entry.terminatedAt != 0 && ended.load() == LimitCause::MEMORY);
     KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
   });
   isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
@@ -210,6 +277,19 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(rejected.get() >= 0);
   node = nullptr;
 
+  // An otherwise lingering owner releases its resident pin on reclaim.
+  bool idle = false;
+  const auto deadline = nowNs() + 750000000;
+  auto& owner = *server.ordinaryOwners.begin()->second;
+  while (!idle && nowNs() < deadline) {
+    {
+      std::lock_guard lock(owner.mailboxMutex);
+      idle = owner.inFlight == 0;
+    }
+    if (!idle) std::this_thread::yield();
+  }
+  KJ_REQUIRE(idle);
+  KJ_EXPECT(server.retireIdleOrdinaryOwners());
   pollfd exited{server.managerWake, POLLIN, 0};
   KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the quiet owner should exit");
   KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));

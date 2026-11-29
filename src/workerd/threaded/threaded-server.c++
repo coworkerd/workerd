@@ -4881,17 +4881,31 @@ struct ThreadedServer {
       bool nodeCpuHeadroom = true) {
     const auto routingAt = traceForTest() ? nowNs() : 0;
     if (!ready.load(std::memory_order_acquire)) return "startup";
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    const bool injectMemory = ordinaryJoinGateForTest != nullptr &&
+        access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0;
+    const bool injectDescriptors = ordinaryJoinGateForTest != nullptr &&
+        access(kj::str(ordinaryJoinGateForTest, ".descriptors").cStr(), F_OK) == 0;
+#endif
     {
       std::lock_guard lock(ordinaryRssMutex);
       if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
         return "memory-sample-unavailable";
-      if (ordinaryRssBytes > resources->admissionMaximum) {
+      if (ordinaryRssBytes > resources->admissionMaximum
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+          || injectMemory
+#endif
+      ) {
         if (!ordinaryRssReclaim.exchange(true)) wake(managerWake);
         return "memory";
       }
     }
     std::unique_lock lock(registryMutex);
-    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return "descriptors";
+    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+        || injectDescriptors
+#endif
+    ) return "descriptors";
 
     const auto prefix = std::string(route) + "/";
     OrdinaryOwner* target = nullptr;
@@ -5089,6 +5103,16 @@ struct ThreadedServer {
     auto& timer = state.io.provider->getTimer();
     for (;;) {
       std::vector<OrdinaryOwner::Call> incoming;
+      KJ_DEFER({
+        const auto abandoned = std::count_if(incoming.begin(), incoming.end(),
+            [](const auto& call) { return call.socket.get() >= 0; });
+        if (abandoned != 0) {
+          std::lock_guard lock(owner.mailboxMutex);
+          incoming.clear();
+          owner.inFlight -= abandoned;
+          ordinaryDescriptorsReserved -= abandoned;
+        }
+      });
       kj::Maybe<kj::Duration> idleRemaining;
       bool checkRetirement = false;
       {
@@ -5108,7 +5132,7 @@ struct ThreadedServer {
               (unsigned long long)call.routingAt, (unsigned long long)call.queuedAt,
               (unsigned long long)nowNs());
         }
-        state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::defer([&] {
+        auto settled = kj::defer([&] {
           std::lock_guard lock(owner.mailboxMutex);
           --ordinaryDescriptorsReserved;
           ++owner.served;
@@ -5116,7 +5140,8 @@ struct ThreadedServer {
             owner.idleSince = nowNs();
             wakeOwner(owner);
           }
-        })));
+        });
+        state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
       kj::byte notifications[256];
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
