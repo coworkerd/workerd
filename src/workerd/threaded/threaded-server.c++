@@ -5167,26 +5167,38 @@ struct ThreadedServer {
     return (128ull << 10) + bufferBytes(SO_SNDBUF) + bufferBytes(SO_RCVBUF);
   }
 
-  bool registerExecutionSocket(kj::AutoCloseFd& socket, kj::ArrayPtr<const char> preface) {
-    if (!ready.load(std::memory_order_acquire)) return false;
+  using RegistrationResource = threaded::rpc::NativeResource;
+
+  static RegistrationResource registrationResource(std::string_view reason) {
+    if (reason == "descriptors" || reason == "home-descriptors") return RegistrationResource::DESCRIPTORS;
+    if (reason == "memory" || reason == "home-memory") return RegistrationResource::MEMORY;
+    if (reason == "threads" || reason == "home-threads" || reason == "home-ceiling")
+      return RegistrationResource::THREADS;
+    if (reason == "address-space" || reason == "home-address-space")
+      return RegistrationResource::ADDRESS_SPACE;
+    return RegistrationResource::UNSPECIFIED;
+  }
+
+  std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket, kj::ArrayPtr<const char> preface) {
+    if (!ready.load(std::memory_order_acquire)) return RegistrationResource::UNSPECIFIED;
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
     capnp::JsonCodec().decode(preface, offer);
     if (offer.getProcessIdentity() != kj::StringPtr(identity.c_str()) ||
-        offer.getProtocol() != threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) return false;
+        offer.getProtocol() != threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) return RegistrationResource::UNSPECIFIED;
     auto endpoint = ExecutionEndpoint::read(offer.getEndpoint());
     auto colon = identity.rfind(':');
     if (colon == std::string::npos || endpoint.processGeneration == 0 ||
         endpoint.processGeneration != durableNumber(std::string_view(identity).substr(colon + 1)) ||
         endpoint.nodeIncarnation.empty() || endpoint.nodeIncarnation.size() > 64 || endpoint.sessionIncarnation != 0 ||
-        endpoint.owner != 0 || endpoint.ownerIncarnation != 0) return false;
+        endpoint.owner != 0 || endpoint.ownerIncarnation != 0) return RegistrationResource::UNSPECIFIED;
     const auto bytes = executionSocketBytes(socket.get());
 
     if (durableAdmission) {
-      if (!offer.isDurableRouteJson()) return false;
+      if (!offer.isDurableRouteJson()) return RegistrationResource::UNSPECIFIED;
       JsonDoc routeDocument(offer.getDurableRouteJson());
       auto route = readDurableRoute(routeDocument.get());
-      if (route.open.generation != endpoint.processGeneration) return false;
+      if (route.open.generation != endpoint.processGeneration) return RegistrationResource::UNSPECIFIED;
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
       std::lock_guard lock(durableRoutingMutex);
@@ -5195,7 +5207,7 @@ struct ThreadedServer {
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       if (unassigned) {
         if (getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") == nullptr ||
-            durableAdmission->hasTree(route.key)) return false;
+            durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
         const auto now = server::DurableAdmission::Clock::now();
         reapDurableHomes(now);
         homeId = findDurableHome(route, database, now);
@@ -5206,16 +5218,18 @@ struct ThreadedServer {
             .memory = HOME_RESERVATION.memory + amount.memory,
           };
           const char* refusal = nullptr;
-          if (durableAdmission->auxiliaryRefusal(total) || !canStartDurableHome(database, now, refusal)) return false;
+          if (auto blocked = durableAdmission->auxiliaryRefusal(total)) return registrationResource(blocked);
+          if (!canStartDurableHome(database, now, refusal)) return registrationResource(refusal);
           homeId = startDurableHome(refusal);
-          if (!homeId) return false;
+          if (!homeId) return registrationResource(refusal);
         }
       }
       auto found = durableHomes.find(*homeId);
-      if (found == durableHomes.end()) return false;
+      if (found == durableHomes.end()) return RegistrationResource::UNSPECIFIED;
       auto& thread = *found->second;
       auto& home = *thread.home;
-      if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return false;
+      if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return RegistrationResource::UNSPECIFIED;
+      if (auto blocked = durableAdmission->auxiliaryRefusal(amount)) return registrationResource(blocked);
       auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
         std::lock_guard releaseLock(durableRoutingMutex);
         durableAdmission->releaseAuxiliary(amount);
@@ -5223,22 +5237,22 @@ struct ThreadedServer {
       auto& pending = home.executionSockets.emplace_back();
       KJ_DEFER(if (pending.socket.get() < 0) home.executionSockets.pop_back());
       wake(thread.wake);
-      if (!durableAdmission->reserveAuxiliary(amount)) return false;
+      KJ_ASSERT(durableAdmission->reserveAuxiliary(amount));
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
       pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
         unassigned && home.reservedTrees == 0, offer.getReuseRegisteredSession()};
-      return true;
+      return std::nullopt;
     }
 
-    if (!offer.isOrdinaryRoute()) return false;
+    if (!offer.isOrdinaryRoute()) return RegistrationResource::UNSPECIFIED;
     const auto route = offer.getOrdinaryRoute();
     if (route.size() != 64 || !std::all_of(route.begin(), route.end(),
-        [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return false;
-    if (ordinaryRssRefusal() != nullptr) return false;
+        [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return RegistrationResource::UNSPECIFIED;
+    if (auto blocked = ordinaryRssRefusal()) return registrationResource(blocked);
     const auto prefix = std::string(route.cStr()) + "/";
     std::unique_lock directory(registryMutex);
-    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return false;
+    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
     OrdinaryOwner* target = nullptr;
     bool starting = false;
     for (auto at = ordinaryOwners.lower_bound(prefix);
@@ -5251,15 +5265,15 @@ struct ThreadedServer {
       if (owner.loaded.load(std::memory_order_acquire)) break;
     }
     if (target == nullptr) {
-      if (starting) return false;
+      if (starting) return RegistrationResource::UNSPECIFIED;
       const char* refusal = nullptr;
       target = startOrdinaryOwner(directory, prefix, refusal);
-      if (target == nullptr) return false;
+      if (target == nullptr) return registrationResource(refusal);
     }
     auto& owner = *target;
     std::lock_guard lock(owner.mailboxMutex);
-    if (!owner.accepting() || owner.shrinking ||
-        ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return false;
+    if (!owner.accepting() || owner.shrinking) return RegistrationResource::UNSPECIFIED;
+    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
     auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
       resources->change(bytes, 0, 0, 0);
       --ordinaryDescriptorsReserved;
@@ -5267,13 +5281,13 @@ struct ThreadedServer {
     auto& pending = owner.executionSockets.emplace_back();
     KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
     wakeOwner(owner);
-    if (!reserveOrdinaryBytes(bytes)) return false;
+    if (!reserveOrdinaryBytes(bytes)) return RegistrationResource::MEMORY;
     ++ordinaryDescriptorsReserved;
     credit->held = true;
     endpoint.owner = owner.executionOwner;
     endpoint.ownerIncarnation = owner.generation;
     pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
-    return true;
+    return std::nullopt;
   }
 
   kj::Promise<void> serveExecutionSocket(
@@ -10455,17 +10469,23 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
           if (newline == std::string::npos) continue;
           kj::AutoCloseFd socket(fd);
           epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-          bool attached = false;
+          using Resource = threaded::rpc::NativeResource;
+          std::optional<Resource> refused = Resource::UNSPECIFIED;
           (void)kj::runCatchingExceptions([&] {
             if (newline + 1 == connection.input.size()) {
-              attached = server.registerExecutionSocket(socket,
+              refused = server.registerExecutionSocket(socket,
                   kj::arrayPtr(connection.input.data() + 1, newline - 1));
             }
           });
           connections.erase(found);
-          if (!attached && socket.get() >= 0) {
-            const char rejected = 'R';
-            (void)!send(socket.get(), &rejected, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+          if (refused && socket.get() >= 0) {
+            const char rejected[] = {'L', static_cast<char>(*refused)};
+            if (*refused == Resource::UNSPECIFIED) {
+              const char unavailable = 'R';
+              (void)!send(socket.get(), &unavailable, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+            } else {
+              (void)!send(socket.get(), rejected, sizeof(rejected), MSG_DONTWAIT | MSG_NOSIGNAL);
+            }
           }
           continue;
         }

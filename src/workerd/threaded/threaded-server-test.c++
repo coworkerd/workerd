@@ -291,11 +291,17 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     auto [nativeChild, nativeNode] = socket();
     offer.getEndpoint().setProcessGeneration(2);
     auto wrongGeneration = capnp::JsonCodec().encode(offer.asReader());
-    KJ_EXPECT(!server.registerExecutionSocket(nativeChild, wrongGeneration.asArray()));
+    using Resource = threaded::rpc::NativeResource;
+    KJ_EXPECT(server.registerExecutionSocket(nativeChild, wrongGeneration.asArray()) ==
+        Resource::UNSPECIFIED);
     offer.getEndpoint().setProcessGeneration(1);
     auto request = capnp::JsonCodec().encode(offer.asReader());
-    KJ_REQUIRE(server.registerExecutionSocket(nativeChild, request.asArray()));
+    KJ_REQUIRE(!server.registerExecutionSocket(nativeChild, request.asArray()));
     KJ_EXPECT(nativeChild.get() < 0);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == server.ordinaryDescriptorBudget);
+    auto [limited, limitedPeer] = socket();
+    KJ_EXPECT(server.registerExecutionSocket(limited, request.asArray()) == Resource::DESCRIPTORS);
+    KJ_EXPECT(limited.get() >= 0);
     KJ_EXPECT(server.ordinaryDescriptorsReserved == server.ordinaryDescriptorBudget);
     auto io = kj::setupAsyncIo();
     auto& timer = io.provider->getTimer();
