@@ -68,6 +68,7 @@
 
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
+#include <capnp/membrane.h>
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize-async.h>
 #include <kj/async-io.h>
@@ -2040,7 +2041,7 @@ class DurableActorHooks;
 
 struct ExecutionEndpoint {
   uint64_t nodeOwner;
-  uint64_t nodeIncarnation;
+  std::string nodeIncarnation;
   uint64_t processGeneration;
   uint64_t owner;
   uint64_t ownerIncarnation;
@@ -2049,13 +2050,13 @@ struct ExecutionEndpoint {
   bool operator==(const ExecutionEndpoint&) const = default;
 
   static ExecutionEndpoint read(threaded::rpc::NativeExecutionEndpoint::Reader value) {
-    return {value.getNodeOwner(), value.getNodeIncarnation(), value.getProcessGeneration(),
+    return {value.getNodeOwner(), value.getNodeIncarnation().cStr(), value.getProcessGeneration(),
       value.getExecutionOwner(), value.getExecutionIncarnation(), value.getSessionIncarnation()};
   }
 
   void write(threaded::rpc::NativeExecutionEndpoint::Builder value) const {
     value.setNodeOwner(nodeOwner);
-    value.setNodeIncarnation(nodeIncarnation);
+    value.setNodeIncarnation(nodeIncarnation.c_str());
     value.setProcessGeneration(processGeneration);
     value.setExecutionOwner(owner);
     value.setExecutionIncarnation(ownerIncarnation);
@@ -2076,29 +2077,6 @@ struct IncomingExecutionSocket {
   kj::Own<ExecutionTransportCredit> credit;
   kj::AutoCloseFd socket;
   ExecutionEndpoint endpoint;
-};
-
-// The registration increment hands the stream to its owner before constructing RPC state.
-// Dispatch is added separately; a matched refusal here proves that nothing started.
-class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
-public:
-  explicit RegisteredExecutionBootstrap(ExecutionEndpoint endpoint): endpoint(endpoint) {}
-
-  kj::Promise<void> open(OpenContext context) override {
-    auto attempt = context.getParams().getAttempt();
-    KJ_REQUIRE(ExecutionEndpoint::read(attempt.getEndpoint()) == endpoint &&
-        attempt.getInvocationId().size() > 0 && attempt.getSequence() > lastSequence,
-        "native execution attempt does not belong to this session");
-    lastSequence = attempt.getSequence();
-    auto result = context.getResults().initResult();
-    result.setAttempt(attempt);
-    result.initRefused().setReason(threaded::rpc::NativeExecutionRefusal::UNAVAILABLE);
-    return kj::READY_NOW;
-  }
-
-private:
-  const ExecutionEndpoint endpoint;
-  uint64_t lastSequence = 0;
 };
 
 struct ThreadState {
@@ -2126,7 +2104,7 @@ struct ThreadState {
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
-  std::set<std::pair<uint64_t, uint64_t>> executionPeers;
+  std::set<std::pair<uint64_t, std::string>> executionPeers;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
   kj::Own<server::ThreadedWalLog::HomeChannel> wal;
@@ -2186,11 +2164,13 @@ struct ThreadState {
     server::DurableAdmission::Time deadline;
   };
   std::map<uint64_t, AdmissionWalClose> admissionWalClosing;
+  bool stopping = false;
   kj::TaskSet tasks{errors};
 
   ~ThreadState() noexcept(false) {
     // Cancel sessions while the roots and indexes are live. Dropping the roots can enqueue
     // drains from their facet sessions, so cancel those before destroying the task set.
+    stopping = true;
     KJ_DEFER({
       durableRoots.clear();
       tasks.clear();
@@ -2616,19 +2596,29 @@ struct InvocationState: kj::Refcounted {
   Measurement measurement;
 };
 
+struct ExecutionStart {
+  bool began = false;
+  bool canceled = false;
+  void begin() {
+    KJ_REQUIRE(!canceled, "native execution attempt was canceled before execution");
+    began = true;
+  }
+};
+
 class Invocation final: public kj::HttpService {
  public:
   Invocation(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
       kj::String descriptor, Frankenvalue props,
       BudgetLifetime budgetLifetime,
-      kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease)
+      kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease,
+      std::shared_ptr<ExecutionStart> execution = {})
       : server(server),
         state(state),
         background(background),
         descriptor(kj::mv(descriptor)),
         props(kj::mv(props)),
         budgetLifetime(kj::mv(budgetLifetime)),
-        lease(kj::mv(lease)) {}
+        lease(kj::mv(lease)), execution(std::move(execution)) {}
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders &headers,
@@ -2643,6 +2633,7 @@ class Invocation final: public kj::HttpService {
   Frankenvalue props;
   BudgetLifetime budgetLifetime;
   kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
+  std::shared_ptr<ExecutionStart> execution;
   bool used = false;
 };
 
@@ -2651,20 +2642,21 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
   Dispatcher(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
       kj::String descriptor, Frankenvalue props,
       BudgetLifetime budgetLifetime,
-      kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease = kj::none)
+      kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease = kj::none,
+      std::shared_ptr<ExecutionStart> execution = {})
       : server(server),
         state(state),
         background(background),
         descriptor(kj::mv(descriptor)),
         props(kj::mv(props)),
         budgetLifetime(kj::mv(budgetLifetime)),
-        lease(kj::mv(lease)) {}
+        lease(kj::mv(lease)), execution(std::move(execution)) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
     context.initResults().setHttp(state.http.kjToCapnp(
         kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
-            kj::mv(budgetLifetime), kj::mv(lease))));
+            kj::mv(budgetLifetime), kj::mv(lease), std::move(execution))));
     return kj::READY_NOW;
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override;
@@ -2677,6 +2669,7 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
   Frankenvalue props;
   BudgetLifetime budgetLifetime;
   kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
+  std::shared_ptr<ExecutionStart> execution;
   bool used = false;
 };
 
@@ -2719,7 +2712,13 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
 struct DurableAttemptScope {
   kj::Canceler preparing;
   kj::Canceler running;
+  kj::Maybe<kj::Function<void(const kj::Exception&)>> revoke;
   bool ended = false;
+
+  void cancelRunning(const kj::Exception& reason) {
+    KJ_IF_SOME(cancel, revoke) { cancel(reason); }
+    else { running.cancel(reason); }
+  }
 };
 
 // The old transport signals SQL cancellation by half-closing its private FD.
@@ -3055,6 +3054,7 @@ struct ThreadedServer {
     return uint64_t(stack) + guard + (256ull << 10);
   }
   const uint64_t ordinaryOwnerBytes = ordinaryOwnerMemory();
+  std::atomic<uint64_t> nextExecutionSession{0};
   static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 100000000;
   static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 500000000;
   // The reader and writer share this whole-message ceiling. It includes the
@@ -4197,7 +4197,7 @@ struct ThreadedServer {
       for (const auto &[event, reference]: at->second) {
         if (auto attempt = reference.lock()) attempts.push_back(std::move(attempt));
       }
-      for (const auto& attempt: attempts) attempt->running.cancel(reason);
+      for (const auto& attempt: attempts) attempt->cancelRunning(reason);
     }));
   }
 
@@ -4470,7 +4470,7 @@ struct ThreadedServer {
           if (auto socket = reference.lock()) sockets.push_back(std::move(socket));
         }
         for (const auto& session: sockets) {
-          session->running.cancel("the durable socket's object was retired");
+          session->cancelRunning(KJ_EXCEPTION(DISCONNECTED, "the durable socket's object was retired"));
         }
       }
       if (cancelPending || closeSocketSessions || (!explicitClose && ordinarySocket)) {
@@ -5052,12 +5052,13 @@ struct ThreadedServer {
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
     capnp::JsonCodec().decode(preface, offer);
-    if (offer.getProcessIdentity() != kj::StringPtr(identity.c_str())) return false;
+    if (offer.getProcessIdentity() != kj::StringPtr(identity.c_str()) ||
+        offer.getProtocol() != threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) return false;
     auto endpoint = ExecutionEndpoint::read(offer.getEndpoint());
     auto colon = identity.rfind(':');
     if (colon == std::string::npos || endpoint.processGeneration == 0 ||
         endpoint.processGeneration != durableNumber(std::string_view(identity).substr(colon + 1)) ||
-        endpoint.nodeIncarnation == 0 || endpoint.sessionIncarnation == 0 ||
+        endpoint.nodeIncarnation.empty() || endpoint.nodeIncarnation.size() > 64 || endpoint.sessionIncarnation != 0 ||
         endpoint.owner != 0 || endpoint.ownerIncarnation != 0) return false;
     const auto bytes = executionSocketBytes(socket.get());
 
@@ -5085,7 +5086,7 @@ struct ThreadedServer {
       if (!durableAdmission->reserveAuxiliary(amount)) return false;
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
-      pending = {kj::mv(credit), kj::mv(socket), endpoint};
+      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
       return true;
     }
 
@@ -5115,39 +5116,14 @@ struct ThreadedServer {
       credit->held = true;
       endpoint.owner = instance;
       endpoint.ownerIncarnation = owner.generation;
-      pending = {kj::mv(credit), kj::mv(socket), endpoint};
+      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
       return true;
     }
     return false;
   }
 
-  kj::Promise<void> serveExecutionSocket(ThreadState& state, IncomingExecutionSocket incoming) {
-    auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(incoming.socket)).attach(kj::mv(incoming.credit));
-    const auto endpoint = incoming.endpoint;
-    const auto peer = std::pair(endpoint.nodeOwner, endpoint.nodeIncarnation);
-    try {
-      if (!state.executionPeers.insert(peer).second) {
-        const char refused = 'R';
-        co_await stream->write(&refused, 1);
-        co_return;
-      }
-      KJ_DEFER(state.executionPeers.erase(peer));
-      const char accepted = 'A';
-      co_await stream->write(&accepted, 1);
-      capnp::MallocMessageBuilder reply;
-      endpoint.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
-      co_await capnp::writeMessage(*stream, reply);
-      capnp::ReaderOptions options;
-      options.traversalLimitInWords = 4096 / sizeof(capnp::word);
-      capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
-      auto rpc = capnp::makeRpcServer(network,
-          capnp::Capability::Client(kj::heap<RegisteredExecutionBootstrap>(endpoint)));
-      co_await network.onDisconnect();
-    } catch (const kj::Exception& error) {
-      if (error.getType() != kj::Exception::Type::DISCONNECTED)
-        KJ_LOG(INFO, "native execution session registration ended");
-    }
-  }
+  kj::Promise<void> serveExecutionSocket(
+      ThreadState& state, IncomingExecutionSocket incoming, OrdinaryOwner* ordinary = nullptr);
 
   // The routing prefix contains no Worker descriptor. A cold owner receives
   // one bootstrap invocation. Until it publishes its Worker, other claims
@@ -5423,6 +5399,12 @@ struct ThreadedServer {
     }
   }
 
+  void settleOrdinaryCall(OrdinaryOwner& owner, uint64_t now) {
+    std::lock_guard lock(owner.mailboxMutex);
+    --ordinaryDescriptorsReserved;
+    settleOrdinaryAttemptLocked(owner, now);
+  }
+
   void runOrdinaryOwner(OrdinaryOwner& owner, std::promise<const char*>& startup) {
     jsg::IsolateThreadExitScope isolateThreadExit;
     pthread_setname_np(pthread_self(), "cwkd-copy");
@@ -5489,19 +5471,14 @@ struct ThreadedServer {
         }
       }
       if (checkRetirement && retireOrdinaryIfQuiet(owner)) break;
-      for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket)));
+      for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket), &owner));
       for (auto& call: incoming) {
         if (call.queuedAt != 0) {
           fprintf(stderr, "[ordinary-timing] {\"routeAt\":%llu,\"ackAt\":%llu,\"ownerAt\":%llu}\n",
               (unsigned long long)call.routingAt, (unsigned long long)call.queuedAt,
               (unsigned long long)nowNs());
         }
-        auto settled = kj::defer([&] {
-          const auto now = nowNs();
-          std::lock_guard lock(owner.mailboxMutex);
-          --ordinaryDescriptorsReserved;
-          settleOrdinaryAttemptLocked(owner, now);
-        });
+        auto settled = kj::defer([&] { settleOrdinaryCall(owner, nowNs()); });
         state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
       kj::byte notifications[256];
@@ -6298,8 +6275,9 @@ using DurableResponseMark = kj::Function<bool(server::DurableAdmission::Time)>;
 class DurableHttp final: public kj::HttpService {
  public:
   DurableHttp(kj::Own<WorkerInterface> worker, kj::Maybe<DurableSocketStart> socket,
-      kj::Maybe<DurableResponseMark> markResponse)
-      : worker(kj::mv(worker)), socket(kj::mv(socket)), markResponse(kj::mv(markResponse)) {}
+      kj::Maybe<DurableResponseMark> markResponse, std::shared_ptr<ExecutionStart> execution)
+      : worker(kj::mv(worker)), socket(kj::mv(socket)), markResponse(kj::mv(markResponse)),
+        execution(std::move(execution)) {}
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -6307,6 +6285,11 @@ class DurableHttp final: public kj::HttpService {
       kj::AsyncInputStream &body,
       Response &response) override {
     try {
+      if (execution) {
+        KJ_REQUIRE(headers.get(kj::HttpHeaderId::UPGRADE) == kj::none,
+            "WebSocket upgrades are outside the native HTTP preview");
+        execution->begin();
+      }
       if (headers.get(kj::HttpHeaderId::UPGRADE) != kj::none) {
         KJ_IF_SOME(start, socket) {
           beginDurableUpgrade(*start.tree, start.invocation);
@@ -6387,6 +6370,7 @@ class DurableHttp final: public kj::HttpService {
   kj::Own<WorkerInterface> worker;
   kj::Maybe<DurableSocketStart> socket;
   kj::Maybe<DurableResponseMark> markResponse;
+  std::shared_ptr<ExecutionStart> execution;
 };
 
 struct DurableAlarmEvent {
@@ -6580,13 +6564,14 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       kj::Maybe<DurableAlarmEvent> alarm = kj::none,
       kj::Maybe<DurableSocketStart> socket = kj::none,
       kj::Maybe<DurableSocketEvent> socketEvent = kj::none,
-      kj::Maybe<DurableResponseMark> markResponse = kj::none)
+      kj::Maybe<DurableResponseMark> markResponse = kj::none,
+      std::shared_ptr<ExecutionStart> execution = {})
       : state(state),
         worker(kj::mv(worker)),
         bindingSlot(std::move(bindingSlot)),
         bindingIdentity(kj::mv(bindingIdentity)),
         alarm(kj::mv(alarm)), socket(kj::mv(socket)), socketEvent(kj::mv(socketEvent)),
-        markResponse(kj::mv(markResponse)) {}
+        markResponse(kj::mv(markResponse)), execution(std::move(execution)) {}
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
     auto &http = state.http;
@@ -6597,7 +6582,8 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       context.getResults().setHttp(
           http.kjToCapnp(kj::heap<DurableSocketHttp>(kj::mv(worker), kj::mv(event), *state.headers)));
     } else if (state.durableHome) {
-      context.getResults().setHttp(http.kjToCapnp(kj::heap<DurableHttp>(kj::mv(worker), kj::mv(socket), kj::mv(markResponse))));
+      context.getResults().setHttp(http.kjToCapnp(kj::heap<DurableHttp>(
+          kj::mv(worker), kj::mv(socket), kj::mv(markResponse), std::move(execution))));
     } else {
       context.getResults().setHttp(http.kjToCapnp(kj::mv(worker)));
     }
@@ -6615,6 +6601,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
   kj::Maybe<DurableSocketStart> socket;
   kj::Maybe<DurableSocketEvent> socketEvent;
   kj::Maybe<DurableResponseMark> markResponse;
+  std::shared_ptr<ExecutionStart> execution;
 };
 
 class ChannelBootstrap final: public rpc::WorkerdBootstrap::Server {
@@ -7820,6 +7807,7 @@ void startBoundRpcSession(rpc::EventDispatcher::JsRpcSessionResults::Builder res
 }
 
 kj::Promise<void> ChannelDispatcher::jsRpcSession(JsRpcSessionContext context) {
+  KJ_REQUIRE(execution == nullptr, "JS RPC is outside the native HTTP preview");
   KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
   KJ_REQUIRE(alarm == kj::none, "alarm event requires the alarm dispatcher");
   if (bindingSlot) {
@@ -8923,9 +8911,11 @@ std::shared_ptr<ThreadState::WalPreparation> prepareRootWal(
   return preparation;
 }
 
-kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(ThreadedServer& server, ThreadState& state,
+kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
+    ThreadedServer& server, ThreadState& state, kj::TaskSet& background,
     DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
-    kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd) {
+    kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd,
+    std::shared_ptr<ExecutionStart> execution = {}) {
   KJ_REQUIRE(!server.durableLog || server.durableLog->ready(), "durable WAL channel unavailable");
   JsonDoc full(descriptor);
   auto input = full.get();
@@ -9170,7 +9160,7 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(ThreadedServer& 
   }
   if (entry.get() == nullptr) {
     checkSqlDeadline();
-    entry = prepareInvocation(state, state.tasks, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props), std::move(preparation),
+    entry = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props), std::move(preparation),
         nullptr, kj::refcounted<RequestObserver>(), kj::addRef(*root.actor), kj::none, std::move(sqlDeadline))
                 .entry;
   }
@@ -9197,15 +9187,330 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(ThreadedServer& 
   }
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
       std::move(slot), kj::mv(identity), kj::mv(alarm), kj::mv(socket), kj::mv(socketEvent),
-      kj::mv(markResponse)));
+      kj::mv(markResponse), std::move(execution)));
 }
 
 kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
     kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime) {
   KJ_REQUIRE(!used, "one event per durable connection");
   used = true;
-  return prepareDurableAttempt(server, state, std::move(route), ticket, scope, kj::mv(descriptor),
+  return prepareDurableAttempt(server, state, state.tasks, std::move(route), ticket, scope, kj::mv(descriptor),
       kj::mv(props), kj::mv(budgetLifetime), socketFd);
+}
+
+struct ExecutionAbort {
+  kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> failed = kj::mv(signal.promise).fork();
+
+  void cancel(const kj::Exception& reason) {
+    if (signal.fulfiller->isWaiting()) signal.fulfiller->reject(reason.clone());
+  }
+};
+
+class ExecutionRevocation final: public capnp::MembranePolicy, public kj::Refcounted {
+public:
+  ExecutionRevocation(std::shared_ptr<ExecutionAbort> session, std::shared_ptr<ExecutionAbort> attempt)
+      : session(std::move(session)), attempt(std::move(attempt)) {}
+  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
+  kj::Maybe<kj::Promise<void>> onRevoked() override {
+    return whenRevoked();
+  }
+  kj::Promise<void> whenRevoked() { return attempt->failed.addBranch().exclusiveJoin(session->failed.addBranch()); }
+
+private:
+  std::shared_ptr<ExecutionAbort> session;
+  std::shared_ptr<ExecutionAbort> attempt;
+};
+
+struct ExecutionAttemptRecord {
+  explicit ExecutionAttemptRecord(kj::StringPtr invocationId): invocationId(kj::str(invocationId)) {}
+  kj::String invocationId;
+  std::shared_ptr<ExecutionStart> start = std::make_shared<ExecutionStart>();
+  std::shared_ptr<ExecutionAbort> abort = std::make_shared<ExecutionAbort>();
+};
+
+using ExecutionAttemptRegistry = std::map<uint64_t, std::shared_ptr<ExecutionAttemptRecord>>;
+
+struct ExecutionAttemptResources {
+  explicit ExecutionAttemptResources(ThreadState& state): state(state), background(state.errors) {}
+  ~ExecutionAttemptResources() noexcept(false) {
+    KJ_DEFER(if (registry) registry->erase(sequence));
+    KJ_DEFER({
+      KJ_IF_SOME(finish, settle) { finish(); }
+    });
+    background.clear();
+  }
+  ThreadState& state;
+  kj::TaskSet background;
+  kj::Maybe<kj::Function<void()>> settle;
+  std::shared_ptr<ExecutionAttemptRegistry> registry;
+  uint64_t sequence = 0;
+};
+
+// Retain the attempt behind the revocable membrane, through all its exports.
+// Imported capabilities do not retain the attempt's own background task set.
+class ExecutionRetention final: public capnp::MembranePolicy, public kj::Refcounted {
+public:
+  explicit ExecutionRetention(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {}
+  ~ExecutionRetention() noexcept(false) {
+    auto& state = work->state;
+    if (state.stopping) return;
+    state.tasks.add(kj::evalLater([work = kj::mv(work)]() mutable {
+      auto& timer = work->state.io.provider->getTimer();
+      return settleBackground(timer, work->background).attach(kj::mv(work));
+    }));
+  }
+  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
+  capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
+
+private:
+  kj::Own<ExecutionAttemptResources> work;
+};
+
+class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
+public:
+  RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
+      ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session, bool application)
+      : server(server), state(state), owner(owner), endpoint(endpoint),
+        session(std::move(session)), application(application) {}
+
+  kj::Promise<void> open(OpenContext context) override {
+    using Refusal = threaded::rpc::NativeExecutionRefusal;
+    using Owner = threaded::rpc::NativeResourceOwner;
+    using Resource = threaded::rpc::NativeResource;
+    using Admission = server::DurableAdmission;
+    auto params = context.getParams();
+    auto attempt = params.getAttempt();
+    KJ_REQUIRE(attempt.getInvocationId().size() > 0 && attempt.getSequence() > lastSequence,
+        "duplicate or invalid native execution attempt");
+    lastSequence = attempt.getSequence();
+    auto result = context.getResults().initResult();
+    result.setAttempt(attempt);
+    auto refuse = [&](Refusal reason, Owner owner = Owner::UNSPECIFIED, Resource resource = Resource::UNSPECIFIED) {
+      auto refusal = result.initRefused();
+      refusal.setReason(reason);
+      refusal.setOwner(owner);
+      refusal.setResource(resource);
+    };
+    if (ExecutionEndpoint::read(attempt.getEndpoint()) != endpoint) {
+      refuse(Refusal::FENCED);
+      co_return;
+    }
+    if (!server.ready.load(std::memory_order_acquire)) {
+      refuse(Refusal::RETIRING);
+      co_return;
+    }
+    if (!application || params.getCfBlobJson().size() == 0) {
+      refuse(Refusal::UNAVAILABLE);
+      co_return;
+    }
+    // This paired preview covers native HTTP to an already accepting owner.
+    auto descriptor = kj::str(params.getCfBlobJson());
+    JsonDoc document(descriptor);
+    auto input = document.get();
+    KJ_REQUIRE(text(input, "invocationId") == attempt.getInvocationId(),
+        "native execution descriptor names a different attempt");
+    auto size = params.totalSize();
+    const auto bytes = size.wordCount * sizeof(capnp::word);
+    if (bytes > (128ull << 10) || size.capCount > 64) {
+      refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ENVELOPE);
+      co_return;
+    }
+    auto record = std::make_shared<ExecutionAttemptRecord>(attempt.getInvocationId());
+    auto revocation = kj::refcounted<ExecutionRevocation>(session, record->abort);
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->registry = attempts;
+    work->sequence = lastSequence;
+    KJ_ASSERT(attempts->emplace(work->sequence, record).second);
+    capnp::MallocMessageBuilder imported;
+    auto props = params.hasCoworkerdProps()
+        ? readNativeProps(state, capnp::copyIntoMembrane(params.getCoworkerdProps(),
+              imported.getOrphanage(), *revocation).getReader())
+        : Frankenvalue();
+    rpc::EventDispatcher::Client dispatcher = nullptr;
+    bool budgetAccepted = false;
+    if (owner != nullptr) {
+      if (ordinaryRouteKey(input) != state.ordinaryCopy.substr(0, 64)) {
+        refuse(Refusal::FENCED);
+        co_return;
+      }
+      const auto memory = bytes + (16ull << 10);
+      {
+        std::lock_guard directory(server.registryMutex);
+        std::lock_guard lock(owner->mailboxMutex);
+        if (!owner->accepting() || owner->shrinking || owner->generation != endpoint.ownerIncarnation ||
+            owner->instance.load() != endpoint.owner || !owner->loaded.load(std::memory_order_acquire)) {
+          refuse(Refusal::FENCED);
+          co_return;
+        }
+        kj::Function<void()> settle = [owner = owner, &server = server, memory] {
+          const auto now = nowNs();
+          std::lock_guard lock(owner->mailboxMutex);
+          server.resources->change(memory, 0, 0, 0);
+          server.settleOrdinaryAttemptLocked(*owner, now);
+        };
+        if (!server.reserveOrdinaryBytes(memory)) {
+          refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
+          co_return;
+        }
+        server.claimOrdinaryAttemptLocked(*owner);
+        work->settle = kj::mv(settle);
+      }
+      kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
+      if (params.hasLease()) lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
+      auto budget = std::make_shared<capnp::Capability::Client>(
+          capnp::reverseMembrane(params.getBudgetLifetime(), revocation->addRef()));
+      dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
+          kj::mv(descriptor), kj::mv(props), std::move(budget), kj::mv(lease), record->start));
+    } else {
+      auto durable = field(input, "durableTestRoute");
+      auto route = readDurableRoute(durable);
+      KJ_REQUIRE(route.invocation == attempt.getInvocationId().cStr(),
+          "native durable route names a different attempt");
+      if (route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX) ||
+          field(input, "sqlDeadlineMonotonicNs").isString() || field(input, "durableAlarm").isObject() ||
+          field(input, "durableSocket").isObject()) {
+        refuse(Refusal::UNAVAILABLE);
+        co_return;
+      }
+      const auto deadlineNs = durableNumber(durable, "expiresMonotonicNs");
+      KJ_REQUIRE(deadlineNs <= uint64_t(INT64_MAX), "invalid native durable deadline");
+      const auto deadline = Admission::Time(std::chrono::duration_cast<Admission::Clock::duration>(
+          std::chrono::nanoseconds(deadlineNs)));
+      auto scope = std::make_shared<DurableAttemptScope>();
+      scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
+      std::optional<Admission::Ticket> reserved;
+      KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, false));
+      {
+        std::lock_guard lock(server.durableRoutingMutex);
+        auto found = server.durableHomes.find(state.durableHome);
+        if (found == server.durableHomes.end() || state.durableHome != endpoint.owner ||
+            found->second->home->stopping || found->second->home->reclaiming ||
+            found->second->home->releaseWarmCopy || found->second->home->pressure.resetting()) {
+          refuse(Refusal::FENCED);
+          co_return;
+        }
+        auto admission = server.durableAdmission->queueForHome(
+            route.key, route.open, state.durableHome, bytes, deadline, Admission::Clock::now());
+        if (!admission.ticket) {
+          if (admission.status == Admission::Status::OVERLOADED) {
+            const auto resource = std::string_view(admission.refusal != nullptr ? admission.refusal : "");
+            if (resource == "mailbox-bytes") refuse(Refusal::CAPACITY, Owner::MAILBOX, Resource::MEMORY);
+            else if (resource == "memory") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+            else if (resource == "address-space") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ADDRESS_SPACE);
+            else KJ_FAIL_REQUIRE("unrecognized shared durable admission resource");
+          } else {
+            refuse(admission.status == Admission::Status::EXPIRED ? Refusal::LEASE_EXPIRED : Refusal::FENCED);
+          }
+          co_return;
+        }
+        reserved = *admission.ticket;
+        ++found->second->home->activity;
+      }
+      const auto ticket = *reserved;
+      work->settle = [&server = server, &state = state, scope, ticket] {
+        auto found = state.durableAttempts.find(ticket.tree);
+        if (found != state.durableAttempts.end()) {
+          found->second.erase(ticket.event);
+          if (found->second.empty()) state.durableAttempts.erase(found);
+        }
+        scope->ended = true;
+        server.settleDurableAttempt(state, ticket, false);
+      };
+      reserved.reset();
+      KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
+      const auto budgetTicket = params.getBudgetTicket();
+      auto budget = server.retainDurableBudget(budgetTicket);
+      auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
+          std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
+      const auto remaining = deadline - Admission::Clock::now();
+      auto& timer = state.io.provider->getTimer();
+      preparation = timer.timeoutAfter(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
+          kj::mv(preparation));
+      dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
+          .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
+      budgetAccepted = budgetTicket != 0;
+    }
+    auto prepared = result.initPrepared();
+    auto retained = capnp::membrane(kj::mv(dispatcher), kj::refcounted<ExecutionRetention>(kj::mv(work)));
+    prepared.setDispatcher(capnp::membrane(kj::mv(retained), kj::mv(revocation)));
+    prepared.setBudgetAccepted(budgetAccepted);
+  }
+
+  kj::Promise<void> cancel(CancelContext context) override {
+    using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+    const auto attempt = context.getParams().getAttempt();
+    auto result = context.getResults();
+    result.setAttempt(attempt);
+    auto at = attempts->find(attempt.getSequence());
+    if (ExecutionEndpoint::read(attempt.getEndpoint()) != endpoint || at == attempts->end() ||
+        at->second->invocationId != attempt.getInvocationId()) {
+      result.setDisposition(Disposition::UNKNOWN);
+      return kj::READY_NOW;
+    }
+    auto& record = *at->second;
+    record.start->canceled = true;
+    result.setDisposition(record.start->began ? Disposition::EXECUTED : Disposition::BEFORE_EXECUTION);
+    record.abort->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution attempt canceled"));
+    return kj::READY_NOW;
+  }
+
+private:
+  ThreadedServer& server;
+  ThreadState& state;
+  ThreadedServer::OrdinaryOwner* const owner;
+  const ExecutionEndpoint endpoint;
+  std::shared_ptr<ExecutionAbort> session;
+  std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
+  bool application;
+  uint64_t lastSequence = 0;
+};
+
+kj::Promise<void> ThreadedServer::serveExecutionSocket(
+    ThreadState& state, IncomingExecutionSocket incoming, OrdinaryOwner* ordinary) {
+  auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(incoming.socket)).attach(kj::mv(incoming.credit));
+  auto endpoint = std::move(incoming.endpoint);
+  const auto peer = std::pair(endpoint.nodeOwner, endpoint.nodeIncarnation);
+  try {
+    if (!state.executionPeers.insert(peer).second) {
+      const kj::byte refused = 'R';
+      co_await stream->write(kj::arrayPtr(&refused, 1));
+      co_return;
+    }
+    KJ_DEFER(state.executionPeers.erase(peer));
+    endpoint.sessionIncarnation = ++nextExecutionSession;
+    KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
+    const kj::byte accepted = 'A';
+    co_await stream->write(kj::arrayPtr(&accepted, 1));
+    capnp::MallocMessageBuilder reply;
+    endpoint.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
+    co_await capnp::writeMessage(*stream, reply);
+    const bool application = getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
+    capnp::ReaderOptions options;
+    options.traversalLimitInWords = application ? ORDINARY_RPC_WORDS : 4096 / sizeof(capnp::word);
+    auto closed = std::make_shared<ExecutionAbort>();
+    capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+    auto rpc = capnp::makeRpcServer(network, capnp::Capability::Client(
+        kj::heap<RegisteredExecutionBootstrap>(*this, state, ordinary, endpoint, closed, application)));
+    KJ_DEFER(closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed")));
+    co_await network.onDisconnect();
+  } catch (const kj::Exception& error) {
+    if (error.getType() != kj::Exception::Type::DISCONNECTED)
+      KJ_LOG(INFO, "native execution session registration ended");
+  }
 }
 
 kj::Promise<void> DurableBootstrap::startEvent(StartEventContext context) {
@@ -9246,6 +9551,7 @@ kj::Promise<void> DurableBootstrap::startNativeEvent(StartNativeEventContext con
 }
 
 kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
+  KJ_REQUIRE(execution == nullptr, "JS RPC is outside the native HTTP preview");
   KJ_REQUIRE(!used, "one event per invocation");
   used = true;
   JsonDoc document(descriptor);
@@ -9330,6 +9636,8 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     kj::AsyncInputStream &body,
     Response &response) {
   KJ_REQUIRE(!used, "NOT_SUPPORTED: one request per invocation");
+  KJ_REQUIRE(!execution || headers.get(kj::HttpHeaderId::UPGRADE) == kj::none,
+      "WebSocket upgrades are outside the native HTTP preview");
   used = true;
   const auto decodeAt = traceForTest() ? nowNs() : 0;
   JsonDoc document(descriptor);
@@ -9445,6 +9753,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   invocation->measurement.responseEnded = responseEnd.promise.fork();
   KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
   try {
+    if (execution) execution->begin();
     co_await entry->request(method, url, headers, body, checkedResponse);
   } catch (const kj::Exception &error) {
     failure = error.clone();
@@ -9957,6 +10266,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
               (server.durableLog
                       ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 1"
                       : server.durableStorage ? "\r\nX-Coworkerd-Threaded-Role: durable-test" : "") +
+              "\r\nX-Coworkerd-Execution-Session-Protocol: " +
+              std::to_string(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) +
               "\r\nContent-Length: " + std::to_string(body.size()) +
               "\r\nConnection: close\r\n\r\n" + body;
         }

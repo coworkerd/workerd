@@ -284,8 +284,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     capnp::MallocMessageBuilder registration;
     auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
     offer.setProcessIdentity("p0:1");
+    offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
     offer.setOrdinaryRoute(route);
-    const ExecutionEndpoint requested{0, 1, 1, 0, 0, 7};
+    const ExecutionEndpoint requested{0, "fixture-epoch", 1, 0, 0, 0};
     requested.write(offer.initEndpoint());
     auto [nativeChild, nativeNode] = socket();
     offer.getEndpoint().setProcessGeneration(2);
@@ -299,11 +300,11 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     auto io = kj::setupAsyncIo();
     auto& timer = io.provider->getTimer();
     auto stream = io.lowLevelProvider->wrapSocketFd(kj::mv(nativeNode));
-    char accepted;
-    timer.timeoutAfter(5 * kj::SECONDS, stream->read(&accepted, 1)).wait(io.waitScope);
+    kj::byte accepted;
+    timer.timeoutAfter(5 * kj::SECONDS, stream->read(kj::arrayPtr(&accepted, 1))).wait(io.waitScope);
     KJ_REQUIRE(accepted == 'A');
-    const auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
-    const ExecutionEndpoint expected{0, 1, 1, 23, owner.generation, 7};
+    auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
+    const ExecutionEndpoint expected{0, "fixture-epoch", 1, 23, owner.generation, 1};
     KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
     capnp::TwoPartyClient rpc(*stream);
     auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();

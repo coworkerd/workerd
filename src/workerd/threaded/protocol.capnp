@@ -112,7 +112,7 @@ interface NativeLeaseControl @0xbbb54ed58665162a $Cxx.allowCancellation {
 # cannot authenticate an endpoint by itself.
 struct NativeExecutionEndpoint @0xea59bc24874e1293 {
   nodeOwner @0 :UInt64;
-  nodeIncarnation @1 :UInt64;
+  nodeIncarnation @1 :Text;
   processGeneration @2 :UInt64;
   executionOwner @3 :UInt64;
   executionIncarnation @4 :UInt64;
@@ -120,7 +120,11 @@ struct NativeExecutionEndpoint @0xea59bc24874e1293 {
 }
 
 # One bounded JSON line follows the private generation socket's 'S' preface.
-# Only the selected owner fills in executionOwner and executionIncarnation.
+# The node supplies its owner and incarnation and states the expected process
+# generation. The process confirms that generation and assigns the selected
+# execution owner, owner incarnation and session incarnation.
+const nativeExecutionSessionProtocol :UInt16 = 1;
+
 struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   processIdentity @0 :Text;
   endpoint @1 :NativeExecutionEndpoint;
@@ -128,6 +132,7 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
     ordinaryRoute @2 :Text;
     durableRouteJson @3 :Text;
   }
+  protocol @4 :UInt16;
 }
 
 struct NativeExecutionAttempt @0xc86eefa95bc791bd {
@@ -143,6 +148,26 @@ enum NativeExecutionRefusal @0xb92212efddbf25e7 {
   capacity @2;
   leaseExpired @3;
   storageCloseUnconfirmed @4;
+  fenced @5;
+  retiring @6;
+}
+
+enum NativeResourceOwner @0xf317e35d1873ab17 {
+  unspecified @0;
+  node @1;
+  process @2;
+  copy @3;
+  home @4;
+  mailbox @5;
+}
+
+enum NativeResource @0xb0015c042e8fab25 {
+  unspecified @0;
+  memory @1;
+  descriptors @2;
+  threads @3;
+  addressSpace @4;
+  envelope @5;
 }
 
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
@@ -155,9 +180,16 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
-      resource @5 :Text;
+      resource @5 :NativeResource;
+      owner @6 :NativeResourceOwner;
     }
   }
+}
+
+enum NativeExecutionCancelDisposition @0xc8296a02fbbbe34e {
+  unknown @0;
+  beforeExecution @1;
+  executed @2;
 }
 
 interface NativeExecutionSession @0xab2cb2ee744535f9 {
@@ -167,4 +199,7 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   open @0 (attempt :NativeExecutionAttempt, cfBlobJson :Text, coworkerdProps :Props,
            budgetLifetime :Capability, budgetTicket :UInt64, lease :NativeLeaseControl)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
+  # An absent or expired attempt record supplies no proof of non-execution.
+  cancel @1 (attempt :NativeExecutionAttempt)
+      -> (attempt :NativeExecutionAttempt, disposition :NativeExecutionCancelDisposition);
 }
