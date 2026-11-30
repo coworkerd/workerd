@@ -9734,6 +9734,52 @@ private:
   uint64_t lastSequence = 0;
 };
 
+class ObservedExecutionWriter final: public capnp::MessageStream {
+public:
+  explicit ObservedExecutionWriter(kj::AsyncIoStream& socket): stream(socket) {}
+
+  kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
+      kj::ArrayPtr<kj::OwnFd> fds, capnp::ReaderOptions options, kj::ArrayPtr<capnp::word> scratch) override {
+    return stream.tryReadMessage(fds, options, scratch);
+  }
+
+  kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
+      kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) override {
+    const auto size = capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
+    return observe(stream.writeMessage(fds, segments), size, size, framing(segments, size));
+  }
+
+  kj::Promise<void> writeMessages(kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
+    size_t batch = 0, largest = 0, tables = 0;
+    for (auto segments: messages) {
+      const auto size = capnp::computeSerializedSizeInWords(segments) * sizeof(capnp::word);
+      batch += size;
+      largest = kj::max(largest, size);
+      tables += framing(segments, size);
+    }
+    return observe(stream.writeMessages(messages), batch, largest, tables);
+  }
+
+  kj::Maybe<int> getSendBufferSize() override { return stream.getSendBufferSize(); }
+  kj::Promise<void> end() override { return stream.end(); }
+  kj::Maybe<kj::Function<void(size_t, size_t, size_t)>> sample;
+
+private:
+  static size_t framing(kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments, size_t size) {
+    for (auto segment: segments) size -= segment.asBytes().size();
+    return size;
+  }
+
+  kj::Promise<void> observe(kj::Promise<void> write, size_t active, size_t largest, size_t tables) {
+    KJ_IF_SOME(record, sample) { record(active, largest, tables); }
+    return write.attach(kj::defer([this, active, largest, tables] {
+      KJ_IF_SOME(record, sample) { record(active, largest, tables); }
+    }));
+  }
+
+  capnp::AsyncIoMessageStream stream;
+};
+
 kj::Promise<void> ThreadedServer::serveExecutionSocket(
     ThreadState& state, IncomingExecutionSocket incoming, OrdinaryOwner* ordinary) {
   auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(incoming.socket)).attach(kj::mv(incoming.credit));
@@ -9792,12 +9838,28 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       credit->held = true;
       return credit;
     });
-    capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
-    auto rpc = capnp::makeRpcServer(network, capnp::Capability::Client(
+    std::optional<ObservedExecutionWriter> observed;
+    std::optional<capnp::TwoPartyVatNetwork> network;
+    if (getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
+      observed.emplace(*stream);
+      network.emplace(*observed, capnp::rpc::twoparty::Side::SERVER, options);
+      observed->sample = kj::Function<void(size_t, size_t, size_t)>(
+          [&network, endpoint, bulk, trace = coworkerd::native::WireTrace{}](
+              size_t active, size_t largest, size_t framing) mutable {
+        trace.record("child", endpoint.processGeneration, endpoint.owner, endpoint.sessionIncarnation,
+            bulk->writeCredits(), network->getCurrentQueueSize(), active, largest, framing);
+      });
+    } else {
+      network.emplace(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+    }
+    auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
             *this, state, ordinary, endpoint, closed, application, handoff ? &*handoff : nullptr, std::move(bulk))));
-    KJ_DEFER(closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed")));
-    auto disconnected = network.onDisconnect();
+    KJ_DEFER({
+      if (observed) observed->sample = kj::none;
+      closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed"));
+    });
+    auto disconnected = network->onDisconnect();
     if (handoff) {
       auto firstOpen = state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS)
           .then([] { return false; }).exclusiveJoin(kj::mv(handoff->first.promise));
