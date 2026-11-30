@@ -372,6 +372,65 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
 }
 
+KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  JsonDoc descriptor(kj::str(R"({
+    "invocationId":"cancel-before", "workerId":"tenant/worker", "versionId":"v1",
+    "definitionHash":"fixture", "nativeNamespaces":[],
+    "rootPlan":{"versionFingerprint":"fixture"},
+    "rootSelection":{"durableObjectBindings":[]}
+  })"));
+  ThreadedServer::OrdinaryOwner owner(ordinaryRouteKey(descriptor.get()) + "/1");
+  ThreadState state;
+  state.ordinaryCopy = owner.key;
+  owner.published = true;
+  owner.loaded = true;
+  owner.instance = owner.generation = 1;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+  owner.notify = kj::AutoCloseFd(pair[0]);
+  owner.mailbox = kj::AutoCloseFd(pair[1]);
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session =
+      kj::heap<RegisteredExecutionBootstrap>(server, state, &owner, endpoint,
+          std::make_shared<ExecutionAbort>(), true);
+  auto makeAttempt = [&](auto builder, kj::StringPtr invocation) {
+    endpoint.write(builder.initEndpoint());
+    builder.setSequence(1);
+    builder.setInvocationId(invocation);
+  };
+  auto& timer = state.io.provider->getTimer();
+  auto& wait = state.io.waitScope;
+  const auto before = server.resources->memoryReserved.load();
+  auto open = session.openRequest();
+  makeAttempt(open.initAttempt(), "cancel-before");
+  open.setCfBlobJson(descriptor.original);
+  auto receipt = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(wait);
+  KJ_REQUIRE(receipt.getResult().isPrepared());
+  KJ_EXPECT(owner.inFlight == 1);
+  auto dispatcher = receipt.getResult().getPrepared().getDispatcher();
+  auto cancel = [&](kj::StringPtr id) {
+    auto request = session.cancelRequest();
+    makeAttempt(request.initAttempt(), id);
+    return timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait).getDisposition();
+  };
+  using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+  KJ_EXPECT(cancel("another-invocation") == Disposition::UNKNOWN);
+  KJ_EXPECT(owner.inFlight == 1);
+  KJ_EXPECT(cancel("cancel-before") == Disposition::BEFORE_EXECUTION);
+  try {
+    (void)timer.timeoutAfter(5 * kj::SECONDS, dispatcher.getHttpServiceRequest().send()).wait(wait);
+    KJ_FAIL_REQUIRE("the canceled attempt still grants an HTTP service");
+  } catch (const kj::Exception& error) {
+    KJ_EXPECT(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+  KJ_EXPECT(owner.inFlight == 0 && owner.served == 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
+}
+
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
   auto owner = [](const char* key, uint64_t generation) {
