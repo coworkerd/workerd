@@ -228,8 +228,8 @@ KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
 }
 
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
-  constexpr auto route = "test-definition";
-  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC));
   KJ_REQUIRE(managerWake.get() >= 0);
   server.managerWake = managerWake.get();
@@ -276,13 +276,55 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(kj::StringPtr(failure) == "descriptors");
   KJ_EXPECT(rejected.get() >= 0);
   // This fixture exercises a warm owner's handoff. Its socket does not carry RPC.
-  server.ordinaryOwners.begin()->second->loaded = true;
+  auto& owner = *server.ordinaryOwners.begin()->second;
+  owner.instance = 23;
+  owner.loaded = true;
+  ++server.ordinaryDescriptorBudget;
+  {
+    capnp::MallocMessageBuilder registration;
+    auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity("p0:1");
+    offer.setOrdinaryRoute(route);
+    const ExecutionEndpoint requested{0, 1, 1, 0, 0, 7};
+    requested.write(offer.initEndpoint());
+    auto [nativeChild, nativeNode] = socket();
+    offer.getEndpoint().setProcessGeneration(2);
+    auto wrongGeneration = capnp::JsonCodec().encode(offer.asReader());
+    KJ_EXPECT(!server.registerExecutionSocket(nativeChild, wrongGeneration.asArray()));
+    offer.getEndpoint().setProcessGeneration(1);
+    auto request = capnp::JsonCodec().encode(offer.asReader());
+    KJ_REQUIRE(server.registerExecutionSocket(nativeChild, request.asArray()));
+    KJ_EXPECT(nativeChild.get() < 0);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == server.ordinaryDescriptorBudget);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    auto stream = io.lowLevelProvider->wrapSocketFd(kj::mv(nativeNode));
+    char accepted;
+    timer.timeoutAfter(5 * kj::SECONDS, stream->read(&accepted, 1)).wait(io.waitScope);
+    KJ_REQUIRE(accepted == 'A');
+    const auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
+    const ExecutionEndpoint expected{0, 1, 1, 23, owner.generation, 7};
+    KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
+    capnp::TwoPartyClient rpc(*stream);
+    auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
+    for (uint64_t sequence: {1u, 2u}) {
+      auto open = bootstrap.openRequest();
+      auto attempt = open.initAttempt();
+      expected.write(attempt.initEndpoint());
+      attempt.setSequence(sequence);
+      attempt.setInvocationId("registration-probe");
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(io.waitScope);
+      KJ_EXPECT(reply.getResult().getAttempt().getSequence() == sequence);
+      KJ_EXPECT(reply.getResult().isRefused());
+    }
+    std::lock_guard lock(owner.mailboxMutex);
+    KJ_EXPECT(owner.inFlight == 1, "registration claims no ordinary invocation");
+  }
   node = nullptr;
 
   // An otherwise lingering owner releases its resident pin on reclaim.
   bool idle = false;
   const auto deadline = nowNs() + 750000000;
-  auto& owner = *server.ordinaryOwners.begin()->second;
   while (!idle && nowNs() < deadline) {
     {
       std::lock_guard lock(owner.mailboxMutex);

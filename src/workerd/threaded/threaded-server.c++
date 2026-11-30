@@ -69,6 +69,7 @@
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
 #include <capnp/rpc-twoparty.h>
+#include <capnp/serialize-async.h>
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
@@ -2037,6 +2038,69 @@ void trimIdleObjectSqlite(DurableTreeContext &tree);
 bool hasDurableWalRegistrations(const DurableTreeContext& tree);
 class DurableActorHooks;
 
+struct ExecutionEndpoint {
+  uint64_t nodeOwner;
+  uint64_t nodeIncarnation;
+  uint64_t processGeneration;
+  uint64_t owner;
+  uint64_t ownerIncarnation;
+  uint64_t sessionIncarnation;
+
+  bool operator==(const ExecutionEndpoint&) const = default;
+
+  static ExecutionEndpoint read(threaded::rpc::NativeExecutionEndpoint::Reader value) {
+    return {value.getNodeOwner(), value.getNodeIncarnation(), value.getProcessGeneration(),
+      value.getExecutionOwner(), value.getExecutionIncarnation(), value.getSessionIncarnation()};
+  }
+
+  void write(threaded::rpc::NativeExecutionEndpoint::Builder value) const {
+    value.setNodeOwner(nodeOwner);
+    value.setNodeIncarnation(nodeIncarnation);
+    value.setProcessGeneration(processGeneration);
+    value.setExecutionOwner(owner);
+    value.setExecutionIncarnation(ownerIncarnation);
+    value.setSessionIncarnation(sessionIncarnation);
+  }
+};
+
+struct ExecutionTransportCredit {
+  explicit ExecutionTransportCredit(kj::Function<void()> release): release(kj::mv(release)) {}
+  ~ExecutionTransportCredit() noexcept(false) {
+    if (held) release();
+  }
+  kj::Function<void()> release;
+  bool held = false;
+};
+
+struct IncomingExecutionSocket {
+  kj::Own<ExecutionTransportCredit> credit;
+  kj::AutoCloseFd socket;
+  ExecutionEndpoint endpoint;
+};
+
+// The registration increment hands the stream to its owner before constructing RPC state.
+// Dispatch is added separately; a matched refusal here proves that nothing started.
+class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
+public:
+  explicit RegisteredExecutionBootstrap(ExecutionEndpoint endpoint): endpoint(endpoint) {}
+
+  kj::Promise<void> open(OpenContext context) override {
+    auto attempt = context.getParams().getAttempt();
+    KJ_REQUIRE(ExecutionEndpoint::read(attempt.getEndpoint()) == endpoint &&
+        attempt.getInvocationId().size() > 0 && attempt.getSequence() > lastSequence,
+        "native execution attempt does not belong to this session");
+    lastSequence = attempt.getSequence();
+    auto result = context.getResults().initResult();
+    result.setAttempt(attempt);
+    result.initRefused().setReason(threaded::rpc::NativeExecutionRefusal::UNAVAILABLE);
+    return kj::READY_NOW;
+  }
+
+private:
+  const ExecutionEndpoint endpoint;
+  uint64_t lastSequence = 0;
+};
+
 struct ThreadState {
   kj::AsyncIoContext io = kj::setupAsyncIo();
   Entropy entropy;
@@ -2062,6 +2126,7 @@ struct ThreadState {
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
+  std::set<std::pair<uint64_t, uint64_t>> executionPeers;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
   kj::Own<server::ThreadedWalLog::HomeChannel> wal;
@@ -2887,6 +2952,7 @@ struct ThreadedServer {
       server::DurablePressure pressure;
       std::atomic<bool> walFull{false};
       std::vector<DurableIncoming> incoming;
+      std::vector<IncomingExecutionSocket> executionSockets;
       std::set<uint64_t> resident;
       std::map<uint64_t, server::DurableAdmission::Time> idleObjects;
       uint64_t databaseLastUse = 0;
@@ -2927,6 +2993,7 @@ struct ThreadedServer {
     // mailbox callback only takes this owner's lock.
     std::mutex mailboxMutex;
     std::vector<Call> incoming;
+    std::vector<IncomingExecutionSocket> executionSockets;
     uint64_t inFlight = 0;
     uint64_t idleSince = nowNs();
     bool detaching = false;
@@ -4968,6 +5035,120 @@ struct ThreadedServer {
   static constexpr const char* ORDINARY_LOAD_PENDING = "copy-load-pending";
   static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
 
+  static uint64_t executionSocketBytes(int fd) {
+    auto bufferBytes = [&](int option) {
+      int bytes = 0;
+      socklen_t size = sizeof(bytes);
+      KJ_SYSCALL(getsockopt(fd, SOL_SOCKET, option, &bytes, &size));
+      KJ_REQUIRE(size == sizeof(bytes) && bytes > 0, "invalid Unix socket buffer size");
+      return uint64_t(bytes);
+    };
+    // Include read-ahead and RPC and registration metadata, in addition to the socket buffers.
+    return (128ull << 10) + bufferBytes(SO_SNDBUF) + bufferBytes(SO_RCVBUF);
+  }
+
+  bool registerExecutionSocket(kj::AutoCloseFd& socket, kj::ArrayPtr<const char> preface) {
+    if (!ready.load(std::memory_order_acquire)) return false;
+    capnp::MallocMessageBuilder message;
+    auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
+    capnp::JsonCodec().decode(preface, offer);
+    if (offer.getProcessIdentity() != kj::StringPtr(identity.c_str())) return false;
+    auto endpoint = ExecutionEndpoint::read(offer.getEndpoint());
+    auto colon = identity.rfind(':');
+    if (colon == std::string::npos || endpoint.processGeneration == 0 ||
+        endpoint.processGeneration != durableNumber(std::string_view(identity).substr(colon + 1)) ||
+        endpoint.nodeIncarnation == 0 || endpoint.sessionIncarnation == 0 ||
+        endpoint.owner != 0 || endpoint.ownerIncarnation != 0) return false;
+    const auto bytes = executionSocketBytes(socket.get());
+
+    if (durableAdmission) {
+      if (!offer.isDurableRouteJson()) return false;
+      JsonDoc routeDocument(offer.getDurableRouteJson());
+      auto route = readDurableRoute(routeDocument.get());
+      if (route.open.generation != endpoint.processGeneration) return false;
+      std::lock_guard lock(durableRoutingMutex);
+      auto homeId = durableAdmission->assignedHome(route.key, route.open);
+      if (!homeId) return false;
+      auto found = durableHomes.find(*homeId);
+      if (found == durableHomes.end()) return false;
+      auto& thread = *found->second;
+      auto& home = *thread.home;
+      if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return false;
+      const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
+      auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
+        std::lock_guard releaseLock(durableRoutingMutex);
+        durableAdmission->releaseAuxiliary(amount);
+      });
+      auto& pending = home.executionSockets.emplace_back();
+      KJ_DEFER(if (pending.socket.get() < 0) home.executionSockets.pop_back());
+      wake(thread.wake);
+      if (!durableAdmission->reserveAuxiliary(amount)) return false;
+      credit->held = true;
+      endpoint.owner = endpoint.ownerIncarnation = *homeId;
+      pending = {kj::mv(credit), kj::mv(socket), endpoint};
+      return true;
+    }
+
+    if (!offer.isOrdinaryRoute()) return false;
+    const auto route = offer.getOrdinaryRoute();
+    if (route.size() != 64 || !std::all_of(route.begin(), route.end(),
+        [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return false;
+    const auto prefix = std::string(route.cStr()) + "/";
+    std::lock_guard directory(registryMutex);
+    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return false;
+    for (auto at = ordinaryOwners.lower_bound(prefix);
+         at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
+      auto& owner = *at->second;
+      std::lock_guard lock(owner.mailboxMutex);
+      if (!owner.accepting() || owner.shrinking || !owner.loaded.load(std::memory_order_acquire)) continue;
+      const auto instance = owner.instance.load();
+      if (instance == 0) continue;
+      auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
+        resources->change(bytes, 0, 0, 0);
+        --ordinaryDescriptorsReserved;
+      });
+      auto& pending = owner.executionSockets.emplace_back();
+      KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
+      wakeOwner(owner);
+      if (!reserveOrdinaryBytes(bytes)) return false;
+      ++ordinaryDescriptorsReserved;
+      credit->held = true;
+      endpoint.owner = instance;
+      endpoint.ownerIncarnation = owner.generation;
+      pending = {kj::mv(credit), kj::mv(socket), endpoint};
+      return true;
+    }
+    return false;
+  }
+
+  kj::Promise<void> serveExecutionSocket(ThreadState& state, IncomingExecutionSocket incoming) {
+    auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(incoming.socket)).attach(kj::mv(incoming.credit));
+    const auto endpoint = incoming.endpoint;
+    const auto peer = std::pair(endpoint.nodeOwner, endpoint.nodeIncarnation);
+    try {
+      if (!state.executionPeers.insert(peer).second) {
+        const char refused = 'R';
+        co_await stream->write(&refused, 1);
+        co_return;
+      }
+      KJ_DEFER(state.executionPeers.erase(peer));
+      const char accepted = 'A';
+      co_await stream->write(&accepted, 1);
+      capnp::MallocMessageBuilder reply;
+      endpoint.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
+      co_await capnp::writeMessage(*stream, reply);
+      capnp::ReaderOptions options;
+      options.traversalLimitInWords = 4096 / sizeof(capnp::word);
+      capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+      auto rpc = capnp::makeRpcServer(network,
+          capnp::Capability::Client(kj::heap<RegisteredExecutionBootstrap>(endpoint)));
+      co_await network.onDisconnect();
+    } catch (const kj::Exception& error) {
+      if (error.getType() != kj::Exception::Type::DISCONNECTED)
+        KJ_LOG(INFO, "native execution session registration ended");
+    }
+  }
+
   // The routing prefix contains no Worker descriptor. A cold owner receives
   // one bootstrap invocation. Until it publishes its Worker, other claims
   // stay on loaded owners or wait on the accept loop without a receipt.
@@ -5277,6 +5458,7 @@ struct ThreadedServer {
     startup.set_value(nullptr);
     for (;;) {
       std::vector<OrdinaryOwner::Call> incoming;
+      std::vector<IncomingExecutionSocket> executionSockets;
       KJ_DEFER({
         const auto abandoned = std::count_if(incoming.begin(), incoming.end(),
             [](const auto& call) { return call.socket.get() >= 0; });
@@ -5298,6 +5480,7 @@ struct ThreadedServer {
       {
         std::lock_guard lock(owner.mailboxMutex);
         incoming.swap(owner.incoming);
+        executionSockets.swap(owner.executionSockets);
         if (owner.inFlight == 0) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
@@ -5306,6 +5489,7 @@ struct ThreadedServer {
         }
       }
       if (checkRetirement && retireOrdinaryIfQuiet(owner)) break;
+      for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket)));
       for (auto& call: incoming) {
         if (call.queuedAt != 0) {
           fprintf(stderr, "[ordinary-timing] {\"routeAt\":%llu,\"ackAt\":%llu,\"ownerAt\":%llu}\n",
@@ -5357,14 +5541,18 @@ struct ThreadedServer {
           .exclusiveJoin(state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS))
           .wait(state.io.waitScope);
       std::vector<DurableIncoming> incoming;
+      std::vector<IncomingExecutionSocket> executionSockets;
       {
         std::lock_guard lock(durableRoutingMutex);
         incoming.swap(thread.home->incoming);
+        executionSockets.swap(thread.home->executionSockets);
       }
+      for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket)));
       for (auto& call: incoming) state.tasks.add(startDurableSession(state, std::move(call)));
       retireIdleDurableRoots(state);
       std::lock_guard lock(durableRoutingMutex);
-      if (!state.durableSlot && !state.durableLoad && state.durableAttempts.empty() &&
+      if (thread.home->executionSockets.empty() && !state.durableSlot && !state.durableLoad &&
+          state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
           (!state.wal || !state.wal->hasRegistrations()) &&
           !(databaseVictim && databaseVictim->home == thread.homeId)) {
@@ -9668,6 +9856,25 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         else if (size == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
           close = true;
         if (connection.input.size() > 4096) close = true;
+        if (!close && connection.input.starts_with('S')) {
+          auto newline = connection.input.find('\n');
+          if (newline == std::string::npos) continue;
+          kj::AutoCloseFd socket(fd);
+          epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
+          bool attached = false;
+          (void)kj::runCatchingExceptions([&] {
+            if (newline + 1 == connection.input.size()) {
+              attached = server.registerExecutionSocket(socket,
+                  kj::arrayPtr(connection.input.data() + 1, newline - 1));
+            }
+          });
+          connections.erase(found);
+          if (!attached && socket.get() >= 0) {
+            const char rejected = 'R';
+            (void)!send(socket.get(), &rejected, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+          }
+          continue;
+        }
         if (!close && server.durableAdmission && connection.input.starts_with('D') &&
             connection.input.ends_with('\n')) {
           char receipt = 'S';
