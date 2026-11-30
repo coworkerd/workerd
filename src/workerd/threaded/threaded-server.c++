@@ -4849,7 +4849,7 @@ struct ThreadedServer {
           starting = true;
           continue;
         }
-        if (owner.cpuClock && now - owner.cpuAt >= ORDINARY_OWNER_WINDOW_NS) {
+        if (owner.cpuClock && now >= owner.cpuAt && now - owner.cpuAt >= ORDINARY_OWNER_WINDOW_NS) {
           timespec time;
           if (clock_gettime(*owner.cpuClock, &time) == 0) {
             const uint64_t cpu = uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
