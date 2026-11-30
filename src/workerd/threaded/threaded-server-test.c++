@@ -327,6 +327,37 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
 }
 
+KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  auto owner = [](const char* key, uint64_t generation) {
+    auto result = std::make_unique<ThreadedServer::OrdinaryOwner>(key);
+    result->published = true;
+    result->generation = generation;
+    return result;
+  };
+  auto fenced = owner("route/1", 10);
+  fenced->detaching = true;
+  server.ordinaryOwners.emplace(fenced->key, std::move(fenced));
+  auto active = owner("route/2", 20);
+  active->inFlight = 1;
+  auto& nextIdle = *active;
+  server.ordinaryOwners.emplace(active->key, std::move(active));
+
+  ThreadedServer::OrdinaryJoinSnapshot snapshot;
+  KJ_REQUIRE(server.retireIdleOrdinaryOwners(&snapshot));
+  KJ_REQUIRE(snapshot.size() == 1 && snapshot.front().second == 10);
+  nextIdle.inFlight = 0;
+  server.pruneOrdinaryJoinSnapshot(snapshot);
+  KJ_REQUIRE(snapshot.size() == 1 && !nextIdle.detaching);
+
+  // A join can be followed by a warm reattachment with the same cache key.
+  auto replacement = owner("route/1", 11);
+  auto& accepting = *replacement;
+  server.ordinaryOwners.at("route/1") = std::move(replacement);
+  server.pruneOrdinaryJoinSnapshot(snapshot);
+  KJ_EXPECT(snapshot.empty() && accepting.accepting() && nextIdle.accepting());
+}
+
 KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dwell") {
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
   server.ready = true;

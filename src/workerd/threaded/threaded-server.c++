@@ -4744,6 +4744,14 @@ struct ThreadedServer {
     return awaitingJoin;
   }
 
+  void pruneOrdinaryJoinSnapshot(OrdinaryJoinSnapshot& snapshot) {
+    std::lock_guard lock(registryMutex);
+    std::erase_if(snapshot, [&](const auto& joining) {
+      const auto at = ordinaryOwners.find(joining.first);
+      return at == ordinaryOwners.end() || at->second->generation != joining.second;
+    });
+  }
+
   void manage() {
     pthread_setname_np(pthread_self(), "cwkd-pool");
     if (durableAdmission) {
@@ -4759,11 +4767,7 @@ struct ThreadedServer {
       reapOrdinaryOwners();
       const bool reclaim = resources->reclaimRequested.load() || ordinaryRssReclaim.load();
       if (!reclaimOwners.empty()) {
-        std::lock_guard lock(registryMutex);
-        std::erase_if(reclaimOwners, [&](const auto& joining) {
-          const auto at = ordinaryOwners.find(joining.first);
-          return at == ordinaryOwners.end() || at->second->generation != joining.second;
-        });
+        pruneOrdinaryJoinSnapshot(reclaimOwners);
       } else if (reclaim) {
         retireIdleOrdinaryOwners(&reclaimOwners);
       }
