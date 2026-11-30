@@ -478,7 +478,9 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
     public:
       std::shared_ptr<SqlExecutionBudget> budget;
       std::shared_ptr<SqlExecutionBudget> getSqlExecutionBudget() const override { return budget; }
-    } regulator;
+    };
+    static Regulator regulator;
+    KJ_DEFER(regulator.budget.reset());
     unsigned checks = 0;
     using Cause = SqlExecutionBudget::Cause;
     regulator.budget = std::make_shared<SqlExecutionBudget>(30000000000, [&] {
