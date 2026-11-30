@@ -2078,6 +2078,7 @@ struct IncomingExecutionSocket {
   kj::AutoCloseFd socket;
   ExecutionEndpoint endpoint;
   bool coldDurableHome = false;
+  bool reuseRegisteredSession = false;
 };
 
 struct ThreadState {
@@ -2105,7 +2106,7 @@ struct ThreadState {
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
-  std::set<std::pair<uint64_t, std::string>> executionPeers;
+  std::map<std::pair<uint64_t, std::string>, ExecutionEndpoint> executionPeers;
   uint32_t coldExecutionHandoffs = 0;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
@@ -5129,7 +5130,8 @@ struct ThreadedServer {
       if (!durableAdmission->reserveAuxiliary(amount)) return false;
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
-      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint), unassigned && home.reservedTrees == 0};
+      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
+        unassigned && home.reservedTrees == 0, offer.getReuseRegisteredSession()};
       return true;
     }
 
@@ -9586,7 +9588,21 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
   auto endpoint = std::move(incoming.endpoint);
   const auto peer = std::pair(endpoint.nodeOwner, endpoint.nodeIncarnation);
   try {
-    if (!state.executionPeers.insert(peer).second) {
+    auto sendEndpoint = [&](kj::byte decision, const ExecutionEndpoint& confirmed) -> kj::Promise<void> {
+      capnp::MallocMessageBuilder reply;
+      confirmed.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
+      co_await stream->write(kj::arrayPtr(&decision, 1));
+      co_await capnp::writeMessage(*stream, reply);
+    };
+    auto [at, fresh] = state.executionPeers.try_emplace(peer, endpoint);
+    if (!fresh) {
+      if (incoming.reuseRegisteredSession) {
+        // The same owner authenticates this route against its current peer.
+        // No RPC system or invocation is created on the lookup socket.
+        auto existing = at->second;
+        co_await sendEndpoint('H', existing);
+        co_return;
+      }
       const kj::byte refused = 'R';
       co_await stream->write(kj::arrayPtr(&refused, 1));
       co_return;
@@ -9594,13 +9610,10 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     KJ_DEFER(state.executionPeers.erase(peer));
     endpoint.sessionIncarnation = ++nextExecutionSession;
     KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
+    at->second.sessionIncarnation = endpoint.sessionIncarnation;
     std::optional<ColdExecutionHandoff> handoff;
     if (incoming.coldDurableHome) handoff.emplace(state);
-    const kj::byte accepted = 'A';
-    co_await stream->write(kj::arrayPtr(&accepted, 1));
-    capnp::MallocMessageBuilder reply;
-    endpoint.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
-    co_await capnp::writeMessage(*stream, reply);
+    co_await sendEndpoint('A', endpoint);
     const bool application = getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
     capnp::ReaderOptions options;
     options.traversalLimitInWords = application ? ORDINARY_RPC_WORDS : 4096 / sizeof(capnp::word);
