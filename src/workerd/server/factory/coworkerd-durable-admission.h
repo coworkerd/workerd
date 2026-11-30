@@ -146,6 +146,7 @@ class DurableAdmission {
 
   struct Event {
     uint64_t bytes;
+    uint64_t mailboxBytes;
     Time deadline;
     Phase phase = Phase::WAITING;
     bool socket = false;

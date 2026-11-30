@@ -95,11 +95,13 @@ DurableAdmission::Result DurableAdmission::queueImpl(
     return {.status = Status::OVERLOADED, .newTreeCapacityRefused = newTreeCapacityRefused,
       .refusal = reason};
   };
-  if (bytes > limits.mailboxBytes ||
-      (tree != nullptr && bytes > limits.mailboxBytes - tree->waitingBytes)) {
+  const bool sharedTransport = expectedHome.has_value();
+  const auto entryBytes = sharedTransport ? limits.event.memory : 0;
+  const auto available = limits.mailboxBytes - (tree == nullptr ? 0 : tree->waitingBytes);
+  if (entryBytes > available || bytes > available - entryBytes) {
     return refuse("mailbox-bytes");
   }
-  const bool sharedTransport = expectedHome.has_value();
+  const auto mailboxBytes = entryBytes + bytes;
   if (!sharedTransport && tree != nullptr && tree->waiting >= limits.mailboxDepth) {
     return refuse("mailbox-events");
   }
@@ -135,7 +137,8 @@ DurableAdmission::Result DurableAdmission::queueImpl(
   KJ_ASSERT(nextTree != 0 && nextEvent != 0);
   const uint64_t treeId = newTree ? nextTree++ : existing->second;
   const uint64_t eventId = nextEvent++;
-  Event event{.bytes = bytes, .deadline = deadline, .sharedTransport = sharedTransport};
+  Event event{.bytes = bytes, .mailboxBytes = mailboxBytes, .deadline = deadline,
+    .sharedTransport = sharedTransport};
   if (newTree) {
     Tree fresh{key, open, {}};
     fresh.events.emplace(eventId, event);
@@ -152,9 +155,9 @@ DurableAdmission::Result DurableAdmission::queueImpl(
   }
   counters.reserved = reserved;
   ++tree->waiting;
-  tree->waitingBytes += bytes;
+  tree->waitingBytes += mailboxBytes;
   ++counters.waiting;
-  counters.waitingBytes += bytes;
+  counters.waitingBytes += mailboxBytes;
   return {Status::QUEUED, Ticket{treeId, eventId}, newTree};
 }
 
@@ -415,9 +418,9 @@ bool DurableAdmission::releaseUnassigned(uint64_t tree) {
 
 void DurableAdmission::releaseWaiting(Tree& tree, const Event& event) {
   --tree.waiting;
-  tree.waitingBytes -= event.bytes;
+  tree.waitingBytes -= event.mailboxBytes;
   --counters.waiting;
-  counters.waitingBytes -= event.bytes;
+  counters.waitingBytes -= event.mailboxBytes;
   release(counters.reserved, {.memory = event.bytes});
 }
 
