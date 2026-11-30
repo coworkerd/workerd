@@ -9268,6 +9268,9 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     std::string route;
     bool growth;
     OrdinaryWaitDeadline deadline;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    bool holdReceipt = false;
+#endif
   };
   std::map<int, PendingOrdinary> ordinaryWaiting;
   std::set<std::pair<uint64_t, int>> ordinaryDeadlines;
@@ -9354,6 +9357,12 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       return;
     }
     auto& pending = at->second;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    if (pending.holdReceipt) {
+      if (pending.deadline.expired(nowNs()) != nullptr) closeConnection(connections.find(fd));
+      return;
+    }
+#endif
     kj::AutoCloseFd socket(fd);
     --server.ordinaryDescriptorsReserved;
     auto refusal = pending.deadline.expired(nowNs());
@@ -9499,6 +9508,21 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         kj::AutoCloseFd socket(fd);
         PendingOrdinary pending{std::string(route), growth == 'g',
             {OrdinaryWaitDeadline::beforeReceipt(receiptDeadline)}};
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+        if (server.ordinaryJoinGateForTest != nullptr &&
+            access(kj::str(server.ordinaryJoinGateForTest, ".receipt").cStr(), F_OK) == 0 &&
+            pending.deadline.expired(nowNs()) == nullptr) {
+          // Model a missing admission receipt without pausing the owner, node or listener.
+          pending.holdReceipt = true;
+          pending.deadline.requestBy = std::min(pending.deadline.requestBy, nowNs() + 3000000000);
+          ordinaryDeadlines.emplace(pending.deadline.next(), fd);
+          ordinaryByRoute[pending.route].insert(fd);
+          ordinaryWaiting.emplace(fd, std::move(pending));
+          ++server.ordinaryDescriptorsReserved;
+          (void)socket.release();
+          continue;
+        }
+#endif
         auto refusal = pending.deadline.expired(nowNs());
         if (refusal == nullptr) {
           refusal = envelopeBytes < server.ORDINARY_RPC_WORDS * sizeof(capnp::word)
