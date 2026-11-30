@@ -305,6 +305,14 @@ class WebSocket: public EventTarget {
   // See WebSocketAdapter::getDispatchFailed().
   kj::Ptr<bool> getDispatchFailed();
 
+  struct CloseHandshake {
+    bool received = false;
+    bool sent = false;
+  };
+
+  // Only for a non-hibernating peer. This has the same lifetime as getDispatchFailed().
+  const CloseHandshake& getCloseHandshake();
+
   // For internal use only.
   // We need to access the underlying KJ WebSocket so we can determine the compression configuration
   // it uses (if any).
@@ -588,6 +596,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   bool isHibernatable() override;
   void setObserver(kj::Own<WebSocketObserver> observer) override;
   kj::Ptr<bool> getDispatchFailed() override;
+  const WebSocket::CloseHandshake& getCloseHandshake();
 
   kj::Rc<kj::WebSocket> acceptAsHibernatable(kj::Array<kj::String> tags) override;
   kj::Rc<kj::WebSocket> acceptWithTransport(
@@ -754,6 +763,8 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     //   type alone cannot, since JSG converts a retryable Error to DISCONNECTED.) The request would
     //   then fail with the listener's own exception rather than the pipe's DISCONNECTED.
     kj::Pin<bool> dispatchFailed;
+
+    WebSocket::CloseHandshake closeHandshake;
   };
 
   struct GatedMessage {

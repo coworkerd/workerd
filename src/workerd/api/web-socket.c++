@@ -208,6 +208,10 @@ kj::Ptr<bool> WebSocket::getDispatchFailed() {
   return impl->getDispatchFailed();
 }
 
+const WebSocket::CloseHandshake& WebSocket::getCloseHandshake() {
+  return kj::downcast<LegacyWebSocketAdapter>(*impl).getCloseHandshake();
+}
+
 bool WebSocket::isPeerOf(jsg::Lock& js, const WebSocket& candidate) {
   return kj::downcast<LegacyWebSocketAdapter>(*impl).isPeerOf(js, candidate);
 }
@@ -677,9 +681,11 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
     maybePeerRef = p.tryAddRef(js);
   }
   kj::Maybe<kj::Ptr<bool>> peerDispatchFailed;
+  kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake;
   KJ_IF_SOME(peerRef, maybePeerRef) {
     if (!peerRef->isHibernatable()) {
       peerDispatchFailed = peerRef->getDispatchFailed();
+      peerCloseHandshake = peerRef->getCloseHandshake();
     }
   }
 
@@ -687,6 +693,7 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
       [](kj::Own<kj::WebSocket> self, kj::Own<kj::WebSocket> other,
           kj::Maybe<workerd::jsg::Ref<workerd::api::WebSocket>> maybePeerRef,
           kj::Maybe<kj::Ptr<bool>> peerDispatchFailed,
+          kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake,
           RequestObserver& request) -> kj::Promise<DeferredProxy<void>> {
     // Tear down the IoOwn since we now need to extend the WebSocket to a `DeferredProxy` promise.
     // This works because the `DeferredProxy` ends on the same event loop, but after the request
@@ -765,6 +772,11 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
           KJ_IF_SOME(reason, context.getAbortReason()) {
             kj::throwFatalException(kj::mv(reason));
           }
+          // The handshake lives beside the dispatch flag in the peer's IoContext. Complete
+          // normally only after the peer has received a Close and its own Close write succeeded.
+          const auto& handshake = KJ_ASSERT_NONNULL(peerCloseHandshake);
+          if (handshake.received && handshake.sent) co_return;
+          peerCloseHandshake = kj::none;
           dispatchFailed = nullptr;
           maybePeerRef = kj::none;
           KJ_CO_MAGIC BEGIN_DEFERRED_PROXYING;
@@ -802,8 +814,8 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
 
   auto self = kj::mv(KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>()).ws);
   native.state.init<Released>();
-  return coupleImpl(
-      kj::mv(self), kj::mv(other), kj::mv(maybePeerRef), kj::mv(peerDispatchFailed), request);
+  return coupleImpl(kj::mv(self), kj::mv(other), kj::mv(maybePeerRef), kj::mv(peerDispatchFailed),
+      peerCloseHandshake, request);
 }
 
 void LegacyWebSocketAdapter::accept(
@@ -1200,6 +1212,10 @@ kj::Ptr<bool> LegacyWebSocketAdapter::getDispatchFailed() {
   return farNative->dispatchFailed.asPtr();
 }
 
+const WebSocket::CloseHandshake& LegacyWebSocketAdapter::getCloseHandshake() {
+  return farNative->closeHandshake;
+}
+
 kj::Maybe<kj::String> LegacyWebSocketAdapter::getPreferredExtensions(
     kj::WebSocket::ExtensionsContext ctx) {
   KJ_SWITCH_ONEOF(farNative->state) {
@@ -1502,6 +1518,7 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
         }
         KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
           co_await ws->close(close.code, close.reason);
+          native.closeHandshake.sent = true;
           autoResponse.isClosed = true;
           break;
         }
@@ -1648,6 +1665,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
             }
           }
           KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
+            native.closeHandshake.received = true;
             native.closedIncoming = true;
             if (!allowHalfOpen.toBool() && !native.closedOutgoing && !native.outgoingAborted &&
                 !native.state.is<Released>()) {

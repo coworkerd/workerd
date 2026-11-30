@@ -468,6 +468,15 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
     fetch(request) {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
+      const closeBehavior = request.headers.get("X-Close-Behavior");
+      if (closeBehavior === "throw") {
+        globalThis.addEventListener("error", (event) => {
+          if (event.error?.message === "close listener failed") {
+            globalThis.events += "reported;";
+            event.preventDefault();
+          }
+        });
+      }
       let closeOnClose = false;
       server.addEventListener("error", () => {
         globalThis.events += "error;";
@@ -476,6 +485,10 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
         globalThis.events += `close:${event.code}:${event.wasClean};`;
         if (closeOnClose) {
           server.close();
+        } else if (closeBehavior === "reply") {
+          server.close(event.code, event.reason);
+        } else if (closeBehavior === "throw") {
+          throw new Error("close listener failed");
         }
       });
       server.addEventListener("message", (event) => {
@@ -486,6 +499,8 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
           const error = new Error("listener failed");
           error.retryable = true;
           throw error;
+        } else if (event.data === "send") {
+          server.send("pending");
         }
       });
       if (request.headers.get("X-Close") !== null) {
@@ -496,8 +511,8 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
   };
 )"_kj;
 
-// Whether the Worker closes its end of the WebSocket as soon as it accepts it.
-enum class WorkerClose { NONE, ON_ACCEPT };
+// The Worker's explicit close behavior, independent of automatic replies.
+enum class WorkerClose { NONE, ON_ACCEPT, ON_CLOSE, THROW_ON_CLOSE };
 
 // Whether the Worker runs statelessly or as a Durable Object, which has an output gate.
 enum class WorkerHost { STATELESS, ACTOR };
@@ -508,8 +523,10 @@ class LocalWebSocketRequest {
  public:
   explicit LocalWebSocketRequest(kj::Own<kj::WebSocket> transport,
       WorkerClose workerClose = WorkerClose::NONE,
-      WorkerHost host = WorkerHost::STATELESS)
+      WorkerHost host = WorkerHost::STATELESS,
+      kj::Maybe<CompatibilityFlags::Reader> featureFlags = kj::none)
       : fixture(TestFixture::SetupParams{
+          .featureFlags = featureFlags,
           .mainModuleSource = LOCAL_WEB_SOCKET_SOURCE,
           .actorId = host == WorkerHost::ACTOR
               ? kj::Maybe<Worker::Actor::Id>(kj::str("local-web-socket-test"))
@@ -524,6 +541,10 @@ class LocalWebSocketRequest {
     headers.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
     if (workerClose == WorkerClose::ON_ACCEPT) {
       headers.addPtrPtr("X-Close", "1");
+    } else if (workerClose == WorkerClose::ON_CLOSE) {
+      headers.addPtrPtr("X-Close-Behavior", "reply");
+    } else if (workerClose == WorkerClose::THROW_ON_CLOSE) {
+      headers.addPtrPtr("X-Close-Behavior", "throw");
     }
     request =
         entrypoint
@@ -552,11 +573,13 @@ class LocalWebSocketRequest {
   kj::Promise<void> request = nullptr;
 };
 
-// A transport whose close() completes when the test settles `closeResult`, and which never
-// receives a message.
+// A transport whose close() completes when the test settles `closeResult`. It can deliver one
+// Close from the peer before waiting for further input.
 class ControlledWebSocket final: public kj::WebSocket {
  public:
-  explicit ControlledWebSocket(bool& destroyed): destroyed(destroyed) {}
+  explicit ControlledWebSocket(bool& destroyed, kj::Maybe<Close> peerClose = kj::none)
+      : destroyed(destroyed),
+        peerClose(kj::mv(peerClose)) {}
   ~ControlledWebSocket() noexcept(false) {
     destroyed = true;
   }
@@ -576,6 +599,11 @@ class ControlledWebSocket final: public kj::WebSocket {
     return kj::NEVER_DONE;
   }
   kj::Promise<Message> receive(size_t maxSize) override {
+    KJ_IF_SOME(close, peerClose) {
+      Message message(kj::mv(close));
+      peerClose = kj::none;
+      return kj::mv(message);
+    }
     return kj::NEVER_DONE;
   }
   uint64_t sentByteCount() override {
@@ -592,6 +620,7 @@ class ControlledWebSocket final: public kj::WebSocket {
 
  private:
   bool& destroyed;
+  kj::Maybe<Close> peerClose;
 };
 
 // A Durable Object that accepts the server end of a WebSocketPair for hibernation, records close
@@ -1043,7 +1072,79 @@ KJ_TEST("local WebSocket clean close is reported as a stream disconnect") {
   test.finish();
 
   KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
-  KJ_EXPECT(test.outcome() == EventOutcome::RESPONSE_STREAM_DISCONNECTED);
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
+}
+
+KJ_TEST("a client-first local WebSocket close completes after an explicit or automatic reply") {
+  for (bool automatic: {false, true}) {
+    capnp::MallocMessageBuilder flagsMessage;
+    auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+    flags.setWebSocketAutoReplyToClose(automatic);
+    auto pipe = kj::newTwoWayPipe();
+    LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none),
+        automatic ? WorkerClose::NONE : WorkerClose::ON_CLOSE, WorkerHost::STATELESS,
+        flags.asReader());
+    auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+    KJ_ASSERT(test.response.statusCode == 101);
+
+    auto& waitScope = test.fixture.getWaitScope();
+    peer->close(1000, "done").wait(waitScope);
+    auto message = peer->receive().wait(waitScope);
+    auto& close = message.get<kj::WebSocket::Close>();
+    KJ_EXPECT(close.code == 1000 && close.reason == "done");
+    test.finish();
+    KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+    KJ_EXPECT(test.outcome() == EventOutcome::OK);
+  }
+}
+
+KJ_TEST("a local WebSocket close waits for the pending send and close reply") {
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setWebSocketAutoReplyToClose(true);
+  auto pipe = kj::newTwoWayPipe();
+  LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), WorkerClose::NONE,
+      WorkerHost::STATELESS, flags.asReader());
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  KJ_ASSERT(test.response.statusCode == 101);
+
+  auto& waitScope = test.fixture.getWaitScope();
+  peer->send("send"_kj).wait(waitScope);
+  test.fixture.pollEventLoop();
+  // Leave the Worker's data write unread while sending the peer Close.
+  peer->close(1000, "done").wait(waitScope);
+  test.fixture.pollEventLoop();
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+  KJ_EXPECT(!test.request.poll(waitScope));
+
+  auto pending = peer->receive().wait(waitScope);
+  KJ_EXPECT(pending.get<kj::String>() == "pending");
+  auto message = peer->receive().wait(waitScope);
+  auto& close = message.get<kj::WebSocket::Close>();
+  KJ_EXPECT(close.code == 1000 && close.reason == "done");
+  test.finish();
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
+}
+
+KJ_TEST("a report-only close listener exception does not fail a local WebSocket request") {
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setWebSocketAutoReplyToClose(true);
+  flags.setSpecCompliantDispatchExceptions(true);
+  auto pipe = kj::newTwoWayPipe();
+  LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none),
+      WorkerClose::THROW_ON_CLOSE, WorkerHost::STATELESS, flags.asReader());
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  KJ_ASSERT(test.response.statusCode == 101);
+
+  auto& waitScope = test.fixture.getWaitScope();
+  peer->close(1000, "done").wait(waitScope);
+  auto message = peer->receive().wait(waitScope);
+  auto& close = message.get<kj::WebSocket::Close>();
+  KJ_EXPECT(close.code == 1000 && close.reason == "done");
+  test.finish();
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;reported;");
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
 }
 
 KJ_TEST("hibernatable WebSocket clean close is reported as a stream disconnect") {
@@ -1336,6 +1437,22 @@ KJ_TEST("local WebSocket transport failure ends the request without waiting for 
   KJ_EXPECT(test.outcome() == EventOutcome::EXCEPTION);
 }
 
+KJ_TEST("a disconnect while sending a local WebSocket close reply is not a clean close") {
+  bool transportDestroyed = false;
+  auto transportOwn = kj::heap<ControlledWebSocket>(
+      transportDestroyed, kj::WebSocket::Close{1000, kj::str("done")});
+  auto& transport = *transportOwn;
+  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ON_CLOSE);
+  KJ_ASSERT(test.response.statusCode == 101);
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+  KJ_EXPECT(!test.request.poll(test.fixture.getWaitScope()));
+
+  transport.closeResult.reject(KJ_EXCEPTION(DISCONNECTED, "peer left before the reply"));
+  test.finish();
+  KJ_EXPECT(transportDestroyed);
+  KJ_EXPECT(test.outcome() == EventOutcome::RESPONSE_STREAM_DISCONNECTED);
+}
+
 // When the peer transport is dropped relative to the abort. Both happen before the event loop
 // runs again.
 enum class PeerDrop { BEFORE_ABORT, AFTER_ABORT };
@@ -1369,6 +1486,23 @@ KJ_TEST("aborting a coupled local WebSocket request reports the abort") {
       EventOutcome::EXCEPTION);
   KJ_EXPECT(abortCoupledRequest(cpuLimitException(), PeerDrop::AFTER_ABORT) ==
       EventOutcome::EXCEEDED_CPU);
+}
+
+KJ_TEST("an abort concurrent with a local WebSocket close reply failure retains its outcome") {
+  bool transportDestroyed = false;
+  auto transportOwn = kj::heap<ControlledWebSocket>(
+      transportDestroyed, kj::WebSocket::Close{1000, kj::str("done")});
+  auto& transport = *transportOwn;
+  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ON_CLOSE);
+  KJ_ASSERT(test.response.statusCode == 101);
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+  KJ_EXPECT(!test.request.poll(test.fixture.getWaitScope()));
+
+  transport.closeResult.reject(KJ_EXCEPTION(DISCONNECTED, "peer left before the reply"));
+  KJ_ASSERT_NONNULL(test.observer->coupledContext).abort(cpuLimitException());
+  test.finish();
+  KJ_EXPECT(transportDestroyed);
+  KJ_EXPECT(test.outcome() == EventOutcome::EXCEEDED_CPU);
 }
 
 KJ_TEST("an abort pending with a peer disconnect reports the abort") {
