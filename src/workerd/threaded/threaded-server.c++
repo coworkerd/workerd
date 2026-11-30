@@ -7367,8 +7367,15 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         !server.logPeakQueuedBytes.compare_exchange_weak(peak, queuedLogBytes)) {}
     if (!flushing) {
       flushing = true;
-      IoContext::current().addWaitUntil(kj::evalLater(
-          [self = kj::addRef(*this)]() mutable { return self->flushLogs().attach(kj::mv(self)); }));
+      auto& context = IoContext::current();
+      auto flush = kj::evalLater(
+          [self = kj::addRef(*this)]() mutable { return self->flushLogs().attach(kj::mv(self)); });
+      // A stateless context can reach its idle check while a log post is still in flight.
+      // Track that I/O until the flush finishes or the drain cancels it.
+      if (context.getActor() == kj::none && context.getAbortReason() == kj::none) {
+        flush = flush.attach(context.registerPendingEvent());
+      }
+      context.addWaitUntil(kj::mv(flush));
     }
   }
 
