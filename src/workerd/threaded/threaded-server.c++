@@ -5380,6 +5380,14 @@ struct ThreadedServer {
   }
 
   kj::Promise<kj::String> fetchSource(Json::Reader descriptor, ThreadState &state, Slot &slot) {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    if (!durableStorage && ordinaryJoinGateForTest != nullptr) {
+      const auto gate = kj::str(ordinaryJoinGateForTest, ".load");
+      while (access(gate.cStr(), F_OK) == 0) {
+        co_await state.io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS);
+      }
+    }
+#endif
     if (const char *delay = getenv("COWORKERD_THREADED_SOURCE_DELAY_FOR_TEST")) {
       const auto milliseconds = strtoul(delay, nullptr, 10);
       KJ_REQUIRE(milliseconds <= 10000, "invalid source test delay");
