@@ -5191,7 +5191,6 @@ struct ThreadedServer {
       if (route.open.generation != endpoint.processGeneration) return false;
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
-      if (database && getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr) return false;
       std::lock_guard lock(durableRoutingMutex);
       auto homeId = durableAdmission->assignedHome(route.key, route.open);
       const bool unassigned = !homeId;
@@ -6530,10 +6529,12 @@ struct DurableAlarmEvent {
 class DurableAlarmHttp final: public kj::HttpService {
  public:
   DurableAlarmHttp(
-      kj::Own<WorkerInterface> worker, DurableAlarmEvent event, const kj::HttpHeaderTable &headers)
+      kj::Own<WorkerInterface> worker, DurableAlarmEvent event, const kj::HttpHeaderTable &headers,
+      std::shared_ptr<ExecutionStart> execution)
       : worker(kj::mv(worker)),
         event(kj::mv(event)),
-        headers(headers) {}
+        headers(headers),
+        execution(std::move(execution)) {}
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -6554,6 +6555,7 @@ class DurableAlarmHttp final: public kj::HttpService {
     kj::StringPtr outcome;
     auto confirmedTime = storage.confirmedAlarmTime();
     if (event.clear) {
+      if (execution) execution->begin();
       co_await entry->abandonAlarm(event.scheduledTime);
       co_await gate.wait(nullptr);
       confirmedTime = storage.confirmedAlarmTime();
@@ -6566,6 +6568,7 @@ class DurableAlarmHttp final: public kj::HttpService {
       outcome = "notDue";
     } else {
       WorkerInterface::AlarmResult result;
+      if (execution) execution->begin();
       try {
         result = co_await entry->runAlarm(event.scheduledTime, event.retryCount);
       } catch (const kj::Exception &error) {
@@ -6607,6 +6610,7 @@ class DurableAlarmHttp final: public kj::HttpService {
   kj::Own<WorkerInterface> worker;
   DurableAlarmEvent event;
   const kj::HttpHeaderTable& headers;
+  std::shared_ptr<ExecutionStart> execution;
 };
 
 struct DurableSocketEvent {
@@ -6659,8 +6663,8 @@ DurableSocketEvent readDurableSocketEvent(Json::Reader descriptor, kj::Own<Worke
 class DurableSocketHttp final: public kj::HttpService {
  public:
   DurableSocketHttp(kj::Own<WorkerInterface> worker, DurableSocketEvent event,
-      const kj::HttpHeaderTable& headers)
-      : worker(kj::mv(worker)), event(kj::mv(event)), headers(headers) {}
+      const kj::HttpHeaderTable& headers, std::shared_ptr<ExecutionStart> execution)
+      : worker(kj::mv(worker)), event(kj::mv(event)), headers(headers), execution(std::move(execution)) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders&, kj::AsyncInputStream& body, Response& response) override {
@@ -6668,6 +6672,9 @@ class DurableSocketHttp final: public kj::HttpService {
         url == "http://coworkerd-node/__coworkerd/durable-socket", "invalid socket event");
     KJ_REQUIRE(worker.get() != nullptr, "one call per socket event");
     KJ_REQUIRE(body.tryGetLength() == event.bytes, "invalid durable socket body length");
+    // The node relay holds the queued frame. Charge the whole value when the home reads it.
+    kj::Own<void> frameCredit;
+    if (execution && execution->bulk) frameCredit = execution->bulk->reserveMessage(event.bytes, false);
     auto entry = kj::mv(worker);
     kj::Maybe<api::HibernatableSocketParams> params;
     using Kind = DurableSocketEvent::Kind;
@@ -6688,6 +6695,7 @@ class DurableSocketHttp final: public kj::HttpService {
     }
     auto& manager = kj::downcast<LegacyHibernationManagerImpl>(
         KJ_REQUIRE_NONNULL(event.actor->getHibernationManager()));
+    if (execution) execution->begin();
     co_await manager.dispatchNodeSocket(*entry, kj::mv(event.socketId), event.position,
         event.lastAutoResponse, kj::mv(KJ_ASSERT_NONNULL(params)));
     co_await event.actor->getOutputGate().wait(nullptr);
@@ -6698,6 +6706,7 @@ class DurableSocketHttp final: public kj::HttpService {
   kj::Own<WorkerInterface> worker;
   DurableSocketEvent event;
   const kj::HttpHeaderTable& headers;
+  std::shared_ptr<ExecutionStart> execution;
 };
 
 class ChannelDispatcher final: public rpc::EventDispatcher::Server {
@@ -6720,22 +6729,23 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
     auto &http = state.http;
+    auto bulk = execution ? execution->bulk : nullptr;
+    capnp::HttpService::Client service = nullptr;
     KJ_IF_SOME(event, alarm) {
-      context.getResults().setHttp(
-          http.kjToCapnp(kj::heap<DurableAlarmHttp>(kj::mv(worker), kj::mv(event), *state.headers)));
+      service = http.kjToCapnp(kj::heap<DurableAlarmHttp>(
+          kj::mv(worker), kj::mv(event), *state.headers, std::move(execution)));
     } else KJ_IF_SOME(event, socketEvent) {
-      context.getResults().setHttp(
-          http.kjToCapnp(kj::heap<DurableSocketHttp>(kj::mv(worker), kj::mv(event), *state.headers)));
+      service = http.kjToCapnp(kj::heap<DurableSocketHttp>(
+          kj::mv(worker), kj::mv(event), *state.headers, std::move(execution)));
     } else if (state.durableHome) {
-      auto bulk = execution ? execution->bulk : nullptr;
-      auto service = http.kjToCapnp(kj::heap<DurableHttp>(
+      service = http.kjToCapnp(kj::heap<DurableHttp>(
           kj::mv(worker), kj::mv(socket), kj::mv(markResponse), std::move(execution)));
-      if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
-          kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
-      context.getResults().setHttp(kj::mv(service));
     } else {
-      context.getResults().setHttp(http.kjToCapnp(kj::mv(worker)));
+      service = http.kjToCapnp(kj::mv(worker));
     }
+    if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
+        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+    context.getResults().setHttp(kj::mv(service));
     return kj::READY_NOW;
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override;
@@ -7958,6 +7968,7 @@ void startBoundRpcSession(rpc::EventDispatcher::JsRpcSessionResults::Builder res
 kj::Promise<void> ChannelDispatcher::jsRpcSession(JsRpcSessionContext context) {
   KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
   KJ_REQUIRE(alarm == kj::none, "alarm event requires the alarm dispatcher");
+  KJ_REQUIRE(socketEvent == kj::none, "socket event requires the socket dispatcher");
   if (execution) execution->begin();
   if (bindingSlot) {
     startBoundRpcSession(
@@ -9578,10 +9589,10 @@ public:
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
       const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
+      const bool alarm = field(input, "durableAlarm").isObject();
       const auto budgetTicket = params.getBudgetTicket();
-      if ((database && (!sql || budgetTicket == 0 || getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr)) ||
-          field(input, "durableAlarm").isObject() ||
-          field(input, "durableSocket").isObject()) {
+      if (database && !alarm && (!sql || budgetTicket == 0 ||
+          getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr)) {
         refuse(Refusal::UNAVAILABLE);
         co_return;
       }
