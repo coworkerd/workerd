@@ -2693,6 +2693,7 @@ struct ExecutionStart {
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
   bool canceled = false;
+  bool holdAnsweredForTest = false;
   void begin() {
     KJ_REQUIRE(!canceled, "native execution attempt was canceled before execution");
     began = true;
@@ -2990,6 +2991,19 @@ struct ThreadedServer {
   // Guarded by durableRoutingMutex, like the per-home idle snapshots.
   std::optional<ObjectRetirement> objectVictim;
   std::optional<HomeRetirement> homeVictim;
+  using RegistrationResource = threaded::rpc::NativeResource;
+  using AdmissionTime = server::DurableAdmission::Time;
+  struct SettlingPlacement {
+    enum class Phase { WAITING, FENCED, AVAILABLE, LOST };
+    int fd;
+    HomeRetirement home;
+    AdmissionTime deadline;
+    server::DurableAdmission::Resources waiter;
+    RegistrationResource refusal;
+    Phase phase = Phase::WAITING;
+  };
+  std::map<uint64_t, SettlingPlacement> settlingPlacements;
+  kj::AutoCloseFd settlingWake;
   const char* lastHomeRefusal = nullptr;
   const char* lastDurableRefusal = nullptr;
   uint64_t homeRefusals = 0, homeRetirements = 0, homeResponseSettlingRetries = 0;
@@ -3319,6 +3333,9 @@ struct ThreadedServer {
       KJ_REQUIRE(fd <= INT_MAX, "invalid ordinary RSS descriptor");
       ordinaryRssFd = kj::AutoCloseFd(fd == 0 ? open("/proc/self/statm", O_RDONLY | O_CLOEXEC) : int(fd));
       KJ_REQUIRE(ordinaryRssFd.get() >= 0, "ordinary RSS measurement is unavailable");
+    } else {
+      settlingWake = kj::AutoCloseFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+      KJ_REQUIRE(settlingWake.get() >= 0, "cannot create durable placement notification");
     }
     resources->reclaimWake = managerWake;
     server::coworkerdServing();
@@ -3872,7 +3889,7 @@ struct ThreadedServer {
     bool selectedRunning = false;
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
-      if (home.reclaiming || (homeVictim && homeVictim->home == id) ||
+      if (home.reclaiming || settlingPlacements.contains(id) || (homeVictim && homeVictim->home == id) ||
           (matchingOnly && home.definition != route.open.definition) ||
           home.idleObjects.empty() || home.pressure.resetting() || home.admissionTurnDelayed ||
           now < home.databasePreferredUntil ||
@@ -3921,26 +3938,73 @@ struct ThreadedServer {
     });
   }
 
-  std::optional<HomeRetirement> selectSettlingObjectHome(server::DurableAdmission::Time now) const {
+  std::optional<AdmissionTime> settlingObjectHomeCutoff(const Thread& thread, AdmissionTime now) const {
+    const auto& home = *thread.home;
+    if (now < home.databasePreferredUntil || !homeRetirementCandidate(thread) ||
+        home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) return std::nullopt;
+    auto cutoff = now + std::chrono::seconds(1);
+    bool settling = false;
+    for (auto tree: home.resident) {
+      if (auto deadline = durableAdmission->settlingDeadline(tree, thread.homeId, now)) {
+        cutoff = std::min(cutoff, *deadline);
+        settling = true;
+      } else if (!home.idleObjects.contains(tree) || !durableAdmission->isIdleTree(tree, thread.homeId)) {
+        return std::nullopt;
+      }
+    }
+    return settling ? std::optional(cutoff) : std::nullopt;
+  }
+
+  std::optional<HomeRetirement> selectSettlingObjectHome(AdmissionTime now) const {
     std::optional<HomeRetirement> selected;
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
-      if (now < home.databasePreferredUntil || !homeRetirementCandidate(*thread) ||
-          home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) continue;
+      if (settlingPlacements.contains(id) || (homeVictim && homeVictim->home == id) ||
+          (databaseVictim && databaseVictim->home == id) || (objectVictim && objectVictim->home == id))
+        continue;
       if (selected && durableHomes.at(selected->home)->home->lastUse <= home.lastUse) continue;
-      auto cutoff = now + std::chrono::seconds(1);
-      bool settling = false;
-      const bool all = std::ranges::all_of(home.resident, [&](uint64_t tree) {
-        if (auto deadline = durableAdmission->settlingDeadline(tree, id, now)) {
-          cutoff = std::min(cutoff, *deadline);
-          settling = true;
-          return true;
-        }
-        return home.idleObjects.contains(tree) && durableAdmission->isIdleTree(tree, id);
-      });
-      if (all && settling) selected = HomeRetirement{id, home.activity, cutoff, false};
+      if (auto cutoff = settlingObjectHomeCutoff(*thread, now))
+        selected = HomeRetirement{id, home.activity, *cutoff, false};
     }
     return selected;
+  }
+
+  void notifySettlingPlacement() {
+    if (settlingWake.get() >= 0) wake(settlingWake.get());
+  }
+
+  // The generation and caller descriptor are fixed by the authenticated registration.
+  // Keep the promised home reservation in the ledger until promotion or withdrawal.
+  void releaseSettlingPlacementLocked(std::map<uint64_t, SettlingPlacement>::iterator claim) {
+    durableAdmission->releaseAuxiliary(claim->second.waiter);
+    if (claim->second.phase == SettlingPlacement::Phase::AVAILABLE)
+      durableAdmission->releaseAuxiliary(HOME_RESERVATION);
+    settlingPlacements.erase(claim);
+  }
+
+  void invalidateSettlingPlacementLocked(uint64_t home) {
+    auto claim = settlingPlacements.find(home);
+    if (claim != settlingPlacements.end() && claim->second.phase == SettlingPlacement::Phase::WAITING) {
+      claim->second.phase = SettlingPlacement::Phase::LOST;
+      notifySettlingPlacement();
+    }
+  }
+
+  void cancelSettlingPlacement(uint64_t home, int fd) {
+    std::lock_guard lock(durableRoutingMutex);
+    auto claim = settlingPlacements.find(home);
+    if (claim != settlingPlacements.end() && claim->second.fd == fd)
+      releaseSettlingPlacementLocked(claim);
+  }
+
+  std::optional<AdmissionTime> settlingPlacementDeadline() {
+    std::lock_guard lock(durableRoutingMutex);
+    std::optional<AdmissionTime> earliest;
+    for (const auto& [_, claim]: settlingPlacements) {
+      auto deadline = claim.phase == SettlingPlacement::Phase::WAITING ? claim.home.deadline : claim.deadline;
+      if (!earliest || deadline < *earliest) earliest = deadline;
+    }
+    return earliest;
   }
 
   bool requestHomeRetirement(server::DurableAdmission::Time now, bool database, bool needsCopyCredit) {
@@ -3951,7 +4015,7 @@ struct ThreadedServer {
     Thread* oldest = nullptr;
     for (const auto& [id, thread]: durableHomes) {
       if ((databaseVictim && databaseVictim->home == id) ||
-          (objectVictim && objectVictim->home == id) ||
+          (objectVictim && objectVictim->home == id) || settlingPlacements.contains(id) ||
           now < thread->home->databasePreferredUntil || !canReclaimHome(*thread)) continue;
       if (oldest == nullptr || thread->home->lastUse < oldest->home->lastUse) {
         oldest = thread.get();
@@ -3974,7 +4038,7 @@ struct ThreadedServer {
   bool fenceHome(const HomeRetirement& selected, server::DurableAdmission::Time now) {
     auto& thread = *durableHomes.at(selected.home);
     auto& home = *thread.home;
-    if (homeVictim != selected || now >= selected.deadline ||
+    if (now >= selected.deadline ||
         selected.activity != home.activity || !canReclaimHome(thread)) return false;
     for (auto tree: home.resident) {
       KJ_ASSERT(durableAdmission->stopIdleTree(tree, selected.home));
@@ -4037,6 +4101,7 @@ struct ThreadedServer {
     auto& home = *durableHomes.at(*assigned)->home;
     if (home.pressure.resetting() || home.reclaiming) return HomePlacement::REFUSED;
     ++home.activity;
+    invalidateSettlingPlacementLocked(*assigned);
     return HomePlacement::PLACED;
   }
 
@@ -4140,7 +4205,9 @@ struct ThreadedServer {
       return false;
     }
     const auto finished = durableAdmission->complete(ticket, *assigned);
-    auto &home = *durableHomes.at(*assigned)->home;
+    auto& thread = *durableHomes.at(*assigned);
+    if (settlingPlacements.contains(*assigned)) wake(thread.wake);
+    auto &home = *thread.home;
     if (home.resident.contains(ticket.tree)) {
       if (finished) {
         home.lastUse = kj::max(home.lastUse,
@@ -4231,6 +4298,12 @@ struct ThreadedServer {
     }
   }
 
+  static kj::Promise<void> holdAnsweredForTest(kj::Timer& timer) {
+    const auto deadline = timer.now() + 10 * kj::SECONDS;
+    while (timer.now() < deadline && readDurableLifecycleSetting("hold-response-session") != 0)
+      co_await timer.afterDelay(5 * kj::MILLISECONDS);
+  }
+
   kj::Promise<void> startDurableSession(ThreadState &state, DurableIncoming call) {
     const bool database = call.route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
     KJ_DEFER(settleDurableAttempt(state, call.ticket, database));
@@ -4265,14 +4338,7 @@ struct ThreadedServer {
       // The membrane keeps streams and capabilities alive independently of
       // the timer for the unanswered open.
       co_await scope->running.wrap(kj::mv(serving));
-      if (readDurableLifecycleSetting("hold-response-session") != 0) {
-        auto& timer = state.io.provider->getTimer();
-        const auto testDeadline = timer.now() + 10 * kj::SECONDS;
-        do {
-          co_await timer.afterDelay(5 * kj::MILLISECONDS);
-        } while (timer.now() < testDeadline &&
-            readDurableLifecycleSetting("hold-response-session") != 0);
-      }
+      co_await holdAnsweredForTest(state.io.provider->getTimer());
     } catch (const kj::Exception &error) {
       reportDurableFailureForTest("session", error);
     }
@@ -4325,12 +4391,13 @@ struct ThreadedServer {
   }
 
   bool markDurableResponse(ThreadState& state, server::DurableAdmission::Ticket ticket,
-      server::DurableAdmission::Time completed) {
+      server::DurableAdmission::Time completed, ExecutionStart* execution = nullptr) {
     auto root = state.durableRoots.find(ticket.tree);
     if (root == state.durableRoots.end() || !canRetireAtAdmission(root->second, true)) return false;
     // The fixture releases its gate before the home removes the event. Keep
     // the test mark on the event until finishDurable removes it under this lock.
     const bool holdResponseForTest = readDurableLifecycleSetting("hold-response-session") != 0;
+    if (execution && holdResponseForTest) execution->holdAnsweredForTest = true;
     std::lock_guard lock(durableRoutingMutex);
     durableAdmission->markResponseComplete(ticket, state.durableHome, completed, holdResponseForTest);
     return true;
@@ -4414,7 +4481,14 @@ struct ThreadedServer {
         // The accept loop can release the same tree at the deadline.
         if (durableAdmission->homeFor(tree) == state.durableHome) {
           if (walPending && now < close.deadline) continue;
-          if (walPending) durableAdmissionWalTimeouts.fetch_add(1);
+          if (walPending) {
+            durableAdmissionWalTimeouts.fetch_add(1);
+            auto claim = settlingPlacements.find(state.durableHome);
+            if (claim != settlingPlacements.end() && claim->second.phase == SettlingPlacement::Phase::FENCED) {
+              claim->second.phase = SettlingPlacement::Phase::LOST;
+              notifySettlingPlacement();
+            }
+          }
           // On normal close the home published walFull before returning routing credit.
           if (releaseDurableTree(tree, state.durableHome, true)) {
             state.durableSlot->lastUseNs.store(nowNs());
@@ -4433,16 +4507,29 @@ struct ThreadedServer {
       auto& thread = *durableHomes.at(homeId);
       auto& home = *thread.home;
       home.admissionTurnDelayed = false;
-      if (homeVictim && homeVictim->home == homeId && !home.reclaiming) {
-        const auto canRetire = [](auto& entry) { return canRetireAtAdmission(entry.second); };
-        if (state.durableRoots.size() == home.resident.size() &&
-            std::all_of(state.durableRoots.begin(), state.durableRoots.end(), canRetire) &&
-            fenceHome(*homeVictim, server::DurableAdmission::Clock::now())) {
-          for (auto& [_, root]: state.durableRoots) root.admissionClosing = true;
-        } else {
-          homeVictim.reset();
+      const auto fence = [&](const HomeRetirement& selected, AdmissionTime at) {
+        if (state.durableRoots.size() != home.resident.size() ||
+            !std::ranges::all_of(state.durableRoots, [](auto& root) {
+              return canRetireAtAdmission(root.second);
+            }) || !fenceHome(selected, at)) return false;
+        for (auto& [_, root]: state.durableRoots) root.admissionClosing = true;
+        return true;
+      };
+      const auto at = server::DurableAdmission::Clock::now();
+      if (auto claim = settlingPlacements.find(homeId); claim != settlingPlacements.end() &&
+          claim->second.phase == SettlingPlacement::Phase::WAITING) {
+        auto& waiting = claim->second;
+        if (fence(waiting.home, at)) {
+          waiting.phase = SettlingPlacement::Phase::FENCED;
+          notifySettlingPlacement();
+        } else if (home.activity != waiting.home.activity || at >= waiting.home.deadline ||
+            !settlingObjectHomeCutoff(thread, at)) {
+          waiting.phase = SettlingPlacement::Phase::LOST;
+          notifySettlingPlacement();
         }
       }
+      if (homeVictim && homeVictim->home == homeId && !home.reclaiming && !fence(*homeVictim, at))
+        homeVictim.reset();
       return std::tuple(
           databaseVictim && databaseVictim->home == homeId ? databaseVictim : std::nullopt,
           objectVictim && objectVictim->home == homeId ? objectVictim : std::nullopt,
@@ -4722,6 +4809,7 @@ struct ThreadedServer {
     const auto now = server::DurableHomeLoad::Clock::now();
     if (entering) {
       ++home.activity;
+      invalidateSettlingPlacementLocked(homeId);
       home.load.begin(now);
     } else {
       home.load.end(now);
@@ -4775,6 +4863,7 @@ struct ThreadedServer {
         ",\"homeRetirements\":" + std::to_string(homeRetirements) +
         ",\"homeRefusals\":" + std::to_string(homeRefusals) +
         ",\"homeResponseSettlingRetries\":" + std::to_string(homeResponseSettlingRetries) +
+        ",\"homeSettlingClaims\":" + std::to_string(settlingPlacements.size()) +
         ",\"lastHomeRefusal\":" +
         (lastHomeRefusal == nullptr ? std::string("null") : "\"" + std::string(lastHomeRefusal) + "\"") +
         ",\"lastDurableRefusal\":" +
@@ -4835,7 +4924,15 @@ struct ThreadedServer {
       }
       thread->thread.join();
       ::close(thread->wake);
-      durableAdmission->releaseAuxiliary(HOME_RESERVATION);
+      auto claim = settlingPlacements.find(id);
+      if (claim != settlingPlacements.end() && claim->second.phase == SettlingPlacement::Phase::FENCED &&
+          now < claim->second.deadline) {
+        claim->second.phase = SettlingPlacement::Phase::AVAILABLE;
+      } else {
+        durableAdmission->releaseAuxiliary(HOME_RESERVATION);
+        if (claim != settlingPlacements.end()) claim->second.phase = SettlingPlacement::Phase::LOST;
+      }
+      if (claim != settlingPlacements.end()) notifySettlingPlacement();
       liveThreads.fetch_sub(1);
       if (thread->home->reclaiming) ++homeRetirements;
       // A database's preference must survive removal of the old home.
@@ -5171,8 +5268,6 @@ struct ThreadedServer {
     return (128ull << 10) + bufferBytes(SO_SNDBUF) + bufferBytes(SO_RCVBUF);
   }
 
-  using RegistrationResource = threaded::rpc::NativeResource;
-
   static RegistrationResource registrationResource(std::string_view reason) {
     if (reason == "descriptors" || reason == "home-descriptors") return RegistrationResource::DESCRIPTORS;
     if (reason == "memory" || reason == "home-memory") return RegistrationResource::MEMORY;
@@ -5183,7 +5278,8 @@ struct ThreadedServer {
     return RegistrationResource::UNSPECIFIED;
   }
 
-  std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket, kj::ArrayPtr<const char> preface) {
+  std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket,
+      kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr) {
     if (!ready.load(std::memory_order_acquire)) return RegistrationResource::UNSPECIFIED;
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
@@ -5206,14 +5302,30 @@ struct ThreadedServer {
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
       std::lock_guard lock(durableRoutingMutex);
+      const auto now = server::DurableAdmission::Clock::now();
+      reapDurableHomes(now);
+      bool promoted = false;
+      if (settlingHome && *settlingHome) {
+        auto claim = settlingPlacements.find(**settlingHome);
+        KJ_REQUIRE(claim != settlingPlacements.end() && claim->second.fd == socket.get(),
+            "native registration settling claim lost its socket");
+        const auto& waiting = claim->second;
+        const auto cutoff = waiting.phase == SettlingPlacement::Phase::WAITING
+            ? waiting.home.deadline : waiting.deadline;
+        promoted = waiting.phase == SettlingPlacement::Phase::AVAILABLE && now < waiting.deadline;
+        if (!promoted && waiting.phase != SettlingPlacement::Phase::LOST && now < cutoff)
+          return std::nullopt;
+        const auto refusal = waiting.refusal;
+        releaseSettlingPlacementLocked(claim);
+        settlingHome->reset();
+        if (!promoted) return refusal;
+      }
       auto homeId = durableAdmission->assignedHome(route.key, route.open);
       const bool unassigned = !homeId;
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       if (unassigned) {
         if (getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") == nullptr ||
             durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
-        const auto now = server::DurableAdmission::Clock::now();
-        reapDurableHomes(now);
         homeId = findDurableHome(route, database, now);
         if (!homeId) {
           const server::DurableAdmission::Resources total{
@@ -5221,9 +5333,33 @@ struct ThreadedServer {
             .descriptors = HOME_RESERVATION.descriptors + amount.descriptors,
             .memory = HOME_RESERVATION.memory + amount.memory,
           };
-          const char* refusal = nullptr;
-          if (auto blocked = durableAdmission->auxiliaryRefusal(total)) return registrationResource(blocked);
-          if (!canStartDurableHome(database, now, refusal)) return registrationResource(refusal);
+          const char* refusal = durableAdmission->auxiliaryRefusal(total);
+          if (refusal || !canStartDurableHome(database, now, refusal)) {
+            const auto resource = registrationResource(refusal);
+            if (promoted || !settlingHome || resource == RegistrationResource::UNSPECIFIED ||
+                durableAdmission->auxiliaryRefusalAfterRelease(total, HOME_RESERVATION) != nullptr)
+              return resource;
+            const auto victim = selectSettlingObjectHome(now);
+            if (!victim) return resource;
+            const auto expires = durableNumber(routeDocument.get(), "expiresMonotonicNs");
+            KJ_REQUIRE(expires <= uint64_t(INT64_MAX), "invalid registration lease");
+            const auto lease = AdmissionTime(std::chrono::duration_cast<AdmissionTime::duration>(
+                std::chrono::nanoseconds(expires)));
+            if (lease <= now) return RegistrationResource::UNSPECIFIED;
+            auto selected = *victim;
+            selected.deadline = std::min(selected.deadline, lease);
+            const auto deadline = std::min(lease, now + std::chrono::seconds(2));
+            const server::DurableAdmission::Resources waiter{
+              .descriptors = amount.descriptors, .memory = amount.memory + preface.size() + 4096};
+            if (auto blocked = durableAdmission->auxiliaryRefusal(waiter)) return registrationResource(blocked);
+            KJ_ASSERT(settlingPlacements.emplace(selected.home,
+                SettlingPlacement{socket.get(), selected, deadline, waiter, resource}).second);
+            KJ_ASSERT(durableAdmission->reserveAuxiliary(waiter));
+            *settlingHome = selected.home;
+            ++homeResponseSettlingRetries;
+            wake(durableHomes.at(selected.home)->wake);
+            return std::nullopt;
+          }
           homeId = startDurableHome(refusal);
           if (!homeId) return registrationResource(refusal);
         }
@@ -5702,6 +5838,7 @@ struct ThreadedServer {
     signal = nullptr;
     storage.reset();
     thread.descriptor.store(STOPPED, std::memory_order_release);
+    notifySettlingPlacement();
   }
 
   void attachDurableHomeWal(Thread& thread, ThreadState& state) {
@@ -9372,8 +9509,8 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
   // Database homes have their own retirement eligibility and reservation handoff.
   if (!platformDatabase && alarm == kj::none && socketEvent == kj::none) {
     markResponse = DurableResponseMark(
-        [&server = server, &state = state, ticket = ticket](auto completed) {
-      return server.markDurableResponse(state, ticket, completed);
+        [&server = server, &state = state, ticket = ticket, execution](auto completed) {
+      return server.markDurableResponse(state, ticket, completed, execution.get());
     });
   }
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
@@ -9441,6 +9578,7 @@ struct ExecutionAttemptResources {
   kj::TaskSet background;
   kj::Maybe<kj::Function<void()>> settle;
   std::shared_ptr<ExecutionAttemptRegistry> registry;
+  std::shared_ptr<ExecutionStart> start;
   uint64_t sequence = 0;
 };
 
@@ -9454,7 +9592,10 @@ public:
     if (state.stopping) return;
     state.tasks.add(kj::evalLater([work = kj::mv(work)]() mutable {
       auto& timer = work->state.io.provider->getTimer();
-      return settleBackground(timer, work->background).attach(kj::mv(work));
+      auto settled = settleBackground(timer, work->background);
+      if (work->start->holdAnsweredForTest)
+        settled = kj::mv(settled).then([&timer] { return ThreadedServer::holdAnsweredForTest(timer); });
+      return kj::mv(settled).attach(kj::mv(work));
     }));
   }
   kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
@@ -9545,6 +9686,7 @@ public:
     auto revocation = kj::refcounted<ExecutionRevocation>(session, record->abort);
     auto work = kj::heap<ExecutionAttemptResources>(state);
     work->registry = attempts;
+    work->start = record->start;
     work->sequence = lastSequence;
     KJ_ASSERT(attempts->emplace(work->sequence, record).second);
     capnp::MallocMessageBuilder imported;
@@ -10208,6 +10350,9 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   if (ordinaryWake >= 0) {
     KJ_REQUIRE(add(ordinaryWake), "could not monitor ordinary routing changes");
   }
+  const int settlingWake = server.settlingWake.get();
+  if (settlingWake >= 0)
+    KJ_REQUIRE(add(settlingWake), "could not monitor durable placement changes");
   auto pauseListener = [&]() {
     server.acceptFailures.fetch_add(1);
     if (listening) epoll_ctl(epoll, EPOLL_CTL_DEL, listener, nullptr);
@@ -10220,8 +10365,10 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     std::optional<Admission::Ticket> durableCredit;
     std::optional<DurableRoute> durableRoute;
     Admission::Time durableDeadline{};
+    std::optional<uint64_t> settlingHome;
   };
   std::map<int, Connection> connections;
+  std::set<int> settlingRegistrations;
   struct PendingOrdinary {
     std::string route;
     bool growth;
@@ -10244,6 +10391,10 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   uint64_t nextDurableReport = 0;
   auto closeConnection = [&](auto found) {
     const int fd = found->first;
+    if (auto home = found->second.settlingHome) {
+      server.cancelSettlingPlacement(*home, fd);
+      settlingRegistrations.erase(fd);
+    }
     if (auto credit = found->second.durableCredit) {
       durableWaiting.erase(credit->event);
       server.finishDurable(*credit);
@@ -10255,6 +10406,37 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
     epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
     ::close(fd);
+    connections.erase(found);
+  };
+  auto registerExecution = [&](auto found) {
+    const auto fd = found->first;
+    auto& connection = found->second;
+    kj::AutoCloseFd socket(fd);
+    epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
+    using Resource = threaded::rpc::NativeResource;
+    std::optional<Resource> refused = Resource::UNSPECIFIED;
+    (void)kj::runCatchingExceptions([&] {
+      refused = server.registerExecutionSocket(socket,
+          kj::arrayPtr(connection.input.data() + 1, connection.input.size() - 2),
+          &connection.settlingHome);
+    });
+    if (!refused && connection.settlingHome && add(fd)) {
+      (void)socket.release();
+      settlingRegistrations.insert(fd);
+      return;
+    }
+    if (connection.settlingHome)
+      server.cancelSettlingPlacement(*connection.settlingHome, fd);
+    settlingRegistrations.erase(fd);
+    if (refused && socket.get() >= 0) {
+      const char rejected[] = {'L', static_cast<char>(*refused)};
+      if (*refused == Resource::UNSPECIFIED) {
+        const char unavailable = 'R';
+        (void)!send(fd, &unavailable, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+      } else {
+        (void)!send(fd, rejected, sizeof(rejected), MSG_DONTWAIT | MSG_NOSIGNAL);
+      }
+    }
     connections.erase(found);
   };
   auto finishOrdinary = [&](int fd, kj::AutoCloseFd& socket, const char* refusal) {
@@ -10363,6 +10545,11 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       const auto milliseconds = std::min<uint64_t>(INT_MAX, (deadline - std::min(now, deadline) + 999999) / 1000000);
       timeout = timeout < 0 ? int(milliseconds) : std::min(timeout, int(milliseconds));
     }
+    if (auto cutoff = server.settlingPlacementDeadline()) {
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(*cutoff - Admission::Clock::now());
+      const auto milliseconds = int(std::clamp<int64_t>(remaining.count(), 0, INT_MAX));
+      timeout = timeout < 0 ? milliseconds : std::min(timeout, milliseconds);
+    }
     int count = epoll_wait(epoll, events, 256, timeout);
     if (count < 0) {
       if (errno != EINTR) {
@@ -10371,11 +10558,17 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       }
       continue;
     }
-    bool routingChanged = false;
+    bool routingChanged = false, settlingChanged = false;
     for (int i = 0; i < count; ++i) {
       auto fd = events[i].data.fd;
       if (fd == ordinaryWake) {
         routingChanged = true;
+        continue;
+      }
+      if (fd == settlingWake) {
+        uint64_t signals;
+        while (read(fd, &signals, sizeof(signals)) > 0) {}
+        settlingChanged = true;
         continue;
       }
       if (fd == parent) {
@@ -10411,7 +10604,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       if (found == connections.end()) continue;
       auto &connection = found->second;
       bool close = false;
-      if (ordinaryWaiting.contains(fd)) {
+      if (ordinaryWaiting.contains(fd) || connection.settlingHome) {
         if (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLIN))
           closeConnection(found);
         continue;
@@ -10546,25 +10739,10 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         if (!close && connection.input.starts_with('S')) {
           auto newline = connection.input.find('\n');
           if (newline == std::string::npos) continue;
-          kj::AutoCloseFd socket(fd);
-          epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-          using Resource = threaded::rpc::NativeResource;
-          std::optional<Resource> refused = Resource::UNSPECIFIED;
-          (void)kj::runCatchingExceptions([&] {
-            if (newline + 1 == connection.input.size()) {
-              refused = server.registerExecutionSocket(socket,
-                  kj::arrayPtr(connection.input.data() + 1, newline - 1));
-            }
-          });
-          connections.erase(found);
-          if (refused && socket.get() >= 0) {
-            const char rejected[] = {'L', static_cast<char>(*refused)};
-            if (*refused == Resource::UNSPECIFIED) {
-              const char unavailable = 'R';
-              (void)!send(socket.get(), &unavailable, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-            } else {
-              (void)!send(socket.get(), rejected, sizeof(rejected), MSG_DONTWAIT | MSG_NOSIGNAL);
-            }
+          if (newline + 1 != connection.input.size() || !ordinaryPeerCanWait(fd)) {
+            closeConnection(found);
+          } else {
+            registerExecution(found);
           }
           continue;
         }
@@ -10687,6 +10865,15 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
     if (server.durableAdmission) {
       const auto expired = server.expireDurableAdmissions();
+      const auto cutoff = server.settlingPlacementDeadline();
+      if (settlingChanged || (cutoff && *cutoff <= Admission::Clock::now())) {
+        for (auto at = settlingRegistrations.begin(); at != settlingRegistrations.end();) {
+          const auto fd = *at++;
+          auto connection = connections.find(fd);
+          if (ordinaryPeerCanWait(fd)) registerExecution(connection);
+          else closeConnection(connection);
+        }
+      }
       for (const auto &ticket: expired) {
         auto socket = durableWaiting.find(ticket.event);
         if (socket != durableWaiting.end()) closeConnection(connections.find(socket->second));

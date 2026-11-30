@@ -137,6 +137,7 @@ class DurableAdmission {
   std::vector<Ticket> failOpen(uint64_t tree);
   bool releaseUnassigned(uint64_t tree);
   const char* auxiliaryRefusal(Resources amount) const;
+  const char* auxiliaryRefusalAfterRelease(Resources amount, Resources returned) const;
   bool reserveAuxiliary(Resources amount);
   void releaseAuxiliary(Resources amount);
 

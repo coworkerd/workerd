@@ -172,6 +172,12 @@ const char* DurableAdmission::auxiliaryRefusal(Resources amount) const {
   return reservationRefusal(counters.reserved, limits.capacity, amount);
 }
 
+const char* DurableAdmission::auxiliaryRefusalAfterRelease(Resources amount, Resources returned) const {
+  auto reserved = counters.reserved;
+  release(reserved, returned);
+  return reservationRefusal(reserved, limits.capacity, amount);
+}
+
 bool DurableAdmission::reserveAuxiliary(Resources amount) {
   if (reserve(counters.reserved, limits.capacity, amount)) return true;
   ++counters.overloads;
