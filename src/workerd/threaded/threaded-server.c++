@@ -9337,7 +9337,7 @@ public:
     capnp::MallocMessageBuilder imported;
     auto props = params.hasCoworkerdProps()
         ? readNativeProps(state, capnp::copyIntoMembrane(params.getCoworkerdProps(),
-              imported.getOrphanage(), *revocation).getReader())
+              imported.getOrphanage(), revocation->addRef()).getReader())
         : Frankenvalue();
     rpc::EventDispatcher::Client dispatcher = nullptr;
     bool budgetAccepted = false;
