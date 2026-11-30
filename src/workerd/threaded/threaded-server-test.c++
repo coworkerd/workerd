@@ -269,6 +269,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -305,7 +306,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
   KJ_EXPECT(retry.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
   server.reapOrdinaryOwners();
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
   if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
   KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
@@ -521,6 +524,7 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     uint failures = 0;
     server.ordinaryLaunchFailureForTest = [&]() {
       ++failures;
+      KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
       std::unique_lock directory(server.registryMutex, std::try_to_lock);
       KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
       if (transition == Transition::FENCE || transition == Transition::REPLACE) {
@@ -540,6 +544,7 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     const auto* refusal = server.routeOrdinary(child, "route");
     KJ_EXPECT(failures == 1);
     KJ_EXPECT(server.ordinaryOwners.size() == 1);
+    KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
     char receipt = 0;
     const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
     if (transition == Transition::FENCE || transition == Transition::EXITED) {
