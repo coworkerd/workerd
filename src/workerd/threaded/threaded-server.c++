@@ -5236,6 +5236,40 @@ struct ThreadedServer {
     return false;
   }
 
+  kj::Own<void> reserveSubrequestMemory(uint64_t bytes) {
+    auto credit = kj::heap<ExecutionTransportCredit>([budget = resources, bytes] {
+      budget->change(bytes, 0, 0, 0);
+    });
+    if (!reserveOrdinaryBytes(bytes)) return {};
+    credit->held = true;
+    return kj::mv(credit);
+  }
+
+  kj::Own<void> reserveSubrequestDescriptor() {
+    if (durableAdmission) {
+      const server::DurableAdmission::Resources amount{.descriptors = 1};
+      auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
+        std::lock_guard lock(durableRoutingMutex);
+        durableAdmission->releaseAuxiliary(amount);
+      });
+      std::lock_guard lock(durableRoutingMutex);
+      if (durableAdmission->reserveAuxiliary(amount)) {
+        credit->held = true;
+        return kj::mv(credit);
+      }
+    } else {
+      auto credit = kj::heap<ExecutionTransportCredit>([this] { --ordinaryDescriptorsReserved; });
+      std::lock_guard lock(registryMutex);
+      if (ordinaryDescriptorsReserved < ordinaryDescriptorBudget) {
+        ++ordinaryDescriptorsReserved;
+        credit->held = true;
+        return kj::mv(credit);
+      }
+    }
+    subrequestBudget.rejected.fetch_add(1);
+    return {};
+  }
+
   static constexpr const char* ORDINARY_HANDOFF_PENDING = "copy-handoff-pending";
   static constexpr const char* ORDINARY_LOAD_PENDING = "copy-load-pending";
   static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
@@ -7048,10 +7082,37 @@ struct BindingConnection {
         rpc(*this->stream) {}
 };
 
+class SubrequestAddress final: public kj::NetworkAddress {
+public:
+  SubrequestAddress(ThreadedServer& server, kj::Own<kj::NetworkAddress> address)
+      : server(server), address(kj::mv(address)) {}
+
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override {
+    auto credit = server.reserveSubrequestDescriptor();
+    if (credit.get() == nullptr)
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "jsg.Error: child subrequest descriptors"));
+    auto stream = co_await address->connect();
+    co_return kj::mv(stream).attach(kj::mv(credit));
+  }
+
+  kj::Own<kj::ConnectionReceiver> listen() override { return address->listen(); }
+  kj::Own<kj::NetworkAddress> clone() override {
+    return kj::heap<SubrequestAddress>(server, address->clone());
+  }
+  kj::String toString() override { return address->toString(); }
+
+private:
+  ThreadedServer& server;
+  kj::Own<kj::NetworkAddress> address;
+};
+
 kj::Promise<kj::Own<WorkerInterface>> openBinding(
-    ThreadState &state, kj::String addressText, kj::String envelope, PropsMessage props = {}) {
+    ThreadState &state, kj::String addressText, kj::String envelope, PropsMessage props = {},
+    ThreadedServer* subrequestServer = nullptr) {
   KJ_REQUIRE(addressText.size() != 0, "missing node binding socket");
   auto address = co_await state.io.provider->getNetwork().parseAddress(addressText);
+  if (subrequestServer)
+    address = kj::heap<SubrequestAddress>(*subrequestServer, kj::mv(address));
   auto connector = kj::newHttpClient(state.io.provider->getTimer(), *state.headers, *address);
   auto tunnel = connector->connect("coworkerd-server", kj::HttpHeaders(*state.headers), {});
   auto status = co_await tunnel.status;
@@ -7471,11 +7532,13 @@ class EgressWorker final: public WorkerInterface {
 };
 
 kj::Promise<kj::Own<WorkerInterface>> openEgress(
-    ThreadState &state, kj::String addressText, kj::String identity) {
+    ThreadState &state, kj::String addressText, kj::String identity, ThreadedServer* subrequestServer = nullptr) {
   if (addressText.size() == 0) {
     kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "jsg.Error: EGRESS_DENIED: egress-off"));
   }
   auto address = co_await state.io.provider->getNetwork().parseAddress(addressText);
+  if (subrequestServer)
+    address = kj::heap<SubrequestAddress>(*subrequestServer, kj::mv(address));
   co_return kj::heap<EgressWorker>(state, kj::mv(address), kj::mv(identity));
 }
 
@@ -7532,7 +7595,20 @@ struct SubrequestPermit {
       co_await signal.promise;
     }
   }
+  void acquireResources(ThreadedServer& server, uint64_t bytes) {
+    memory = server.reserveSubrequestMemory(bytes);
+    if (memory.get() == nullptr) {
+      budget.rejected.fetch_add(1);
+      kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "jsg.Error: child subrequest memory"));
+    }
+    budget.active.fetch_add(1);
+  }
+
   ~SubrequestPermit() {
+    if (memory.get() != nullptr) {
+      budget.active.fetch_sub(1);
+      return;
+    }
     if (!acquired) return;
     decltype(budget.waiters) wake;
     {
@@ -7553,6 +7629,7 @@ struct SubrequestPermit {
   std::shared_ptr<uint32_t> invocation;
   std::string tenant;
   bool tenantShare, acquired = false;
+  kj::Own<void> memory;
 };
 
 class SubrequestWorker final: public WorkerInterface {
@@ -7754,14 +7831,24 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   }
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
       bool egress, kj::String descriptor, PropsMessage props = {}) {
+    const bool resourceAdmission = getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
     auto worker = str(input(), "workerId");
     auto permit = std::make_shared<SubrequestPermit>(
-        server.subrequestBudget, subrequests, worker.substr(0, worker.find('/')), egress);
-    co_await permit->acquire();
+        server.subrequestBudget, subrequests, worker.substr(0, worker.find('/')), egress && !resourceAdmission);
+    if (resourceAdmission) {
+      uint64_t bytes = 16 * 1024 + 2 * descriptor.size();
+      if (props.get() != nullptr) {
+        for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
+      }
+      permit->acquireResources(server, bytes);
+    } else {
+      co_await permit->acquire();
+    }
+    auto* admission = resourceAdmission ? &server : nullptr;
     auto target = egress
-        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor))
+        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), admission)
         : co_await openBinding(
-              state, kj::str(server.bindingAddress.c_str()), kj::mv(descriptor), kj::mv(props));
+              state, kj::str(server.bindingAddress.c_str()), kj::mv(descriptor), kj::mv(props), admission);
     co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target));
   }
   kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) override {
