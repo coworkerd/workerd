@@ -447,6 +447,83 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
 }
 
+KJ_TEST("parent control interrupts only its matching synchronous SQL transaction") {
+  NativeSqlCancellations cancellations;
+  NativeSqlControls control;
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 2, 2, 3};
+  capnp::MallocMessageBuilder message;
+  auto command = message.initRoot<threaded::rpc::NativeSqlCancel>();
+  auto attempt = command.initAttempt();
+  endpoint.write(attempt.initEndpoint());
+  attempt.setInvocationId("sql-to-cancel");
+  attempt.setSequence(1);
+  command.setBudgetTicket(10);
+  const auto first = cancellations.track(10, attempt.asReader());
+  attempt.setSequence(2);
+  const auto sibling = cancellations.track(20, attempt.asReader());
+  attempt.setSequence(1);
+
+  int descriptors[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+  kj::AutoCloseFd node(descriptors[0]), parent(descriptors[1]);
+  installSqliteCustomAllocator();
+  std::promise<void> inSql;
+  auto entered = inSql.get_future();
+  auto transaction = std::async(std::launch::async, [&] {
+    auto dir = kj::newInMemoryDirectory(kj::nullClock());
+    SqliteDatabase::Vfs vfs(*dir);
+    SqliteDatabase db(vfs, kj::Path({"control"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    db.run("CREATE TABLE ledger(id INTEGER); INSERT INTO ledger VALUES(1); BEGIN; INSERT INTO ledger VALUES(2)");
+    class Regulator final: public SqliteDatabase::Regulator {
+    public:
+      std::shared_ptr<SqlExecutionBudget> budget;
+      std::shared_ptr<SqlExecutionBudget> getSqlExecutionBudget() const override { return budget; }
+    } regulator;
+    unsigned checks = 0;
+    using Cause = SqlExecutionBudget::Cause;
+    regulator.budget = std::make_shared<SqlExecutionBudget>(30000000000, [&] {
+      if (++checks == 25) inSql.set_value();
+      return first->load(std::memory_order_acquire) ? Cause::DISCONNECTED : Cause::NONE;
+    });
+    const auto interrupted = kj::runCatchingExceptions([&] {
+      db.run({.regulator = regulator},
+          "WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000) "
+          "INSERT INTO ledger SELECT sum(n) FROM r");
+    });
+    KJ_REQUIRE(KJ_REQUIRE_NONNULL(interrupted).getDescription().contains("SQL client disconnected"));
+    KJ_REQUIRE(db.run("SELECT count(*) FROM ledger").getInt(0) == 1);
+    return checks;
+  });
+  KJ_DEFER(first->store(true, std::memory_order_release));
+  KJ_REQUIRE(entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+  auto sendControl = [&](bool fragmented) {
+    auto payload = capnp::messageToFlatArray(message);
+    const uint64_t length = payload.asBytes().size();
+    if (fragmented) {
+      KJ_REQUIRE(write(node.get(), &length, 3) == 3);
+      KJ_REQUIRE(control.receive(parent.get(), cancellations));
+      KJ_REQUIRE(!first->load());
+      KJ_REQUIRE(write(node.get(), reinterpret_cast<const char*>(&length) + 3, 5) == 5);
+    } else {
+      KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
+    }
+    KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
+    KJ_REQUIRE(control.receive(parent.get(), cancellations));
+  };
+
+  attempt.getEndpoint().setSessionIncarnation(99);
+  sendControl(false);
+  KJ_REQUIRE(!first->load() && !sibling->load());
+  endpoint.write(attempt.getEndpoint());
+  sendControl(true);
+  KJ_REQUIRE(transaction.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  KJ_EXPECT(transaction.get() >= 25);
+  KJ_EXPECT(first->load() && !sibling->load());
+  cancellations.forget(10, first);
+  KJ_EXPECT(!cancellations.cancel(command.asReader()));
+}
+
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
   auto owner = [](const char* key, uint64_t generation) {

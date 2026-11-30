@@ -43,6 +43,8 @@
 #include <workerd/util/sqlite-metering.h>
 #include <workerd/util/stream-utils.h>
 
+#include <capnp/serialize.h>
+
 #include <absl/time/time.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -2064,6 +2066,93 @@ struct ExecutionEndpoint {
   }
 };
 
+class NativeSqlCancellations {
+public:
+  using Signal = std::shared_ptr<std::atomic<bool>>;
+
+  Signal track(uint64_t ticket, threaded::rpc::NativeExecutionAttempt::Reader attempt) {
+    KJ_REQUIRE(ticket != 0, "shared SQL requires a generation budget ticket");
+    auto signal = std::make_shared<std::atomic<bool>>(false);
+    std::lock_guard lock(mutex);
+    KJ_REQUIRE(active.emplace(ticket, Entry{ExecutionEndpoint::read(attempt.getEndpoint()),
+        attempt.getInvocationId().cStr(), attempt.getSequence(), signal}).second,
+        "duplicate shared SQL budget ticket");
+    return signal;
+  }
+
+  void forget(uint64_t ticket, const Signal& signal) {
+    if (!signal) return;
+    std::lock_guard lock(mutex);
+    auto at = active.find(ticket);
+    if (at != active.end() && at->second.signal == signal) active.erase(at);
+  }
+
+  bool cancel(threaded::rpc::NativeSqlCancel::Reader command) {
+    const auto attempt = command.getAttempt();
+    std::lock_guard lock(mutex);
+    auto at = active.find(command.getBudgetTicket());
+    if (at == active.end() || at->second.endpoint != ExecutionEndpoint::read(attempt.getEndpoint()) ||
+        at->second.sequence != attempt.getSequence() || at->second.invocationId != attempt.getInvocationId().cStr())
+      return false;
+    at->second.signal->store(true, std::memory_order_release);
+    return true;
+  }
+
+private:
+  struct Entry {
+    ExecutionEndpoint endpoint;
+    std::string invocationId;
+    uint64_t sequence;
+    Signal signal;
+  };
+  std::mutex mutex;
+  std::map<uint64_t, Entry> active;
+};
+
+class NativeSqlControls {
+public:
+  bool receive(int parent, NativeSqlCancellations& sql) {
+    // Limit each turn while preserving partial reads. The parent socket is
+    // level-triggered, so complete commands still queued get another turn.
+    for (unsigned commands = 0; commands < 8;) {
+      const bool readingLength = length == 0;
+      char* buffer = readingLength ? reinterpret_cast<char*>(&lengthBuffer)
+                                   : reinterpret_cast<char*>(payload.data());
+      const size_t size = readingLength ? sizeof(lengthBuffer) : length;
+      const auto n = recv(parent, buffer + used, size - used, MSG_DONTWAIT);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+      if (n <= 0) return false;
+      used += n;
+      if (used != size) continue;
+      used = 0;
+      if (readingLength) {
+        if (lengthBuffer == 0 || lengthBuffer > sizeof(payload) || lengthBuffer % sizeof(capnp::word) != 0)
+          return false;
+        length = lengthBuffer;
+      } else {
+        auto error = kj::runCatchingExceptions([&] {
+          capnp::ReaderOptions bounds;
+          bounds.traversalLimitInWords = payload.size();
+          bounds.nestingLimit = 8;
+          capnp::FlatArrayMessageReader message(kj::arrayPtr(payload.data(), length / sizeof(capnp::word)), bounds);
+          sql.cancel(message.getRoot<threaded::rpc::NativeSqlCancel>());
+        });
+        if (error != kj::none) return false;
+        length = 0;
+        ++commands;
+      }
+    }
+    return true;
+  }
+
+private:
+  uint64_t lengthBuffer = 0;
+  size_t length = 0;
+  size_t used = 0;
+  std::array<capnp::word, 64> payload;
+};
+
 struct ExecutionTransportCredit {
   explicit ExecutionTransportCredit(kj::Function<void()> release): release(kj::mv(release)) {}
   ~ExecutionTransportCredit() noexcept(false) {
@@ -2716,6 +2805,7 @@ struct DurableAttemptScope {
   kj::Canceler preparing;
   kj::Canceler running;
   kj::Maybe<kj::Function<void(const kj::Exception&)>> revoke;
+  NativeSqlCancellations::Signal sqlCancellation;
   bool ended = false;
 
   void cancelRunning(const kj::Exception& reason) {
@@ -3092,6 +3182,7 @@ struct ThreadedServer {
   uint64_t nextDurableHome = 0;
   int managerWake = -1;
   const int parent;
+  NativeSqlCancellations sqlCancellations;
   std::mutex budgetReleaseMutex;
   std::deque<uint64_t> budgetReleases;
   std::atomic<bool> releaseDurableMemoryRequested{false};
@@ -5092,17 +5183,19 @@ struct ThreadedServer {
       JsonDoc routeDocument(offer.getDurableRouteJson());
       auto route = readDurableRoute(routeDocument.get());
       if (route.open.generation != endpoint.processGeneration) return false;
+      const bool database = route.open.className == "SqlDatabase" &&
+          route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
+      if (database && getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr) return false;
       std::lock_guard lock(durableRoutingMutex);
       auto homeId = durableAdmission->assignedHome(route.key, route.open);
       const bool unassigned = !homeId;
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       if (unassigned) {
         if (getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") == nullptr ||
-            route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX) ||
             durableAdmission->hasTree(route.key)) return false;
         const auto now = server::DurableAdmission::Clock::now();
         reapDurableHomes(now);
-        homeId = findDurableHome(route, false, now);
+        homeId = findDurableHome(route, database, now);
         if (!homeId) {
           const server::DurableAdmission::Resources total{
             .threads = HOME_RESERVATION.threads,
@@ -5110,7 +5203,7 @@ struct ThreadedServer {
             .memory = HOME_RESERVATION.memory + amount.memory,
           };
           const char* refusal = nullptr;
-          if (durableAdmission->auxiliaryRefusal(total) || !canStartDurableHome(false, now, refusal)) return false;
+          if (durableAdmission->auxiliaryRefusal(total) || !canStartDurableHome(database, now, refusal)) return false;
           homeId = startDurableHome(refusal);
           if (!homeId) return false;
         }
@@ -9000,7 +9093,9 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
         [expires, weak = std::weak_ptr(scope),
             legacySocket = legacySqlFd.map([](int fd) { return LegacyDurableSqlSocket{fd}; })]() mutable noexcept {
       const auto now = nowNs();
-      if (const auto attempt = weak.lock(); !attempt || attempt->ended)
+      const auto attempt = weak.lock();
+      if (!attempt || attempt->ended ||
+          (attempt->sqlCancellation && attempt->sqlCancellation->load(std::memory_order_acquire)))
         return SqlExecutionBudget::Cause::DISCONNECTED;
       KJ_IF_SOME(socket, legacySocket) {
         if (socket.disconnected(now)) return SqlExecutionBudget::Cause::DISCONNECTED;
@@ -9462,8 +9557,12 @@ public:
       auto route = readDurableRoute(durable);
       KJ_REQUIRE(route.invocation == attempt.getInvocationId().cStr(),
           "native durable route names a different attempt");
-      if (route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX) ||
-          field(input, "sqlDeadlineMonotonicNs").isString() || field(input, "durableAlarm").isObject() ||
+      const bool database = route.open.className == "SqlDatabase" &&
+          route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
+      const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
+      const auto budgetTicket = params.getBudgetTicket();
+      if ((database && (!sql || budgetTicket == 0 || getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr)) ||
+          field(input, "durableAlarm").isObject() ||
           field(input, "durableSocket").isObject()) {
         refuse(Refusal::UNAVAILABLE);
         co_return;
@@ -9496,7 +9595,7 @@ public:
         };
         const auto now = Admission::Clock::now();
         auto admission = server.durableAdmission->queueForHome(
-            route.key, route.open, state.durableHome, bytes, deadline, now, true);
+            route.key, route.open, state.durableHome, bytes, deadline, now, true, database);
         if (!admission.ticket) {
           if (admission.status == Admission::Status::OVERLOADED) {
             refuseAdmission(admission.refusal != nullptr ? admission.refusal : "");
@@ -9507,7 +9606,7 @@ public:
         }
         const char* placementRefusal = nullptr;
         const auto placement = server.reserveDurableHome(
-            route, *admission.ticket, false, now, placementRefusal, state.durableHome);
+            route, *admission.ticket, database, now, placementRefusal, state.durableHome);
         if (placement != ThreadedServer::HomePlacement::PLACED) {
           KJ_ASSERT(server.durableAdmission->refuseWaiting(*admission.ticket, false));
           server.durableAdmission->releaseUnassigned(admission.ticket->tree);
@@ -9518,22 +9617,27 @@ public:
             refuseAdmission(placementRefusal != nullptr ? placementRefusal : "");
           co_return;
         }
+        if (database && admission.needsHome) {
+          server.durableAdmission->claimDatabaseTree();
+          server.databaseHomePreferredUntil = {};
+        }
         reserved = *admission.ticket;
       }
       if (handoff != nullptr) handoff->claimed();
       const auto ticket = *reserved;
-      work->settle = [&server = server, &state = state, scope, ticket] {
+      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket] {
         auto found = state.durableAttempts.find(ticket.tree);
         if (found != state.durableAttempts.end()) {
           found->second.erase(ticket.event);
           if (found->second.empty()) state.durableAttempts.erase(found);
         }
         scope->ended = true;
+        server.sqlCancellations.forget(budgetTicket, scope->sqlCancellation);
         server.settleDurableAttempt(state, ticket, false);
       };
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
-      const auto budgetTicket = params.getBudgetTicket();
+      if (sql) scope->sqlCancellation = server.sqlCancellations.track(budgetTicket, attempt);
       auto budget = server.retainDurableBudget(budgetTicket);
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
@@ -9952,6 +10056,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   };
   fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
   bool listening = add(listener);
+  NativeSqlControls sqlControls;
   uint64_t retryAt = 0;
   if (parent >= 0) {
     KJ_REQUIRE(add(parent), "could not monitor parent during startup");
@@ -10131,8 +10236,12 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         continue;
       }
       if (fd == parent) {
-        char bytes[64];
-        if (read(parent, bytes, sizeof(bytes)) == 0) _exit(0);
+        if (server.durableAdmission) {
+          if (!sqlControls.receive(parent, server.sqlCancellations)) _exit(0);
+        } else {
+          char bytes[64];
+          if (read(parent, bytes, sizeof(bytes)) == 0) _exit(0);
+        }
         continue;
       }
       if (fd == listener) {

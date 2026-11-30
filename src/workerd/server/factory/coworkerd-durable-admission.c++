@@ -62,9 +62,10 @@ DurableAdmission::Result DurableAdmission::queue(
 }
 
 DurableAdmission::Result DurableAdmission::queueForHome(
-    const Key& key, const Open& open, uint64_t home, uint64_t bytes, Time deadline, Time now, bool allowUnassigned) {
+    const Key& key, const Open& open, uint64_t home, uint64_t bytes, Time deadline, Time now,
+    bool allowUnassigned, bool database) {
   KJ_REQUIRE(home != 0, "a shared event requires an assigned home");
-  return queueImpl(key, open, bytes, deadline, now, false, false, home, allowUnassigned);
+  return queueImpl(key, open, bytes, deadline, now, database, false, home, allowUnassigned);
 }
 
 DurableAdmission::Resources DurableAdmission::eventReservation(bool sharedTransport) const {
