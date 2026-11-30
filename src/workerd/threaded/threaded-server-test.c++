@@ -478,6 +478,7 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
     public:
       std::shared_ptr<SqlExecutionBudget> budget;
       std::shared_ptr<SqlExecutionBudget> getSqlExecutionBudget() const override { return budget; }
+      bool isAllowedTrigger(kj::StringPtr name) const override { return name == "r"; }
     };
     static Regulator regulator;
     KJ_DEFER(regulator.budget.reset());
