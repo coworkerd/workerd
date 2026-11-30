@@ -6538,6 +6538,7 @@ struct DurableAlarmEvent {
   kj::Date scheduledTime;
   uint32_t retryCount;
   bool clear;
+  std::optional<uint64_t> admissionDeadlineNs;
 };
 
 // This service is selected by the trusted event descriptor. A Worker fetch
@@ -6546,10 +6547,11 @@ class DurableAlarmHttp final: public kj::HttpService {
  public:
   DurableAlarmHttp(
       kj::Own<WorkerInterface> worker, DurableAlarmEvent event, const kj::HttpHeaderTable &headers,
-      std::shared_ptr<ExecutionStart> execution)
+      kj::Timer& timer, std::shared_ptr<ExecutionStart> execution)
       : worker(kj::mv(worker)),
         event(kj::mv(event)),
         headers(headers),
+        timer(timer),
         execution(std::move(execution)) {}
 
   kj::Promise<void> request(kj::HttpMethod method,
@@ -6566,7 +6568,15 @@ class DurableAlarmHttp final: public kj::HttpService {
     auto& gate = actor.getOutputGate();
     auto &storage = KJ_REQUIRE_NONNULL(kj::tryDowncast<ActorSqlite>(
         KJ_REQUIRE_NONNULL(actor.getPersistent(), "an alarm requires persistent storage")));
-    co_await gate.wait(nullptr);
+    if (event.admissionDeadlineNs) {
+      const auto deadline = *event.admissionDeadlineNs;
+      const auto now = nowNs();
+      KJ_REQUIRE(now < deadline, "alarm expired before execution");
+      co_await timer.timeoutAfter((deadline - now) * kj::NANOSECONDS, gate.wait(nullptr));
+      KJ_REQUIRE(nowNs() < deadline, "alarm expired before execution");
+    } else {
+      co_await gate.wait(nullptr);
+    }
 
     kj::StringPtr outcome;
     auto confirmedTime = storage.confirmedAlarmTime();
@@ -6626,6 +6636,7 @@ class DurableAlarmHttp final: public kj::HttpService {
   kj::Own<WorkerInterface> worker;
   DurableAlarmEvent event;
   const kj::HttpHeaderTable& headers;
+  kj::Timer& timer;
   std::shared_ptr<ExecutionStart> execution;
 };
 
@@ -6749,7 +6760,7 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
     capnp::HttpService::Client service = nullptr;
     KJ_IF_SOME(event, alarm) {
       service = http.kjToCapnp(kj::heap<DurableAlarmHttp>(
-          kj::mv(worker), kj::mv(event), *state.headers, std::move(execution)));
+          kj::mv(worker), kj::mv(event), *state.headers, state.io.provider->getTimer(), std::move(execution)));
     } else KJ_IF_SOME(event, socketEvent) {
       service = http.kjToCapnp(kj::heap<DurableSocketHttp>(
           kj::mv(worker), kj::mv(event), *state.headers, std::move(execution)));
@@ -9319,7 +9330,9 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
         "invalid durable alarm descriptor");
     alarm = DurableAlarmEvent{kj::addRef(*found->second.actor),
       kj::UNIX_EPOCH + static_cast<int64_t>(time) * kj::MILLISECONDS,
-      static_cast<uint32_t>(retries), flag(alarmDescriptor, "clear")};
+      static_cast<uint32_t>(retries), flag(alarmDescriptor, "clear"),
+      execution ? std::optional(durableNumber(field(input, "durableTestRoute"), "expiresMonotonicNs"))
+                : std::nullopt};
   }
   kj::Maybe<DurableSocketEvent> socketEvent;
   auto socketDescriptor = field(input, "durableSocket");
