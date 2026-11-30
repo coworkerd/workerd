@@ -114,7 +114,10 @@ class DurableAdmission {
   // A complete reply still owns its session and actor. Give those sessions a
   // brief chance to settle before treating the home as ordinarily busy again.
   void markResponseComplete(Ticket ticket, uint64_t home, Time now, bool holdResponseForTest = false);
-  bool isSettlingTree(uint64_t tree, uint64_t home, Time now) const;
+  std::optional<Time> settlingDeadline(uint64_t tree, uint64_t home, Time now) const;
+  bool isSettlingTree(uint64_t tree, uint64_t home, Time now) const {
+    return settlingDeadline(tree, home, now).has_value();
+  }
   std::vector<Ticket> expire(Time now);
 
   // Reset closes admission immediately, releases waiting calls, and retains active credits

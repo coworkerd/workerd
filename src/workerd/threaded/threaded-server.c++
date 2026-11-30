@@ -3921,22 +3921,26 @@ struct ThreadedServer {
     });
   }
 
-  bool hasSettlingObjectHome(server::DurableAdmission::Time now) const {
+  std::optional<HomeRetirement> selectSettlingObjectHome(server::DurableAdmission::Time now) const {
+    std::optional<HomeRetirement> selected;
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
       if (now < home.databasePreferredUntil || !homeRetirementCandidate(*thread) ||
           home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) continue;
+      if (selected && durableHomes.at(selected->home)->home->lastUse <= home.lastUse) continue;
+      auto cutoff = now + std::chrono::seconds(1);
       bool settling = false;
       const bool all = std::ranges::all_of(home.resident, [&](uint64_t tree) {
-        if (durableAdmission->isSettlingTree(tree, id, now)) {
+        if (auto deadline = durableAdmission->settlingDeadline(tree, id, now)) {
+          cutoff = std::min(cutoff, *deadline);
           settling = true;
           return true;
         }
         return home.idleObjects.contains(tree) && durableAdmission->isIdleTree(tree, id);
       });
-      if (all && settling) return true;
+      if (all && settling) selected = HomeRetirement{id, home.activity, cutoff, false};
     }
-    return false;
+    return selected;
   }
 
   bool requestHomeRetirement(server::DurableAdmission::Time now, bool database, bool needsCopyCredit) {
@@ -4077,7 +4081,7 @@ struct ThreadedServer {
         return {.status = Admission::Status::RETIRING, .refusal = result.refusal};
       }
       if (lackingHome && refusal != nullptr &&
-          std::string_view(refusal) == "home-ceiling" && hasSettlingObjectHome(now)) {
+          std::string_view(refusal) == "home-ceiling" && selectSettlingObjectHome(now)) {
         // Object and database placements can wait for an answered object home
         // on their original lease. The home still needs confirmed retirement.
         ++homeResponseSettlingRetries;
@@ -4804,7 +4808,7 @@ struct ThreadedServer {
         ",\"overloaded\":" + std::to_string(state.overloads) +
         ",\"expired\":" + std::to_string(state.expired);
     if (readDurableLifecycleSetting("hold-response-session") != 0) {
-      row += hasSettlingObjectHome(server::DurableAdmission::Clock::now())
+      row += selectSettlingObjectHome(server::DurableAdmission::Clock::now())
           ? ",\"homeResponseSettlingReadyForTest\":true"
           : ",\"homeResponseSettlingReadyForTest\":false";
     }

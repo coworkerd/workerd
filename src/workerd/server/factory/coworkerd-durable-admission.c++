@@ -327,17 +327,20 @@ void DurableAdmission::markResponseComplete(
   }
 }
 
-bool DurableAdmission::isSettlingTree(uint64_t tree, uint64_t home, Time now) const {
+std::optional<DurableAdmission::Time> DurableAdmission::settlingDeadline(
+    uint64_t tree, uint64_t home, Time now) const {
   auto entry = trees.find(tree);
   if (entry == trees.end() || home == 0 || entry->second.home != home || entry->second.closing ||
-      entry->second.events.empty()) return false;
-  const auto& events = entry->second.events;
-  return std::all_of(events.begin(), events.end(), [&](const auto& row) {
-    const auto& event = row.second;
-    return event.phase == Phase::ACTIVE && !event.socket && event.responseCompletedAt &&
-        (event.holdResponseForTest || (*event.responseCompletedAt <= now &&
-            now - *event.responseCompletedAt < std::chrono::seconds(1)));
-  });
+      entry->second.events.empty()) return std::nullopt;
+  auto deadline = Time::max();
+  for (const auto& [_, event]: entry->second.events) {
+    if (event.phase != Phase::ACTIVE || event.socket || !event.responseCompletedAt) return std::nullopt;
+    if (event.holdResponseForTest) continue;
+    if (*event.responseCompletedAt > now ||
+        now - *event.responseCompletedAt >= std::chrono::seconds(1)) return std::nullopt;
+    deadline = std::min(deadline, *event.responseCompletedAt + std::chrono::seconds(1));
+  }
+  return deadline;
 }
 
 bool DurableAdmission::stopIdleTree(uint64_t tree, uint64_t home) {

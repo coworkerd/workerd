@@ -210,8 +210,10 @@ KJ_TEST("answered events can settle without releasing the home or its credits ea
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_REQUIRE(table.begin(secondCall, 1, first, open, now) == Delivery::ACCEPTED);
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
-  table.markResponseComplete(secondCall, 1, now);
-  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(secondCall, 1, now + 250ms);
+  KJ_EXPECT(table.settlingDeadline(firstCall.tree, 1, now + 250ms) == now + 1s);
+  KJ_EXPECT(!table.settlingDeadline(firstCall.tree, 1, now + 1s));
+  KJ_EXPECT(!table.settlingDeadline(firstCall.tree, 2, now + 250ms));
   KJ_EXPECT(table.cancel(secondCall) == Cancellation::SIGNAL_HOME);
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(table.complete(secondCall, 1));
