@@ -9249,7 +9249,9 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     KJ_REQUIRE(add(parent), "could not monitor parent during startup");
   }
   const int ordinaryWake = server.ordinaryRouteWake.get();
-  if (ordinaryWake >= 0) KJ_REQUIRE(add(ordinaryWake), "could not monitor ordinary routing changes");
+  if (ordinaryWake >= 0) {
+    KJ_REQUIRE(add(ordinaryWake), "could not monitor ordinary routing changes");
+  }
   auto pauseListener = [&]() {
     server.acceptFailures.fetch_add(1);
     if (listening) epoll_ctl(epoll, EPOLL_CTL_DEL, listener, nullptr);
@@ -9468,6 +9470,14 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         if (size == 0) close = true;
       }
       if (prefix == 'T' || connection.input.starts_with('T')) {
+        if (server.durableStorage) {
+          // The durable listener rejects an ordinary preface at its role
+          // byte, including protocol 3 clients that send only that byte.
+          const char refusal = 'R';
+          (void)!send(fd, &refusal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+          closeConnection(found);
+          continue;
+        }
         // Consume only the fixed-size header, including if it arrives split.
         // The node waits for a receipt before sending Cap'n Proto bytes.
         char bytes[91];
@@ -9490,7 +9500,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         const auto deadline = std::from_chars(expires.begin(), expires.end(), receiptDeadline, 16);
         uint32_t envelopeBytes = 0;
         const auto parsed = std::from_chars(length.begin(), length.end(), envelopeBytes, 16);
-        if (server.durableStorage || frame.back() != '\n' ||
+        if (frame.back() != '\n' ||
             (growth != 'g' && growth != 'n') ||
             (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) ||
             deadline.ec != std::errc() || deadline.ptr != expires.end() || receiptDeadline > INT64_MAX ||
