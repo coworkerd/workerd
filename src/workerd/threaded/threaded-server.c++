@@ -7956,9 +7956,9 @@ void startBoundRpcSession(rpc::EventDispatcher::JsRpcSessionResults::Builder res
 }
 
 kj::Promise<void> ChannelDispatcher::jsRpcSession(JsRpcSessionContext context) {
-  KJ_REQUIRE(execution == nullptr, "JS RPC is outside the native HTTP preview");
   KJ_REQUIRE(worker.get() != nullptr, "one event per channel invocation");
   KJ_REQUIRE(alarm == kj::none, "alarm event requires the alarm dispatcher");
+  if (execution) execution->begin();
   if (bindingSlot) {
     startBoundRpcSession(
         context.getResults(), kj::mv(worker), std::move(bindingSlot), kj::mv(bindingIdentity));
@@ -9824,7 +9824,6 @@ kj::Promise<void> DurableBootstrap::startNativeEvent(StartNativeEventContext con
 }
 
 kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
-  KJ_REQUIRE(execution == nullptr, "JS RPC is outside the native HTTP preview");
   KJ_REQUIRE(!used, "one event per invocation");
   used = true;
   JsonDoc document(descriptor);
@@ -9866,6 +9865,7 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
       std::move(preparation), std::move(tenant));
   watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
   auto identity = invocationIdentity(*slot, input);
+  if (execution) execution->begin();
   startBoundRpcSession(context.getResults(),
       kj::mv(prepared.entry).attach(kj::mv(prepared.invocation)), std::move(slot),
       kj::mv(identity));
