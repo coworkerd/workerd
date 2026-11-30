@@ -3955,7 +3955,7 @@ struct ThreadedServer {
     return settling ? std::optional(cutoff) : std::nullopt;
   }
 
-  std::optional<HomeRetirement> selectSettlingObjectHome(AdmissionTime now) const {
+  std::optional<HomeRetirement> selectSettlingObjectHome(AdmissionTime now, bool includeIdle = false) const {
     std::optional<HomeRetirement> selected;
     for (const auto& [id, thread]: durableHomes) {
       const auto& home = *thread->home;
@@ -3963,8 +3963,10 @@ struct ThreadedServer {
           (databaseVictim && databaseVictim->home == id) || (objectVictim && objectVictim->home == id))
         continue;
       if (selected && durableHomes.at(selected->home)->home->lastUse <= home.lastUse) continue;
-      if (auto cutoff = settlingObjectHomeCutoff(*thread, now))
-        selected = HomeRetirement{id, home.activity, *cutoff, false};
+      auto cutoff = settlingObjectHomeCutoff(*thread, now);
+      if (!cutoff && includeIdle && now >= home.databasePreferredUntil && canReclaimHome(*thread))
+        cutoff = now + std::chrono::seconds(1);
+      if (cutoff) selected = HomeRetirement{id, home.activity, *cutoff, false};
     }
     return selected;
   }
@@ -5373,7 +5375,7 @@ struct ThreadedServer {
             if (promoted || !settlingHome || resource == RegistrationResource::UNSPECIFIED ||
                 durableAdmission->auxiliaryRefusalAfterRelease(total, HOME_RESERVATION) != nullptr)
               return resource;
-            const auto victim = selectSettlingObjectHome(now);
+            const auto victim = selectSettlingObjectHome(now, true);
             if (!victim) return resource;
             const auto expires = durableNumber(routeDocument.get(), "expiresMonotonicNs");
             KJ_REQUIRE(expires <= uint64_t(INT64_MAX), "invalid registration lease");
@@ -5381,6 +5383,8 @@ struct ThreadedServer {
                 std::chrono::nanoseconds(expires)));
             if (lease <= now) return RegistrationResource::UNSPECIFIED;
             auto selected = *victim;
+            selected.forDatabase = database;
+            const bool wasSettling = !canReclaimHome(*durableHomes.at(selected.home));
             selected.deadline = std::min(selected.deadline, lease);
             const auto deadline = std::min(lease, now + std::chrono::seconds(2));
             const server::DurableAdmission::Resources waiter{
@@ -5390,7 +5394,7 @@ struct ThreadedServer {
                 SettlingPlacement{socket.get(), selected, deadline, waiter, resource}).second);
             KJ_ASSERT(durableAdmission->reserveAuxiliary(waiter));
             *settlingHome = selected.home;
-            ++homeResponseSettlingRetries;
+            if (wasSettling) ++homeResponseSettlingRetries;
             wake(durableHomes.at(selected.home)->wake);
             return std::nullopt;
           }
