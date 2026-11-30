@@ -38,6 +38,7 @@
 #include <workerd/server/v8-platform-impl.h>
 #include <workerd/server/workerd-api.h>
 #include <workerd/threaded/protocol.capnp.h>
+#include <workerd/threaded/native-web-socket.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/sqlite-metering.h>
@@ -2689,6 +2690,7 @@ struct InvocationState: kj::Refcounted {
 };
 
 struct ExecutionStart {
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
   bool canceled = false;
   void begin() {
@@ -2746,9 +2748,13 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
-    context.initResults().setHttp(state.http.kjToCapnp(
+    auto bulk = execution ? execution->bulk : nullptr;
+    auto service = state.http.kjToCapnp(
         kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
-            kj::mv(budgetLifetime), kj::mv(lease), std::move(execution))));
+            kj::mv(budgetLifetime), kj::mv(lease), std::move(execution)));
+    if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
+        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+    context.initResults().setHttp(kj::mv(service));
     return kj::READY_NOW;
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override;
@@ -6427,8 +6433,6 @@ class DurableHttp final: public kj::HttpService {
       Response &response) override {
     try {
       if (execution) {
-        KJ_REQUIRE(headers.get(kj::HttpHeaderId::UPGRADE) == kj::none,
-            "WebSocket upgrades are outside the native HTTP preview");
         execution->begin();
       }
       if (headers.get(kj::HttpHeaderId::UPGRADE) != kj::none) {
@@ -6723,8 +6727,12 @@ class ChannelDispatcher final: public rpc::EventDispatcher::Server {
       context.getResults().setHttp(
           http.kjToCapnp(kj::heap<DurableSocketHttp>(kj::mv(worker), kj::mv(event), *state.headers)));
     } else if (state.durableHome) {
-      context.getResults().setHttp(http.kjToCapnp(kj::heap<DurableHttp>(
-          kj::mv(worker), kj::mv(socket), kj::mv(markResponse), std::move(execution))));
+      auto bulk = execution ? execution->bulk : nullptr;
+      auto service = http.kjToCapnp(kj::heap<DurableHttp>(
+          kj::mv(worker), kj::mv(socket), kj::mv(markResponse), std::move(execution)));
+      if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
+          kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+      context.getResults().setHttp(kj::mv(service));
     } else {
       context.getResults().setHttp(http.kjToCapnp(kj::mv(worker)));
     }
@@ -9446,9 +9454,9 @@ class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionS
 public:
   RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
       ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session, bool application,
-      ColdExecutionHandoff* handoff = nullptr)
+      ColdExecutionHandoff* handoff = nullptr, std::shared_ptr<coworkerd::native::BulkTransport> bulk = {})
       : server(server), state(state), owner(owner), endpoint(endpoint),
-        session(std::move(session)), application(application), handoff(handoff) {}
+        session(std::move(session)), application(application), handoff(handoff), bulk(std::move(bulk)) {}
 
   kj::Promise<void> open(OpenContext context) override {
     using Refusal = threaded::rpc::NativeExecutionRefusal;
@@ -9493,6 +9501,7 @@ public:
       co_return;
     }
     auto record = std::make_shared<ExecutionAttemptRecord>(attempt.getInvocationId());
+    record->start->bulk = bulk;
     auto revocation = kj::refcounted<ExecutionRevocation>(session, record->abort);
     auto work = kj::heap<ExecutionAttemptResources>(state);
     work->registry = attempts;
@@ -9683,6 +9692,7 @@ private:
   std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
   bool application;
   ColdExecutionHandoff* const handoff;
+  std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   uint64_t lastSequence = 0;
 };
 
@@ -9722,10 +9732,32 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     capnp::ReaderOptions options;
     options.traversalLimitInWords = application ? ORDINARY_RPC_WORDS : 4096 / sizeof(capnp::word);
     auto closed = std::make_shared<ExecutionAbort>();
+    auto bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
+        [this](size_t bytes, bool) -> kj::Own<void> {
+      if (durableAdmission) {
+        const server::DurableAdmission::Resources amount{.memory = bytes};
+        auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
+          std::lock_guard lock(durableRoutingMutex);
+          durableAdmission->releaseAuxiliary(amount);
+        });
+        std::lock_guard lock(durableRoutingMutex);
+        if (!durableAdmission->reserveAuxiliary(amount))
+          kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "durable native bulk memory"));
+        credit->held = true;
+        return credit;
+      }
+      auto credit = kj::heap<ExecutionTransportCredit>([resources = resources, bytes] {
+        resources->change(bytes, 0, 0, 0);
+      });
+      if (!reserveOrdinaryBytes(bytes))
+        kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "ordinary native bulk memory"));
+      credit->held = true;
+      return credit;
+    });
     capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
     auto rpc = capnp::makeRpcServer(network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
-            *this, state, ordinary, endpoint, closed, application, handoff ? &*handoff : nullptr)));
+            *this, state, ordinary, endpoint, closed, application, handoff ? &*handoff : nullptr, std::move(bulk))));
     KJ_DEFER(closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed")));
     auto disconnected = network.onDisconnect();
     if (handoff) {
@@ -9866,8 +9898,6 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     kj::AsyncInputStream &body,
     Response &response) {
   KJ_REQUIRE(!used, "NOT_SUPPORTED: one request per invocation");
-  KJ_REQUIRE(!execution || headers.get(kj::HttpHeaderId::UPGRADE) == kj::none,
-      "WebSocket upgrades are outside the native HTTP preview");
   used = true;
   const auto decodeAt = traceForTest() ? nowNs() : 0;
   JsonDoc document(descriptor);

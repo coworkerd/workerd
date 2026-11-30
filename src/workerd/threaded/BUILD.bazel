@@ -4,6 +4,7 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    ":native-web-socket",
     ":durable-reply",
     ":fatal-attribution",
     ":isolate-busy",
@@ -37,6 +38,15 @@ THREADED_DEPS = [
     "@ssl",
     "@tcmalloc//tcmalloc:malloc_extension",
 ]
+
+wd_cc_library(
+    name = "native-web-socket",
+    hdrs = ["native-web-socket.h"],
+    deps = [
+        ":protocol_capnp",
+        "@capnp-cpp//src/capnp/compat:http-over-capnp",
+    ],
+)
 
 wd_cc_library(
     name = "durable-reply",
@@ -141,6 +151,7 @@ wd_cc_binary(
 wd_capnp_library(
     src = "protocol.capnp",
     deps = [
+        "@capnp-cpp//src/capnp/compat:http-over-capnp_capnp",
         "//src/workerd/io:frankenvalue_capnp",
         "//src/workerd/io:worker-interface_capnp",
     ],
