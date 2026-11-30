@@ -375,6 +375,8 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
   JsonDoc descriptor(kj::str(R"({
     "invocationId":"cancel-before", "workerId":"tenant/worker", "versionId":"v1",
     "definitionHash":"fixture", "nativeNamespaces":[],
@@ -386,7 +388,8 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   state.ordinaryCopy = owner.key;
   owner.published = true;
   owner.loaded = true;
-  owner.instance = owner.generation = 1;
+  owner.executionOwner = owner.generation = 1;
+  owner.instance = 2;
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
   owner.notify = kj::AutoCloseFd(pair[0]);
@@ -429,6 +432,19 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   KJ_EXPECT(owner.inFlight == 0 && owner.served == 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == before);
   KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
+
+  server.ready = false;
+  auto retiredOpen = session.openRequest();
+  auto retiredAttempt = retiredOpen.initAttempt();
+  makeAttempt(retiredAttempt, "cancel-before");
+  retiredAttempt.setSequence(2);
+  retiredOpen.setCfBlobJson(descriptor.original);
+  auto retiredReceipt = timer.timeoutAfter(5 * kj::SECONDS, retiredOpen.send()).wait(wait);
+  auto refused = retiredReceipt.getResult();
+  KJ_REQUIRE(refused.isRefused());
+  KJ_EXPECT(refused.getAttempt().getSequence() == 2);
+  KJ_EXPECT(refused.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::RETIRING);
+  KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
 }
 
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
