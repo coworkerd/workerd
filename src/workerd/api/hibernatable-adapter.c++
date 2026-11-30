@@ -164,7 +164,7 @@ void HibernatableWebSocketAdapter::setObserver(kj::Own<WebSocketObserver>) {
   unimplemented();
 }
 
-kj::Ptr<WebSocketCouplingState> HibernatableWebSocketAdapter::getCouplingState() {
+kj::Ptr<bool> HibernatableWebSocketAdapter::getDispatchFailed() {
   unimplemented();
 }
 

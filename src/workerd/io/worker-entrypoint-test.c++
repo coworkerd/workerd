@@ -459,7 +459,7 @@ kj::Maybe<kj::Exception> sendFetch(TestFixture& fixture, TestResponse& response)
 }
 
 // Accepts the server end of a WebSocketPair, records its error and close events, and returns the
-// client end in a 101. X-Close selects whether the Worker starts or echoes the close. A
+// client end in a 101. With an X-Close header, the server end also starts closing immediately. A
 // "throw" message makes its message listener throw. "throw-retryable" throws a retryable Error,
 // which JSG converts to DISCONNECTED, and makes the close listener close the server end.
 constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
@@ -468,7 +468,15 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
     fetch(request) {
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
-      const closeMode = request.headers.get("X-Close");
+      const closeBehavior = request.headers.get("X-Close-Behavior");
+      if (closeBehavior === "throw") {
+        globalThis.addEventListener("error", (event) => {
+          if (event.error?.message === "close listener failed") {
+            globalThis.events += "reported;";
+            event.preventDefault();
+          }
+        });
+      }
       let closeOnClose = false;
       server.addEventListener("error", () => {
         globalThis.events += "error;";
@@ -477,8 +485,10 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
         globalThis.events += `close:${event.code}:${event.wasClean};`;
         if (closeOnClose) {
           server.close();
-        } else if (closeMode === "echo") {
+        } else if (closeBehavior === "reply") {
           server.close(event.code, event.reason);
+        } else if (closeBehavior === "throw") {
+          throw new Error("close listener failed");
         }
       });
       server.addEventListener("message", (event) => {
@@ -489,9 +499,11 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
           const error = new Error("listener failed");
           error.retryable = true;
           throw error;
+        } else if (event.data === "send") {
+          server.send("pending");
         }
       });
-      if (closeMode === "start") {
+      if (request.headers.get("X-Close") !== null) {
         server.close(1000, "done");
       }
       return new Response(null, { status: 101, webSocket: client });
@@ -499,7 +511,8 @@ constexpr kj::StringPtr LOCAL_WEB_SOCKET_SOURCE = R"(
   };
 )"_kj;
 
-enum class WorkerClose { NONE, ON_ACCEPT, ECHO };
+// The Worker's explicit close behavior, independent of automatic replies.
+enum class WorkerClose { NONE, ON_ACCEPT, ON_CLOSE, THROW_ON_CLOSE };
 
 // Whether the Worker runs statelessly or as a Durable Object, which has an output gate.
 enum class WorkerHost { STATELESS, ACTOR };
@@ -510,8 +523,10 @@ class LocalWebSocketRequest {
  public:
   explicit LocalWebSocketRequest(kj::Own<kj::WebSocket> transport,
       WorkerClose workerClose = WorkerClose::NONE,
-      WorkerHost host = WorkerHost::STATELESS)
+      WorkerHost host = WorkerHost::STATELESS,
+      kj::Maybe<CompatibilityFlags::Reader> featureFlags = kj::none)
       : fixture(TestFixture::SetupParams{
+          .featureFlags = featureFlags,
           .mainModuleSource = LOCAL_WEB_SOCKET_SOURCE,
           .actorId = host == WorkerHost::ACTOR
               ? kj::Maybe<Worker::Actor::Id>(kj::str("local-web-socket-test"))
@@ -525,9 +540,11 @@ class LocalWebSocketRequest {
         response(kj::mv(transport)) {
     headers.setPtr(kj::HttpHeaderId::UPGRADE, "websocket");
     if (workerClose == WorkerClose::ON_ACCEPT) {
-      headers.addPtrPtr("X-Close", "start");
-    } else if (workerClose == WorkerClose::ECHO) {
-      headers.addPtrPtr("X-Close", "echo");
+      headers.addPtrPtr("X-Close", "1");
+    } else if (workerClose == WorkerClose::ON_CLOSE) {
+      headers.addPtrPtr("X-Close-Behavior", "reply");
+    } else if (workerClose == WorkerClose::THROW_ON_CLOSE) {
+      headers.addPtrPtr("X-Close-Behavior", "throw");
     }
     request =
         entrypoint
@@ -1040,24 +1057,94 @@ KJ_TEST("synthetic response failures stay tagged after delivery") {
   KJ_EXPECT(e.getDetail(WORKER_REQUEST_DELIVERED_DETAIL_ID) != kj::none);
 }
 
-KJ_TEST("a clean local WebSocket close completes the request from either side") {
-  for (auto workerClose: {WorkerClose::ON_ACCEPT, WorkerClose::ECHO}) {
+KJ_TEST("local WebSocket clean close is reported as a stream disconnect") {
+  auto pipe = kj::newTwoWayPipe();
+  LocalWebSocketRequest test(
+      kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), WorkerClose::ON_ACCEPT);
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  KJ_ASSERT(test.response.statusCode == 101);
+
+  // The Worker closes first and the peer replies. The session still ends with a disconnect, when
+  // the Worker releases its end, as for a hibernatable WebSocket.
+  auto message = peer->receive().wait(test.fixture.getWaitScope());
+  KJ_ASSERT(message.is<kj::WebSocket::Close>());
+  peer->close(1000, "done").wait(test.fixture.getWaitScope());
+  test.finish();
+
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
+}
+
+KJ_TEST("a client-first local WebSocket close completes after an explicit or automatic reply") {
+  for (bool automatic: {false, true}) {
+    capnp::MallocMessageBuilder flagsMessage;
+    auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+    flags.setWebSocketAutoReplyToClose(automatic);
     auto pipe = kj::newTwoWayPipe();
-    LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), workerClose);
+    LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none),
+        automatic ? WorkerClose::NONE : WorkerClose::ON_CLOSE, WorkerHost::STATELESS,
+        flags.asReader());
     auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
     KJ_ASSERT(test.response.statusCode == 101);
 
     auto& waitScope = test.fixture.getWaitScope();
-    if (workerClose == WorkerClose::ECHO) peer->close(1000, "done").wait(waitScope);
+    peer->close(1000, "done").wait(waitScope);
     auto message = peer->receive().wait(waitScope);
     auto& close = message.get<kj::WebSocket::Close>();
     KJ_EXPECT(close.code == 1000 && close.reason == "done");
-    if (workerClose == WorkerClose::ON_ACCEPT) peer->close(1000, "done").wait(waitScope);
     test.finish();
-
     KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
     KJ_EXPECT(test.outcome() == EventOutcome::OK);
   }
+}
+
+KJ_TEST("a local WebSocket close waits for the pending send and close reply") {
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setWebSocketAutoReplyToClose(true);
+  auto pipe = kj::newTwoWayPipe();
+  LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), WorkerClose::NONE,
+      WorkerHost::STATELESS, flags.asReader());
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  KJ_ASSERT(test.response.statusCode == 101);
+
+  auto& waitScope = test.fixture.getWaitScope();
+  peer->send("send"_kj).wait(waitScope);
+  test.fixture.pollEventLoop();
+  // Leave the Worker's data write unread while sending the peer Close.
+  peer->close(1000, "done").wait(waitScope);
+  test.fixture.pollEventLoop();
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
+  KJ_EXPECT(!test.request.poll(waitScope));
+
+  auto pending = peer->receive().wait(waitScope);
+  KJ_EXPECT(pending.get<kj::String>() == "pending");
+  auto message = peer->receive().wait(waitScope);
+  auto& close = message.get<kj::WebSocket::Close>();
+  KJ_EXPECT(close.code == 1000 && close.reason == "done");
+  test.finish();
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
+}
+
+KJ_TEST("a report-only close listener exception does not fail a local WebSocket request") {
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setWebSocketAutoReplyToClose(true);
+  flags.setSpecCompliantDispatchExceptions(true);
+  auto pipe = kj::newTwoWayPipe();
+  LocalWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none),
+      WorkerClose::THROW_ON_CLOSE, WorkerHost::STATELESS, flags.asReader());
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  KJ_ASSERT(test.response.statusCode == 101);
+
+  auto& waitScope = test.fixture.getWaitScope();
+  peer->close(1000, "done").wait(waitScope);
+  auto message = peer->receive().wait(waitScope);
+  auto& close = message.get<kj::WebSocket::Close>();
+  KJ_EXPECT(close.code == 1000 && close.reason == "done");
+  test.finish();
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;reported;");
+  KJ_EXPECT(test.outcome() == EventOutcome::OK);
 }
 
 KJ_TEST("hibernatable WebSocket clean close is reported as a stream disconnect") {
@@ -1355,7 +1442,7 @@ KJ_TEST("a disconnect while sending a local WebSocket close reply is not a clean
   auto transportOwn = kj::heap<ControlledWebSocket>(
       transportDestroyed, kj::WebSocket::Close{1000, kj::str("done")});
   auto& transport = *transportOwn;
-  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ECHO);
+  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ON_CLOSE);
   KJ_ASSERT(test.response.statusCode == 101);
   KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
   KJ_EXPECT(!test.request.poll(test.fixture.getWaitScope()));
@@ -1406,7 +1493,7 @@ KJ_TEST("an abort concurrent with a local WebSocket close reply failure retains 
   auto transportOwn = kj::heap<ControlledWebSocket>(
       transportDestroyed, kj::WebSocket::Close{1000, kj::str("done")});
   auto& transport = *transportOwn;
-  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ECHO);
+  LocalWebSocketRequest test(kj::mv(transportOwn), WorkerClose::ON_CLOSE);
   KJ_ASSERT(test.response.statusCode == 101);
   KJ_EXPECT(getJsEvents(test.fixture) == "close:1000:true;");
   KJ_EXPECT(!test.request.poll(test.fixture.getWaitScope()));
