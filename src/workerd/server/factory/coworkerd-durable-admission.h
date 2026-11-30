@@ -89,6 +89,10 @@ class DurableAdmission {
 
   Result queue(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
       bool database = false, bool deferNewTreeOverload = false);
+  // A warm execution session can only claim work already assigned to its home.
+  // The session itself owns its transport descriptor.
+  Result queueForHome(const Key& key, const Open& open, uint64_t home, uint64_t bytes,
+      Time deadline, Time now);
   void preferDatabaseTree(Time until) { databaseTreePreferredUntil = until; }
   void limitDatabaseTreePreference(Time until);
   void claimDatabaseTree() { databaseTreePreferredUntil = {}; }
@@ -144,6 +148,7 @@ class DurableAdmission {
     Phase phase = Phase::WAITING;
     bool socket = false;
     bool holdResponseForTest = false;
+    bool sharedTransport = false;
     std::optional<Time> responseCompletedAt;
   };
 
@@ -161,6 +166,9 @@ class DurableAdmission {
   void releaseWaiting(Tree& tree, const Event& event);
   void releaseEvent(Tree& tree, std::map<uint64_t, Event>::iterator event);
   void eraseTree(std::map<uint64_t, Tree>::iterator tree);
+  Result queueImpl(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
+      bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome);
+  Resources eventReservation(bool sharedTransport) const;
 
   const Limits limits;
   const uint64_t generation;

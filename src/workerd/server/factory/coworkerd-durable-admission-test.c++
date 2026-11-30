@@ -66,6 +66,75 @@ Admission::Ticket queued(Admission::Result result, bool needsHome) {
   return *result.ticket;
 }
 
+KJ_TEST("shared events use the assigned home and no per-event transport descriptor") {
+  auto settings = limits;
+  settings.capacity.descriptors = 4;
+  Admission table(settings, 1);
+  const auto bootstrap = queued(table.queue(first, open, 0, deadline, now), true);
+  const uint64_t home = 1;
+  KJ_REQUIRE(table.publishHome(bootstrap.tree, home));
+  KJ_REQUIRE(table.begin(bootstrap, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(bootstrap, home));
+  const Admission::Resources transport{.descriptors = 1, .memory = 5};
+  KJ_REQUIRE(table.reserveAuxiliary(transport));
+  const auto baseline = table.state().reserved;
+  KJ_REQUIRE(baseline.descriptors == settings.capacity.descriptors);
+
+  KJ_EXPECT(table.queueForHome(first, open, home + 1, 7, deadline, now).status == Status::STALE);
+  KJ_EXPECT(table.queueForHome(second, open, home, 7, deadline, now).status == Status::STALE);
+  auto wrongEpoch = open;
+  ++wrongEpoch.shardEpoch;
+  KJ_EXPECT(table.queueForHome(first, wrongEpoch, home, 7, deadline, now).status == Status::STALE);
+  KJ_EXPECT(table.state().reserved == baseline);
+
+  const auto a = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  const auto b = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  const auto c = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  KJ_EXPECT(table.state().waiting == 3 && table.state().waitingBytes == 21);
+  KJ_EXPECT(table.state().reserved.descriptors == baseline.descriptors);
+  KJ_EXPECT(table.state().reserved.memory == baseline.memory + 3 * (settings.event.memory + 7));
+  KJ_EXPECT(table.next(a.tree) == a);
+  KJ_EXPECT(table.cancel(b) == Cancellation::RELEASED);
+  KJ_REQUIRE(table.begin(a, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(table.next(a.tree) == c);
+  KJ_REQUIRE(table.begin(c, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(table.cancel(a) == Cancellation::SIGNAL_HOME);
+  KJ_EXPECT(table.state().reserved.memory == baseline.memory + 2 * settings.event.memory);
+  KJ_REQUIRE(table.complete(a, home));
+  KJ_REQUIRE(table.complete(c, home));
+  KJ_EXPECT(table.state().reserved == baseline);
+  KJ_REQUIRE(table.stopIdleTree(bootstrap.tree, home));
+  KJ_EXPECT(table.queueForHome(first, open, home, 7, deadline, now).status == Status::RETIRING);
+  KJ_EXPECT(table.state().reserved == baseline);
+  table.releaseAuxiliary(transport);
+  KJ_REQUIRE(table.releaseTree(bootstrap.tree, home));
+  KJ_EXPECT(table.state().reserved == Admission::Resources{});
+}
+
+KJ_TEST("shared durable event admission names both mailbox and event memory limits") {
+  auto settings = limits;
+  settings.capacity.memory = 100;
+  settings.mailboxBytes = 30;
+  Admission table(settings, 1);
+  const auto bootstrap = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(bootstrap.tree, 1));
+  KJ_REQUIRE(table.begin(bootstrap, 1, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(bootstrap, 1));
+  const auto a = queued(table.queueForHome(first, open, 1, 25, deadline, now), false);
+  const auto beforeRefusal = table.state().reserved;
+  const auto mailbox = table.queueForHome(first, open, 1, 6, deadline, now);
+  KJ_EXPECT(mailbox.status == Status::OVERLOADED &&
+      mailbox.refusal != nullptr && kj::StringPtr(mailbox.refusal) == "mailbox-bytes");
+  const auto b = queued(table.queueForHome(first, open, 1, 5, deadline, now), false);
+  const auto reserved = beforeRefusal.memory + settings.event.memory + 5;
+  KJ_REQUIRE(reserved == settings.capacity.memory);
+  const auto full = table.queueForHome(first, open, 1, 0, deadline, now);
+  KJ_EXPECT(full.status == Status::OVERLOADED && full.refusal != nullptr && kj::StringPtr(full.refusal) == "memory");
+  KJ_EXPECT(table.cancel(a) == Cancellation::RELEASED);
+  KJ_EXPECT(table.cancel(b) == Cancellation::RELEASED);
+  KJ_EXPECT(table.state().reserved == settings.tree);
+}
+
 KJ_TEST("answered events can settle without releasing the home or its credits early") {
   Admission table(limits, 1);
   const auto firstCall = queued(table.queue(first, open, 0, deadline, now), true);

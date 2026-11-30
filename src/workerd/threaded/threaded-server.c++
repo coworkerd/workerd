@@ -1990,7 +1990,7 @@ kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks) {
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
 }
 
-struct DurableSessionScope;
+struct DurableAttemptScope;
 
 enum class SocketParkResult { REFUSED, PARKED, UNKNOWN };
 
@@ -2085,7 +2085,7 @@ struct ThreadState {
     kj::ForkedPromise<void> ready;
   };
   std::map<uint64_t, std::weak_ptr<WalPreparation>> preparingWal;
-  std::map<uint64_t, std::map<uint64_t, std::weak_ptr<DurableSessionScope>>> durableSessions;
+  std::map<uint64_t, std::map<uint64_t, std::weak_ptr<DurableAttemptScope>>> durableAttempts;
   struct DurableRoot {
     kj::Own<Worker::Actor> actor;
     std::shared_ptr<DurableTreeContext> tree;
@@ -2096,7 +2096,7 @@ struct ThreadState {
     std::function<void(const kj::Exception *)> stopFacets;
     std::function<uint64_t()> rootOpenId;
     std::function<void(kj::StringPtr)> notifyReset;
-    std::map<uint64_t, std::weak_ptr<DurableSessionScope>> sockets;
+    std::map<uint64_t, std::weak_ptr<DurableAttemptScope>> sockets;
     bool resetting = false;
     bool closeRequested = false;
     bool idleClosing = false;
@@ -2650,21 +2650,23 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
   bool used = false;
 };
 
-// An event that is still being prepared when its session ends is canceled with the session.
-// Cap'n Proto lets the startEvent call itself run on (its interface does not allow
-// cancellation), while the session's tree and home are released as soon as it has ended.
-struct DurableSessionScope {
+// The home owns these cancelers for one event, including while it is preparing.
+struct DurableAttemptScope {
   kj::Canceler preparing;
-  kj::Canceler transport;
+  kj::Canceler running;
   bool ended = false;
-  int socketFd = -1;
+};
+
+// The old transport signals SQL cancellation by half-closing its private FD.
+// Keep that probe on the legacy dispatcher, outside the event scope.
+struct LegacyDurableSqlSocket {
+  int fd;
   uint64_t nextSqlDisconnectCheck = 0;
 
-  bool sqlClientDisconnected(uint64_t now) noexcept {
-    if (ended) return true;
+  bool disconnected(uint64_t now) noexcept {
     if (now < nextSqlDisconnectCheck) return false;
     nextSqlDisconnectCheck = now + 1000000;
-    pollfd pending{socketFd, POLLRDHUP, 0};
+    pollfd pending{fd, POLLRDHUP, 0};
     return poll(&pending, 1, 0) > 0 &&
         (pending.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)) != 0;
   }
@@ -2677,13 +2679,15 @@ class DurableBootstrap final: public threaded::rpc::Bootstrap::Server {
       DurableRoute route,
       server::DurableAdmission::Ticket ticket,
       kj::Own<kj::PromiseFulfiller<void>> accepted,
-      std::shared_ptr<DurableSessionScope> scope)
+      std::shared_ptr<DurableAttemptScope> scope,
+      int socketFd)
       : server(server),
         state(state),
         route(std::move(route)),
         ticket(ticket),
         accepted(kj::mv(accepted)),
-        scope(std::move(scope)) {}
+        scope(std::move(scope)),
+        socketFd(socketFd) {}
 
   kj::Promise<void> startEvent(StartEventContext context) override;
   kj::Promise<void> startNativeEvent(StartNativeEventContext context) override;
@@ -2694,7 +2698,8 @@ class DurableBootstrap final: public threaded::rpc::Bootstrap::Server {
   DurableRoute route;
   server::DurableAdmission::Ticket ticket;
   kj::Own<kj::PromiseFulfiller<void>> accepted;
-  std::shared_ptr<DurableSessionScope> scope;
+  std::shared_ptr<DurableAttemptScope> scope;
+  int socketFd;
   bool used = false;
 
   kj::Promise<rpc::EventDispatcher::Client> prepare(kj::String descriptor, Frankenvalue props,
@@ -3941,7 +3946,7 @@ struct ThreadedServer {
   }
 
   void markDurableSocket(ThreadState& state, server::DurableAdmission::Ticket ticket,
-      const std::shared_ptr<DurableSessionScope>& session) {
+      const std::shared_ptr<DurableAttemptScope>& session) {
     auto& root = state.durableRoots.at(ticket.tree);
     std::lock_guard lock(durableRoutingMutex);
     KJ_REQUIRE(durableAdmission->markSocket(ticket, state.durableHome), "the durable tree is closing");
@@ -4038,29 +4043,30 @@ struct ThreadedServer {
     }
   }
 
+  void settleDurableAttempt(ThreadState& state, server::DurableAdmission::Ticket ticket, bool database) {
+    auto root = state.durableRoots.find(ticket.tree);
+    const auto now = durableIdleNow();
+    const bool canRetire = root != state.durableRoots.end() && canRetireAtAdmission(root->second);
+    const auto objectLastUse = !database && canRetire ? std::optional(now) : std::nullopt;
+    if (finishDurable(ticket, database && canRetire, objectLastUse)) {
+      if (root != state.durableRoots.end() && !root->second.resetting) {
+        root->second.sockets.erase(ticket.event);
+        root->second.idle->eventFinished(now);
+      }
+    }
+  }
+
   kj::Promise<void> startDurableSession(ThreadState &state, DurableIncoming call) {
     const bool database = call.route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
-    KJ_DEFER({
-      auto root = state.durableRoots.find(call.ticket.tree);
-      const auto now = durableIdleNow();
-      const bool canRetire = root != state.durableRoots.end() && canRetireAtAdmission(root->second);
-      const auto objectLastUse = !database && canRetire ? std::optional(now) : std::nullopt;
-      if (finishDurable(call.ticket, database && canRetire, objectLastUse)) {
-        if (root != state.durableRoots.end() && !root->second.resetting) {
-          root->second.sockets.erase(call.ticket.event);
-          root->second.idle->eventFinished(now);
-        }
-      }
-    });
+    KJ_DEFER(settleDurableAttempt(state, call.ticket, database));
     // Runs before the release above: an event this session was still preparing ends here,
     // and with it the waiter it has on a cold load.
-    auto scope = std::make_shared<DurableSessionScope>();
-    scope->socketFd = call.socket.get();
-    auto &sessions = state.durableSessions[call.ticket.tree];
-    KJ_ASSERT(sessions.emplace(call.ticket.event, scope).second);
+    auto scope = std::make_shared<DurableAttemptScope>();
+    auto& attempts = state.durableAttempts[call.ticket.tree];
+    KJ_ASSERT(attempts.emplace(call.ticket.event, scope).second);
     KJ_DEFER({
-      sessions.erase(call.ticket.event);
-      if (sessions.empty()) state.durableSessions.erase(call.ticket.tree);
+      attempts.erase(call.ticket.event);
+      if (attempts.empty()) state.durableAttempts.erase(call.ticket.tree);
       scope->ended = true;
       scope->preparing.cancel("durable session ended before its event was prepared");
     });
@@ -4069,10 +4075,11 @@ struct ThreadedServer {
     if (remaining.count() <= 0) co_return;
     durableHomeSessions.fetch_add(1);
     KJ_DEFER(durableHomeSessions.fetch_sub(1));
+    const auto socketFd = call.socket.get();
     auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(call.socket));
     auto accepted = kj::newPromiseAndFulfiller<void>();
     capnp::TwoPartyServer session(kj::heap<DurableBootstrap>(
-        *this, state, std::move(call.route), call.ticket, kj::mv(accepted.fulfiller), scope));
+        *this, state, std::move(call.route), call.ticket, kj::mv(accepted.fulfiller), scope, socketFd));
     auto disconnected = session.accept(*stream).fork();
     try {
       auto serving =
@@ -4082,7 +4089,7 @@ struct ThreadedServer {
               .then([&disconnected] { return disconnected.addBranch(); });
       // The membrane keeps streams and capabilities alive independently of
       // the timer for the unanswered open.
-      co_await scope->transport.wrap(kj::mv(serving));
+      co_await scope->running.wrap(kj::mv(serving));
       if (readDurableLifecycleSetting("hold-response-session") != 0) {
         auto& timer = state.io.provider->getTimer();
         const auto testDeadline = timer.now() + 10 * kj::SECONDS;
@@ -4117,13 +4124,13 @@ struct ThreadedServer {
     state.tasks.add(state.io.provider->getTimer()
                         .afterDelay(100 * kj::MILLISECONDS)
                         .then([&state, tree, reason = reason.clone()] {
-      const auto at = state.durableSessions.find(tree);
-      if (at == state.durableSessions.end()) return;
-      std::vector<std::shared_ptr<DurableSessionScope>> sessions;
+      const auto at = state.durableAttempts.find(tree);
+      if (at == state.durableAttempts.end()) return;
+      std::vector<std::shared_ptr<DurableAttemptScope>> attempts;
       for (const auto &[event, reference]: at->second) {
-        if (auto session = reference.lock()) sessions.push_back(std::move(session));
+        if (auto attempt = reference.lock()) attempts.push_back(std::move(attempt));
       }
-      for (const auto &session: sessions) session->transport.cancel(reason);
+      for (const auto& attempt: attempts) attempt->running.cancel(reason);
     }));
   }
 
@@ -4391,12 +4398,12 @@ struct ThreadedServer {
         continue;
       }
       if (closeSocketSessions) {
-        std::vector<std::shared_ptr<DurableSessionScope>> sockets;
+        std::vector<std::shared_ptr<DurableAttemptScope>> sockets;
         for (const auto& [event, reference]: root.sockets) {
           if (auto socket = reference.lock()) sockets.push_back(std::move(socket));
         }
         for (const auto& session: sockets) {
-          session->transport.cancel("the durable socket's object was retired");
+          session->running.cancel("the durable socket's object was retired");
         }
       }
       if (cancelPending || closeSocketSessions || (!explicitClose && ordinarySocket)) {
@@ -5082,9 +5089,7 @@ struct ThreadedServer {
       call.socket = kj::mv(socket);
       call.routingAt = routingAt;
       if (routingAt != 0) call.queuedAt = nowNs();
-      ++target->inFlight;
-      ++target->assignedSinceSample;
-      target->assigned = ++nextOrdinaryAssignment;
+      claimOrdinaryAttemptLocked(*target);
       ++ordinaryDescriptorsReserved;
       return nullptr;
     }
@@ -5220,9 +5225,14 @@ struct ThreadedServer {
     return true;
   }
 
-  void settleOrdinaryCall(OrdinaryOwner& owner, uint64_t now) {
-    std::lock_guard lock(owner.mailboxMutex);
-    --ordinaryDescriptorsReserved;
+  // Count an invocation separately from the Unix descriptor that carries it.
+  void claimOrdinaryAttemptLocked(OrdinaryOwner& owner) {
+    ++owner.inFlight;
+    ++owner.assignedSinceSample;
+    owner.assigned = ++nextOrdinaryAssignment;
+  }
+
+  void settleOrdinaryAttemptLocked(OrdinaryOwner& owner, uint64_t now) {
     ++owner.served;
     if (--owner.inFlight == 0) {
       owner.idleSince = now;
@@ -5302,7 +5312,12 @@ struct ThreadedServer {
               (unsigned long long)call.routingAt, (unsigned long long)call.queuedAt,
               (unsigned long long)nowNs());
         }
-        auto settled = kj::defer([&] { settleOrdinaryCall(owner, nowNs()); });
+        auto settled = kj::defer([&] {
+          const auto now = nowNs();
+          std::lock_guard lock(owner.mailboxMutex);
+          --ordinaryDescriptorsReserved;
+          settleOrdinaryAttemptLocked(owner, now);
+        });
         state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
       kj::byte notifications[256];
@@ -5349,7 +5364,7 @@ struct ThreadedServer {
       for (auto& call: incoming) state.tasks.add(startDurableSession(state, std::move(call)));
       retireIdleDurableRoots(state);
       std::lock_guard lock(durableRoutingMutex);
-      if (!state.durableSlot && !state.durableLoad && state.durableSessions.empty() &&
+      if (!state.durableSlot && !state.durableLoad && state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
           (!state.wal || !state.wal->hasRegistrations()) &&
           !(databaseVictim && databaseVictim->home == thread.homeId)) {
@@ -8720,10 +8735,9 @@ std::shared_ptr<ThreadState::WalPreparation> prepareRootWal(
   return preparation;
 }
 
-kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
-    kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime) {
-  KJ_REQUIRE(!used, "one event per durable connection");
-  used = true;
+kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(ThreadedServer& server, ThreadState& state,
+    DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
+    kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd) {
   KJ_REQUIRE(!server.durableLog || server.durableLog->ready(), "durable WAL channel unavailable");
   JsonDoc full(descriptor);
   auto input = full.get();
@@ -8757,10 +8771,14 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
     KJ_REQUIRE(expires <= now + SQL_LIMIT_NS, "invalid SQL deadline");
     sqlExpires = kj::systemPreciseMonotonicClock().now() + (expires > now ? expires - now : 0) * kj::NANOSECONDS;
     sqlDeadline = std::make_shared<SqlExecutionBudget>(SQL_LIMIT_NS,
-        [expires, weak = std::weak_ptr(scope)]() noexcept {
+        [expires, weak = std::weak_ptr(scope),
+            legacySocket = legacySqlFd.map([](int fd) { return LegacyDurableSqlSocket{fd}; })]() mutable noexcept {
       const auto now = nowNs();
-      if (const auto session = weak.lock(); !session || session->sqlClientDisconnected(now))
+      if (const auto attempt = weak.lock(); !attempt || attempt->ended)
         return SqlExecutionBudget::Cause::DISCONNECTED;
+      KJ_IF_SOME(socket, legacySocket) {
+        if (socket.disconnected(now)) return SqlExecutionBudget::Cause::DISCONNECTED;
+      }
       if (now >= expires) return SqlExecutionBudget::Cause::WALL;
       return SqlExecutionBudget::Cause::NONE;
     });
@@ -8992,6 +9010,14 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
       std::move(slot), kj::mv(identity), kj::mv(alarm), kj::mv(socket), kj::mv(socketEvent),
       kj::mv(markResponse)));
+}
+
+kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
+    kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime) {
+  KJ_REQUIRE(!used, "one event per durable connection");
+  used = true;
+  return prepareDurableAttempt(server, state, std::move(route), ticket, scope, kj::mv(descriptor),
+      kj::mv(props), kj::mv(budgetLifetime), socketFd);
 }
 
 kj::Promise<void> DurableBootstrap::startEvent(StartEventContext context) {
