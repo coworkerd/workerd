@@ -2077,6 +2077,7 @@ struct IncomingExecutionSocket {
   kj::Own<ExecutionTransportCredit> credit;
   kj::AutoCloseFd socket;
   ExecutionEndpoint endpoint;
+  bool coldDurableHome = false;
 };
 
 struct ThreadState {
@@ -2105,6 +2106,7 @@ struct ThreadState {
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
   std::set<std::pair<uint64_t, std::string>> executionPeers;
+  uint32_t coldExecutionHandoffs = 0;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
   kj::Own<server::ThreadedWalLog::HomeChannel> wal;
@@ -3886,10 +3888,14 @@ struct ThreadedServer {
   // The accept loop holds placement and admission together before acknowledging a connection.
   HomePlacement reserveDurableHome(
       const DurableRoute &route, server::DurableAdmission::Ticket ticket, bool database,
-      server::DurableAdmission::Time now, const char*& refusal) {
+      server::DurableAdmission::Time now, const char*& refusal, std::optional<uint64_t> expectedHome = std::nullopt) {
     auto assigned = durableAdmission->homeFor(ticket.tree);
     if (!assigned) {
       assigned = findDurableHome(route, database, now);
+      if (expectedHome && assigned != expectedHome) {
+        refusal = "home-changed";
+        return HomePlacement::REFUSED;
+      }
       bool cold = true;
       if (assigned) {
         auto& thread = *durableHomes.at(*assigned);
@@ -5087,13 +5093,32 @@ struct ThreadedServer {
       if (route.open.generation != endpoint.processGeneration) return false;
       std::lock_guard lock(durableRoutingMutex);
       auto homeId = durableAdmission->assignedHome(route.key, route.open);
-      if (!homeId) return false;
+      const bool unassigned = !homeId;
+      const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
+      if (unassigned) {
+        if (getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") == nullptr ||
+            route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX) ||
+            durableAdmission->hasTree(route.key)) return false;
+        const auto now = server::DurableAdmission::Clock::now();
+        reapDurableHomes(now);
+        homeId = findDurableHome(route, false, now);
+        if (!homeId) {
+          const server::DurableAdmission::Resources total{
+            .threads = HOME_RESERVATION.threads,
+            .descriptors = HOME_RESERVATION.descriptors + amount.descriptors,
+            .memory = HOME_RESERVATION.memory + amount.memory,
+          };
+          const char* refusal = nullptr;
+          if (durableAdmission->auxiliaryRefusal(total) || !canStartDurableHome(false, now, refusal)) return false;
+          homeId = startDurableHome(refusal);
+          if (!homeId) return false;
+        }
+      }
       auto found = durableHomes.find(*homeId);
       if (found == durableHomes.end()) return false;
       auto& thread = *found->second;
       auto& home = *thread.home;
       if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return false;
-      const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
         std::lock_guard releaseLock(durableRoutingMutex);
         durableAdmission->releaseAuxiliary(amount);
@@ -5104,7 +5129,7 @@ struct ThreadedServer {
       if (!durableAdmission->reserveAuxiliary(amount)) return false;
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
-      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
+      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint), unassigned && home.reservedTrees == 0};
       return true;
     }
 
@@ -5548,7 +5573,8 @@ struct ThreadedServer {
       for (auto& call: incoming) state.tasks.add(startDurableSession(state, std::move(call)));
       retireIdleDurableRoots(state);
       std::lock_guard lock(durableRoutingMutex);
-      if (thread.home->executionSockets.empty() && !state.durableSlot && !state.durableLoad &&
+      if (thread.home->executionSockets.empty() && state.coldExecutionHandoffs == 0 &&
+          !state.durableSlot && !state.durableLoad &&
           state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
           (!state.wal || !state.wal->hasRegistrations()) &&
@@ -9299,12 +9325,33 @@ private:
   kj::Own<ExecutionAttemptResources> work;
 };
 
+// A session selected for an empty home needs time to submit its first open.
+// This hold carries no tree or event reservation.
+struct ColdExecutionHandoff {
+  explicit ColdExecutionHandoff(ThreadState& state): state(state) { ++state.coldExecutionHandoffs; }
+  ~ColdExecutionHandoff() {
+    if (pending) --state.coldExecutionHandoffs;
+  }
+
+  void claimed() {
+    if (!pending) return;
+    --state.coldExecutionHandoffs;
+    pending = false;
+    first.fulfiller->fulfill(true);
+  }
+
+  ThreadState& state;
+  bool pending = true;
+  kj::PromiseFulfillerPair<bool> first = kj::newPromiseAndFulfiller<bool>();
+};
+
 class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
 public:
   RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
-      ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session, bool application)
+      ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session, bool application,
+      ColdExecutionHandoff* handoff = nullptr)
       : server(server), state(state), owner(owner), endpoint(endpoint),
-        session(std::move(session)), application(application) {}
+        session(std::move(session)), application(application), handoff(handoff) {}
 
   kj::Promise<void> open(OpenContext context) override {
     using Refusal = threaded::rpc::NativeExecutionRefusal;
@@ -9436,23 +9483,42 @@ public:
           refuse(Refusal::FENCED);
           co_return;
         }
+        auto refuseAdmission = [&](std::string_view resource) {
+          if (resource == "mailbox-bytes") refuse(Refusal::CAPACITY, Owner::MAILBOX, Resource::MEMORY);
+          else if (resource == "memory") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+          else if (resource == "address-space") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ADDRESS_SPACE);
+          else if (resource == "descriptors") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::DESCRIPTORS);
+          else if (resource == "copy-memory") refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
+          else if (resource == "copy-address-space") refuse(Refusal::CAPACITY, Owner::COPY, Resource::ADDRESS_SPACE);
+          else refuse(Refusal::UNAVAILABLE);
+        };
+        const auto now = Admission::Clock::now();
         auto admission = server.durableAdmission->queueForHome(
-            route.key, route.open, state.durableHome, bytes, deadline, Admission::Clock::now());
+            route.key, route.open, state.durableHome, bytes, deadline, now, true);
         if (!admission.ticket) {
           if (admission.status == Admission::Status::OVERLOADED) {
-            const auto resource = std::string_view(admission.refusal != nullptr ? admission.refusal : "");
-            if (resource == "mailbox-bytes") refuse(Refusal::CAPACITY, Owner::MAILBOX, Resource::MEMORY);
-            else if (resource == "memory") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
-            else if (resource == "address-space") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ADDRESS_SPACE);
-            else KJ_FAIL_REQUIRE("unrecognized shared durable admission resource");
+            refuseAdmission(admission.refusal != nullptr ? admission.refusal : "");
           } else {
             refuse(admission.status == Admission::Status::EXPIRED ? Refusal::LEASE_EXPIRED : Refusal::FENCED);
           }
           co_return;
         }
+        const char* placementRefusal = nullptr;
+        const auto placement = server.reserveDurableHome(
+            route, *admission.ticket, false, now, placementRefusal, state.durableHome);
+        if (placement != ThreadedServer::HomePlacement::PLACED) {
+          KJ_ASSERT(server.durableAdmission->refuseWaiting(*admission.ticket, false));
+          server.durableAdmission->releaseUnassigned(admission.ticket->tree);
+          if (placement == ThreadedServer::HomePlacement::RELEASING_WARM_COPY ||
+              kj::StringPtr(placementRefusal == nullptr ? "" : placementRefusal) == "home-changed")
+            refuse(Refusal::FENCED);
+          else
+            refuseAdmission(placementRefusal != nullptr ? placementRefusal : "");
+          co_return;
+        }
         reserved = *admission.ticket;
-        ++found->second->home->activity;
       }
+      if (handoff != nullptr) handoff->claimed();
       const auto ticket = *reserved;
       work->settle = [&server = server, &state = state, scope, ticket] {
         auto found = state.durableAttempts.find(ticket.tree);
@@ -9510,6 +9576,7 @@ private:
   std::shared_ptr<ExecutionAbort> session;
   std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
   bool application;
+  ColdExecutionHandoff* const handoff;
   uint64_t lastSequence = 0;
 };
 
@@ -9527,6 +9594,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     KJ_DEFER(state.executionPeers.erase(peer));
     endpoint.sessionIncarnation = ++nextExecutionSession;
     KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
+    std::optional<ColdExecutionHandoff> handoff;
+    if (incoming.coldDurableHome) handoff.emplace(state);
     const kj::byte accepted = 'A';
     co_await stream->write(kj::arrayPtr(&accepted, 1));
     capnp::MallocMessageBuilder reply;
@@ -9538,9 +9607,19 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     auto closed = std::make_shared<ExecutionAbort>();
     capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
     auto rpc = capnp::makeRpcServer(network, capnp::Capability::Client(
-        kj::heap<RegisteredExecutionBootstrap>(*this, state, ordinary, endpoint, closed, application)));
+        kj::heap<RegisteredExecutionBootstrap>(
+            *this, state, ordinary, endpoint, closed, application, handoff ? &*handoff : nullptr)));
     KJ_DEFER(closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed")));
-    co_await network.onDisconnect();
+    auto disconnected = network.onDisconnect();
+    if (handoff) {
+      auto firstOpen = state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS)
+          .then([] { return false; }).exclusiveJoin(kj::mv(handoff->first.promise));
+      disconnected = kj::mv(disconnected).exclusiveJoin(kj::mv(firstOpen).then([](bool claimed) -> kj::Promise<void> {
+        if (claimed) return kj::NEVER_DONE;
+        return kj::READY_NOW;
+      }));
+    }
+    co_await disconnected;
   } catch (const kj::Exception& error) {
     if (error.getType() != kj::Exception::Type::DISCONNECTED)
       KJ_LOG(INFO, "native execution session registration ended");

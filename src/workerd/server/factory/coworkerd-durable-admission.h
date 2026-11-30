@@ -89,16 +89,17 @@ class DurableAdmission {
 
   Result queue(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
       bool database = false, bool deferNewTreeOverload = false);
-  // A warm execution session can only claim work already assigned to its home.
-  // The session itself owns its transport descriptor.
+  // The session owns its transport descriptor. The router can admit an
+  // unassigned tree here only if it publishes placement under the same lock.
   Result queueForHome(const Key& key, const Open& open, uint64_t home, uint64_t bytes,
-      Time deadline, Time now);
+      Time deadline, Time now, bool allowUnassigned = false);
   void preferDatabaseTree(Time until) { databaseTreePreferredUntil = until; }
   void limitDatabaseTreePreference(Time until);
   void claimDatabaseTree() { databaseTreePreferredUntil = {}; }
   bool publishHome(uint64_t tree, uint64_t home);
   std::optional<uint64_t> homeFor(uint64_t tree) const;
   std::optional<uint64_t> assignedHome(const Key& key, const Open& open) const;
+  bool hasTree(const Key& key) const { return objects.contains(key); }
   // Check the full descriptor and route the first live waiting event to an already published home.
   // Starting an event returns waiting credit while retaining its execution reservation.
   std::optional<Ticket> next(uint64_t tree) const;
@@ -168,7 +169,7 @@ class DurableAdmission {
   void releaseEvent(Tree& tree, std::map<uint64_t, Event>::iterator event);
   void eraseTree(std::map<uint64_t, Tree>::iterator tree);
   Result queueImpl(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
-      bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome);
+      bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome, bool allowUnassigned = false);
   Resources eventReservation(bool sharedTransport) const;
 
   const Limits limits;

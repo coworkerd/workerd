@@ -62,9 +62,9 @@ DurableAdmission::Result DurableAdmission::queue(
 }
 
 DurableAdmission::Result DurableAdmission::queueForHome(
-    const Key& key, const Open& open, uint64_t home, uint64_t bytes, Time deadline, Time now) {
+    const Key& key, const Open& open, uint64_t home, uint64_t bytes, Time deadline, Time now, bool allowUnassigned) {
   KJ_REQUIRE(home != 0, "a shared event requires an assigned home");
-  return queueImpl(key, open, bytes, deadline, now, false, false, home);
+  return queueImpl(key, open, bytes, deadline, now, false, false, home, allowUnassigned);
 }
 
 DurableAdmission::Resources DurableAdmission::eventReservation(bool sharedTransport) const {
@@ -75,7 +75,7 @@ DurableAdmission::Resources DurableAdmission::eventReservation(bool sharedTransp
 
 DurableAdmission::Result DurableAdmission::queueImpl(
     const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
-    bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome) {
+    bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome, bool allowUnassigned) {
   if (open.generation != generation) return {Status::STALE};
   if (deadline <= now) {
     ++counters.expired;
@@ -83,7 +83,7 @@ DurableAdmission::Result DurableAdmission::queueImpl(
   }
   auto existing = objects.find(key);
   auto* tree = existing == objects.end() ? nullptr : &trees.at(existing->second);
-  if (expectedHome && (tree == nullptr || tree->home != *expectedHome)) return {Status::STALE};
+  if (expectedHome && (tree == nullptr ? !allowUnassigned : tree->home != *expectedHome)) return {Status::STALE};
   if (tree != nullptr) {
     if (tree->open != open) return {Status::STALE};
     if (tree->closing) return {tree->idleClosing ? Status::RETIRING : Status::STALE};

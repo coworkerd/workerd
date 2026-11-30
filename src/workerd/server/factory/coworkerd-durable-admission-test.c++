@@ -135,6 +135,41 @@ KJ_TEST("shared durable event admission names both mailbox and event memory limi
   KJ_EXPECT(table.state().reserved == settings.tree);
 }
 
+KJ_TEST("a cold shared open can publish its tree without another descriptor") {
+  auto settings = limits;
+  const Admission::Resources transport{.descriptors = 1, .memory = 5};
+  settings.capacity.descriptors = settings.tree.descriptors + transport.descriptors;
+  Admission table(settings, 1);
+  KJ_REQUIRE(table.reserveAuxiliary(transport));
+  KJ_EXPECT(!table.hasTree(first));
+  KJ_EXPECT(table.state().waiting == 0);
+
+  const uint64_t home = 1;
+  const auto refused = queued(table.queueForHome(first, open, home, 7, deadline, now, true), true);
+  KJ_REQUIRE(table.refuseWaiting(refused, false));
+  KJ_REQUIRE(table.releaseUnassigned(refused.tree));
+  KJ_EXPECT(table.state().reserved == transport);
+  KJ_EXPECT(!table.hasTree(first));
+
+  const auto call = queued(table.queueForHome(first, open, home, 7, deadline, now, true), true);
+  KJ_EXPECT(table.state().reserved.descriptors == settings.capacity.descriptors);
+  KJ_REQUIRE(table.publishHome(call.tree, home));
+  KJ_EXPECT(table.assignedHome(first, open) == home);
+  const auto before = table.state().reserved;
+  KJ_EXPECT(table.queueForHome(first, open, home + 1, 7, deadline, now, true).status == Status::STALE);
+  auto fenced = open;
+  ++fenced.openId;
+  KJ_EXPECT(table.queueForHome(first, fenced, home, 7, deadline, now, true).status == Status::STALE);
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_REQUIRE(table.begin(call, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(call, home));
+  KJ_REQUIRE(table.stopIdleTree(call.tree, home));
+  KJ_REQUIRE(table.releaseTree(call.tree, home));
+  KJ_EXPECT(table.state().reserved == transport);
+  table.releaseAuxiliary(transport);
+  KJ_EXPECT(table.state().reserved == Admission::Resources{});
+}
+
 KJ_TEST("answered events can settle without releasing the home or its credits early") {
   Admission table(limits, 1);
   const auto firstCall = queued(table.queue(first, open, 0, deadline, now), true);
