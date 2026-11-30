@@ -1,5 +1,6 @@
 // Test the production implementation, including its private ownership types.
 // The executable's main is renamed; KJ supplies this target's test main.
+#define COWORKERD_ORDINARY_TEST_BUILD
 #define main coworkerdThreadedExecutableMain
 #include "threaded-server.c++"
 #undef main
@@ -59,18 +60,40 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
     mutable kj::Duration advanceAfterRead = 2850 * kj::MILLISECONDS;
   } clock;
 
-  constexpr auto source = "export default { fetch() { return new Response('served'); } };"_kj;
+  constexpr auto source = R"(
+    const entered = new Set();
+    export default {
+      async fetch(request) {
+        const call = new URL(request.url).searchParams.get('call');
+        if (call === null) return new Response('served');
+        entered.add(call);
+        for (let i = 0; i < 200 && entered.size < 2; ++i) await scheduler.wait(1);
+        if (entered.size !== 2) return new Response('calls did not interleave', { status: 500 });
+        if (call === 'b') await scheduler.wait(25);
+        let result = 13;
+        const iterations = call === 'a' ? 50_000 : 4_000_000;
+        for (let i = 0; i < iterations; ++i) result = Math.imul(result ^ i, 1664525) | 0;
+        return new Response(String(result));
+      },
+    };
+  )"_kj;
   const auto hash = digest(source.asBytes());
-  auto descriptor = kj::str(R"({
-    "workerId":"test/busy","versionId":"v1","format":"v1","definitionHash":"definition",
-    "invocationId":"request","processId":"process","processGeneration":1,"lease":null,
-    "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
-      hash.c_str(), R"(","rootPlan":{"kind":"tenant","namespaces":[]},
-    "rootSelection":{"kind":"plain","dispatchChecked":true}
-  })");
+  auto describe = [&](kj::StringPtr id) {
+    return kj::str(R"({
+      "workerId":"test/busy","versionId":"v1","format":"v1","definitionHash":"definition",
+      "invocationId":")", id, R"(","processId":"process","processGeneration":1,"lease":null,
+      "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
+        hash.c_str(), R"(","rootPlan":{"kind":"tenant","namespaces":[]},
+      "rootSelection":{"kind":"plain","dispatchChecked":true}
+    })");
+  };
+  auto descriptor = describe("request");
   JsonDoc input(descriptor);
+  capnp::MallocMessageBuilder sourceText;
+  auto encoded = sourceText.initRoot<Json>();
+  encoded.setString(source);
   auto sourceReply = kj::str(R"({"workerId":"test/busy","versionId":"v1","contentHash":")",
-      hash.c_str(), R"(","source":")", source, R"("})");
+      hash.c_str(), R"(","source":)", encode(encoded.asReader()), "}");
   ThreadState state;
   struct SourceService final: kj::HttpService {
     SourceService(const kj::HttpHeaderTable& headers, kj::StringPtr reply)
@@ -113,7 +136,8 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   // The first lock taken while serving the request lasts 200 ms on the controlled clock.
   clock.time = 2875 * kj::MILLISECONDS;
   clock.advanceAfterRead = 200 * kj::MILLISECONDS;
-  Invocation invocation(server, state, kj::mv(descriptor), Frankenvalue(), {}, kj::none);
+  kj::TaskSet background(state.errors);
+  Invocation invocation(server, state, background, kj::str(descriptor), Frankenvalue(), {}, kj::none);
   auto client = kj::newHttpClient(invocation);
   auto response =
       client->request(kj::HttpMethod::GET, "http://test/busy", kj::HttpHeaders(*state.headers))
@@ -126,6 +150,38 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   const auto served = window.sample();
   KJ_EXPECT(served.busyNs == 200000000);
   KJ_EXPECT(served.permille() == 66);
+
+  // Two real IoContexts use the same loaded Worker. Each waits until both
+  // first turns ran, and the second call does its CPU-heavy turn later.
+  struct EntryService final: kj::HttpService {
+    explicit EntryService(WorkerInterface& entry): entry(entry) {}
+    WorkerInterface& entry;
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream& body, Response& response) override {
+      return entry.request(method, url, headers, body, response);
+    }
+  };
+  auto aDescriptor = describe("call-a");
+  auto bDescriptor = describe("call-b");
+  JsonDoc aInput(aDescriptor), bInput(bDescriptor);
+  auto a = prepareInvocation(state, background, server, slot, aInput.get(), aDescriptor,
+      {}, Frankenvalue(), nullptr, nullptr);
+  auto b = prepareInvocation(state, background, server, slot, bInput.get(), bDescriptor,
+      {}, Frankenvalue(), nullptr, nullptr);
+  EntryService aService(*a.entry), bService(*b.entry);
+  auto aClient = kj::newHttpClient(aService), bClient = kj::newHttpClient(bService);
+  auto startedA = aClient->request(kj::HttpMethod::GET, "http://test/busy?call=a", kj::HttpHeaders(*state.headers));
+  auto startedB = bClient->request(kj::HttpMethod::GET, "http://test/busy?call=b", kj::HttpHeaders(*state.headers));
+  auto replyA = startedA.response.wait(waitScope);
+  KJ_EXPECT(replyA.statusCode == 200);
+  KJ_EXPECT(replyA.body->readAllText().wait(waitScope).size() > 0);
+  const auto billedA = a.invocation->measurement.totalCpu;
+  auto replyB = startedB.response.wait(waitScope);
+  KJ_EXPECT(replyB.statusCode == 200);
+  KJ_EXPECT(replyB.body->readAllText().wait(waitScope).size() > 0);
+  KJ_EXPECT(billedA > 0 && a.invocation->measurement.totalCpu == billedA);
+  KJ_EXPECT(b.invocation->measurement.totalCpu > billedA * 2);
+  KJ_EXPECT(server.compilations.load() == 1);
 }
 
 struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
@@ -133,47 +189,487 @@ struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
 };
 JSG_DECLARE_ISOLATE_TYPE(RetirementTestIsolate, RetirementTestGlobal);
 
-KJ_TEST("a normal call loop discards its V8 thread entry on STOP") {
+KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
   RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
-  auto* v8Isolate = isolate.getIsolate();
-  bool enteredDuringMaintenance = false;
-  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
-  // Releasing a slot during the real maintenance pass can enter JSG. Keep the fixture isolate
-  // alive across that pass and the call thread's subsequent STOP.
-  server.retiredSlots.emplace_back(new Slot, [&](Slot* retired) {
-    delete retired;
-    isolate.runInLockScope([](RetirementTestIsolate::Lock&) {});
-    enteredDuringMaintenance = threaded::test::findThreadData(v8Isolate) != nullptr;
-  });
+  std::atomic<LimitCause> outgoing = LimitCause::NONE;
+  std::atomic<LimitCause> neighbor = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  constexpr uint32_t allowanceMs = 1000;
+  constexpr uint64_t allowanceNs = uint64_t(allowanceMs) * 1000000;
 
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, outgoing, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    // The completed total crosses the deadline before the watchdog samples it.
+    turn.finish(allowanceNs);
+    KJ_EXPECT(outgoing.load() == LimitCause::CPU);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    std::atomic<LimitCause> ended = LimitCause::NONE;
+    memory->store(LimitCause::MEMORY);
+    CpuExecution turn(lock.v8Isolate, ended, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    const auto until = nowNs() + 1000000000;
+    while (ended.load() == LimitCause::NONE && nowNs() < until)
+      std::this_thread::yield();
+    turn.finish(uint64_t{0});
+    memory->store(LimitCause::NONE);
+    KJ_EXPECT(turn.entry.terminatedAt != 0 && ended.load() == LimitCause::MEMORY);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, neighbor, memory, nullptr, 0, allowanceMs, 0,
+        "\"workerId\":\"test/turn\",");
+    turn.finish(allowanceNs - 1);
+    KJ_EXPECT(neighbor.load() == LimitCause::NONE);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+}
+
+KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
+  constexpr auto route = "test-definition";
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC));
   KJ_REQUIRE(managerWake.get() >= 0);
   server.managerWake = managerWake.get();
-  server.liveThreads = 1;
-  ThreadedServer::Thread thread(false, false);
-  kj::AutoCloseFd threadWake(thread.wake);
-  std::promise<bool> startup;
-  auto started = startup.get_future();
-  {
-    kj::Thread retiring([&] {
-      KJ_DEFER(ThreadedServer::wake(server.managerWake));
-      server.runThread(thread, &startup);
-      KJ_EXPECT(threaded::test::findThreadData(v8Isolate) == nullptr);
-    });
-    KJ_REQUIRE(started.get());
-    thread.descriptor.store(ThreadedServer::MAINTAIN);
-    ThreadedServer::wake(thread.wake);
+  server.ready = true;
+  server.ordinaryDescriptorBudget = ThreadedServer::ORDINARY_OWNER_DESCRIPTORS + 1;
+  const auto base = server.resources->memoryReserved.load();
 
-    // A completed maintenance pass publishes its idle descriptor and wakes the manager.
-    uint64_t notification;
-    KJ_SYSCALL(read(managerWake.get(), &notification, sizeof(notification)));
-    KJ_EXPECT(thread.descriptor.exchange(ThreadedServer::STOP) == -1);
-    ThreadedServer::wake(thread.wake);
+  auto socket = [] {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
+  };
+
+  // Inject observations at the claim boundary without allocating memory.
+  auto [memoryRejected, memoryUnused] = socket();
+  auto unavailable = server.routeOrdinary(memoryRejected, route);
+  KJ_REQUIRE(unavailable != nullptr);
+  KJ_EXPECT(kj::StringPtr(unavailable) == "memory-sample-unavailable");
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = server.resources->admissionMaximum + 1;
+  auto refusal = server.routeOrdinary(memoryRejected, route);
+  KJ_REQUIRE(refusal != nullptr);
+  KJ_EXPECT(kj::StringPtr(refusal) == "memory");
+  KJ_EXPECT(memoryRejected.get() >= 0);
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  KJ_EXPECT(server.ordinaryRssReclaim.exchange(false));
+  uint64_t notification;
+  KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));
+  server.ordinaryRssBytes = server.resources->admissionMaximum;
+
+  auto [child, node] = socket();
+  if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
+  KJ_REQUIRE(child.get() == -1);
+  char receipt;
+  KJ_SYSCALL(read(node.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A');
+  KJ_EXPECT(server.liveThreads.load() == 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
+
+  auto [rejected, unused] = socket();
+  auto failure = server.routeOrdinary(rejected, route);
+  KJ_REQUIRE(failure != nullptr);
+  KJ_EXPECT(kj::StringPtr(failure) == "descriptors");
+  KJ_EXPECT(rejected.get() >= 0);
+  // This fixture exercises a warm owner's handoff. Its socket does not carry RPC.
+  server.ordinaryOwners.begin()->second->loaded = true;
+  node = nullptr;
+
+  // An otherwise lingering owner releases its resident pin on reclaim.
+  bool idle = false;
+  const auto deadline = nowNs() + 750000000;
+  auto& owner = *server.ordinaryOwners.begin()->second;
+  while (!idle && nowNs() < deadline) {
+    {
+      std::lock_guard lock(owner.mailboxMutex);
+      idle = owner.inFlight == 0;
+    }
+    if (!idle) std::this_thread::yield();
   }
-  KJ_EXPECT(enteredDuringMaintenance);
-  KJ_EXPECT(thread.descriptor.load() == ThreadedServer::STOPPED);
+  KJ_REQUIRE(idle);
+  KJ_EXPECT(server.retireIdleOrdinaryOwners());
+  pollfd exited{server.managerWake, POLLIN, 0};
+  KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the quiet owner should exit");
+  KJ_SYSCALL(read(server.managerWake, &notification, sizeof(notification)));
+
+  // This fixture owns reaping. The exit notification is the synchronization
+  // point and the old owner is still fenced in the directory.
+  server.ordinaryRssSampledAt = nowNs();
+  auto [retry, retryPeer] = socket();
+  auto detaching = server.routeOrdinary(retry, route);
+  KJ_REQUIRE(detaching != nullptr);
+  KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
+  KJ_EXPECT(retry.get() >= 0);
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
+  server.reapOrdinaryOwners();
+  if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
+  KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A');
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 2);
+  retryPeer = nullptr;
+  KJ_REQUIRE(poll(&exited, 1, 5000) == 1, "the replacement owner should also exit");
+  server.reapOrdinaryOwners();
   KJ_EXPECT(server.liveThreads.load() == 0);
-  KJ_EXPECT(threaded::test::findThreadData(v8Isolate) != nullptr);
+  KJ_EXPECT(server.ordinaryOwners.empty());
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+
+  server.ordinaryOwnerStarts.store(server.ordinaryStartLimit);
+  server.ordinaryRssSampledAt = nowNs();
+  auto [drained, drainedPeer] = socket();
+  failure = server.routeOrdinary(drained, route);
+  KJ_REQUIRE(failure != nullptr);
+  KJ_EXPECT(kj::StringPtr(failure) == "generation-draining");
+  KJ_EXPECT(drained.get() >= 0);
+  KJ_EXPECT(server.ordinaryOwners.empty());
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+}
+
+KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  auto owner = [](const char* key, uint64_t generation) {
+    auto result = std::make_unique<ThreadedServer::OrdinaryOwner>(key);
+    result->published = true;
+    result->generation = generation;
+    return result;
+  };
+  auto fenced = owner("route/1", 10);
+  fenced->detaching = true;
+  server.ordinaryOwners.emplace(fenced->key, std::move(fenced));
+  auto active = owner("route/2", 20);
+  active->inFlight = 1;
+  auto& nextIdle = *active;
+  server.ordinaryOwners.emplace(active->key, std::move(active));
+
+  ThreadedServer::OrdinaryJoinSnapshot snapshot;
+  KJ_REQUIRE(server.retireIdleOrdinaryOwners(&snapshot));
+  KJ_REQUIRE(snapshot.size() == 1 && snapshot.front().second == 10);
+  nextIdle.inFlight = 0;
+  server.pruneOrdinaryJoinSnapshot(snapshot);
+  KJ_REQUIRE(snapshot.size() == 1 && !nextIdle.detaching);
+
+  // A join can be followed by a warm reattachment with the same cache key.
+  auto replacement = owner("route/1", 11);
+  auto& accepting = *replacement;
+  server.ordinaryOwners.at("route/1") = std::move(replacement);
+  server.pruneOrdinaryJoinSnapshot(snapshot);
+  KJ_EXPECT(snapshot.empty() && accepting.accepting() && nextIdle.accepting());
+}
+
+KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dwell") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  std::vector<kj::AutoCloseFd> receivers;
+  auto publish = [&](std::string key, uint64_t startedAt, bool loaded) -> auto& {
+    auto owner = std::make_unique<ThreadedServer::OrdinaryOwner>(key);
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    owner->notify = kj::AutoCloseFd(pair[0]);
+    receivers.emplace_back(pair[1]);
+    owner->loaded = loaded;
+    owner->published = true;
+    owner->startedAt = startedAt;
+    return *server.ordinaryOwners.emplace(key, std::move(owner)).first->second;
+  };
+  auto& first = publish("route/1", 1, true);
+  auto& second = publish("route/2", 2, true);
+  auto& loading = publish("route/3", 3, false);
+  first.busyPermille = 650;
+  second.busyPermille = 0;  // A newly published owner can remain at zero for a full window.
+  first.inFlight = 8;  // Parked calls do not bias distribution at equal CPU use.
+  loading.inFlight = 1;  // The sole bootstrap invocation is already assigned.
+  auto claim = [&] {
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+    KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+    char receipt;
+    KJ_SYSCALL(read(receiver.get(), &receipt, 1));
+    KJ_EXPECT(receipt == 'A');
+  };
+  for (uint i = 0; i < 4; ++i) claim();
+  KJ_EXPECT(first.inFlight == 10 && second.inFlight == 2 && loading.inFlight == 1);
+  first.busyPermille = 900;
+  first.assignedSinceSample = second.assignedSinceSample = 0;
+  for (uint i = 0; i < 10; ++i) claim();
+  KJ_EXPECT(first.assignedSinceSample == 3 && second.assignedSinceSample == 7);
+  server.ordinaryOwners.erase(loading.key);
+  first.inFlight = 0;
+  first.idleSince = 0;
+  second.inFlight = 0;
+  second.idleSince = nowNs();
+  KJ_EXPECT(!server.retireOrdinaryIfQuiet(first));
+  first.inFlight = second.inFlight = 2;
+  first.busyPermille = 701;
+  second.busyPermille = 701;
+  const auto at = nowNs();
+  server.sampleOrdinaryOwners(at);
+  KJ_EXPECT(!second.shrinking);
+  first.busyPermille = 240;
+  second.busyPermille = 240;
+  server.sampleOrdinaryOwners(at + 1);
+  server.sampleOrdinaryOwners(at + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(!second.shrinking);
+  server.sampleOrdinaryOwners(at + 1 + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(!first.detaching && !second.detaching && second.shrinking && second.inFlight == 2);
+  first.busyPermille = 701;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+  char receipt;
+  KJ_SYSCALL(read(receiver.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A' && !second.shrinking && second.inFlight == 3);
+
+  auto& cold = publish("cold/1", 1, false);
+  cold.inFlight = 1;
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  receiver = kj::AutoCloseFd(pair[0]);
+  sender = kj::AutoCloseFd(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "cold") == ThreadedServer::ORDINARY_LOAD_PENDING);
+  char byte;
+  KJ_EXPECT(recv(receiver.get(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+
+KJ_TEST("a just published ordinary copy gets one full CPU sample window") {
+  using Owner = ThreadedServer::OrdinaryOwner;
+  constexpr uint64_t window = ThreadedServer::ORDINARY_OWNER_WINDOW_NS;
+  Owner owner("route/1");
+  owner.beginCpuWindow(window, 700);
+  owner.assignedSinceSample = 3;
+  owner.sampleCpu(2 * window - 1, window / 2 + 700);
+  KJ_EXPECT(owner.cpuAt == window && owner.busyPermille == 0 && owner.assignedSinceSample == 3);
+  owner.sampleCpu(2 * window, window / 2 + 700);
+  KJ_EXPECT(owner.cpuAt == 2 * window && owner.busyPermille == 500 && owner.assignedSinceSample == 0);
+}
+
+KJ_TEST("ordinary owners return the cached permanent initialization error") {
+  JsonDoc input(kj::str(R"({"workerId":"test/broken","versionId":"v1","definitionHash":"definition",
+      "rootPlan":{"kind":"tenant","namespaces":[]},
+      "rootSelection":{"kind":"plain","dispatchChecked":true}})"));
+  ThreadState state;
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  const auto key = ordinaryRouteKey(input.get()) + "/1";
+  state.ordinaryCopy = key;
+  auto slot = std::make_shared<Slot>();
+  slot->instance = 1;
+  slot->error = KJ_EXCEPTION(FAILED, "fixture initialization error");
+  slot->complete = true;
+  server.registry.emplace(state.ordinaryCopy, slot);
+  std::shared_ptr<Slot> resident;
+  std::atomic<bool> loaded{false};
+  state.ordinaryResident = &resident;
+  state.ordinaryLoaded = &loaded;
+  unsigned published = 0;
+  state.publishOrdinaryWorker = [&](uint64_t instance) {
+    KJ_EXPECT(instance == slot->instance);
+    loaded = true;
+    ++published;
+  };
+  bool coldLoaded = false;
+  for (uint i = 0; i < 2; ++i) {
+    auto error = kj::runCatchingExceptions([&] {
+      server.getWorker(input.get(), state, coldLoaded).wait(state.io.waitScope);
+    });
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription() == "fixture initialization error");
+    KJ_EXPECT(resident == slot && loaded && slot->reusableOrdinary());
+  }
+  KJ_EXPECT(published == 1);
+  slot->retryableLoad = true;
+  KJ_EXPECT(!slot->reusableOrdinary());
+}
+
+KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
+  enum class Transition { KEEP, FENCE, EXITED, REPLACE };
+  for (auto transition: {Transition::KEEP, Transition::FENCE, Transition::EXITED, Transition::REPLACE}) {
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    server.ready = true;
+    server.ordinaryRssSampledAt = nowNs();
+    server.ordinaryRssBytes = 1;
+    server.ordinaryDescriptorBudget = 64;
+    server.ordinaryDescriptorsReserved = 7;
+    server.nextOrdinaryCopy = 1;
+
+    auto socket = [] {
+      int pair[2];
+      KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+      return std::pair(kj::AutoCloseFd(pair[0]), kj::AutoCloseFd(pair[1]));
+    };
+    auto [notify, mailbox] = socket();
+    auto original = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+    original->notify = kj::mv(notify);
+    original->published = true;
+    original->loaded = true;
+    original->inFlight = 1;
+    original->busyPermille = 900;
+    auto* previous = original.get();
+    server.ordinaryOwners.emplace(original->key, std::move(original));
+
+    auto [replacementNotify, replacementMailbox] = socket();
+    auto replacement = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+    replacement->notify = kj::mv(replacementNotify);
+    replacement->published = true;
+    replacement->loaded = true;
+    auto* current = replacement.get();
+    std::unique_ptr<ThreadedServer::OrdinaryOwner> retired;
+    uint failures = 0;
+    server.ordinaryLaunchFailureForTest = [&]() {
+      ++failures;
+      std::unique_lock directory(server.registryMutex, std::try_to_lock);
+      KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
+      if (transition == Transition::FENCE || transition == Transition::REPLACE) {
+        std::lock_guard lock(previous->mailboxMutex);
+        previous->detaching = true;
+      }
+      if (transition == Transition::EXITED) previous->exited = true;
+      if (transition == Transition::REPLACE) {
+        // Keep the old incarnation alive so the test can inspect both mailboxes.
+        auto at = server.ordinaryOwners.find("route/1");
+        retired = std::move(at->second);
+        at->second = std::move(replacement);
+      }
+    };
+
+    auto [node, child] = socket();
+    const auto* refusal = server.routeOrdinary(child, "route");
+    KJ_EXPECT(failures == 1);
+    KJ_EXPECT(server.ordinaryOwners.size() == 1);
+    char receipt = 0;
+    const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
+    if (transition == Transition::FENCE || transition == Transition::EXITED) {
+      KJ_EXPECT(refusal == ThreadedServer::ORDINARY_HANDOFF_PENDING);
+      KJ_EXPECT(received == -1 && errno == EAGAIN && child.get() >= 0);
+      KJ_EXPECT(server.ordinaryDescriptorsReserved == 7);
+    } else {
+      KJ_EXPECT(refusal == nullptr && received == 1 && receipt == 'A' && child.get() == -1);
+      KJ_EXPECT(server.ordinaryDescriptorsReserved == 8);
+    }
+    KJ_EXPECT(previous->incoming.size() == (transition == Transition::KEEP ? 1 : 0));
+    KJ_EXPECT(current->incoming.size() == (transition == Transition::REPLACE ? 1 : 0));
+  }
+}
+
+KJ_TEST("abandoned ordinary bootstrap releases its claim and fences the cold owner") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  auto cold = std::make_unique<ThreadedServer::OrdinaryOwner>("route/2");
+  cold->notify = kj::AutoCloseFd(pair[0]);
+  cold->mailbox = kj::AutoCloseFd(pair[1]);
+  cold->published = true;
+  cold->inFlight = 1;
+  auto& owner = *cold;
+  server.ordinaryOwners.emplace("route/2", std::move(cold));
+  auto sibling = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  sibling->notify = kj::AutoCloseFd(pair[0]);
+  sibling->mailbox = kj::AutoCloseFd(pair[1]);
+  sibling->published = true;
+  sibling->loaded = true;
+  sibling->inFlight = 1;
+  auto& warm = *sibling;
+  server.ordinaryOwners.emplace("route/1", std::move(sibling));
+  server.ordinaryDescriptorsReserved = 1;
+  server.settleOrdinaryCall(owner, 123);
+  KJ_EXPECT(owner.inFlight == 0 && owner.detaching && owner.idleSince == 123);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0 && owner.served == 1);
+  KJ_EXPECT(server.retireOrdinaryIfQuiet(owner));
+  bool triedGrow = false;
+  server.ordinaryLaunchFailureForTest = [&] { triedGrow = true; };
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  server.nextOrdinaryCopy = 2;
+  warm.busyPermille = 900;
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+  KJ_EXPECT(triedGrow && warm.inFlight == 2);
+  auto surplus = std::make_unique<ThreadedServer::OrdinaryOwner>("route/3");
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  surplus->notify = kj::AutoCloseFd(pair[0]);
+  surplus->mailbox = kj::AutoCloseFd(pair[1]);
+  surplus->published = true;
+  surplus->loaded = true;
+  surplus->startedAt = 1;
+  auto& newest = *surplus;
+  server.ordinaryOwners.emplace(surplus->key, std::move(surplus));
+  warm.busyPermille = 100;
+  const auto at = nowNs();
+  server.sampleOrdinaryOwners(at);
+  server.sampleOrdinaryOwners(at + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(newest.shrinking && !warm.shrinking);
+}
+
+KJ_TEST("ordinary wait uses independent join, load and caller deadlines") {
+  constexpr uint64_t second = 1000000000;
+  OrdinaryWaitDeadline parked{OrdinaryWaitDeadline::beforeReceipt(30 * second)};
+  parked.waitForJoin(second);
+  KJ_EXPECT(parked.expired(second + OrdinaryWaitDeadline::HANDOFF_NS - 1) == nullptr);
+  KJ_EXPECT(kj::StringPtr(parked.expired(second + OrdinaryWaitDeadline::HANDOFF_NS)) ==
+      "copy-handoff-timeout");
+  parked.waitForLoad(second + 1);
+  KJ_EXPECT(parked.expired(2 * second) == nullptr);
+  KJ_EXPECT(kj::StringPtr(parked.expired(27 * second)) == "copy-load-timeout");
+  OrdinaryWaitDeadline shortLease{OrdinaryWaitDeadline::beforeReceipt(2 * second)};
+  shortLease.waitForLoad(second);
+  KJ_EXPECT(kj::StringPtr(shortLease.expired(2 * second - OrdinaryWaitDeadline::RECEIPT_MARGIN_NS)) ==
+      "copy-lease-timeout");
+}
+
+KJ_TEST("ordinary route changes coalesce and only name affected routes") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ordinaryRouteWake = kj::AutoCloseFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(server.ordinaryRouteWake.get() >= 0);
+  server.notifyOrdinaryRoute("first/1");
+  server.notifyOrdinaryRoute("first/2");
+  server.notifyOrdinaryRoute("second/4");
+  const auto changed = server.takeOrdinaryRouteChanges();
+  KJ_EXPECT(changed.size() == 2 && changed.contains("first") && changed.contains("second"));
+  KJ_EXPECT(server.takeOrdinaryRouteChanges().empty());
+}
+
+KJ_TEST("a parked ordinary call stops waiting when its peer becomes readable") {
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd node(pair[0]), child(pair[1]);
+  KJ_EXPECT(ordinaryPeerCanWait(child.get()));
+  const char byte = 'x';
+  KJ_SYSCALL(write(node.get(), &byte, 1));
+  KJ_EXPECT(!ordinaryPeerCanWait(child.get()));
+  char remaining;
+  KJ_REQUIRE(read(child.get(), &remaining, 1) == 1 && remaining == byte);
+  KJ_EXPECT(ordinaryPeerCanWait(child.get()));
+  node = nullptr;
+  KJ_EXPECT(!ordinaryPeerCanWait(child.get()));
+}
+
+KJ_TEST("ordinary mailbox failure leaves the socket unacknowledged") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  auto owner = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+  owner->published = true;
+  owner->loaded = true;
+  auto& target = *owner;
+  server.ordinaryOwners.emplace(owner->key, std::move(owner));
+
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd node(pair[0]), child(pair[1]);
+  KJ_EXPECT(kj::runCatchingExceptions([&] { server.routeOrdinary(child, "route"); }) != kj::none);
+  KJ_EXPECT(target.detaching && target.incoming.empty() && target.inFlight == 0);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0 && child.get() >= 0);
+  char receipt;
+  const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
+  KJ_EXPECT(received == -1 && errno == EAGAIN);
 }
 
 KJ_TEST("platform durable plans pin the class and copy to the tenant") {
@@ -449,7 +945,7 @@ struct ObjectAdmissionFixture {
       .mailboxBytes = 64,
     }, 1);
     for (uint64_t id = 1; id <= 3; ++id) {
-      auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+      auto thread = std::make_unique<ThreadedServer::Thread>();
       thread->homeId = id;
       thread->home.emplace();
       server.durableHomes.emplace(id, std::move(thread));
@@ -926,7 +1422,7 @@ struct DatabaseAdmissionFixture {
       .mailboxBytes = 64,
     }, 1);
     for (auto id: {1u, 2u, 3u}) {
-      auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+      auto thread = std::make_unique<ThreadedServer::Thread>();
       thread->homeId = id;
       thread->home.emplace();
       server.durableHomes.emplace(id, std::move(thread));
@@ -998,7 +1494,7 @@ KJ_TEST("an exited database home leaves its brief placement preference with the 
   }, 1);
   KJ_REQUIRE(server.durableAdmission->reserveAuxiliary(ThreadedServer::HOME_RESERVATION));
   const auto now = Admission::Clock::now();
-  auto thread = std::make_unique<ThreadedServer::Thread>(false, false);
+  auto thread = std::make_unique<ThreadedServer::Thread>();
   thread->home.emplace();
   thread->homeId = 1;
   thread->home->databasePreferredUntil = now + DATABASE_ADMISSION_GRACE;
@@ -1629,44 +2125,6 @@ KJ_TEST("a startup entry opens the fatal scope of its Worker and closes it") {
   });
 }
 
-KJ_TEST("descriptor queue: empty, full, FIFO, SPSC handoff and close") {
-  DescriptorQueue queue(2);
-  KJ_EXPECT(queue.pop() == -1 && queue.hasSpace());
-  int a = open("/dev/null", O_RDONLY | O_CLOEXEC);
-  int b = open("/dev/null", O_RDONLY | O_CLOEXEC);
-  KJ_ASSERT(a >= 0 && b >= 0);
-  KJ_EXPECT(queue.push(a) && queue.push(b));
-  KJ_EXPECT(!queue.hasSpace() && !queue.push(1000000));
-  KJ_EXPECT(queue.pop() == a);
-  ::close(a);
-  queue.close();
-  KJ_EXPECT(fcntl(b, F_GETFD) == -1 && errno == EBADF);
-  KJ_EXPECT(queue.pop() == -1 && !queue.hasSpace() && !queue.push(1000000));
-
-  DescriptorQueue concurrent(8);
-  std::atomic<bool> done{false};
-  std::thread producer([&] {
-    for (unsigned i = 0; i < 2000; ++i) {
-      int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      while (!concurrent.push(fd)) std::this_thread::yield();
-    }
-    done.store(true, std::memory_order_release);
-  });
-  unsigned received = 0;
-  while (!done.load(std::memory_order_acquire) || received < 2000) {
-    int fd = concurrent.pop();
-    if (fd < 0) {
-      std::this_thread::yield();
-      continue;
-    }
-    KJ_EXPECT(fcntl(fd, F_GETFD) >= 0);
-    ::close(fd);
-    ++received;
-  }
-  producer.join();
-  KJ_EXPECT(received == 2000 && concurrent.pop() == -1);
-}
-
 KJ_TEST("resident durable event preparation uses its existing charge above the admission ceiling") {
   auto budget = std::make_shared<ResourceBudget>(256ull << 20, 10, 16);
   ResourceReservation copy(budget, 128);
@@ -2067,6 +2525,7 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
   kj::Maybe<kj::Exception> script = KJ_EXCEPTION(FAILED, "jsg.Error: the Worker's script threw");
   KJ_EXPECT(!loadFailureRetryable(script, true, false));
   KJ_EXPECT(loadFailureRetryable(script, false, false));
+  KJ_EXPECT(loadFailureRetryable(script, true, false, true));
   kj::Maybe<kj::Exception> canceled = KJ_EXCEPTION(DISCONNECTED, "canceled before publication");
   KJ_EXPECT(loadFailureRetryable(canceled, true, false));
   // Memory pressure at startup becomes a capacity refusal, even of a load that succeeded.
@@ -2973,7 +3432,7 @@ KJ_TEST("descriptor preflight raises a low soft limit and rejects a low hard lim
       limits.rlim_cur = hardLow ? 128 : 1024;
       if (hardLow) limits.rlim_max = 128;
       if (setrlimit(RLIMIT_NOFILE, &limits) != 0) _exit(3);
-      auto accepted = prepareDescriptors(512);
+      auto accepted = prepareDescriptors(512, false);
       if (getrlimit(RLIMIT_NOFILE, &limits) != 0) _exit(4);
       _exit(hardLow ? (accepted ? 5 : 0) : (accepted && limits.rlim_cur >= 4352 ? 0 : 6));
     }
@@ -3114,7 +3573,7 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   KJ_EXPECT(drain.poll(waitScope), "the nested invocation must not get a new 30-second drain");
 }
 
-KJ_TEST("a call thread cancels background work that outlives the drain limit") {
+KJ_TEST("an invocation drain cancels its own background work and leaves its neighbor") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
   kj::TimerImpl clock(kj::origin<kj::TimePoint>());
@@ -3133,6 +3592,10 @@ KJ_TEST("a call thread cancels background work that outlives the drain limit") {
   KJ_EXPECT(tasks.isEmpty());
   // A task that never ends (a timer loop the drain failed to cancel) holds
   // the thread only until the backstop, then it is canceled.
+  kj::TaskSet neighbor(errors);
+  auto wakeNeighbor = kj::newPromiseAndFulfiller<void>();
+  bool neighborFinished = false;
+  neighbor.add(wakeNeighbor.promise.then([&] { neighborFinished = true; }));
   bool canceled = false;
   tasks.add(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&canceled] { canceled = true; })));
   auto start = clock.now();
@@ -3144,6 +3607,10 @@ KJ_TEST("a call thread cancels background work that outlives the drain limit") {
   KJ_EXPECT(returned, "the call thread must return at the backstop");
   if (returned) backstop.wait(waitScope);
   KJ_EXPECT(canceled && tasks.isEmpty());
+  KJ_EXPECT(!neighbor.isEmpty() && !neighborFinished);
+  wakeNeighbor.fulfiller->fulfill();
+  neighbor.onEmpty().wait(waitScope);
+  KJ_EXPECT(neighborFinished);
   KJ_EXPECT(BACKGROUND_BACKSTOP > WAIT_UNTIL_LIMIT);
 }
 
@@ -3286,7 +3753,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
     1, "", "retirement:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   server.managerWake = managerWake.get();
-  auto home = std::make_unique<ThreadedServer::Thread>(false, false);
+  auto home = std::make_unique<ThreadedServer::Thread>();
   kj::AutoCloseFd homeWake(home->wake);
   home->homeId = 1;
   home->home.emplace();
