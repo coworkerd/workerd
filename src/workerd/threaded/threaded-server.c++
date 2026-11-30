@@ -2871,14 +2871,8 @@ class DurableBootstrap final: public threaded::rpc::Bootstrap::Server {
 };
 
 struct SubrequestBudget {
-  SubrequestBudget(uint32_t limit, uint32_t tenantLimit): limit(limit), tenantLimit(tenantLimit) {}
-  const uint32_t limit, tenantLimit;
   std::atomic<uint32_t> active{0};
   std::atomic<uint64_t> rejected{0};
-  std::mutex mutex;
-  std::map<std::string, uint32_t> tenants;
-  uint64_t nextWaiter = 0;
-  std::map<uint64_t, kj::Own<kj::CrossThreadPromiseFulfiller<void>>> waiters;
 };
 
 // One console line for the node's log post: at most LOG_MESSAGE_BYTES of the
@@ -3038,7 +3032,7 @@ struct ThreadedServer {
   std::mutex registryMutex;
   std::map<std::string, std::shared_ptr<Slot>> registry;
   std::vector<std::shared_ptr<Slot>> retiredSlots;
-  const uint limit, maxDurableHomes;
+  const uint maxDurableHomes;
   static constexpr int STOPPED = -5;
   std::shared_ptr<ResourceBudget> resources;
   LifecycleChannel lifecycle;
@@ -3255,7 +3249,6 @@ struct ThreadedServer {
         durableCommitDelayMs(
             this->durableStorage && !this->durableLog
                 ? configuredCount("COWORKERD_DO_TEST_COMMIT_DELAY_MS", 0) : 0),
-        limit(limit),
         maxDurableHomes(this->durableStorage
             ? uint(boundedDurableSetting("COWORKERD_DO_MAX_HOMES",
                 std::clamp<uint64_t>(configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30)
@@ -3274,8 +3267,8 @@ struct ThreadedServer {
         tenantBudget(std::make_shared<TenantBudget>(
             configuredCount("COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT", 0))),
         parent(parent),
-        subrequestBudget(this->durableStorage ? limit : 512, tenantBudget->limit) {
-    KJ_REQUIRE(limit > 0 && (!durableAdmission || limit <= 16384));
+        subrequestBudget() {
+    KJ_REQUIRE(limit > 0);
     KJ_REQUIRE(ordinaryStartLimit >= 2 && ordinaryStartLimit <= ORDINARY_START_LIMIT);
     if (!this->durableStorage) {
       rlimit files;
@@ -5360,8 +5353,7 @@ struct ThreadedServer {
       const bool unassigned = !homeId;
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       if (unassigned) {
-        if (getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") == nullptr ||
-            durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
+        if (durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
         homeId = findDurableHome(route, database, now);
         if (!homeId) {
           const server::DurableAdmission::Resources total{
@@ -5432,16 +5424,29 @@ struct ThreadedServer {
     std::unique_lock directory(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
     OrdinaryOwner* target = nullptr;
+    OrdinaryOwner* cold = nullptr;
+    uint64_t bestScore = UINT64_MAX;
     bool starting = false;
     for (auto at = ordinaryOwners.lower_bound(prefix);
          at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
       auto& owner = *at->second;
       std::lock_guard lock(owner.mailboxMutex);
       starting |= !owner.published;
-      if (!owner.accepting() || owner.shrinking) continue;
-      target = &owner;
-      if (owner.loaded.load(std::memory_order_acquire)) break;
+      if (!owner.accepting() || owner.shrinking ||
+          (owner.executionOwner == offer.getExcludedOrdinaryOwner() &&
+           owner.generation == offer.getExcludedOrdinaryIncarnation())) continue;
+      if (!owner.loaded.load(std::memory_order_acquire)) {
+        if (cold == nullptr) cold = &owner;
+        continue;
+      }
+      const auto score = owner.placementScore();
+      if (target == nullptr || score < bestScore) {
+        target = &owner;
+        bestScore = score;
+      }
     }
+    if (cold != nullptr && (target == nullptr || bestScore >= ORDINARY_GROW_PERMILLE))
+      target = cold;
     if (target == nullptr) {
       if (starting) return RegistrationResource::UNSPECIFIED;
       const char* refusal = nullptr;
@@ -5470,6 +5475,44 @@ struct ThreadedServer {
 
   kj::Promise<void> serveExecutionSocket(
       ThreadState& state, IncomingExecutionSocket incoming, OrdinaryOwner* ordinary = nullptr);
+
+  // The ordinary owner keeps the warm path local. Ask the node to refresh
+  // its cached session only when a different accepting copy can take work.
+  bool rebalanceOrdinarySession(OrdinaryOwner& serving, std::string_view route, bool nodeCpuHeadroom) {
+    std::unique_lock directory(registryMutex);
+    {
+      std::lock_guard lock(serving.mailboxMutex);
+      if (!serving.accepting() || serving.shrinking || !serving.loaded.load(std::memory_order_acquire) ||
+          serving.busyPermille < ORDINARY_GROW_PERMILLE) return false;
+    }
+    const auto prefix = std::string(route) + "/";
+    OrdinaryOwner* shrinking = nullptr;
+    bool starting = false;
+    for (auto at = ordinaryOwners.lower_bound(prefix);
+         at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
+      auto& owner = *at->second;
+      if (&owner == &serving) continue;
+      std::lock_guard lock(owner.mailboxMutex);
+      starting |= !owner.published;
+      if (!owner.accepting()) continue;
+      if (owner.shrinking) {
+        if (shrinking == nullptr) shrinking = &owner;
+      } else if (!owner.loaded.load(std::memory_order_acquire) ||
+                 owner.busyPermille < ORDINARY_GROW_PERMILLE) {
+        return true;
+      }
+    }
+    if (starting || !nodeCpuHeadroom ||
+        ordinaryCpuUsedPermille.load() + ORDINARY_GROW_PERMILLE > ordinaryCpuPermille) return false;
+    if (shrinking != nullptr) {
+      std::lock_guard lock(shrinking->mailboxMutex);
+      if (!shrinking->accepting()) return false;
+      shrinking->shrinking = false;
+      return true;
+    }
+    const char* refusal = nullptr;
+    return startOrdinaryOwner(directory, prefix, refusal) != nullptr;
+  }
 
   // The routing prefix contains no Worker descriptor. A cold owner receives
   // one bootstrap invocation. Until it publishes its Worker, other claims
@@ -7549,90 +7592,16 @@ kj::Promise<kj::Own<WorkerInterface>> openEgress(
 // Hold the permit for the entire interface lifetime, including response bodies,
 // RPC capabilities and cancellation. No connection is opened before admission.
 struct SubrequestPermit {
-  SubrequestPermit(SubrequestBudget &budget,
-      std::shared_ptr<uint32_t> invocation,
-      std::string tenant,
-      bool tenantShare)
-      : budget(budget),
-        invocation(std::move(invocation)),
-        // Without a per-tenant limit the share is the whole budget, which the
-        // global count already bounds: keep no tenant and no per-tenant count.
-        tenant(tenantShare && budget.tenantLimit != 0 ? std::move(tenant) : std::string()),
-        tenantShare(tenantShare && budget.tenantLimit != 0) {}
-  bool acquireLocked() {
-    auto perTenant = budget.tenantLimit == 0
-        ? budget.limit
-        : kj::min(budget.limit, kj::max<uint32_t>(1, budget.tenantLimit - 1));
-    auto found = budget.tenants.find(tenant);
-    if (*invocation >= 32 || budget.active.load() >= budget.limit ||
-        (tenantShare && found != budget.tenants.end() && found->second >= perTenant))
-      return false;
-    // Bindings retain the invocation and global connection limits, but never
-    // consume the external-egress tenant share a recursive child may need.
-    if (tenantShare) ++budget.tenants[tenant];
-    ++*invocation;
-    budget.active.fetch_add(1);
-    acquired = true;
-    return true;
-  }
-  kj::Promise<void> acquire() {
-    bool counted = false;
-    for (;;) {
-      auto signal = kj::newPromiseAndCrossThreadFulfiller<void>();
-      uint64_t id;
-      {
-        std::lock_guard lock(budget.mutex);
-        if (acquireLocked()) co_return;
-        if (!counted) {
-          budget.rejected.fetch_add(1);
-          counted = true;
-        }
-        id = ++budget.nextWaiter;
-        budget.waiters.emplace(id, kj::mv(signal.fulfiller));
-      }
-      // Cancellation removes its waiter immediately. Registration and the
-      // capacity check use the release mutex, so no release wakeup is lost.
-      KJ_DEFER({
-        std::lock_guard lock(budget.mutex);
-        budget.waiters.erase(id);
-      });
-      co_await signal.promise;
-    }
-  }
-  void acquireResources(ThreadedServer& server, uint64_t bytes) {
-    memory = server.reserveSubrequestMemory(bytes);
+  SubrequestPermit(ThreadedServer& server, uint64_t bytes)
+      : budget(server.subrequestBudget), memory(server.reserveSubrequestMemory(bytes)) {
     if (memory.get() == nullptr) {
       budget.rejected.fetch_add(1);
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "jsg.Error: child subrequest memory"));
     }
     budget.active.fetch_add(1);
   }
-
-  ~SubrequestPermit() {
-    if (memory.get() != nullptr) {
-      budget.active.fetch_sub(1);
-      return;
-    }
-    if (!acquired) return;
-    decltype(budget.waiters) wake;
-    {
-      std::lock_guard lock(budget.mutex);
-      --*invocation;
-      budget.active.fetch_sub(1);
-      if (tenantShare) {
-        auto found = budget.tenants.find(tenant);
-        KJ_ASSERT(found != budget.tenants.end() && found->second > 0);
-        if (--found->second == 0) budget.tenants.erase(found);
-      }
-      wake.swap(budget.waiters);
-    }
-    for (auto &[id, waiter]: wake)
-      if (waiter->isWaiting()) waiter->fulfill();
-  }
-  SubrequestBudget &budget;
-  std::shared_ptr<uint32_t> invocation;
-  std::string tenant;
-  bool tenantShare, acquired = false;
+  ~SubrequestPermit() { budget.active.fetch_sub(1); }
+  SubrequestBudget& budget;
   kj::Own<void> memory;
 };
 
@@ -7728,7 +7697,6 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   std::shared_ptr<Slot> slot;
   std::weak_ptr<void> budgetLifetime;
   uint64_t sequence = 0;
-  std::shared_ptr<uint32_t> subrequests = std::make_shared<uint32_t>(0);
   threaded::InvocationLogBudget logBudget;
 
   Json::Reader input() {
@@ -7835,24 +7803,15 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   }
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
       bool egress, kj::String descriptor, PropsMessage props = {}) {
-    const bool resourceAdmission = getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
-    auto worker = str(input(), "workerId");
-    auto permit = std::make_shared<SubrequestPermit>(
-        server.subrequestBudget, subrequests, worker.substr(0, worker.find('/')), egress && !resourceAdmission);
-    if (resourceAdmission) {
-      uint64_t bytes = 16 * 1024 + 2 * descriptor.size();
-      if (props.get() != nullptr) {
-        for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
-      }
-      permit->acquireResources(server, bytes);
-    } else {
-      co_await permit->acquire();
+    uint64_t bytes = 16 * 1024 + 2 * descriptor.size();
+    if (props.get() != nullptr) {
+      for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
     }
-    auto* admission = resourceAdmission ? &server : nullptr;
+    auto permit = std::make_shared<SubrequestPermit>(server, bytes);
     auto target = egress
-        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), admission)
+        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server)
         : co_await openBinding(
-              state, kj::str(server.bindingAddress.c_str()), kj::mv(descriptor), kj::mv(props), admission);
+              state, kj::str(server.bindingAddress.c_str()), kj::mv(descriptor), kj::mv(props), &server);
     co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target));
   }
   kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) override {
@@ -9725,10 +9684,10 @@ struct ColdExecutionHandoff {
 class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
 public:
   RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
-      ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session, bool application,
+      ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session,
       ColdExecutionHandoff* handoff = nullptr, std::shared_ptr<coworkerd::native::BulkTransport> bulk = {})
       : server(server), state(state), owner(owner), endpoint(endpoint),
-        session(std::move(session)), application(application), handoff(handoff), bulk(std::move(bulk)) {}
+        session(std::move(session)), handoff(handoff), bulk(std::move(bulk)) {}
 
   kj::Promise<void> open(OpenContext context) override {
     using Refusal = threaded::rpc::NativeExecutionRefusal;
@@ -9756,7 +9715,7 @@ public:
       refuse(Refusal::RETIRING);
       co_return;
     }
-    if (!application || params.getCfBlobJson().size() == 0) {
+    if (params.getCfBlobJson().size() == 0) {
       refuse(Refusal::UNAVAILABLE);
       co_return;
     }
@@ -9797,7 +9756,9 @@ public:
     rpc::EventDispatcher::Client dispatcher = nullptr;
     bool budgetAccepted = false;
     if (owner != nullptr) {
-      if (ordinaryRouteKey(input) != state.ordinaryCopy.substr(0, 64)) {
+      const auto route = ordinaryRouteKey(input);
+      if (route != state.ordinaryCopy.substr(0, 64) ||
+          server.rebalanceOrdinarySession(*owner, route, params.getOrdinaryCpuHeadroom())) {
         refuse(Refusal::FENCED);
         co_return;
       }
@@ -9818,10 +9779,6 @@ public:
         if (!owner->accepting() || owner->shrinking || owner->generation != endpoint.ownerIncarnation ||
             owner->executionOwner != endpoint.owner) {
           refuse(Refusal::FENCED);
-          co_return;
-        }
-        if (!owner->loaded.load(std::memory_order_acquire) && owner->inFlight != 0) {
-          refuse(Refusal::UNAVAILABLE);
           co_return;
         }
         kj::Function<void()> settle = [owner = owner, &server = server, memory] {
@@ -9853,8 +9810,7 @@ public:
       const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
       const bool alarm = field(input, "durableAlarm").isObject();
       const auto budgetTicket = params.getBudgetTicket();
-      if (database && !alarm && (!sql || budgetTicket == 0 ||
-          getenv("COWORKERD_NATIVE_SHARED_SQL_FOR_TEST") == nullptr)) {
+      if (database && !alarm && (!sql || budgetTicket == 0)) {
         refuse(Refusal::UNAVAILABLE);
         co_return;
       }
@@ -9937,8 +9893,27 @@ public:
       preparation = timer.timeoutAfter(
           std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
           kj::mv(preparation));
-      dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
-          .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
+      try {
+        dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
+            .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
+      } catch (const kj::Exception& error) {
+        // The event dispatcher has not left the owner. These internal
+        // failures prove that the application handler cannot have started.
+        KJ_IF_SOME(detail, error.getDetail(DURABLE_COPY_RESERVATION_REFUSED)) {
+          const auto resource = kj::str(detail.asChars()) == "copy-address-space"
+              ? Resource::ADDRESS_SPACE : Resource::MEMORY;
+          refuse(Refusal::CAPACITY, Owner::COPY, resource);
+        } else if (error.getDetail(server::ThreadedWalLog::HOME_CAPACITY_DETAIL) != kj::none) {
+          refuse(Refusal::CAPACITY, Owner::HOME, Resource::WAL_ENTRIES);
+        } else if (error.getDetail(server::ThreadedWalLog::CLOSE_UNCONFIRMED_DETAIL) != kj::none) {
+          refuse(Refusal::STORAGE_CLOSE_UNCONFIRMED);
+        } else if (Admission::Clock::now() >= deadline) {
+          refuse(Refusal::LEASE_EXPIRED);
+        } else {
+          throw;
+        }
+        co_return;
+      }
       budgetAccepted = budgetTicket != 0;
     }
     auto prepared = result.initPrepared();
@@ -9974,7 +9949,6 @@ private:
   const ExecutionEndpoint endpoint;
   std::shared_ptr<ExecutionAbort> session;
   std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
-  bool application;
   ColdExecutionHandoff* const handoff;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   uint64_t lastSequence = 0;
@@ -10058,9 +10032,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     std::optional<ColdExecutionHandoff> handoff;
     if (incoming.coldDurableHome) handoff.emplace(state);
     co_await sendEndpoint('A', endpoint);
-    const bool application = getenv("COWORKERD_NATIVE_SHARED_SESSIONS_FOR_TEST") != nullptr;
     capnp::ReaderOptions options;
-    options.traversalLimitInWords = application ? ORDINARY_RPC_WORDS : 4096 / sizeof(capnp::word);
+    options.traversalLimitInWords = ORDINARY_RPC_WORDS;
     auto closed = std::make_shared<ExecutionAbort>();
     auto bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
         [this](size_t bytes, bool) -> kj::Own<void> {
@@ -10100,7 +10073,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     }
     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
-            *this, state, ordinary, endpoint, closed, application, handoff ? &*handoff : nullptr, std::move(bulk))));
+            *this, state, ordinary, endpoint, closed, handoff ? &*handoff : nullptr, std::move(bulk))));
     KJ_DEFER({
       if (observed) observed->sample = kj::none;
       closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed"));
@@ -10724,9 +10697,15 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         if (size == 0) close = true;
       }
       if (prefix == 'T' || connection.input.starts_with('T')) {
-        if (server.durableStorage) {
-          // The durable listener rejects an ordinary preface at its role
-          // byte. Consume it before closing so the single-byte probe sees EOF.
+        const bool rejectRaw =
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+            server.durableStorage != nullptr;
+#else
+            true;
+#endif
+        if (rejectRaw) {
+          // The production listener never accepts a per-call native preface.
+          // Consume the role byte so a single-byte probe receives the refusal.
           ssize_t consumed = 1;
           if (connection.input.empty()) {
             char role;
@@ -10837,7 +10816,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
           }
           continue;
         }
-        if (!close && server.durableAdmission && connection.input.starts_with('D') &&
+        if (!close && server.durableAdmission && !server.durableLog && connection.input.starts_with('D') &&
             connection.input.ends_with('\n')) {
           char receipt = 'S';
           const char* refusal = nullptr;

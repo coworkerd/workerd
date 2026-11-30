@@ -403,7 +403,7 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
   threaded::rpc::NativeExecutionSession::Client session =
       kj::heap<RegisteredExecutionBootstrap>(server, state, &owner, endpoint,
-          std::make_shared<ExecutionAbort>(), true);
+          std::make_shared<ExecutionAbort>());
   auto makeAttempt = [&](auto builder, kj::StringPtr invocation) {
     endpoint.write(builder.initEndpoint());
     builder.setSequence(1);
