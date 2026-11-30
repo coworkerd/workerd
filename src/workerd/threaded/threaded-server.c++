@@ -38,7 +38,7 @@
 #include <workerd/server/v8-platform-impl.h>
 #include <workerd/server/workerd-api.h>
 #include <workerd/threaded/protocol.capnp.h>
-#include <workerd/threaded/native-web-socket.h>
+#include <workerd/threaded/native-js-value.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/sqlite-metering.h>
@@ -9508,10 +9508,19 @@ public:
     work->sequence = lastSequence;
     KJ_ASSERT(attempts->emplace(work->sequence, record).second);
     capnp::MallocMessageBuilder imported;
-    auto props = params.hasCoworkerdProps()
-        ? readNativeProps(state, capnp::copyIntoMembrane(params.getCoworkerdProps(),
-              imported.getOrphanage(), revocation->addRef()).getReader())
-        : Frankenvalue();
+    kj::Own<capnp::MembranePolicy> values;
+    if (bulk) values = kj::refcounted<coworkerd::native::ValueMembrane>(bulk);
+    Frankenvalue props;
+    if (params.hasCoworkerdProps()) {
+      auto remote = params.getCoworkerdProps();
+      capnp::Orphan<rpc::Frankenvalue> linked;
+      if (values.get() != nullptr) {
+        linked = capnp::copyIntoMembrane(remote, imported.getOrphanage(), values->addRef());
+        remote = linked.getReader();
+      }
+      props = readNativeProps(state, capnp::copyIntoMembrane(
+          remote, imported.getOrphanage(), revocation->addRef()).getReader());
+    }
     rpc::EventDispatcher::Client dispatcher = nullptr;
     bool budgetAccepted = false;
     if (owner != nullptr) {
@@ -9661,7 +9670,9 @@ public:
     }
     auto prepared = result.initPrepared();
     auto retained = capnp::membrane(kj::mv(dispatcher), kj::refcounted<ExecutionRetention>(kj::mv(work)));
-    prepared.setDispatcher(capnp::membrane(kj::mv(retained), kj::mv(revocation)));
+    dispatcher = capnp::membrane(kj::mv(retained), kj::mv(revocation));
+    if (values.get() != nullptr) dispatcher = capnp::membrane(kj::mv(dispatcher), kj::mv(values));
+    prepared.setDispatcher(kj::mv(dispatcher));
     prepared.setBudgetAccepted(budgetAccepted);
   }
 

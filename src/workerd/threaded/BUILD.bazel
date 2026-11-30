@@ -41,9 +41,10 @@ THREADED_DEPS = [
 
 wd_cc_library(
     name = "native-web-socket",
-    hdrs = ["native-web-socket.h"],
+    hdrs = ["native-js-value.h", "native-web-socket.h"],
     deps = [
         ":protocol_capnp",
+        "//src/workerd/io:worker-interface_capnp",
         "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
 )
