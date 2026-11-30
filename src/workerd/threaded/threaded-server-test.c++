@@ -384,7 +384,7 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   second.busyPermille = 0;  // A newly published owner can remain at zero for a full window.
   first.inFlight = 8;  // Parked calls do not bias distribution at equal CPU use.
   loading.inFlight = 1;  // The sole bootstrap invocation is already assigned.
-  for (uint i = 0; i < 4; ++i) {
+  auto claim = [&] {
     int pair[2];
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
     kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
@@ -392,8 +392,13 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
     char receipt;
     KJ_SYSCALL(read(receiver.get(), &receipt, 1));
     KJ_EXPECT(receipt == 'A');
-  }
+  };
+  for (uint i = 0; i < 4; ++i) claim();
   KJ_EXPECT(first.inFlight == 10 && second.inFlight == 2 && loading.inFlight == 1);
+  first.busyPermille = 900;
+  first.assignedSinceSample = second.assignedSinceSample = 0;
+  for (uint i = 0; i < 10; ++i) claim();
+  KJ_EXPECT(first.assignedSinceSample == 3 && second.assignedSinceSample == 7);
   server.ordinaryOwners.erase(loading.key);
   first.inFlight = 0;
   first.idleSince = 0;
@@ -430,6 +435,53 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   KJ_EXPECT(server.routeOrdinary(sender, "cold") == ThreadedServer::ORDINARY_LOAD_PENDING);
   char byte;
   KJ_EXPECT(recv(receiver.get(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+
+KJ_TEST("a just published ordinary copy gets one full CPU sample window") {
+  using Owner = ThreadedServer::OrdinaryOwner;
+  constexpr uint64_t window = ThreadedServer::ORDINARY_OWNER_WINDOW_NS;
+  Owner owner("route/1");
+  owner.beginCpuWindow(window, 700);
+  owner.assignedSinceSample = 3;
+  owner.sampleCpu(2 * window - 1, window / 2 + 700);
+  KJ_EXPECT(owner.cpuAt == window && owner.busyPermille == 0 && owner.assignedSinceSample == 3);
+  owner.sampleCpu(2 * window, window / 2 + 700);
+  KJ_EXPECT(owner.cpuAt == 2 * window && owner.busyPermille == 500 && owner.assignedSinceSample == 0);
+}
+
+KJ_TEST("ordinary owners return the cached permanent initialization error") {
+  JsonDoc input(kj::str(R"({"workerId":"test/broken","versionId":"v1","definitionHash":"definition",
+      "rootPlan":{"kind":"tenant","namespaces":[]},
+      "rootSelection":{"kind":"plain","dispatchChecked":true}})"));
+  ThreadState state;
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  state.ordinaryCopy = ordinaryRouteKey(input.get()) + "/1";
+  auto slot = std::make_shared<Slot>();
+  slot->instance = 1;
+  slot->error = KJ_EXCEPTION(FAILED, "fixture initialization error");
+  slot->complete = true;
+  server.registry.emplace(state.ordinaryCopy, slot);
+  std::shared_ptr<Slot> resident;
+  std::atomic<bool> loaded{false};
+  state.ordinaryResident = &resident;
+  state.ordinaryLoaded = &loaded;
+  unsigned published = 0;
+  state.publishOrdinaryWorker = [&](uint64_t instance) {
+    KJ_EXPECT(instance == slot->instance);
+    loaded = true;
+    ++published;
+  };
+  bool coldLoaded = false;
+  for (uint i = 0; i < 2; ++i) {
+    auto error = kj::runCatchingExceptions([&] {
+      server.getWorker(input.get(), state, coldLoaded).wait(state.io.waitScope);
+    });
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription() == "fixture initialization error");
+    KJ_EXPECT(resident == slot && loaded && slot->reusableOrdinary());
+  }
+  KJ_EXPECT(published == 1);
+  slot->retryableLoad = true;
+  KJ_EXPECT(!slot->reusableOrdinary());
 }
 
 KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
@@ -514,15 +566,44 @@ KJ_TEST("abandoned ordinary bootstrap releases its claim and fences the cold own
   auto& owner = *cold;
   server.ordinaryOwners.emplace("route/2", std::move(cold));
   auto sibling = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  sibling->notify = kj::AutoCloseFd(pair[0]);
+  sibling->mailbox = kj::AutoCloseFd(pair[1]);
   sibling->published = true;
   sibling->loaded = true;
   sibling->inFlight = 1;
+  auto& warm = *sibling;
   server.ordinaryOwners.emplace("route/1", std::move(sibling));
   server.ordinaryDescriptorsReserved = 1;
   server.settleOrdinaryCall(owner, 123);
   KJ_EXPECT(owner.inFlight == 0 && owner.detaching && owner.idleSince == 123);
   KJ_EXPECT(server.ordinaryDescriptorsReserved == 0 && owner.served == 1);
   KJ_EXPECT(server.retireOrdinaryIfQuiet(owner));
+  bool triedGrow = false;
+  server.ordinaryLaunchFailureForTest = [&] { triedGrow = true; };
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  server.nextOrdinaryCopy = 2;
+  warm.busyPermille = 900;
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+  KJ_EXPECT(triedGrow && warm.inFlight == 2);
+  auto surplus = std::make_unique<ThreadedServer::OrdinaryOwner>("route/3");
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  surplus->notify = kj::AutoCloseFd(pair[0]);
+  surplus->mailbox = kj::AutoCloseFd(pair[1]);
+  surplus->published = true;
+  surplus->loaded = true;
+  surplus->startedAt = 1;
+  auto& newest = *surplus;
+  server.ordinaryOwners.emplace(surplus->key, std::move(surplus));
+  warm.busyPermille = 100;
+  const auto at = nowNs();
+  server.sampleOrdinaryOwners(at);
+  server.sampleOrdinaryOwners(at + ThreadedServer::ORDINARY_SHRINK_NS);
+  KJ_EXPECT(newest.shrinking && !warm.shrinking);
 }
 
 KJ_TEST("ordinary wait uses independent join, load and caller deadlines") {
@@ -551,6 +632,21 @@ KJ_TEST("ordinary route changes coalesce and only name affected routes") {
   const auto changed = server.takeOrdinaryRouteChanges();
   KJ_EXPECT(changed.size() == 2 && changed.contains("first") && changed.contains("second"));
   KJ_EXPECT(server.takeOrdinaryRouteChanges().empty());
+}
+
+KJ_TEST("a parked ordinary call stops waiting when its peer becomes readable") {
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd node(pair[0]), child(pair[1]);
+  KJ_EXPECT(ordinaryPeerCanWait(child.get()));
+  const char byte = 'x';
+  KJ_SYSCALL(write(node.get(), &byte, 1));
+  KJ_EXPECT(!ordinaryPeerCanWait(child.get()));
+  char remaining;
+  KJ_REQUIRE(read(child.get(), &remaining, 1) == 1 && remaining == byte);
+  KJ_EXPECT(ordinaryPeerCanWait(child.get()));
+  node = nullptr;
+  KJ_EXPECT(!ordinaryPeerCanWait(child.get()));
 }
 
 KJ_TEST("ordinary mailbox failure leaves the socket unacknowledged") {
@@ -2428,6 +2524,7 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
   kj::Maybe<kj::Exception> script = KJ_EXCEPTION(FAILED, "jsg.Error: the Worker's script threw");
   KJ_EXPECT(!loadFailureRetryable(script, true, false));
   KJ_EXPECT(loadFailureRetryable(script, false, false));
+  KJ_EXPECT(loadFailureRetryable(script, true, false, true));
   kj::Maybe<kj::Exception> canceled = KJ_EXCEPTION(DISCONNECTED, "canceled before publication");
   KJ_EXPECT(loadFailureRetryable(canceled, true, false));
   // Memory pressure at startup becomes a capacity refusal, even of a load that succeeded.
