@@ -9821,7 +9821,7 @@ public:
       auto scope = std::make_shared<DurableAttemptScope>();
       scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
       std::optional<Admission::Ticket> reserved;
-      KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, false));
+      KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, database));
       {
         std::lock_guard lock(server.durableRoutingMutex);
         auto found = server.durableHomes.find(state.durableHome);
@@ -9872,7 +9872,7 @@ public:
       }
       if (handoff != nullptr) handoff->claimed();
       const auto ticket = *reserved;
-      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket] {
+      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database] {
         auto found = state.durableAttempts.find(ticket.tree);
         if (found != state.durableAttempts.end()) {
           found->second.erase(ticket.event);
@@ -9880,7 +9880,7 @@ public:
         }
         scope->ended = true;
         server.sqlCancellations.forget(budgetTicket, scope->sqlCancellation);
-        server.settleDurableAttempt(state, ticket, false);
+        server.settleDurableAttempt(state, ticket, database);
       };
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
