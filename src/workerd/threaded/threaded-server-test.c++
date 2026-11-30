@@ -455,7 +455,8 @@ KJ_TEST("ordinary owners return the cached permanent initialization error") {
       "rootSelection":{"kind":"plain","dispatchChecked":true}})"));
   ThreadState state;
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
-  state.ordinaryCopy = ordinaryRouteKey(input.get()) + "/1";
+  const auto key = ordinaryRouteKey(input.get()) + "/1";
+  state.ordinaryCopy = key;
   auto slot = std::make_shared<Slot>();
   slot->instance = 1;
   slot->error = KJ_EXCEPTION(FAILED, "fixture initialization error");
