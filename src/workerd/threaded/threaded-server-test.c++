@@ -347,6 +347,7 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   auto& first = publish("route/1", 1, true);
   auto& second = publish("route/2", 2, true);
   auto& loading = publish("route/3", 3, false);
+  first.inFlight = 8;  // Parked calls do not bias distribution at equal CPU use.
   loading.inFlight = 1;  // The sole bootstrap invocation is already assigned.
   for (uint i = 0; i < 4; ++i) {
     int pair[2];
@@ -357,7 +358,7 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
     KJ_SYSCALL(read(receiver.get(), &receipt, 1));
     KJ_EXPECT(receipt == 'A');
   }
-  KJ_EXPECT(first.inFlight == 2 && second.inFlight == 2 && loading.inFlight == 1);
+  KJ_EXPECT(first.inFlight == 10 && second.inFlight == 2 && loading.inFlight == 1);
   server.ordinaryOwners.erase(loading.key);
   first.inFlight = 0;
   first.idleSince = 0;
@@ -369,14 +370,31 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   second.busyPermille = 701;
   const auto at = nowNs();
   server.sampleOrdinaryOwners(at);
-  KJ_EXPECT(!second.detaching);
+  KJ_EXPECT(!second.shrinking);
   first.busyPermille = 240;
   second.busyPermille = 240;
   server.sampleOrdinaryOwners(at + 1);
   server.sampleOrdinaryOwners(at + ThreadedServer::ORDINARY_SHRINK_NS);
-  KJ_EXPECT(!second.detaching);
+  KJ_EXPECT(!second.shrinking);
   server.sampleOrdinaryOwners(at + 1 + ThreadedServer::ORDINARY_SHRINK_NS);
-  KJ_EXPECT(!first.detaching && second.detaching && second.inFlight == 2);
+  KJ_EXPECT(!first.detaching && !second.detaching && second.shrinking && second.inFlight == 2);
+  first.busyPermille = 701;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd receiver(pair[0]), sender(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "route") == nullptr);
+  char receipt;
+  KJ_SYSCALL(read(receiver.get(), &receipt, 1));
+  KJ_EXPECT(receipt == 'A' && !second.shrinking && second.inFlight == 3);
+
+  auto& cold = publish("cold/1", 1, false);
+  cold.inFlight = 1;
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  receiver = kj::AutoCloseFd(pair[0]);
+  sender = kj::AutoCloseFd(pair[1]);
+  KJ_EXPECT(server.routeOrdinary(sender, "cold") == ThreadedServer::ORDINARY_LOAD_PENDING);
+  char byte;
+  KJ_EXPECT(recv(receiver.get(), &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
 }
 
 KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
