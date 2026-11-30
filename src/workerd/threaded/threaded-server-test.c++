@@ -275,6 +275,8 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_REQUIRE(failure != nullptr);
   KJ_EXPECT(kj::StringPtr(failure) == "descriptors");
   KJ_EXPECT(rejected.get() >= 0);
+  // This fixture exercises a warm owner's handoff. Its socket does not carry RPC.
+  server.ordinaryOwners.begin()->second->loaded = true;
   node = nullptr;
 
   // An otherwise lingering owner releases its resident pin on reclaim.
@@ -378,6 +380,8 @@ KJ_TEST("loaded ordinary copies spread claims and drain only after the shrink dw
   auto& first = publish("route/1", 1, true);
   auto& second = publish("route/2", 2, true);
   auto& loading = publish("route/3", 3, false);
+  first.busyPermille = 650;
+  second.busyPermille = 0;  // A newly published owner can remain at zero for a full window.
   first.inFlight = 8;  // Parked calls do not bias distribution at equal CPU use.
   loading.inFlight = 1;  // The sole bootstrap invocation is already assigned.
   for (uint i = 0; i < 4; ++i) {
@@ -496,6 +500,57 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     KJ_EXPECT(previous->incoming.size() == (transition == Transition::KEEP ? 1 : 0));
     KJ_EXPECT(current->incoming.size() == (transition == Transition::REPLACE ? 1 : 0));
   }
+}
+
+KJ_TEST("abandoned ordinary bootstrap releases its claim and fences the cold owner") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  auto cold = std::make_unique<ThreadedServer::OrdinaryOwner>("route/2");
+  cold->notify = kj::AutoCloseFd(pair[0]);
+  cold->mailbox = kj::AutoCloseFd(pair[1]);
+  cold->published = true;
+  cold->inFlight = 1;
+  auto& owner = *cold;
+  server.ordinaryOwners.emplace("route/2", std::move(cold));
+  auto sibling = std::make_unique<ThreadedServer::OrdinaryOwner>("route/1");
+  sibling->published = true;
+  sibling->loaded = true;
+  sibling->inFlight = 1;
+  server.ordinaryOwners.emplace("route/1", std::move(sibling));
+  server.ordinaryDescriptorsReserved = 1;
+  server.settleOrdinaryCall(owner, 123);
+  KJ_EXPECT(owner.inFlight == 0 && owner.detaching && owner.idleSince == 123);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0 && owner.served == 1);
+  KJ_EXPECT(server.retireOrdinaryIfQuiet(owner));
+}
+
+KJ_TEST("ordinary wait uses independent join, load and caller deadlines") {
+  constexpr uint64_t second = 1000000000;
+  OrdinaryWaitDeadline parked{OrdinaryWaitDeadline::beforeReceipt(30 * second)};
+  parked.waitForJoin(second);
+  KJ_EXPECT(parked.expired(second + OrdinaryWaitDeadline::HANDOFF_NS - 1) == nullptr);
+  KJ_EXPECT(kj::StringPtr(parked.expired(second + OrdinaryWaitDeadline::HANDOFF_NS)) ==
+      "copy-handoff-timeout");
+  parked.waitForLoad(second + 1);
+  KJ_EXPECT(parked.expired(2 * second) == nullptr);
+  KJ_EXPECT(kj::StringPtr(parked.expired(27 * second)) == "copy-load-timeout");
+  OrdinaryWaitDeadline shortLease{OrdinaryWaitDeadline::beforeReceipt(2 * second)};
+  shortLease.waitForLoad(second);
+  KJ_EXPECT(kj::StringPtr(shortLease.expired(2 * second - OrdinaryWaitDeadline::RECEIPT_MARGIN_NS)) ==
+      "copy-lease-timeout");
+}
+
+KJ_TEST("ordinary route changes coalesce and only name affected routes") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  server.ordinaryRouteWake = kj::AutoCloseFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(server.ordinaryRouteWake.get() >= 0);
+  server.notifyOrdinaryRoute("first/1");
+  server.notifyOrdinaryRoute("first/2");
+  server.notifyOrdinaryRoute("second/4");
+  const auto changed = server.takeOrdinaryRouteChanges();
+  KJ_EXPECT(changed.size() == 2 && changed.contains("first") && changed.contains("second"));
+  KJ_EXPECT(server.takeOrdinaryRouteChanges().empty());
 }
 
 KJ_TEST("ordinary mailbox failure leaves the socket unacknowledged") {

@@ -385,6 +385,7 @@ struct ResourceBudget {
   // Set while this thread runs a maintenance pass, the only place a reclaim
   // completes. An eviction there can enter GC callbacks and the allocator.
   static inline thread_local bool maintaining = false;
+  static inline thread_local bool endingOrdinaryOwner = false;
   template <typename Pass>
   void runMaintenance(Pass &&pass) {
     maintaining = true;
@@ -399,7 +400,7 @@ struct ResourceBudget {
     requestReclaimLocked(additionalMemory);
     // Never wait for the pass this thread is running; the request stays
     // pending for the next pass and this caller sees no idle Worker.
-    if (maintaining) return false;
+    if (maintaining || endingOrdinaryOwner) return false;
     reclaimed.wait(lock, [&] { return reclaimEpoch != epoch; });
     return !noIdleAtLastReclaim;
   }
@@ -2960,6 +2961,9 @@ struct ThreadedServer {
   // 32 MiB application payload and the existing space for RPC encoding.
   static constexpr uint64_t ORDINARY_RPC_WORDS = (64ull << 20) / sizeof(capnp::word);
   kj::AutoCloseFd ordinaryRssFd;
+  kj::AutoCloseFd ordinaryRouteWake;
+  std::mutex ordinaryRouteWakeMutex;
+  std::set<std::string, std::less<>> ordinaryChangedRoutes;
   std::mutex ordinaryRssMutex;
   uint64_t ordinaryRssBytes = 0, ordinaryRssSampledAt = 0;  // ordinaryRssMutex
   std::atomic<bool> ordinaryRssReclaim{false};
@@ -3109,6 +3113,8 @@ struct ThreadedServer {
     // With the V8 sandbox: a process whose sandbox is not secure never loads a Worker (exit 78).
     server::requireSecureSandbox();
     if (!durableStorage) {
+      ordinaryRouteWake = kj::AutoCloseFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+      KJ_REQUIRE(ordinaryRouteWake.get() >= 0, "cannot create ordinary routing notifications");
       auto fd = configuredCount("COWORKERD_ORDINARY_RSS_FD", 0);
       KJ_REQUIRE(fd <= INT_MAX, "invalid ordinary RSS descriptor");
       ordinaryRssFd = kj::AutoCloseFd(fd == 0 ? open("/proc/self/statm", O_RDONLY | O_CLOEXEC) : int(fd));
@@ -4716,9 +4722,11 @@ struct ThreadedServer {
         ordinaryOwners.erase(at);
         liveThreads.fetch_sub(1);
       }
+      auto key = released->key;
       released.reset();
       ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
       resources->change(ordinaryOwnerBytes, 0, 0, 0);
+      notifyOrdinaryRoute(key);
     }
   }
 
@@ -4850,7 +4858,7 @@ struct ThreadedServer {
         std::lock_guard ownerLock(owner.mailboxMutex);
         if (owner.detaching) continue;
         if (!owner.loaded.load(std::memory_order_acquire)) {
-          starting = true;
+          starting |= owner.inFlight != 0;
           continue;
         }
         if (owner.cpuClock && now >= owner.cpuAt && now - owner.cpuAt >= ORDINARY_OWNER_WINDOW_NS) {
@@ -4896,6 +4904,26 @@ struct ThreadedServer {
     KJ_REQUIRE(sent == 1 || (sent < 0 && errno == EAGAIN));
   }
 
+  void notifyOrdinaryRoute(std::string_view ownerKey) {
+    if (ordinaryRouteWake.get() < 0) return;
+    const auto route = ownerKey.substr(0, ownerKey.find('/'));
+    std::lock_guard lock(ordinaryRouteWakeMutex);
+    if (ordinaryChangedRoutes.emplace(route).second && ordinaryChangedRoutes.size() == 1) {
+      wake(ordinaryRouteWake.get());
+    }
+  }
+
+  std::set<std::string, std::less<>> takeOrdinaryRouteChanges() {
+    std::lock_guard lock(ordinaryRouteWakeMutex);
+    uint64_t count;
+    ssize_t received;
+    do {
+      received = read(ordinaryRouteWake.get(), &count, sizeof(count));
+    } while (received < 0 && errno == EINTR);
+    KJ_REQUIRE(received == sizeof(count) || (received < 0 && errno == EAGAIN));
+    return std::exchange(ordinaryChangedRoutes, {});
+  }
+
   bool reserveOrdinaryBytes(uint64_t bytes) {
     if (resources->change(0, bytes, 0, 0, true)) return true;
     std::lock_guard lock(resources->mutex);
@@ -4905,7 +4933,7 @@ struct ThreadedServer {
 
   static constexpr const char* ORDINARY_HANDOFF_PENDING = "copy-handoff-pending";
   static constexpr const char* ORDINARY_LOAD_PENDING = "copy-load-pending";
-  static constexpr uint64_t ORDINARY_LOAD_NS = 30000000000;
+  static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
 
   // The routing prefix contains no Worker descriptor. A cold owner receives
   // one bootstrap invocation. Until it publishes its Worker, other claims
@@ -4947,7 +4975,8 @@ struct ThreadedServer {
       OrdinaryOwner* target = nullptr;
       OrdinaryOwner* bootstrap = nullptr;
       OrdinaryOwner* shrinking = nullptr;
-      uint64_t bestShare = 0, shrinkingShare = 0;
+      bool bestSaturated = true;
+      uint64_t shrinkingShare = 0;
       bool saturated = true, starting = false, joining = false;
       for (auto at = ordinaryOwners.lower_bound(prefix);
            at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
@@ -4966,18 +4995,18 @@ struct ThreadedServer {
           continue;
         }
         if (!owner.loaded.load(std::memory_order_acquire)) {
-          starting = true;
+          starting |= owner.inFlight != 0;
           if (owner.inFlight == 0) bootstrap = &owner;
           continue;
         }
-        saturated &= owner.busyPermille >= ORDINARY_GROW_PERMILLE;
-        // Similar shares use last-assigned order so sampled CPU does not keep
-        // directing a burst to one copy until the next sample.
-        const auto share = owner.busyPermille / 50;
-        if (target == nullptr || share < bestShare ||
-            (share == bestShare && owner.assigned < target->assigned)) {
+        const bool ownerSaturated = owner.busyPermille >= ORDINARY_GROW_PERMILLE;
+        saturated &= ownerSaturated;
+        // Rotate within each eligibility band. CPU samples can remain
+        // unchanged across many claims, including the first window after load.
+        if (target == nullptr || (!ownerSaturated && bestSaturated) ||
+            (ownerSaturated == bestSaturated && owner.assigned < target->assigned)) {
           target = &owner;
-          bestShare = share;
+          bestSaturated = ownerSaturated;
         }
       }
       const bool grow = target != nullptr && saturated && !starting && nodeCpuHeadroom &&
@@ -4988,10 +5017,11 @@ struct ThreadedServer {
         shrinking->shrinking = false;
         target = shrinking;
       }
-      if (target == nullptr && bootstrap != nullptr) target = bootstrap;
+      if ((target == nullptr || (grow && target != shrinking)) && bootstrap != nullptr)
+        target = bootstrap;
       if (target == nullptr && starting) return ORDINARY_LOAD_PENDING;
       if (target == nullptr && joining) return ORDINARY_HANDOFF_PENDING;
-      if (!attemptedStart && (target == nullptr || (grow && target != shrinking))) {
+      if (!attemptedStart && (target == nullptr || (grow && target != shrinking && target != bootstrap))) {
         attemptedStart = true;
         // Starting can drop the directory lock. Keep no selected owner
         // across that transition. A failed start must reselect from the
@@ -5144,7 +5174,7 @@ struct ThreadedServer {
     std::lock_guard directory(registryMutex);
     std::lock_guard lock(owner.mailboxMutex);
     if (!owner.published || owner.inFlight != 0) return false;
-    if (owner.shrinking) owner.detaching = true;
+    if (owner.shrinking || !owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
     if (!owner.detaching) {
       const auto now = nowNs();
       if (now - owner.idleSince < ordinaryLingerNs) return false;
@@ -5163,10 +5193,25 @@ struct ThreadedServer {
     return true;
   }
 
+  void settleOrdinaryCall(OrdinaryOwner& owner, uint64_t now) {
+    std::lock_guard lock(owner.mailboxMutex);
+    --ordinaryDescriptorsReserved;
+    ++owner.served;
+    if (--owner.inFlight == 0) {
+      owner.idleSince = now;
+      // A failed or cancelled bootstrap leaves no loaded Worker to keep warm.
+      if (!owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
+      wakeOwner(owner);
+    }
+  }
+
   void runOrdinaryOwner(OrdinaryOwner& owner, std::promise<const char*>& startup) {
     jsg::IsolateThreadExitScope isolateThreadExit;
     pthread_setname_np(pthread_self(), "cwkd-copy");
     ThreadState state;
+    // Destructors can enter GC. Once retiring, this loop cannot wait for
+    // maintenance that may already be waiting for this exact owner to join.
+    KJ_DEFER(ResourceBudget::endingOrdinaryOwner = true);
     if (state.decisionSpare.get() < 0) {
       startup.set_value("descriptors");
       return;
@@ -5176,13 +5221,14 @@ struct ThreadedServer {
     state.ordinaryCopy = owner.key;
     state.ordinaryResident = &owner.resident;
     state.ordinaryLoaded = &owner.loaded;
-    state.publishOrdinaryWorker = [&owner](uint64_t instance) {
+    state.publishOrdinaryWorker = [this, &owner](uint64_t instance) {
       std::lock_guard lock(owner.mailboxMutex);
       owner.cpuNs = nowNs(CLOCK_THREAD_CPUTIME_ID);
       owner.cpuAt = nowNs();
       owner.busyPermille = 0;
       owner.instance.store(instance);
       owner.loaded.store(true, std::memory_order_release);
+      notifyOrdinaryRoute(owner.key);
     };
     clockid_t cpuClock;
     if (pthread_getcpuclockid(pthread_self(), &cpuClock) == 0) {
@@ -5231,15 +5277,7 @@ struct ThreadedServer {
               (unsigned long long)call.routingAt, (unsigned long long)call.queuedAt,
               (unsigned long long)nowNs());
         }
-        auto settled = kj::defer([&] {
-          std::lock_guard lock(owner.mailboxMutex);
-          --ordinaryDescriptorsReserved;
-          ++owner.served;
-          if (--owner.inFlight == 0) {
-            owner.idleSince = nowNs();
-            wakeOwner(owner);
-          }
-        });
+        auto settled = kj::defer([&] { settleOrdinaryCall(owner, nowNs()); });
         state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
       kj::byte notifications[256];
@@ -5899,11 +5937,14 @@ struct ThreadedServer {
         try {
           trace("source-start");
           slot->loadStage = threaded::LoadStage::PACKAGE;
+          const auto loadBy = nowNs() + ORDINARY_LOAD_NS;
           auto source = co_await state.io.provider->getTimer().timeoutAfter(
               int64_t(ORDINARY_LOAD_NS) * kj::NANOSECONDS, fetchSource(descriptor, state, *slot));
           trace("source-end");
           fetched = true;
-          slot->worker = compile(*slot, descriptor, source);
+          auto worker = compile(*slot, descriptor, source);
+          KJ_REQUIRE(nowNs() < loadBy, "ordinary Worker initialization timed out");
+          slot->worker = kj::mv(worker);
           // All startup locks have been released. Clear their time before the slot is
           // published to request threads and the lifecycle sampler.
           KJ_ASSERT_NONNULL(slot->busy)->window.reset();
@@ -9162,6 +9203,31 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   }
 }
 
+// The child settles before the node's lease deadline so it can deliver a
+// proof of non-dispatch. A cold wait never consumes the separate join window.
+struct OrdinaryWaitDeadline {
+  static constexpr uint64_t HANDOFF_NS = 750000000;
+  static constexpr uint64_t RECEIPT_MARGIN_NS = 250000000;
+  uint64_t requestBy;
+  uint64_t join = UINT64_MAX;
+  uint64_t load = UINT64_MAX;
+
+  static uint64_t beforeReceipt(uint64_t nodeDeadline) {
+    return nodeDeadline > RECEIPT_MARGIN_NS ? nodeDeadline - RECEIPT_MARGIN_NS : 0;
+  }
+  uint64_t next() const { return std::min({requestBy, join, load}); }
+  const char* expired(uint64_t now) const {
+    if (now < next()) return nullptr;
+    if (now >= requestBy) return "copy-lease-timeout";
+    return load <= join ? "copy-load-timeout" : "copy-handoff-timeout";
+  }
+  void waitForJoin(uint64_t now) { join = std::min(join, now + HANDOFF_NS); }
+  void waitForLoad(uint64_t now) {
+    join = UINT64_MAX;
+    load = std::min(load, now + ThreadedServer::ORDINARY_LOAD_NS);
+  }
+};
+
 void acceptLoop(ThreadedServer &server, int listener, int parent) {
   using Admission = workerd::server::DurableAdmission;
   int epoll = epoll_create1(EPOLL_CLOEXEC);
@@ -9182,6 +9248,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   if (parent >= 0) {
     KJ_REQUIRE(add(parent), "could not monitor parent during startup");
   }
+  const int ordinaryWake = server.ordinaryRouteWake.get();
+  if (ordinaryWake >= 0) KJ_REQUIRE(add(ordinaryWake), "could not monitor ordinary routing changes");
   auto pauseListener = [&]() {
     server.acceptFailures.fetch_add(1);
     if (listening) epoll_ctl(epoll, EPOLL_CTL_DEL, listener, nullptr);
@@ -9196,13 +9264,21 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     Admission::Time durableDeadline{};
   };
   std::map<int, Connection> connections;
-  constexpr uint64_t ORDINARY_HANDOFF_NS = 750000000;
   struct PendingOrdinary {
     std::string route;
     bool growth;
-    uint64_t joinDeadline = 0, loadDeadline = 0;
+    OrdinaryWaitDeadline deadline;
   };
   std::map<int, PendingOrdinary> ordinaryWaiting;
+  std::set<std::pair<uint64_t, int>> ordinaryDeadlines;
+  std::map<std::string, std::set<int>, std::less<>> ordinaryByRoute;
+  auto removeOrdinary = [&](auto at) {
+    ordinaryDeadlines.erase({at->second.deadline.next(), at->first});
+    auto route = ordinaryByRoute.find(at->second.route);
+    route->second.erase(at->first);
+    if (route->second.empty()) ordinaryByRoute.erase(route);
+    ordinaryWaiting.erase(at);
+  };
   std::map<uint64_t, int> durableWaiting;
   uint64_t nextDurableReport = 0;
   auto closeConnection = [&](auto found) {
@@ -9211,7 +9287,11 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       durableWaiting.erase(credit->event);
       server.finishDurable(*credit);
     }
-    if (ordinaryWaiting.erase(fd) != 0) --server.ordinaryDescriptorsReserved;
+    const auto pending = ordinaryWaiting.find(fd);
+    if (pending != ordinaryWaiting.end()) {
+      removeOrdinary(pending);
+      --server.ordinaryDescriptorsReserved;
+    }
     epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
     ::close(fd);
     connections.erase(found);
@@ -9224,7 +9304,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       char status = reason == "generation-draining" ? 'G'
           : reason == "startup" || reason == "loop-start" ||
             reason == "memory-sample-unavailable" || reason == "copy-handoff-timeout" ||
-            reason == "copy-load-timeout" ? 'S' : 'R';
+            reason == "copy-load-timeout" || reason == "copy-lease-timeout" ||
+            reason == "copy-wait-notification" ? 'S' : 'R';
       auto reply = kj::str(status, refusal);
       (void)!send(fd, reply.begin(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     }
@@ -9238,48 +9319,74 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
     return refusal;
   };
-  auto keepWaiting = [&](int fd, PendingOrdinary& pending, const char* refusal) {
+  auto keepWaiting = [&](int fd, PendingOrdinary& pending, const char*& refusal) {
     const auto now = nowNs();
     if (refusal == ThreadedServer::ORDINARY_HANDOFF_PENDING) {
-      if (pending.joinDeadline == 0) pending.joinDeadline = now + ORDINARY_HANDOFF_NS;
+      pending.deadline.waitForJoin(now);
       return true;
     }
     if (refusal != ThreadedServer::ORDINARY_LOAD_PENDING) return false;
-    pending.joinDeadline = 0;
-    if (pending.loadDeadline == 0) {
+    if (pending.deadline.load == UINT64_MAX) {
       const char loading = 'W';
-      if (send(fd, &loading, 1, MSG_DONTWAIT | MSG_NOSIGNAL) != 1) return false;
-      pending.loadDeadline = now + ThreadedServer::ORDINARY_LOAD_NS;
+      ssize_t sent;
+      do {
+        sent = send(fd, &loading, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+      } while (sent < 0 && errno == EINTR);
+      if (sent != 1) {
+        refusal = "copy-wait-notification";
+        return false;
+      }
     }
+    pending.deadline.waitForLoad(now);
     return true;
   };
+  auto retryOrdinary = [&](int fd) {
+    auto at = ordinaryWaiting.find(fd);
+    if (at == ordinaryWaiting.end()) return;
+    // A peer that closed or sent bytes without a receipt cannot acquire an owner.
+    char peek;
+    ssize_t peeked;
+    do {
+      peeked = recv(fd, &peek, 1, MSG_DONTWAIT | MSG_PEEK);
+    } while (peeked < 0 && errno == EINTR);
+    if (peeked >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+      closeConnection(connections.find(fd));
+      return;
+    }
+    auto& pending = at->second;
+    kj::AutoCloseFd socket(fd);
+    --server.ordinaryDescriptorsReserved;
+    auto refusal = pending.deadline.expired(nowNs());
+    if (refusal == nullptr) refusal = tryOrdinary(socket, pending.route, pending.growth);
+    const auto previous = pending.deadline.next();
+    if (keepWaiting(fd, pending, refusal)) {
+      ordinaryDeadlines.erase({previous, fd});
+      ordinaryDeadlines.emplace(pending.deadline.next(), fd);
+      ++server.ordinaryDescriptorsReserved;
+      (void)socket.release();
+    } else {
+      removeOrdinary(at);
+      finishOrdinary(fd, socket, refusal);
+    }
+  };
   for (;;) {
-    for (auto at = ordinaryWaiting.begin(); at != ordinaryWaiting.end();) {
-      const auto fd = at->first;
-      auto& pending = at->second;
-      kj::AutoCloseFd socket(fd);
-      --server.ordinaryDescriptorsReserved;
-      const auto now = nowNs();
-      const char* refusal;
-      if (pending.loadDeadline != 0 && now >= pending.loadDeadline) refusal = "copy-load-timeout";
-      else if (pending.joinDeadline != 0 && now >= pending.joinDeadline) refusal = "copy-handoff-timeout";
-      else refusal = tryOrdinary(socket, pending.route, pending.growth);
-      if (keepWaiting(fd, pending, refusal)) {
-        (void)socket.release();
-        ++server.ordinaryDescriptorsReserved;
-        ++at;
-      } else {
-        at = ordinaryWaiting.erase(at);
-        finishOrdinary(fd, socket, refusal);
-      }
+    auto now = nowNs();
+    while (!ordinaryDeadlines.empty() && ordinaryDeadlines.begin()->first <= now) {
+      retryOrdinary(ordinaryDeadlines.begin()->second);
+      now = nowNs();
     }
     if (!listening && nowNs() >= retryAt) {
       listening = add(listener);
       if (!listening) pauseListener();
     }
     epoll_event events[256];
-    int count = epoll_wait(epoll, events, 256, !ordinaryWaiting.empty() ? 5 :
-        listening && !server.durableAdmission ? -1 : 25);
+    int timeout = listening && !server.durableAdmission ? -1 : 25;
+    if (!ordinaryDeadlines.empty()) {
+      const auto deadline = ordinaryDeadlines.begin()->first;
+      const auto milliseconds = std::min<uint64_t>(INT_MAX, (deadline - std::min(now, deadline) + 999999) / 1000000);
+      timeout = timeout < 0 ? int(milliseconds) : std::min(timeout, int(milliseconds));
+    }
+    int count = epoll_wait(epoll, events, 256, timeout);
     if (count < 0) {
       if (errno != EINTR) {
         server.acceptFailures.fetch_add(1);
@@ -9287,8 +9394,13 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       }
       continue;
     }
+    bool routingChanged = false;
     for (int i = 0; i < count; ++i) {
       auto fd = events[i].data.fd;
+      if (fd == ordinaryWake) {
+        routingChanged = true;
+        continue;
+      }
       if (fd == parent) {
         char bytes[64];
         if (read(parent, bytes, sizeof(bytes)) == 0) _exit(0);
@@ -9349,7 +9461,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       if (prefix == 'T' || connection.input.starts_with('T')) {
         // Consume only the fixed-size header, including if it arrives split.
         // The node waits for a receipt before sending Cap'n Proto bytes.
-        char bytes[75];
+        char bytes[91];
         const auto size = recv(fd, bytes, sizeof(bytes) - connection.input.size(), MSG_DONTWAIT);
         if (size > 0) connection.input.append(bytes, size);
         if (connection.input.size() < sizeof(bytes)) {
@@ -9364,10 +9476,15 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         const auto route = std::string_view(frame).substr(1, 64);
         const auto length = std::string_view(frame).substr(65, 8);
         const auto growth = frame[73];
+        const auto expires = std::string_view(frame).substr(74, 16);
+        uint64_t receiptDeadline = 0;
+        const auto deadline = std::from_chars(expires.begin(), expires.end(), receiptDeadline, 16);
         uint32_t envelopeBytes = 0;
         const auto parsed = std::from_chars(length.begin(), length.end(), envelopeBytes, 16);
         if (server.durableStorage || frame.back() != '\n' ||
             (growth != 'g' && growth != 'n') ||
+            (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) ||
+            deadline.ec != std::errc() || deadline.ptr != expires.end() || receiptDeadline > INT64_MAX ||
             parsed.ec != std::errc() || parsed.ptr != length.end() || !std::all_of(
             route.begin(), route.end(), [](char c) {
               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -9380,10 +9497,16 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
               static_cast<unsigned long long>(nowNs() - parseAt));
         }
         kj::AutoCloseFd socket(fd);
-        auto refusal = envelopeBytes < server.ORDINARY_RPC_WORDS * sizeof(capnp::word)
-            ? tryOrdinary(socket, route, growth == 'g') : "memory";
-        PendingOrdinary pending{std::string(route), growth == 'g'};
+        PendingOrdinary pending{std::string(route), growth == 'g',
+            {OrdinaryWaitDeadline::beforeReceipt(receiptDeadline)}};
+        auto refusal = pending.deadline.expired(nowNs());
+        if (refusal == nullptr) {
+          refusal = envelopeBytes < server.ORDINARY_RPC_WORDS * sizeof(capnp::word)
+              ? tryOrdinary(socket, route, growth == 'g') : "memory";
+        }
         if (keepWaiting(fd, pending, refusal)) {
+          ordinaryDeadlines.emplace(pending.deadline.next(), fd);
+          ordinaryByRoute[pending.route].insert(fd);
           ordinaryWaiting.emplace(fd, std::move(pending));
           ++server.ordinaryDescriptorsReserved;
           (void)socket.release();
@@ -9478,7 +9601,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
           }
           connection.output = "HTTP/1.1 " + std::string(status) +
               (server.durableStorage ? "\r\nX-Coworkerd-Threaded-Protocol: 3"
-                                     : "\r\nX-Coworkerd-Threaded-Protocol: 4") +
+                                     : "\r\nX-Coworkerd-Threaded-Protocol: 5") +
               (server.durableLog
                       ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 1"
                       : server.durableStorage ? "\r\nX-Coworkerd-Threaded-Role: durable-test" : "") +
@@ -9504,6 +9627,15 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       }
       if (close || (events[i].events & EPOLLRDHUP)) {
         closeConnection(found);
+      }
+    }
+    if (routingChanged) {
+      for (const auto& route: server.takeOrdinaryRouteChanges()) {
+        const auto pending = ordinaryByRoute.find(route);
+        if (pending == ordinaryByRoute.end()) continue;
+        // Routing can erase the route's wait set. Take only this route's list.
+        const auto sockets = pending->second;
+        for (int fd: sockets) retryOrdinary(fd);
       }
     }
     if (server.durableAdmission) {
