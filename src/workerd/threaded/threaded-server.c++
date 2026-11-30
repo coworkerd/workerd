@@ -2982,6 +2982,8 @@ struct ThreadedServer {
     uint64_t assignedSinceSample = 0;  // mailboxMutex
     uint64_t lowSince = 0, assigned = 0, startedAt = 0;  // registryMutex
     uint64_t generation = 0;  // registryMutex
+    // Stable across evaluation or replacement of the Worker in this copy.
+    uint64_t executionOwner = 0;  // immutable after publication
     std::atomic<uint64_t> served{0}, instance{0};
     struct Call {
       kj::AutoCloseFd socket;
@@ -5035,6 +5037,22 @@ struct ThreadedServer {
   static constexpr const char* ORDINARY_LOAD_PENDING = "copy-load-pending";
   static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
 
+  const char* ordinaryRssRefusal() {
+    std::lock_guard lock(ordinaryRssMutex);
+    if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
+      return "memory-sample-unavailable";
+    if (ordinaryRssBytes > resources->admissionMaximum
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+        || (ordinaryJoinGateForTest != nullptr &&
+            access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0)
+#endif
+    ) {
+      if (!ordinaryRssReclaim.exchange(true)) wake(managerWake);
+      return "memory";
+    }
+    return nullptr;
+  }
+
   static uint64_t executionSocketBytes(int fd) {
     auto bufferBytes = [&](int option) {
       int bytes = 0;
@@ -5094,32 +5112,45 @@ struct ThreadedServer {
     const auto route = offer.getOrdinaryRoute();
     if (route.size() != 64 || !std::all_of(route.begin(), route.end(),
         [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return false;
+    if (ordinaryRssRefusal() != nullptr) return false;
     const auto prefix = std::string(route.cStr()) + "/";
-    std::lock_guard directory(registryMutex);
+    std::unique_lock directory(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return false;
+    OrdinaryOwner* target = nullptr;
+    bool starting = false;
     for (auto at = ordinaryOwners.lower_bound(prefix);
          at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
       auto& owner = *at->second;
       std::lock_guard lock(owner.mailboxMutex);
-      if (!owner.accepting() || owner.shrinking || !owner.loaded.load(std::memory_order_acquire)) continue;
-      const auto instance = owner.instance.load();
-      if (instance == 0) continue;
-      auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
-        resources->change(bytes, 0, 0, 0);
-        --ordinaryDescriptorsReserved;
-      });
-      auto& pending = owner.executionSockets.emplace_back();
-      KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
-      wakeOwner(owner);
-      if (!reserveOrdinaryBytes(bytes)) return false;
-      ++ordinaryDescriptorsReserved;
-      credit->held = true;
-      endpoint.owner = instance;
-      endpoint.ownerIncarnation = owner.generation;
-      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
-      return true;
+      starting |= !owner.published;
+      if (!owner.accepting() || owner.shrinking) continue;
+      target = &owner;
+      if (owner.loaded.load(std::memory_order_acquire)) break;
     }
-    return false;
+    if (target == nullptr) {
+      if (starting) return false;
+      const char* refusal = nullptr;
+      target = startOrdinaryOwner(directory, prefix, refusal);
+      if (target == nullptr) return false;
+    }
+    auto& owner = *target;
+    std::lock_guard lock(owner.mailboxMutex);
+    if (!owner.accepting() || owner.shrinking ||
+        ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return false;
+    auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
+      resources->change(bytes, 0, 0, 0);
+      --ordinaryDescriptorsReserved;
+    });
+    auto& pending = owner.executionSockets.emplace_back();
+    KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
+    wakeOwner(owner);
+    if (!reserveOrdinaryBytes(bytes)) return false;
+    ++ordinaryDescriptorsReserved;
+    credit->held = true;
+    endpoint.owner = owner.executionOwner;
+    endpoint.ownerIncarnation = owner.generation;
+    pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
+    return true;
   }
 
   kj::Promise<void> serveExecutionSocket(
@@ -5133,24 +5164,10 @@ struct ThreadedServer {
     const auto routingAt = traceForTest() ? nowNs() : 0;
     if (!ready.load(std::memory_order_acquire)) return "startup";
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-    const bool injectMemory = ordinaryJoinGateForTest != nullptr &&
-        access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0;
     const bool injectDescriptors = ordinaryJoinGateForTest != nullptr &&
         access(kj::str(ordinaryJoinGateForTest, ".descriptors").cStr(), F_OK) == 0;
 #endif
-    {
-      std::lock_guard lock(ordinaryRssMutex);
-      if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
-        return "memory-sample-unavailable";
-      if (ordinaryRssBytes > resources->admissionMaximum
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-          || injectMemory
-#endif
-      ) {
-        if (!ordinaryRssReclaim.exchange(true)) wake(managerWake);
-        return "memory";
-      }
-    }
+    if (auto refusal = ordinaryRssRefusal()) return refusal;
     std::unique_lock lock(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
@@ -5276,6 +5293,9 @@ struct ThreadedServer {
     if (key.empty()) key = prefix + std::to_string(++nextOrdinaryCopy);
     auto reserved = std::make_unique<OrdinaryOwner>(key);
     auto* owner = reserved.get();
+    const std::string_view copyNumber(key.data() + prefix.size(), key.size() - prefix.size());
+    const auto [end, error] = std::from_chars(copyNumber.begin(), copyNumber.end(), owner->executionOwner);
+    KJ_ASSERT(error == std::errc() && end == copyNumber.end() && owner->executionOwner != 0);
     owner->resident = std::move(resident);
     owner->loaded = owner->resident != nullptr;
     if (owner->resident) owner->instance = owner->resident->instance;
@@ -9316,7 +9336,7 @@ public:
       refuse(Refusal::UNAVAILABLE);
       co_return;
     }
-    // This paired preview covers native HTTP to an already accepting owner.
+    // The transport is attached to a copy or home before it admits an invocation.
     auto descriptor = kj::str(params.getCfBlobJson());
     JsonDoc document(descriptor);
     auto input = document.get();
@@ -9347,12 +9367,26 @@ public:
         co_return;
       }
       const auto memory = bytes + (16ull << 10);
+      if (server.ordinaryRssRefusal() != nullptr) {
+        refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+        co_return;
+      }
       {
         std::lock_guard directory(server.registryMutex);
         std::lock_guard lock(owner->mailboxMutex);
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+        if (owner->generation == 1 && server.ordinaryJoinGateForTest != nullptr &&
+            access(kj::str(server.ordinaryJoinGateForTest, ".shared-fence").cStr(), F_OK) == 0) {
+          owner->shrinking = true;
+        }
+#endif
         if (!owner->accepting() || owner->shrinking || owner->generation != endpoint.ownerIncarnation ||
-            owner->instance.load() != endpoint.owner || !owner->loaded.load(std::memory_order_acquire)) {
+            owner->executionOwner != endpoint.owner) {
           refuse(Refusal::FENCED);
+          co_return;
+        }
+        if (!owner->loaded.load(std::memory_order_acquire) && owner->inFlight != 0) {
+          refuse(Refusal::UNAVAILABLE);
           co_return;
         }
         kj::Function<void()> settle = [owner = owner, &server = server, memory] {

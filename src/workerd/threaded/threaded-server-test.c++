@@ -304,7 +304,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     timer.timeoutAfter(5 * kj::SECONDS, stream->read(kj::arrayPtr(&accepted, 1))).wait(io.waitScope);
     KJ_REQUIRE(accepted == 'A');
     auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
-    const ExecutionEndpoint expected{0, "fixture-epoch", 1, 23, owner.generation, 1};
+    const ExecutionEndpoint expected{0, "fixture-epoch", 1, 1, owner.generation, 1};
     KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
     capnp::TwoPartyClient rpc(*stream);
     auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
