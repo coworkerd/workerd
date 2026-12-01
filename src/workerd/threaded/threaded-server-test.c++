@@ -936,6 +936,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   std::optional<PendingOrdinaryRegistration> pending;
   KJ_EXPECT(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_REQUIRE(pending.has_value());
+  KJ_EXPECT(pending->wait == PendingOrdinaryRegistration::Wait::JOIN);
   KJ_EXPECT(child.get() == -1 && pending->socket.get() == pair[1] && pending->route == route);
   KJ_EXPECT(ordinaryPeerCanWait(pending->socket.get()));
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
@@ -971,19 +972,22 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
   node = kj::AutoCloseFd(pair[0]);
   child = kj::AutoCloseFd(pair[1]);
+  auto& owner = *server.ordinaryOwners.at(oldKey);
+  owner.published = false;
   KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_REQUIRE(pending.has_value());
+  KJ_EXPECT(pending->wait == PendingOrdinaryRegistration::Wait::STARTUP);
   child = kj::mv(pending->socket);
   KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_EXPECT(pending->socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
 
-  auto& owner = *server.ordinaryOwners.at(oldKey);
   int mailboxes[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mailboxes));
   owner.notify = kj::AutoCloseFd(mailboxes[0]);
   owner.mailbox = kj::AutoCloseFd(mailboxes[1]);
+  owner.published = true;
   owner.detaching = false;
   owner.loaded = true;
   child = kj::mv(pending->socket);

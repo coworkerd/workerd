@@ -2209,10 +2209,14 @@ struct IncomingExecutionSocket {
   kj::Own<ExecutionTransportCredit> firstOrdinaryOpen;
 };
 
+using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
+
 struct PendingOrdinaryRegistration {
+  enum class Wait { JOIN, STARTUP };
   std::string route;
   kj::Own<ExecutionTransportCredit> credit;
   kj::AutoCloseFd socket;
+  Wait wait;
 };
 
 struct ThreadState {
@@ -5439,9 +5443,16 @@ struct ThreadedServer {
 
   std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket,
       kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr,
-      std::optional<PendingOrdinaryRegistration>* joinWait = nullptr) {
-    if (!ready.load(std::memory_order_acquire) || executionDraining.load(std::memory_order_acquire))
+      std::optional<PendingOrdinaryRegistration>* ordinaryWait = nullptr,
+      RegistrationUnavailableCause* cause = nullptr) {
+    if (!ready.load(std::memory_order_acquire)) {
+      if (cause) *cause = RegistrationUnavailableCause::STARTUP;
       return RegistrationResource::UNSPECIFIED;
+    }
+    if (executionDraining.load(std::memory_order_acquire)) {
+      if (cause) *cause = RegistrationUnavailableCause::GENERATION_DRAINING;
+      return RegistrationResource::UNSPECIFIED;
+    }
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
     capnp::JsonCodec().decode(preface, offer);
@@ -5555,13 +5566,17 @@ struct ThreadedServer {
     const auto route = offer.getOrdinaryRoute();
     if (route.size() != 64 || !std::all_of(route.begin(), route.end(),
         [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return RegistrationResource::UNSPECIFIED;
-    if (auto blocked = ordinaryRssRefusal()) return registrationResource(blocked);
+    if (auto blocked = ordinaryRssRefusal()) {
+      if (cause && std::string_view(blocked) == "memory-sample-unavailable")
+        *cause = RegistrationUnavailableCause::MEMORY_SAMPLE_UNAVAILABLE;
+      return registrationResource(blocked);
+    }
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
     if (ordinaryTestDescriptorRefusal()) return RegistrationResource::DESCRIPTORS;
 #endif
     const auto prefix = std::string(route.cStr()) + "/";
     std::unique_lock directory(registryMutex);
-    const bool alreadyReserved = joinWait != nullptr && joinWait->has_value();
+    const bool alreadyReserved = ordinaryWait != nullptr && ordinaryWait->has_value();
     if (!alreadyReserved && ordinaryDescriptorsReserved >= ordinaryDescriptorBudget)
       return RegistrationResource::DESCRIPTORS;
     auto reserveSocket = [&]() -> kj::Own<ExecutionTransportCredit> {
@@ -5604,30 +5619,39 @@ struct ThreadedServer {
     if (cold != nullptr && (target == nullptr || bestScore >= ORDINARY_GROW_PERMILLE))
       target = cold;
     if (target == nullptr) {
-      if (starting) return RegistrationResource::UNSPECIFIED;
       // The accept-loop adapter owns the deadline and wakes the original
       // socket when this route changes. No execution attempt exists yet.
-      if (joining) {
-        if (joinWait == nullptr) return RegistrationResource::UNSPECIFIED;
+      if (starting || joining) {
+        if (ordinaryWait == nullptr) return RegistrationResource::UNSPECIFIED;
+        using Wait = PendingOrdinaryRegistration::Wait;
+        const auto wait = starting ? Wait::STARTUP : Wait::JOIN;
         if (alreadyReserved) {
-          joinWait->value().socket = kj::mv(socket);
+          ordinaryWait->value().socket = kj::mv(socket);
+          ordinaryWait->value().wait = wait;
           return std::nullopt;
         }
         auto credit = reserveSocket();
         if (credit.get() == nullptr) return RegistrationResource::MEMORY;
-        joinWait->emplace(PendingOrdinaryRegistration{route.cStr(), kj::mv(credit), kj::mv(socket)});
+        ordinaryWait->emplace(PendingOrdinaryRegistration{route.cStr(), kj::mv(credit), kj::mv(socket), wait});
         return std::nullopt;
       }
       const char* refusal = nullptr;
       target = startOrdinaryOwner(directory, prefix, refusal, alreadyReserved);
-      if (target == nullptr) return registrationResource(refusal);
+      if (target == nullptr) {
+        const auto reason = refusal == nullptr ? std::string_view() : std::string_view(refusal);
+        if (cause && reason == "loop-start")
+          *cause = RegistrationUnavailableCause::LOOP_START;
+        if (cause && reason == "generation-draining")
+          *cause = RegistrationUnavailableCause::GENERATION_DRAINING;
+        return registrationResource(reason);
+      }
     }
     auto& owner = *target;
     std::lock_guard lock(owner.mailboxMutex);
     if (!owner.accepting() || owner.shrinking) return RegistrationResource::UNSPECIFIED;
     if (!alreadyReserved && ordinaryDescriptorsReserved >= ordinaryDescriptorBudget)
       return RegistrationResource::DESCRIPTORS;
-    auto credit = alreadyReserved ? kj::mv(joinWait->value().credit) : reserveSocket();
+    auto credit = alreadyReserved ? kj::mv(ordinaryWait->value().credit) : reserveSocket();
     if (credit.get() == nullptr) return RegistrationResource::MEMORY;
     auto first = kj::heap<ExecutionTransportCredit>([&owner] {
       if (--owner.unclaimedRegistrations == 0) wakeOwner(owner);
@@ -5849,10 +5873,12 @@ struct ThreadedServer {
       resources->changeOrdinaryOwnerMemory(ordinaryOwnerBytes, 0);
       growthFailures.fetch_add(1);
       directory.lock();
+      notifyOrdinaryRoute(prefix);
       return nullptr;
     }
     owner->published = true;
     liveThreads.fetch_add(1);
+    notifyOrdinaryRoute(prefix);
     return owner;
   }
 
@@ -10387,8 +10413,6 @@ private:
   capnp::AsyncIoMessageStream stream;
 };
 
-using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
-
 std::array<kj::byte, 2> registrationUnavailableReceipt(
     RegistrationUnavailableCause cause = RegistrationUnavailableCause::UNSPECIFIED) {
   return {'U', static_cast<kj::byte>(cause)};
@@ -10890,32 +10914,38 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   };
   using Resource = threaded::rpc::NativeResource;
   auto tryRegistration = [&](kj::AutoCloseFd& socket, Connection& connection,
-      std::optional<PendingOrdinaryRegistration>& joinWait) {
+      std::optional<PendingOrdinaryRegistration>& ordinaryWait, RegistrationUnavailableCause& cause) {
     std::optional<Resource> refused = Resource::UNSPECIFIED;
     (void)kj::runCatchingExceptions([&] {
       refused = server.registerExecutionSocket(socket,
           kj::arrayPtr(connection.input.data() + 1, connection.input.size() - 2),
-          &connection.settlingHome, &joinWait);
+          &connection.settlingHome, &ordinaryWait, &cause);
     });
     return refused;
+  };
+  auto setRegistrationDeadline = [](OrdinaryWaitDeadline& deadline,
+      PendingOrdinaryRegistration::Wait wait) {
+    if (wait == PendingOrdinaryRegistration::Wait::STARTUP) deadline.waitForLoad(nowNs());
+    else deadline.waitForJoin(nowNs());
   };
   auto registerExecution = [&](auto found) {
     const auto fd = found->first;
     auto& connection = found->second;
     kj::AutoCloseFd socket(fd);
     epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-    std::optional<PendingOrdinaryRegistration> joinWait;
-    auto refused = tryRegistration(socket, connection, joinWait);
-    if (joinWait && add(fd)) {
+    std::optional<PendingOrdinaryRegistration> ordinaryWait;
+    auto cause = RegistrationUnavailableCause::UNSPECIFIED;
+    auto refused = tryRegistration(socket, connection, ordinaryWait, cause);
+    if (ordinaryWait && add(fd)) {
       // The node's registration timeout and its last waiter's cancellation
       // close this socket independently of the route's fixed join deadline.
       OrdinaryWaitDeadline deadline{UINT64_MAX};
-      deadline.waitForJoin(nowNs());
-      auto route = std::move(joinWait->route);
+      setRegistrationDeadline(deadline, ordinaryWait->wait);
+      auto route = std::move(ordinaryWait->route);
       ordinaryByRoute[route].insert(fd);
       ordinaryDeadlines.emplace(deadline.next(), fd);
       PendingOrdinary pending{std::move(route), false, deadline};
-      pending.registration = std::move(joinWait);
+      pending.registration = std::move(ordinaryWait);
       KJ_ASSERT(ordinaryWaiting.emplace(fd, std::move(pending)).second);
       return;
     }
@@ -10927,7 +10957,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     if (connection.settlingHome)
       server.cancelSettlingPlacement(*connection.settlingHome, fd);
     settlingRegistrations.erase(fd);
-    if (refused && socket.get() >= 0) sendRegistrationRefusal(fd, *refused);
+    if (refused && socket.get() >= 0) sendRegistrationRefusal(fd, *refused, cause);
     connections.erase(found);
   };
   auto finishOrdinary = [&](int fd, kj::AutoCloseFd& socket, const char* refusal) {
@@ -11001,12 +11031,20 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     if (pending.registration) {
       epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
       auto socket = kj::mv(pending.registration->socket);
-      if (pending.deadline.expired(nowNs()) != nullptr) {
-        sendRegistrationRefusal(fd, Resource::UNSPECIFIED, RegistrationUnavailableCause::COPY_HANDOFF_TIMEOUT);
+      if (const auto* expired = pending.deadline.expired(nowNs())) {
+        const auto cause = std::string_view(expired) == "copy-load-timeout"
+            ? RegistrationUnavailableCause::COPY_LOAD_TIMEOUT : RegistrationUnavailableCause::COPY_HANDOFF_TIMEOUT;
+        sendRegistrationRefusal(fd, Resource::UNSPECIFIED, cause);
       } else {
-        auto refusal = tryRegistration(socket, connections.at(fd), pending.registration);
-        if (!refusal && pending.registration->socket.get() >= 0 && add(fd)) return;
-        if (refusal && socket.get() >= 0) sendRegistrationRefusal(fd, *refusal);
+        auto cause = RegistrationUnavailableCause::UNSPECIFIED;
+        auto refusal = tryRegistration(socket, connections.at(fd), pending.registration, cause);
+        if (!refusal && pending.registration->socket.get() >= 0 && add(fd)) {
+          ordinaryDeadlines.erase({pending.deadline.next(), fd});
+          setRegistrationDeadline(pending.deadline, pending.registration->wait);
+          ordinaryDeadlines.emplace(pending.deadline.next(), fd);
+          return;
+        }
+        if (refusal && socket.get() >= 0) sendRegistrationRefusal(fd, *refusal, cause);
       }
       removeOrdinary(at);
       connections.erase(fd);
