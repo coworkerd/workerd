@@ -5273,6 +5273,15 @@ struct ThreadedServer {
     return false;
   }
 
+  // Session buffers and subrequests share the process memory ceiling.
+  // Only the copy-owner startup charge belongs in the owner-specific metric.
+  bool reserveOrdinaryBytes(uint64_t bytes) {
+    if (resources->change(0, bytes, 0, 0, true)) return true;
+    std::lock_guard lock(resources->mutex);
+    resources->requestReclaimLocked(bytes);
+    return false;
+  }
+
   kj::Own<void> reserveSubrequestMemory(uint64_t bytes) {
     auto credit = kj::heap<ExecutionTransportCredit>([budget = resources, bytes] {
       budget->change(bytes, 0, 0, 0);

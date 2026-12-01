@@ -2486,7 +2486,8 @@ KJ_TEST("child subrequest memory and descriptors admit recursive calls and retur
     }
     SubrequestPermit nestedEgress(server, bytes);
     KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
-    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
+    const auto reserved = server.resources->snapshotMemory();
+    KJ_EXPECT(reserved.total == baseline + 34 * bytes && reserved.ordinaryOwners == 0);
     KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
   KJ_EXPECT(budget.active.load() == 0);
