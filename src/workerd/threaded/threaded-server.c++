@@ -3363,17 +3363,21 @@ struct ThreadedServer {
       durableDescriptorBudget = files.rlim_cur - fdHeadroom;
       constexpr uint32_t defaultRawMailboxDepth = 512;
       constexpr uint64_t defaultMailboxBytes = 2ull << 20;
+      const auto admissionMemory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8;
       durableAdmission.emplace(
           server::DurableAdmission::Limits{
             .capacity = {.threads = maxDurableHomes,
               .descriptors = durableDescriptorBudget,
-              .memory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8},
+              .memory = admissionMemory},
             .tree = {.descriptors = 4, .memory = 16 * 1024},
             .event = {.descriptors = 1, .memory = 4096},
             .residentTarget = uint32_t(configuredCount("COWORKERD_DO_RESIDENT_OBJECTS", 4096)),
             .mailboxDepth = uint32_t(boundedDurableSetting(
                 "COWORKERD_DO_TEST_MAILBOX_EVENTS", defaultRawMailboxDepth, 65536)),
             .mailboxBytes = configuredCount("COWORKERD_DO_TEST_MAILBOX_BYTES", defaultMailboxBytes),
+            // Shared entries are already charged against the same process
+            // admission ledger. Keep the mailbox measured in actual bytes.
+            .sharedMailboxBytes = configuredCount("COWORKERD_DO_TEST_MAILBOX_BYTES", admissionMemory),
           },
           durableNumber(std::string_view(this->identity).substr(colon + 1)));
     }

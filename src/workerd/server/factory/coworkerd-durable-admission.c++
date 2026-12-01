@@ -97,7 +97,9 @@ DurableAdmission::Result DurableAdmission::queueImpl(
   };
   const bool sharedTransport = expectedHome.has_value();
   const auto entryBytes = sharedTransport ? limits.event.memory : 0;
-  const auto available = limits.mailboxBytes - (tree == nullptr ? 0 : tree->waitingBytes);
+  const auto maximum = sharedTransport && limits.sharedMailboxBytes != 0
+      ? limits.sharedMailboxBytes : limits.mailboxBytes;
+  const auto available = maximum - std::min(maximum, tree == nullptr ? 0 : tree->waitingBytes);
   if (entryBytes > available || bytes > available - entryBytes) {
     return refuse("mailbox-bytes");
   }

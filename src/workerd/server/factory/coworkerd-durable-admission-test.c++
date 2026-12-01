@@ -5,6 +5,7 @@
 #include "coworkerd-durable-admission.h"
 
 #include <kj/test.h>
+#include <vector>
 
 namespace workerd::server {
 namespace {
@@ -157,6 +158,29 @@ KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery 
   KJ_REQUIRE(table.complete(a, 1));
   KJ_EXPECT(table.state().waitingBytes == 0);
   KJ_EXPECT(table.state().reserved == settings.tree);
+}
+
+KJ_TEST("shared durable waiting capacity follows its byte budget beyond the old cap") {
+  auto settings = limits;
+  settings.capacity.memory = 8ull << 20;
+  settings.event.memory = 4096;
+  settings.mailboxBytes = 2ull << 20;
+  settings.sharedMailboxBytes = 3ull << 20;
+  Admission table(settings, 1);
+  const auto head = queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
+  KJ_REQUIRE(table.publishHome(head.tree, 1));
+  std::vector<Admission::Ticket> waiting{head};
+  for (size_t i = 1; i < 600; ++i) {
+    waiting.push_back(queued(table.queueForHome(first, open, 1, 0, deadline, now), false));
+  }
+  KJ_EXPECT(table.state().waiting == 600);
+  KJ_EXPECT(table.state().waitingBytes == 600 * settings.event.memory);
+  const auto remaining = settings.sharedMailboxBytes - table.state().waitingBytes;
+  auto tooLarge = table.queueForHome(first, open, 1, remaining, deadline, now);
+  KJ_REQUIRE(tooLarge.status == Status::OVERLOADED);
+  KJ_EXPECT(kj::StringPtr(tooLarge.refusal) == "mailbox-bytes");
+  for (auto ticket: waiting) KJ_REQUIRE(table.cancel(ticket) == Cancellation::RELEASED);
+  KJ_EXPECT(table.state().waitingBytes == 0 && table.state().reserved == settings.tree);
 }
 
 KJ_TEST("a cold shared open can publish its tree without another descriptor") {

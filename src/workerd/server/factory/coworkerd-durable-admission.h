@@ -39,6 +39,7 @@ class DurableAdmission {
     uint32_t residentTarget;
     uint32_t mailboxDepth;
     uint64_t mailboxBytes;
+    uint64_t sharedMailboxBytes = 0;
   };
 
   struct Key {
