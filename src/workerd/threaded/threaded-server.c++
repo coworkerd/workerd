@@ -3048,6 +3048,8 @@ struct ThreadedServer {
   server::DurableAdmission::Time databaseHomePreferredUntil{};
   std::vector<kj::Own<kj::CrossThreadPromiseFulfiller<DatabaseReplacement>>> databaseCapacityWaiters;
   std::atomic<uint64_t> durableHomeSessions{0};
+  // Tracked under durableRoutingMutex alongside the auxiliary reservation.
+  server::DurableAdmission::Resources durableNativeSocketReserved{};
   std::atomic<uint64_t> durableIdleRetirements{0}, durablePressureRetirements{0};
   std::atomic<uint64_t> objectSqliteConnections{0};
   std::atomic<uint64_t> durableAdmissionRetirements{0}, durableAdmissionWalTimeouts{0};
@@ -4098,11 +4100,14 @@ struct ThreadedServer {
         return HomePlacement::REFUSED;
       }
       bool cold = true;
+      bool replaceOnOwner = false;
       if (assigned) {
         auto& thread = *durableHomes.at(*assigned);
         auto& home = *thread.home;
         cold = home.reservedTrees == 0 && home.warmDefinition != route.open.definition;
-        if (home.releaseWarmCopy || (cold && !home.warmDefinition.empty())) {
+        const bool replacesWarmCopy = cold && !home.warmDefinition.empty();
+        replaceOnOwner = replacesWarmCopy && expectedHome.has_value();
+        if (home.releaseWarmCopy || (replacesWarmCopy && !replaceOnOwner)) {
           // Drop the old isolate on its owner before charging its replacement.
           if (!home.releaseWarmCopy) {
             home.releaseWarmCopy = true;
@@ -4112,7 +4117,10 @@ struct ThreadedServer {
         }
       }
       std::shared_ptr<ResourceReservation> preparation;
-      if (maxDurableHomes != 0 && cold) {
+      // A native open already runs on the selected home. Once it has claimed
+      // the empty home, getDurableWorker can release the old isolate before
+      // loadDurableWorker reserves a new copy. Legacy admission runs elsewhere.
+      if (maxDurableHomes != 0 && cold && !replaceOnOwner) {
         if (!assigned && !canStartDurableHome(database, now, refusal)) return HomePlacement::REFUSED;
         preparation = std::make_shared<ResourceReservation>(resources, 0, database);
         if (!preparation->registerPreparation(nullptr, &refusal)) {
@@ -4910,6 +4918,8 @@ struct ThreadedServer {
         ",\"running\":" + std::to_string(state.active) +
         ",\"waitingBytes\":" + std::to_string(state.waitingBytes) +
         ",\"homeSessions\":" + std::to_string(durableHomeSessions.load()) +
+        ",\"nativeSocketReservedBytes\":" + std::to_string(durableNativeSocketReserved.memory) +
+        ",\"nativeSocketReservedDescriptors\":" + std::to_string(durableNativeSocketReserved.descriptors) +
         ",\"pendingCommits\":" + std::to_string(durablePendingCommits.load()) +
         ",\"unconfirmedCloseIdentities\":" +
         std::to_string(durableLog ? durableLog->unconfirmedCloseIdentities() : 0) +
@@ -5474,11 +5484,15 @@ struct ThreadedServer {
       auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
         std::lock_guard releaseLock(durableRoutingMutex);
         durableAdmission->releaseAuxiliary(amount);
+        durableNativeSocketReserved.memory -= amount.memory;
+        durableNativeSocketReserved.descriptors -= amount.descriptors;
       });
       auto& pending = home.executionSockets.emplace_back();
       KJ_DEFER(if (pending.socket.get() < 0) home.executionSockets.pop_back());
       wake(thread.wake);
       KJ_ASSERT(durableAdmission->reserveAuxiliary(amount));
+      durableNativeSocketReserved.memory += amount.memory;
+      durableNativeSocketReserved.descriptors += amount.descriptors;
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
       pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
