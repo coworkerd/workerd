@@ -2633,6 +2633,34 @@ KJ_TEST("the maintenance pass's snapshot leaves an idle resident evictable") {
   KJ_EXPECT(snapshot[0].expired(), "an evicted resident leaves the snapshot");
 }
 
+KJ_TEST("the thirty-third subrequest waits for its own invocation") {
+  auto io = kj::setupAsyncIo();
+  SubrequestBudget budget;
+  auto invocation = std::make_shared<InvocationSubrequestSlots>();
+  std::vector<kj::Own<ExecutionTransportCredit>> held;
+  for (unsigned i = 0; i < 32; ++i) {
+    held.push_back(InvocationSubrequestSlots::acquire(invocation, budget).wait(io.waitScope));
+  }
+  auto waiting = InvocationSubrequestSlots::acquire(invocation, budget);
+  KJ_EXPECT(!waiting.poll(io.waitScope));
+  {
+    auto canceled = InvocationSubrequestSlots::acquire(invocation, budget);
+    KJ_EXPECT(!canceled.poll(io.waitScope));
+    KJ_EXPECT(invocation->waiters.size() == 2);
+  }
+  KJ_EXPECT(invocation->waiters.size() == 1);
+  auto neighbor = std::make_shared<InvocationSubrequestSlots>();
+  auto independent = InvocationSubrequestSlots::acquire(neighbor, budget).wait(io.waitScope);
+  KJ_EXPECT(neighbor->active == 1 && invocation->active == 32);
+
+  held.pop_back();
+  auto next = waiting.wait(io.waitScope);
+  KJ_EXPECT(invocation->active == 32 && invocation->waiters.empty());
+  held.clear();
+  next = nullptr;
+  KJ_EXPECT(invocation->active == 0 && neighbor->active == 1);
+}
+
 KJ_TEST("child subrequest memory and descriptors admit recursive calls and return credit") {
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   ThreadState state;

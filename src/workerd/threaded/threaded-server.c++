@@ -7783,11 +7783,44 @@ kj::Promise<kj::Own<WorkerInterface>> openEgress(
   co_return kj::heap<EgressWorker>(state, kj::mv(address), kj::mv(identity));
 }
 
+// The invocation's I/O loop owns this limit. The process-wide admission still
+// uses resource budgets.
+struct InvocationSubrequestSlots {
+  static constexpr uint32_t LIMIT = 32;
+
+  static kj::Promise<kj::Own<ExecutionTransportCredit>> acquire(
+      std::shared_ptr<InvocationSubrequestSlots> invocation, SubrequestBudget& budget) {
+    if (invocation->active == LIMIT) budget.rejected.fetch_add(1);
+    while (invocation->active == LIMIT) {
+      auto ready = kj::newPromiseAndFulfiller<void>();
+      const auto id = ++invocation->nextWaiter;
+      invocation->waiters.emplace(id, kj::mv(ready.fulfiller));
+      KJ_DEFER(invocation->waiters.erase(id));
+      co_await ready.promise;
+    }
+    auto permit = kj::heap<ExecutionTransportCredit>([invocation] {
+      --invocation->active;
+      decltype(invocation->waiters) ready;
+      ready.swap(invocation->waiters);
+      for (auto& [_, waiter]: ready) if (waiter->isWaiting()) waiter->fulfill();
+    });
+    ++invocation->active;
+    permit->held = true;
+    co_return kj::mv(permit);
+  }
+
+  uint32_t active = 0;
+  uint64_t nextWaiter = 0;
+  std::map<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> waiters;
+};
+
 // Hold the permit for the entire interface lifetime, including response bodies,
 // RPC capabilities and cancellation. No connection is opened before admission.
 struct SubrequestPermit {
-  SubrequestPermit(ThreadedServer& server, uint64_t bytes)
-      : budget(server.subrequestBudget), memory(server.reserveSubrequestMemory(bytes)) {
+  SubrequestPermit(ThreadedServer& server, uint64_t bytes,
+      kj::Own<ExecutionTransportCredit> invocation = {})
+      : budget(server.subrequestBudget), invocation(kj::mv(invocation)),
+        memory(server.reserveSubrequestMemory(bytes)) {
     if (memory.get() == nullptr) {
       budget.rejected.fetch_add(1);
       kj::throwRecoverableException(KJ_EXCEPTION(OVERLOADED, "jsg.Error: child subrequest memory"));
@@ -7796,6 +7829,7 @@ struct SubrequestPermit {
   }
   ~SubrequestPermit() { budget.active.fetch_sub(1); }
   SubrequestBudget& budget;
+  kj::Own<ExecutionTransportCredit> invocation;
   kj::Own<void> memory;
 };
 
@@ -7891,6 +7925,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   std::shared_ptr<Slot> slot;
   std::weak_ptr<void> budgetLifetime;
   uint64_t sequence = 0;
+  std::shared_ptr<InvocationSubrequestSlots> subrequests = std::make_shared<InvocationSubrequestSlots>();
   threaded::InvocationLogBudget logBudget;
 
   Json::Reader input() {
@@ -8001,7 +8036,8 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     if (props.get() != nullptr) {
       for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
     }
-    auto permit = std::make_shared<SubrequestPermit>(server, bytes);
+    auto invocationPermit = co_await InvocationSubrequestSlots::acquire(subrequests, server.subrequestBudget);
+    auto permit = std::make_shared<SubrequestPermit>(server, bytes, kj::mv(invocationPermit));
     auto target = egress
         ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server)
         : co_await openBinding(
