@@ -724,7 +724,7 @@ KJ_TEST("a durable session prepares its pending open on the same home after copy
     export class Store extends DurableObject { fetch() { return new Response('reopened'); } }
     export default { fetch() { return new Response('ok'); } };
   )"_kj;
-  JsonDoc descriptor(kj::str(R"({"invocationId":"after-reset","workerId":"test/reopen","versionId":"v1",
+  JsonDoc descriptor(kj::str(R"({"invocationId":"after-reset","workerId":"test/reopen","versionId":"v1","format":"v1",
       "mainModule":"index.js","compatibilityDate":"2026-11-01","memoryLimitMiB":128,"lease":{},
       "contentHash":")", digest(source.asBytes()).c_str(), R"(",
       "rootPlan":{"kind":"tenant","versionFingerprint":"same-definition"},
