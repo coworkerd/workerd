@@ -3058,6 +3058,7 @@ struct ThreadedServer {
   std::atomic<uint64_t> durableHomeSessions{0};
   // Tracked under durableRoutingMutex alongside the auxiliary reservation.
   server::DurableAdmission::Resources durableNativeSocketReserved{};
+  uint64_t durableRetainedAttemptBytes = 0;
   std::atomic<uint64_t> durableIdleRetirements{0}, durablePressureRetirements{0};
   std::atomic<uint64_t> objectSqliteConnections{0};
   std::atomic<uint64_t> durableAdmissionRetirements{0}, durableAdmissionWalTimeouts{0};
@@ -4939,6 +4940,7 @@ struct ThreadedServer {
         ",\"homeSessions\":" + std::to_string(durableHomeSessions.load()) +
         ",\"nativeSocketReservedBytes\":" + std::to_string(durableNativeSocketReserved.memory) +
         ",\"nativeSocketReservedDescriptors\":" + std::to_string(durableNativeSocketReserved.descriptors) +
+        ",\"retainedAttemptBytes\":" + std::to_string(durableRetainedAttemptBytes) +
         ",\"pendingCommits\":" + std::to_string(durablePendingCommits.load()) +
         ",\"unconfirmedCloseIdentities\":" +
         std::to_string(durableLog ? durableLog->unconfirmedCloseIdentities() : 0) +
@@ -10074,6 +10076,7 @@ public:
           std::lock_guard lock(server.durableRoutingMutex);
           *foreground = server.durableAdmission->detachForeground(ticket, state.durableHome);
           if (!*foreground) return;
+          server.durableRetainedAttemptBytes += (**foreground).memory;
           root->second.idle->eventFinished(durableIdleNow());
           server.wakeDurableTree(ticket.tree);
           if (server.settlingPlacements.contains(state.durableHome))
@@ -10091,6 +10094,7 @@ public:
         if (foreground && *foreground) {
           std::lock_guard lock(server.durableRoutingMutex);
           server.durableAdmission->releaseAuxiliary(**foreground);
+          server.durableRetainedAttemptBytes -= (**foreground).memory;
           foreground->reset();
         } else {
           server.settleDurableAttempt(state, ticket, database);
