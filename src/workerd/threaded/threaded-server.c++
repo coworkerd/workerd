@@ -9953,7 +9953,6 @@ public:
   }
 
   kj::Promise<void> observeDrain(ObserveDrainContext context) override {
-    context.allowCancellation();
     KJ_REQUIRE(!observingDrain, "native execution drain observer already registered");
     observingDrain = true;
     auto observer = context.getParams().getObserver();
