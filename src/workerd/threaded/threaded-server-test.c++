@@ -1715,20 +1715,24 @@ KJ_TEST("durable registration credit follows the lookup socket, session and leas
 
   auto primary = hold(test.now, test.lease);
   auto lookup = hold(test.now, test.lease);
-  primary->publish(1);
-  lookup->publish(1);
+  KJ_REQUIRE(primary->stage(1) == DurableRegistrationHandoff::Result::STAGED);
+  primary->finish(true);
+  KJ_REQUIRE(lookup->stage(1) == DurableRegistrationHandoff::Result::STAGED);
+  lookup->finish(true);
   KJ_EXPECT(table.state().reserved.memory == base + holder);
   auto another = hold(test.now, test.lease);
   server.closeDurableRegistrationSession(1, 1);
   KJ_EXPECT(table.state().reserved.memory == base + holder);
-  another->publish(2);
+  KJ_REQUIRE(another->stage(2) == DurableRegistrationHandoff::Result::STAGED);
+  another->finish(true);
   server.closeDurableRegistrationSession(1, 2);
   KJ_EXPECT(server.durableRegistrations.empty());
   KJ_EXPECT(table.state().reserved.memory == 0);
 
   auto expired = hold(test.now, test.lease);
   auto laterLookup = hold(test.now, test.lease + std::chrono::seconds(5));
-  laterLookup->publish(3);
+  KJ_REQUIRE(laterLookup->stage(3) == DurableRegistrationHandoff::Result::STAGED);
+  laterLookup->finish(true);
   server.expireDurableAdmissions(test.lease);
   auto replacement = hold(test.lease, test.lease + std::chrono::seconds(5));
   expired = nullptr;
@@ -1756,7 +1760,17 @@ KJ_TEST("a cold database claims the home reserved for its first open") {
     registration = server.holdDurableRegistration(database, 1, test.lease, routeBytes, nullptr, true);
     KJ_EXPECT(server.findDurableHome(competitor, false, test.now) == 2);
   }
-  registration->publish(9);
+  KJ_REQUIRE(registration->stage(9) == DurableRegistrationHandoff::Result::STAGED);
+  registration->finish(true);
+  kj::Own<DurableRegistrationHandoff> writing, waiting;
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    auto* binding = server.findDurableRegistration(database.key, Admission::Clock::now());
+    KJ_REQUIRE(binding != nullptr);
+    writing = server.holdDurableRegistration(database, 1, test.lease, routeBytes, binding, true);
+    waiting = server.holdDurableRegistration(database, 1, test.lease, routeBytes, binding, true);
+  }
+  KJ_REQUIRE(writing->stage(11) == DurableRegistrationHandoff::Result::STAGED);
   {
     std::lock_guard lock(server.durableRoutingMutex);
     const auto now = Admission::Clock::now();
@@ -1773,6 +1787,12 @@ KJ_TEST("a cold database claims the home reserved for its first open") {
     KJ_EXPECT(table.state().reserved.memory == 20);
   }
 
+  // Placement returns the credits of both lookup sockets. Their callbacks
+  // cannot transfer the old binding after that point.
+  writing->finish(true);
+  KJ_EXPECT(waiting->stage(13) == DurableRegistrationHandoff::Result::PLACED);
+  KJ_EXPECT(table.state().reserved.memory == 20);
+
   auto second = test.route("second", "platform-object-v1:second");
   second.open.className = "SqlDatabase";
   kj::Own<DurableRegistrationHandoff> abandoned;
@@ -1780,7 +1800,8 @@ KJ_TEST("a cold database claims the home reserved for its first open") {
     std::lock_guard lock(server.durableRoutingMutex);
     abandoned = server.holdDurableRegistration(second, 2, test.lease, routeBytes, nullptr, true);
   }
-  abandoned->publish(10);
+  KJ_REQUIRE(abandoned->stage(10) == DurableRegistrationHandoff::Result::STAGED);
+  abandoned->finish(true);
   server.expireDurableAdmissions(Admission::Clock::now() + DATABASE_FIRST_OPEN_LIMIT);
   KJ_EXPECT(server.durableHomes.at(2)->home->registeredTrees == 0);
   KJ_EXPECT(table.state().reserved.memory == 20);
@@ -1806,7 +1827,7 @@ KJ_TEST("a home that cannot place releases a registration binding exactly once")
   }
   KJ_EXPECT(home.registeredTrees == 0);
   KJ_EXPECT(server.durableAdmission->state().reserved.memory == 0);
-  wal->publish(2);
+  KJ_EXPECT(wal->stage(2) == DurableRegistrationHandoff::Result::UNAVAILABLE);
   KJ_EXPECT(server.durableAdmission->state().reserved.memory == 0);
 
   home.walFull = false;
@@ -1892,7 +1913,7 @@ KJ_TEST("a late cold database open gets a matching fenced receipt on its peer") 
   {
     std::lock_guard lock(server.durableRoutingMutex);
     KJ_REQUIRE(server.durableRegistrations.at(route.key).sessions.contains(endpoint.sessionIncarnation));
-    KJ_REQUIRE(state.executionPeers.at(peerKey).databaseBinding != 0);
+    KJ_REQUIRE(state.executionPeers.at(peerKey).databaseBindingToClaim() != 0);
   }
   const auto expires = nowNs() + 2'000'000'000;
   server.expireDurableAdmissions(Admission::Clock::now() + DATABASE_FIRST_OPEN_LIMIT);
@@ -1916,6 +1937,144 @@ KJ_TEST("a late cold database open gets a matching fenced receipt on its peer") 
   KJ_EXPECT(result.getAttempt().getInvocationId() == "database-late-open"_kj);
   KJ_EXPECT(!server.durableAdmission->hasTree(route.key));
   KJ_EXPECT(server.durableAdmission->state().reserved == Admission::Resources{});
+}
+
+KJ_TEST("database reuse hints transfer before they can be read and settle only their own binding") {
+  using Admission = ObjectAdmissionFixture::Admission;
+  using Refusal = threaded::rpc::NativeExecutionRefusal;
+  struct DrainObserver final: threaded::rpc::NativeExecutionDrainObserver::Server {
+    kj::Promise<void> draining(DrainingContext) override { return kj::READY_NOW; }
+  };
+  ObjectAdmissionFixture test(0, 16384);
+  auto& server = test.server;
+  auto& admission = *server.durableAdmission;
+  ThreadState state;
+  state.durableHome = 1;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  const ExecutionEndpoint offer{0, "fixture-epoch", 1, 1, 1, 0};
+  auto connect = [&](kj::Own<DurableRegistrationHandoff> handoff) {
+    int sockets[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets));
+    auto node = state.io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(sockets[0]));
+    auto task = server.serveExecutionSocket(state, {.socket = kj::AutoCloseFd(sockets[1]),
+      .endpoint = offer, .reuseRegisteredSession = true, .durableRegistration = kj::mv(handoff)});
+    return std::pair(kj::mv(node), task.eagerlyEvaluate(nullptr));
+  };
+  auto receipt = [&](kj::AsyncIoStream& node, kj::byte expected) {
+    kj::byte decision;
+    timer.timeoutAfter(2 * kj::SECONDS, node.read(kj::arrayPtr(&decision, 1))).wait(wait);
+    KJ_REQUIRE(decision == expected);
+    auto message = timer.timeoutAfter(2 * kj::SECONDS, capnp::readMessage(node)).wait(wait);
+    return ExecutionEndpoint::read(message->getRoot<threaded::rpc::NativeExecutionEndpoint>());
+  };
+
+  auto [node, registrationTask] = connect({});
+  const auto endpoint = receipt(*node, 'A');
+  capnp::TwoPartyClient rpc(*node);
+  auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
+  auto observe = bootstrap.observeDrainRequest();
+  observe.setObserver(kj::heap<DrainObserver>());
+  auto observing = observe.send().ignoreResult().eagerlyEvaluate(nullptr);
+  auto& peer = state.executionPeers.at({endpoint.nodeOwner, endpoint.nodeIncarnation});
+
+  const auto space = digest("database-space"_kj.asBytes());
+  const auto object = digest("database-object"_kj.asBytes());
+  const DurableRoute database{{space, object}, {1, 1, 1, 1, "platform-object-v1:database", "SqlDatabase"}};
+  auto hold = [&] {
+    std::lock_guard lock(server.durableRoutingMutex);
+    const auto now = Admission::Clock::now();
+    return server.holdDurableRegistration(database, 1, now + std::chrono::seconds(4), 100,
+        server.findDurableRegistration(database.key, now), true);
+  };
+  auto open = [&](uint64_t sequence, kj::StringPtr padding) {
+    auto request = bootstrap.openRequest();
+    auto attempt = request.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId("database-read");
+    attempt.setSequence(sequence);
+    request.setCfBlobJson(kj::str(R"({"invocationId":"database-read","durableAlarm":{},"padding":")",
+        padding, R"(","durableTestRoute":{"namespaceId":")", space.c_str(), R"(","objectId":")",
+        object.c_str(), R"(","storageId":")", object.c_str(), R"(","uniqueKey":"fixture-key",
+        "generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1","definition":"platform-object-v1:database",
+        "className":"SqlDatabase","invocationId":"database-read","expiresMonotonicNs":")",
+        nowNs() + 2'000'000'000, "\"}}"));
+    return timer.timeoutAfter(2 * kj::SECONDS, request.send()).wait(wait);
+  };
+
+  auto old = hold();
+  const auto oldId = old->databaseBinding;
+  auto pauseAfterWrite = kj::newPromiseAndFulfiller<void>();
+  auto heldWrite = kj::Maybe<kj::Promise<void>>(kj::mv(pauseAfterWrite.promise));
+  server.databaseHintWriteForTest = kj::Function<kj::Promise<void>(bool)>(
+      [&](bool sent) -> kj::Promise<void> {
+    if (sent) {
+      KJ_IF_SOME(pause, heldWrite) {
+        auto promise = kj::mv(pause);
+        heldWrite = kj::none;
+        return promise;
+      }
+    }
+    return kj::READY_NOW;
+  });
+  auto [lookup, lookupTask] = connect(kj::mv(old));
+  KJ_EXPECT(receipt(*lookup, 'H') == endpoint);
+  const auto& holder = server.durableRegistrations.at(database.key).sessions.at(endpoint.sessionIncarnation);
+  KJ_EXPECT(holder.writing == 1 && !holder.published);
+  KJ_EXPECT(peer.databaseBindingToClaim() == oldId);
+
+  // Send across the original RPC socket before the lookup commits. The live
+  // claim lets this Open reach admission, where the payload exceeds the mailbox.
+  const auto overMailbox = kj::str(std::string(1200, 'x').c_str());
+  auto beforeCommit = open(1, overMailbox);
+  const auto refusal = beforeCommit.getResult().getRefused();
+  KJ_EXPECT(refusal.getReason() == Refusal::CAPACITY);
+  KJ_EXPECT(refusal.getOwner() == threaded::rpc::NativeResourceOwner::MAILBOX);
+  KJ_EXPECT(!admission.hasTree(database.key));
+
+  server.expireDurableAdmissions(Admission::Clock::now() + std::chrono::seconds(5));
+  KJ_EXPECT(admission.state().reserved == Admission::Resources{});
+  auto expired = open(2, ""_kj);
+  KJ_EXPECT(expired.getResult().getRefused().getReason() == Refusal::FENCED);
+  KJ_EXPECT(expired.getResult().getAttempt().getSequence() == 2);
+
+  auto newer = hold();
+  const auto newerId = newer->databaseBinding;
+  auto [next, nextTask] = connect(kj::mv(newer));
+  KJ_EXPECT(receipt(*next, 'H') == endpoint);
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(nextTask)).wait(wait);
+  const auto& current = server.durableRegistrations.at(database.key);
+  KJ_REQUIRE(current.id == newerId && current.sessions.at(endpoint.sessionIncarnation).published);
+  const auto retained = admission.state().reserved;
+  pauseAfterWrite.fulfiller->fulfill();
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(lookupTask)).wait(wait);
+  KJ_EXPECT(peer.databaseBindingToClaim() == newerId);
+  KJ_EXPECT(admission.state().reserved == retained);
+
+  auto pauseBeforeWrite = kj::newPromiseAndFulfiller<void>();
+  auto entered = kj::newPromiseAndFulfiller<void>();
+  server.databaseHintWriteForTest = kj::Function<kj::Promise<void>(bool)>(
+      [&](bool sent) -> kj::Promise<void> {
+    KJ_EXPECT(!sent);
+    entered.fulfiller->fulfill();
+    return kj::mv(pauseBeforeWrite.promise);
+  });
+  // A failed duplicate must leave the earlier successful publication and its
+  // one holder intact. In particular it must not extend the first-open cutoff.
+  const auto deadline = current.until;
+  auto [dropped, droppedTask] = connect(hold());
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(entered.promise)).wait(wait);
+  dropped = nullptr;
+  pauseBeforeWrite.fulfiller->fulfill();
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(droppedTask)).wait(wait);
+  KJ_EXPECT(peer.databaseBindingToClaim() == newerId);
+  KJ_EXPECT(current.until == deadline && current.sessions.at(endpoint.sessionIncarnation).writing == 0);
+  KJ_EXPECT(admission.state().reserved == retained);
+
+  server.closeDurableRegistrationSession(1, endpoint.sessionIncarnation);
+  KJ_EXPECT(admission.state().reserved == Admission::Resources{});
+  server.beginExecutionDrain();
+  timer.timeoutAfter(2 * kj::SECONDS, kj::mv(observing)).wait(wait);
 }
 
 KJ_TEST("home admission takes the home with the oldest most recent use") {

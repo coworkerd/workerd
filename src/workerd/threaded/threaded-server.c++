@@ -2203,20 +2203,31 @@ struct ExecutionTransportCredit {
 };
 
 struct DurableRegistrationHandoff {
-  explicit DurableRegistrationHandoff(kj::Function<void(uint64_t)> settle): settle(kj::mv(settle)) {}
+  enum class Action { STAGE, PUBLISH, ABANDON };
+  enum class Result { STAGED, PLACED, UNAVAILABLE };
+  explicit DurableRegistrationHandoff(kj::Function<Result(Action, uint64_t)> update): update(kj::mv(update)) {}
 
   ~DurableRegistrationHandoff() noexcept(false) {
-    if (armed) publish(0);
+    if (armed) finish(false);
   }
 
-  void publish(uint64_t session) {
-    KJ_ASSERT(armed);
+  Result stage(uint64_t peer) {
+    KJ_ASSERT(armed && session == 0 && peer != 0);
+    auto result = update(Action::STAGE, peer);
+    if (result == Result::STAGED) session = peer;
+    else armed = false;
+    return result;
+  }
+
+  void finish(bool sent) {
+    KJ_ASSERT(armed && (!sent || session != 0));
     armed = false;
-    settle(session);
+    update(sent ? Action::PUBLISH : Action::ABANDON, session);
   }
 
-  kj::Function<void(uint64_t)> settle;
+  kj::Function<Result(Action, uint64_t)> update;
   uint64_t databaseBinding = 0;
+  uint64_t session = 0;
   bool armed = false;
 };
 
@@ -2247,9 +2258,26 @@ struct ExecutionPeer {
     if (publication.fulfiller->isWaiting()) publication.fulfiller->fulfill(kj::mv(value));
   }
 
+  uint64_t databaseBindingToClaim() const {
+    const auto staging = databaseHints.empty() ? 0 : databaseHints.rbegin()->first;
+    const auto binding = std::max(staging, publishedDatabaseBinding);
+    return binding > claimedDatabaseBinding ? binding : 0;
+  }
+
+  void finishDatabaseHint(uint64_t binding, bool sent) {
+    auto hint = databaseHints.find(binding);
+    KJ_ASSERT(hint != databaseHints.end());
+    if (--hint->second == 0) databaseHints.erase(hint);
+    if (sent && binding > claimedDatabaseBinding)
+      publishedDatabaseBinding = std::max(publishedDatabaseBinding, binding);
+  }
+
   ExecutionEndpoint endpoint;
-  // A cold database Open must claim the placement published on this peer.
-  uint64_t databaseBinding = 0;
+  // Pending publications are visible to Open before either socket can
+  // deliver a hint. Completing an older write cannot restore a claimed binding.
+  std::map<uint64_t, uint32_t> databaseHints;
+  uint64_t publishedDatabaseBinding = 0;
+  uint64_t claimedDatabaseBinding = 0;
   kj::PromiseFulfillerPair<bool> publication = kj::newPromiseAndFulfiller<bool>();
   kj::ForkedPromise<bool> published;
 };
@@ -3287,6 +3315,7 @@ struct ThreadedServer {
       "COWORKERD_TEST_ORDINARY_START_LIMIT", ORDINARY_START_LIMIT);
   const char* const ordinaryJoinGateForTest = getenv("COWORKERD_TEST_ORDINARY_JOIN_GATE");
   kj::Maybe<kj::Function<void()>> ordinaryLaunchFailureForTest;
+  kj::Maybe<kj::Function<kj::Promise<void>(bool)>> databaseHintWriteForTest;
 #else
   const uint64_t ordinaryStartLimit = ORDINARY_START_LIMIT;
 #endif
@@ -3971,7 +4000,11 @@ struct ThreadedServer {
     uint64_t bytes;
     uint64_t id;
     uint32_t waiting = 0;
-    std::set<uint64_t> sessions;
+    struct Session {
+      uint32_t writing = 0;
+      bool published = false;
+    };
+    std::map<uint64_t, Session> sessions;
   };
   std::map<server::DurableAdmission::Key, DurableRegistration> durableRegistrations;
   uint64_t nextDurableRegistration = 0;
@@ -4027,29 +4060,55 @@ struct ThreadedServer {
         DURABLE_REGISTRATION_HOLDER_BYTES * (registration.waiting + registration.sessions.size())});
   }
 
-  void settleDurableRegistrationSocket(const server::DurableAdmission::Key& key,
-      uint64_t id, uint64_t session, bool database) {
+  DurableRegistrationHandoff::Result updateDurableRegistrationSocket(
+      const server::DurableAdmission::Key& key, const server::DurableAdmission::Open& open,
+      uint64_t home, uint64_t id, bool database, DurableRegistrationHandoff::Action action, uint64_t session) {
+    using Action = DurableRegistrationHandoff::Action;
+    using Result = DurableRegistrationHandoff::Result;
     std::lock_guard lock(durableRoutingMutex);
     auto at = durableRegistrations.find(key);
-    if (at == durableRegistrations.end() || at->second.id != id) return;
-    auto& registration = at->second;
-    KJ_ASSERT(registration.waiting != 0);
-    if (database && session != 0) {
-      registration.until = std::min(registration.until,
-          AdmissionTime::clock::now() + DATABASE_FIRST_OPEN_LIMIT);
-    }
-    bool transferred = false;
-    // Multiple lookup sockets can name the same session. Only the first
-    // publication transfers its holder credit to that session.
-    KJ_DEFER({
-      --registration.waiting;
-      if (!transferred) durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
-      if (registration.waiting == 0 && registration.sessions.empty()) {
-        releaseDurableRegistration(registration);
+    if (action == Action::STAGE) {
+      const auto now = AdmissionTime::clock::now();
+      if (at != durableRegistrations.end() && at->second.id == id &&
+          !durableRegistrationAvailable(at->second, now)) {
+        releaseDurableRegistration(at->second);
         durableRegistrations.erase(at);
+        at = durableRegistrations.end();
       }
-    });
-    transferred = session != 0 && registration.sessions.insert(session).second;
+      if (at == durableRegistrations.end() || at->second.id != id) {
+        return durableAdmission->assignedHome(key, open) == home ? Result::PLACED : Result::UNAVAILABLE;
+      }
+      auto& registration = at->second;
+      KJ_ASSERT(registration.waiting != 0 && session != 0);
+      auto [peer, fresh] = registration.sessions.try_emplace(session);
+      ++peer->second.writing;
+      --registration.waiting;
+      if (!fresh) durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
+      return Result::STAGED;
+    }
+
+    if (at == durableRegistrations.end() || at->second.id != id) return Result::UNAVAILABLE;
+    auto& registration = at->second;
+    if (session == 0) {
+      KJ_ASSERT(action == Action::ABANDON && registration.waiting != 0);
+      --registration.waiting;
+      durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
+    } else if (auto peer = registration.sessions.find(session); peer != registration.sessions.end()) {
+      KJ_ASSERT(peer->second.writing != 0);
+      peer->second.published |= action == Action::PUBLISH;
+      if (database && action == Action::PUBLISH) {
+        registration.until = std::min(registration.until, AdmissionTime::clock::now() + DATABASE_FIRST_OPEN_LIMIT);
+      }
+      if (--peer->second.writing == 0 && !peer->second.published) {
+        registration.sessions.erase(peer);
+        durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
+      }
+    }
+    if (registration.waiting == 0 && registration.sessions.empty()) {
+      releaseDurableRegistration(registration);
+      durableRegistrations.erase(at);
+    }
+    return Result::UNAVAILABLE;
   }
 
   void closeDurableRegistrationSession(uint64_t homeId, uint64_t session) {
@@ -4071,8 +4130,10 @@ struct ThreadedServer {
   kj::Own<DurableRegistrationHandoff> holdDurableRegistration(const DurableRoute& route,
       uint64_t home, AdmissionTime until, uint64_t bytes, DurableRegistration* binding, bool database = false) {
     const auto id = binding ? binding->id : nextDurableRegistration + 1;
-    auto handoff = kj::heap<DurableRegistrationHandoff>([this, key = route.key, id, database](uint64_t session) {
-      settleDurableRegistrationSocket(key, id, session, database);
+    auto handoff = kj::heap<DurableRegistrationHandoff>(
+        [this, key = route.key, open = route.open, home, id, database](
+            DurableRegistrationHandoff::Action action, uint64_t session) {
+      return updateDurableRegistrationSocket(key, open, home, id, database, action, session);
     });
     if (!binding) binding = &bindDurableRegistration(route, home, until, bytes);
     KJ_ASSERT(durableAdmission->reserveAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES}));
@@ -10383,10 +10444,12 @@ public:
             co_return;
           }
           auto& home = *found->second->home;
-          auto* binding = server.findDurableRegistration(route.key, now);
-          const auto peer = state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation});
-          const auto databaseBinding = database && peer != state.executionPeers.end() &&
-              peer->second.endpoint == endpoint ? peer->second.databaseBinding : 0;
+          const auto peer = database ? state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation})
+                                     : state.executionPeers.end();
+          const auto databaseBinding = peer != state.executionPeers.end() && peer->second.endpoint == endpoint
+              ? peer->second.databaseBindingToClaim() : 0;
+          auto* binding = database || home.pressure.resetting() ? server.findDurableRegistration(route.key, now)
+                                                               : nullptr;
           if (databaseBinding != 0) {
             const bool currentClaim = binding && binding->id == databaseBinding &&
                 binding->home == state.durableHome && binding->open == route.open &&
@@ -10478,6 +10541,7 @@ public:
               admissionReady = root->availability->ready.addBranch();
             }
           } else {
+            const auto placementBinding = database && admission.needsHome && binding ? binding->id : 0;
             const char* placementRefusal = nullptr;
             const auto placement = server.reserveDurableHome(
                 route, *admission.ticket, database, now, placementRefusal, state.durableHome);
@@ -10495,9 +10559,10 @@ public:
               server.durableAdmission->claimDatabaseTree();
               server.databaseHomePreferredUntil = {};
             }
-            if (databaseBinding != 0) {
+            const auto claimed = std::max(databaseBinding, placementBinding);
+            if (claimed != 0) {
               for (auto& entry: state.executionPeers) {
-                if (entry.second.databaseBinding == databaseBinding) entry.second.databaseBinding = 0;
+                entry.second.claimedDatabaseBinding = std::max(entry.second.claimedDatabaseBinding, claimed);
               }
             }
             reserved = *admission.ticket;
@@ -10745,11 +10810,49 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
   auto endpoint = std::move(incoming.endpoint);
   const auto peer = std::pair(endpoint.nodeOwner, endpoint.nodeIncarnation);
   try {
-    auto sendEndpoint = [&](kj::byte decision, const ExecutionEndpoint& confirmed) -> kj::Promise<void> {
+    auto sendEndpoint = [&](kj::byte decision, ExecutionEndpoint confirmed) -> kj::Promise<bool> {
+      using Result = DurableRegistrationHandoff::Result;
+      auto& registration = incoming.durableRegistration;
+      uint64_t databaseBinding = 0;
+      bool staged = false;
+      if (registration) {
+        const auto placement = registration->stage(confirmed.sessionIncarnation);
+        if (placement == Result::UNAVAILABLE) {
+          const auto refusal = registrationUnavailableReceipt();
+          co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
+          co_return false;
+        }
+        if (placement == Result::STAGED) {
+          staged = true;
+          databaseBinding = registration->databaseBinding;
+          if (databaseBinding != 0) ++state.executionPeers.at(peer).databaseHints[databaseBinding];
+        }
+      }
+      bool sent = false;
+      KJ_DEFER(if (databaseBinding != 0) {
+        auto current = state.executionPeers.find(peer);
+        if (current != state.executionPeers.end() && current->second.endpoint == confirmed)
+          current->second.finishDatabaseHint(databaseBinding, sent);
+      });
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      if (decision == 'H' && databaseBinding != 0) {
+        KJ_IF_SOME(gate, databaseHintWriteForTest) { co_await gate(false); }
+      }
+#endif
+      // A peer may submit Open on the existing RPC socket as soon as it
+      // receives H. Install the claim and guard before writing either byte.
       capnp::MallocMessageBuilder reply;
       confirmed.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
       co_await stream->write(kj::arrayPtr(&decision, 1));
       co_await capnp::writeMessage(*stream, reply);
+      sent = true;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      if (decision == 'H' && databaseBinding != 0) {
+        KJ_IF_SOME(gate, databaseHintWriteForTest) { co_await gate(true); }
+      }
+#endif
+      if (staged) registration->finish(true);
+      co_return true;
     };
     auto [at, fresh] = state.executionPeers.try_emplace(peer, endpoint);
     if (!fresh) {
@@ -10766,14 +10869,6 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         // The same owner authenticates this route against its current peer.
         // No RPC system or invocation is created on the lookup socket.
         co_await sendEndpoint('H', existing);
-        if (incoming.durableRegistration) {
-          current = state.executionPeers.find(peer);
-          if (current != state.executionPeers.end() && current->second.endpoint == existing) {
-            incoming.durableRegistration->publish(existing.sessionIncarnation);
-            const auto databaseBinding = incoming.durableRegistration->databaseBinding;
-            if (databaseBinding != 0) current->second.databaseBinding = databaseBinding;
-          }
-        }
         co_return;
       }
       const auto refusal = registrationUnavailableReceipt();
@@ -10792,11 +10887,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     endpoint.sessionIncarnation = ++nextExecutionSession;
     KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
     at->second.endpoint.sessionIncarnation = endpoint.sessionIncarnation;
-    if (incoming.durableRegistration) {
-      at->second.databaseBinding = incoming.durableRegistration->databaseBinding;
-    }
-    co_await sendEndpoint('A', endpoint);
-    if (incoming.durableRegistration) incoming.durableRegistration->publish(endpoint.sessionIncarnation);
+    if (!(co_await sendEndpoint('A', endpoint))) co_return;
     capnp::ReaderOptions options;
     options.traversalLimitInWords = ORDINARY_RPC_WORDS;
     auto closed = std::make_shared<ExecutionAbort>();
