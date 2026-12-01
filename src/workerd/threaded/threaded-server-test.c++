@@ -1630,6 +1630,53 @@ KJ_TEST("durable registration credit follows the lookup socket, session and leas
   KJ_EXPECT(table.state().reserved.memory == 0);
 }
 
+KJ_TEST("a cold database claims the home reserved for its first open") {
+  using Admission = ObjectAdmissionFixture::Admission;
+  using Placement = ThreadedServer::HomePlacement;
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  auto database = test.route("database", "platform-object-v1:database");
+  database.open.className = "SqlDatabase";
+  const auto competitor = test.route("ordinary");
+  constexpr uint64_t routeBytes = 24;
+  kj::Own<DurableRegistrationHandoff> registration;
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    KJ_REQUIRE(server.findDurableHome(database, true, test.now) == 1);
+    registration = server.holdDurableRegistration(database, 1, test.lease, routeBytes, nullptr, true);
+    KJ_EXPECT(server.findDurableHome(competitor, false, test.now) == 2);
+  }
+  registration->publish(9);
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    const auto now = Admission::Clock::now();
+    const auto* binding = server.findDurableRegistration(database.key, now);
+    KJ_REQUIRE(binding != nullptr);
+    KJ_EXPECT(binding->until <= now + DATABASE_FIRST_OPEN_LIMIT);
+    KJ_EXPECT(binding->until < test.lease);
+    const auto open = table.queueForHome(database.key, database.open, 1, 0, test.lease, now, true, true);
+    KJ_REQUIRE(open.ticket.has_value());
+    const char* refusal = nullptr;
+    KJ_REQUIRE(server.reserveDurableHome(database, *open.ticket, true, now, refusal, 1) == Placement::PLACED);
+    KJ_EXPECT(table.assignedHome(database.key, database.open) == 1);
+    KJ_EXPECT(!server.durableRegistrations.contains(database.key));
+    KJ_EXPECT(table.state().reserved.memory == 20);
+  }
+
+  auto second = test.route("second", "platform-object-v1:second");
+  second.open.className = "SqlDatabase";
+  kj::Own<DurableRegistrationHandoff> abandoned;
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    abandoned = server.holdDurableRegistration(second, 2, test.lease, routeBytes, nullptr, true);
+  }
+  abandoned->publish(10);
+  server.expireDurableAdmissions(Admission::Clock::now() + DATABASE_FIRST_OPEN_LIMIT);
+  KJ_EXPECT(server.durableHomes.at(2)->home->registeredTrees == 0);
+  KJ_EXPECT(table.state().reserved.memory == 20);
+}
+
 KJ_TEST("home admission takes the home with the oldest most recent use") {
   using Status = ObjectAdmissionFixture::Status;
   ObjectAdmissionFixture test(0);
