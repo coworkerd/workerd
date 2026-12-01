@@ -2219,6 +2219,19 @@ struct PendingOrdinaryRegistration {
   Wait wait;
 };
 
+struct ExecutionPeer {
+  explicit ExecutionPeer(const ExecutionEndpoint& endpoint)
+      : endpoint(endpoint), published(publication.promise.fork()) {}
+
+  void settlePublication(bool value) {
+    if (publication.fulfiller->isWaiting()) publication.fulfiller->fulfill(kj::mv(value));
+  }
+
+  ExecutionEndpoint endpoint;
+  kj::PromiseFulfillerPair<bool> publication = kj::newPromiseAndFulfiller<bool>();
+  kj::ForkedPromise<bool> published;
+};
+
 struct ThreadState {
   kj::AsyncIoContext io = kj::setupAsyncIo();
   Entropy entropy;
@@ -2246,7 +2259,7 @@ struct ThreadState {
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
-  std::map<std::pair<uint64_t, std::string>, ExecutionEndpoint> executionPeers;
+  std::map<std::pair<uint64_t, std::string>, ExecutionPeer> executionPeers;
   uint32_t coldExecutionHandoffs = 0;
   kj::Maybe<kj::TimePoint> coldExecutionLookupUntil;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
@@ -10329,6 +10342,12 @@ public:
     observingDrain = true;
     auto observer = context.getParams().getObserver();
     context.releaseParams();
+    // The node starts the drain observer after publishing the session in its
+    // directory. A route lookup on another socket can now safely name it.
+    auto peer = state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation});
+    if (peer != state.executionPeers.end() && peer->second.endpoint == endpoint) {
+      peer->second.settlePublication(true);
+    }
     auto draining = server.whenExecutionDraining(endpoint.sessionIncarnation);
     KJ_IF_SOME(local, state.ordinaryDrain) {
       draining = kj::mv(draining).exclusiveJoin(local.addBranch());
@@ -10437,6 +10456,15 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     auto [at, fresh] = state.executionPeers.try_emplace(peer, endpoint);
     if (!fresh) {
       if (incoming.reuseRegisteredSession) {
+        const auto existing = at->second.endpoint;
+        auto disconnected = stream->whenWriteDisconnected().then([] { return false; });
+        const bool published = co_await at->second.published.addBranch().exclusiveJoin(kj::mv(disconnected));
+        auto current = state.executionPeers.find(peer);
+        if (!published || current == state.executionPeers.end() || current->second.endpoint != existing) {
+          const auto refusal = registrationUnavailableReceipt();
+          co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
+          co_return;
+        }
         // The same owner authenticates this route against its current peer.
         // No RPC system or invocation is created on the lookup socket.
         // An empty home can be between a canceled first load and the next open.
@@ -10444,7 +10472,6 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
           auto& timer = state.io.provider->getTimer();
           state.coldExecutionLookupUntil = timer.now() + 250 * kj::MILLISECONDS;
         }
-        auto existing = at->second;
         co_await sendEndpoint('H', existing);
         co_return;
       }
@@ -10453,12 +10480,13 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       co_return;
     }
     KJ_DEFER({
-      state.executionPeers.erase(peer);
+      at->second.settlePublication(false);
+      state.executionPeers.erase(at);
       if (ordinary && state.ordinaryDraining) wakeOwner(*ordinary);
     });
     endpoint.sessionIncarnation = ++nextExecutionSession;
     KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
-    at->second.sessionIncarnation = endpoint.sessionIncarnation;
+    at->second.endpoint.sessionIncarnation = endpoint.sessionIncarnation;
     std::optional<ColdExecutionHandoff> handoff;
     if (incoming.coldDurableHome) handoff.emplace(state);
     co_await sendEndpoint('A', endpoint);
