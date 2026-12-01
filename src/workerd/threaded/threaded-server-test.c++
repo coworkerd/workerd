@@ -2014,7 +2014,7 @@ KJ_TEST("a cached durable open holds its empty home during object retirement") {
   auto& wait = state.io.waitScope;
   auto& timer = state.io.provider->getTimer();
   auto assertWaiting = [&] {
-    KJ_REQUIRE(server.objectVictim && server.objectVictim->tree == victim->tree);
+    KJ_REQUIRE(server.objectVictim.has_value() && server.objectVictim->tree == victim->tree);
     KJ_EXPECT(!state.durableSlot && !state.durableLoad);
     KJ_EXPECT(cachedHome.reservedTrees == 0 && cachedHome.registeredTrees == 0);
     KJ_EXPECT(state.durableReopenWaiters == 1);
