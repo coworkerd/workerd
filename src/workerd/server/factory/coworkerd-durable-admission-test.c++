@@ -172,6 +172,33 @@ KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery 
   KJ_EXPECT(table.state().reserved == settings.tree);
 }
 
+KJ_TEST("shared durable mailbox bytes limit each object independently") {
+  auto settings = limits;
+  const auto bytes = emptySharedMailboxEntry();
+  settings.mailboxBytes = 2 * bytes;
+  settings.sharedMailboxBytes = 0;
+  Admission table(settings, 1);
+  const auto a = queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
+  KJ_REQUIRE(table.publishHome(a.tree, 1));
+  const auto b = queued(table.queueForHome(first, open, 1, 0, deadline, now), false);
+  const auto blocked = table.queueForHome(first, open, 1, 0, deadline, now);
+  KJ_REQUIRE(blocked.status == Status::OVERLOADED && blocked.refusal != nullptr);
+  KJ_EXPECT(kj::StringPtr(blocked.refusal) == "mailbox-bytes");
+
+  const auto neighbor = queued(table.queueForHome(second, open, 1, 0, deadline, now, true), true);
+  KJ_REQUIRE(table.publishHome(neighbor.tree, 1));
+  KJ_EXPECT(table.state().waitingBytes == 3 * bytes);
+  KJ_EXPECT(table.cancel(a) == Cancellation::RELEASED);
+  KJ_EXPECT(table.cancel(b) == Cancellation::RELEASED);
+  KJ_EXPECT(table.cancel(neighbor) == Cancellation::RELEASED);
+  KJ_EXPECT(table.state().waitingBytes == 0);
+  KJ_EXPECT(table.state().reserved == (Admission::Resources{
+    .threads = 2 * settings.tree.threads,
+    .descriptors = 2 * settings.tree.descriptors,
+    .memory = 2 * settings.tree.memory,
+  }));
+}
+
 KJ_TEST("shared durable waiting capacity follows its byte budget beyond the old cap") {
   auto settings = limits;
   const auto entry = emptySharedMailboxEntry();
