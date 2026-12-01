@@ -2738,6 +2738,7 @@ struct ExecutionStart {
   bool began = false;
   bool canceled = false;
   bool holdAnsweredForTest = false;
+  kj::Maybe<kj::Function<void()>> detachDurableForeground;
   void begin() {
     KJ_REQUIRE(!canceled, "native execution attempt was canceled before execution");
     began = true;
@@ -6784,7 +6785,9 @@ class DurableHttp final: public kj::HttpService {
           beginDurableUpgrade(*start.tree, start.invocation);
           KJ_DEFER(finishDurableUpgrade(*start.tree, start.invocation));
           struct UpgradingResponse final: Response {
-            UpgradingResponse(Response& inner, DurableSocketStart& start): inner(inner), start(start) {}
+            UpgradingResponse(Response& inner, DurableSocketStart& start,
+                std::shared_ptr<ExecutionStart> execution)
+                : inner(inner), start(start), execution(std::move(execution)) {}
             kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text,
                 const kj::HttpHeaders& headers, kj::Maybe<uint64_t> size) override {
               return inner.send(status, text, headers, size);
@@ -6810,6 +6813,11 @@ class DurableHttp final: public kj::HttpService {
                 // The binding channel acknowledges this transport separately
                 // from HTTP-over-Cap'n-Proto's WebSocket pipe.
                 attaching = upgrade.manager->activateNodeSocket(id, start.invocation)
+                                .then([execution = execution] {
+                  if (execution) {
+                    KJ_IF_SOME(detach, execution->detachDurableForeground) { detach(); }
+                  }
+                })
                                 .attach(kj::mv(upgrade.manager))
                                 .eagerlyEvaluate(nullptr);
                 return accepted;
@@ -6820,8 +6828,9 @@ class DurableHttp final: public kj::HttpService {
             }
             Response& inner;
             DurableSocketStart& start;
+            std::shared_ptr<ExecutionStart> execution;
             kj::Maybe<kj::Promise<void>> attaching;
-          } upgrading(response, start);
+          } upgrading(response, start, execution);
           co_await worker->request(method, url, headers, body, upgrading);
           KJ_IF_SOME(attachment, upgrading.attaching) {
             co_await kj::mv(attachment);
@@ -6839,12 +6848,13 @@ class DurableHttp final: public kj::HttpService {
         });
         threaded::DurableReplyResponse tracked(response, observeResponse, method == kj::HttpMethod::HEAD);
         co_await worker->request(method, url, headers, body, tracked);
+        tracked.finish();
         if (completed) {
           // The final write can resolve before the handler releases its pending
           // I/O. Recheck eligibility with the original completion timestamp.
-          mark(*completed);
-        } else {
-          tracked.finish();
+          if (!mark(*completed) && execution) {
+            KJ_IF_SOME(detach, execution->detachDurableForeground) { detach(); }
+          }
         }
       } else {
         co_await worker->request(method, url, headers, body, response);
@@ -10053,7 +10063,24 @@ public:
       if (handoff != nullptr) handoff->claimed();
       state.coldExecutionLookupUntil = kj::none;
       const auto ticket = *reserved;
-      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database] {
+      std::shared_ptr<std::optional<Admission::Resources>> foreground;
+      if (!database && !alarm && !field(input, "durableSocket").isObject()) {
+        foreground = std::make_shared<std::optional<Admission::Resources>>();
+        record->start->detachDurableForeground = kj::Function<void()>(
+            [&server = server, &state = state, ticket, foreground] {
+          if (*foreground) return;
+          auto root = state.durableRoots.find(ticket.tree);
+          if (root == state.durableRoots.end() || root->second.resetting || root->second.closeRequested) return;
+          std::lock_guard lock(server.durableRoutingMutex);
+          *foreground = server.durableAdmission->detachForeground(ticket, state.durableHome);
+          if (!*foreground) return;
+          root->second.idle->eventFinished(durableIdleNow());
+          server.wakeDurableTree(ticket.tree);
+          if (server.settlingPlacements.contains(state.durableHome))
+            server.wake(server.durableHomes.at(state.durableHome)->wake);
+        });
+      }
+      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database, foreground] {
         auto found = state.durableAttempts.find(ticket.tree);
         if (found != state.durableAttempts.end()) {
           found->second.erase(ticket.event);
@@ -10061,7 +10088,13 @@ public:
         }
         scope->ended = true;
         server.sqlCancellations.forget(budgetTicket, scope->sqlCancellation);
-        server.settleDurableAttempt(state, ticket, database);
+        if (foreground && *foreground) {
+          std::lock_guard lock(server.durableRoutingMutex);
+          server.durableAdmission->releaseAuxiliary(**foreground);
+          foreground->reset();
+        } else {
+          server.settleDurableAttempt(state, ticket, database);
+        }
       };
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);

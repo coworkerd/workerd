@@ -343,6 +343,19 @@ void DurableAdmission::markResponseComplete(
   }
 }
 
+std::optional<DurableAdmission::Resources> DurableAdmission::detachForeground(Ticket ticket, uint64_t home) {
+  auto tree = trees.find(ticket.tree);
+  if (tree == trees.end() || home == 0 || tree->second.home != home || tree->second.closing)
+    return std::nullopt;
+  auto event = tree->second.events.find(ticket.event);
+  if (event == tree->second.events.end() || event->second.phase != Phase::ACTIVE ||
+      event->second.socket || !event->second.sharedTransport) return std::nullopt;
+  auto amount = eventReservation(true);
+  releaseEvent(tree->second, event);
+  KJ_ASSERT(reserveAuxiliary(amount));
+  return amount;
+}
+
 std::optional<DurableAdmission::Time> DurableAdmission::settlingDeadline(
     uint64_t tree, uint64_t home, Time now) const {
   auto entry = trees.find(tree);
