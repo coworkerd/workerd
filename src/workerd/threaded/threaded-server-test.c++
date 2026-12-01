@@ -4309,7 +4309,7 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
   KJ_EXPECT(events.asPtr() == expected.asPtr());
 }
 
-KJ_TEST("normal retirement collects actor handles after live and queued work drains") {
+KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations") {
   ThreadedServer server{
     1, "", "retirement:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
@@ -4322,6 +4322,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
   server.durableHomes.emplace(1, std::move(home));
   server.ready.store(true);
 
+  TeardownWalChannel channel;
   ThreadState state;
   state.durableHome = 1;
   state.durableSlot = std::make_shared<Slot>();
@@ -4392,6 +4393,7 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
           .facetsBusy = [](bool) { return false; },
           .facetHasOrdinaryWebSocket = [] { return false; },
           .stopFacets = [](const kj::Exception*) {},
+          .notifyReset = [](kj::StringPtr) {},
         });
     server.publishDurableRoot(1, tree->tree);
     slot.hasHostedDurableRoot = true;
@@ -4429,18 +4431,81 @@ KJ_TEST("normal retirement collects actor handles after live and queued work dra
   auto reopened = server.durableStorage->open(oldTree->uniqueKey, oldTree->storageId);
   KJ_EXPECT(reopened->run("SELECT value FROM saved").getInt(0) == 29);
 
-  // Keep the copy observable after the home drops it. The drop needs no collection first.
+  // Keep the copy observable after its home releases it.
   auto retainedCopy = state.durableSlot;
+  auto& admission = *server.durableAdmission;
+  const auto quiet = admission.state().reserved;
   Marker dropped;
-  open("dropped"_kj, dropped, false);
+  const auto closingTree = open("dropped"_kj, dropped, false).first;
+  DurableRoute route{{"tenant", "dropped"}, {1, 1, 1, 1, "definition", "Store"}, {}, {}, {}};
+  const auto deadline = now + std::chrono::seconds(5);
+  auto attempt = server.queueDurable(route, 0, deadline, later).ticket;
+  KJ_REQUIRE(attempt.has_value());
+  KJ_REQUIRE(attempt->tree == closingTree->tree);
+  KJ_REQUIRE(admission.begin(*attempt, 1, route.key, route.open, later) ==
+      server::DurableAdmission::Delivery::ACCEPTED);
+  auto retainedActor = kj::addRef(*state.durableRoots.at(closingTree->tree).actor);
+
   auto& pressure = server.durableHomes.at(1)->home->pressure;
   using Action = server::DurablePressure::Action;
   KJ_REQUIRE(pressure.sample(true, true, false) == Action::CLOSE_PLACEMENT);
   KJ_REQUIRE(pressure.sample(true, true, false) == Action::RESET);
+  server.beginDurableReset(state, closingTree->tree, KJ_EXCEPTION(DISCONNECTED, "copy retired"));
+  const auto placement = [&] {
+    std::lock_guard lock(server.durableRoutingMutex);
+    return server.findDurableHome(route, false, later);
+  };
+  server.releaseDurableMemoryRequested.store(false);
+  server.retireIdleDurableRoots(state, later);
+  KJ_EXPECT(admission.hasActiveEvent(closingTree->tree));
+  KJ_EXPECT(state.durableRoots.contains(closingTree->tree) && !placement());
+
+  server.settleDurableAttempt(state, *attempt, false);
+  server.retireIdleDurableRoots(state, later);
+  KJ_EXPECT(state.durableRoots.empty() && !admission.homeFor(closingTree->tree));
+  KJ_EXPECT(admission.state().reserved == quiet);
+  KJ_EXPECT(state.durableActorTrees.contains(retainedActor.get()));
+  KJ_REQUIRE(state.durableSlot != nullptr, "copy released with a retained actor");
+  KJ_EXPECT(pressure.resetting() && !placement());
+
+  retainedActor = nullptr;
+  // Exercise the WAL gate with an empty actor index.
+  state.wal = kj::attachRef(channel);
+  const auto storageId = digest("closing-connection"_kj.asBytes());
+  const auto storageKey = kj::str("coworkerd-do-root-v1-", storageId.c_str());
+  auto closingDatabase = server.durableStorage->open(storageKey, storageId.c_str());
+  auto closingShipper = server.durableStorage->ship(storageKey,
+      {.objectName = kj::str("closing-connection"), .storageId = kj::str(storageId.c_str())},
+      *closingDatabase, state.io.provider->getTimer(), channel, {}, 0);
+  KJ_EXPECT(state.durableActorTrees.empty() && channel.hasRegistrations());
+  // A normal retirement can leave handles for maintenance to collect during the reset.
+  state.retiredActors = true;
+  server.retireIdleDurableRoots(state, later);
+  KJ_REQUIRE(state.durableSlot != nullptr, "copy released with a remaining WAL registration");
+  KJ_EXPECT(pressure.resetting() && !placement());
+  KJ_EXPECT(dropped.collected && !state.retiredActors, "WAL registration delayed actor cleanup");
+  KJ_EXPECT(server.releaseDurableMemoryRequested.load());
+  KJ_EXPECT(server.durableIsolateResets.load() == 0);
+
+  closingShipper = nullptr;
+  closingDatabase = nullptr;
+  KJ_EXPECT(!channel.hasRegistrations());
   server.releaseDurableMemoryRequested.store(false);
   server.retireIdleDurableRoots(state, later);
   KJ_EXPECT(state.durableSlot == nullptr && retainedCopy->worker != kj::none);
-  KJ_EXPECT(!dropped.collected && server.releaseDurableMemoryRequested.load());
+  KJ_EXPECT(server.releaseDurableMemoryRequested.load());
+  KJ_EXPECT(pressure.accepting() && placement() == 1u);
+  KJ_EXPECT(server.durableIsolateResets.load() == 1);
+
+  auto recovery = server.queueDurable(route, 0, deadline, later).ticket;
+  KJ_REQUIRE(recovery.has_value());
+  KJ_EXPECT(recovery->tree != closingTree->tree);
+  KJ_REQUIRE(admission.begin(*recovery, 1, route.key, route.open, later) ==
+      server::DurableAdmission::Delivery::ACCEPTED);
+  auto recovered = server.durableStorage->open(closingTree->uniqueKey, closingTree->storageId);
+  KJ_EXPECT(recovered->run("SELECT value FROM saved").getInt(0) == 29);
+  server.settleDurableAttempt(state, *recovery, false);
+  KJ_EXPECT(admission.state().reserved == quiet);
 }
 
 KJ_TEST("a reclaim requested during maintenance never waits for that pass") {

@@ -4993,10 +4993,15 @@ struct ThreadedServer {
       const auto lastUse = state.durableSlot->lastUseNs.load();
       // An empty database copy still charges the process budget. Release it when its
       // tree retires so a new database can open on an unused home.
-      releaseCopy = state.admissionWalClosing.empty() &&
+      const bool resetting = home.pressure.resetting();
+      // Dropping the slot reopens placement. A resetting copy can still have actors or
+      // WAL registrations after the last root has returned its routing credit.
+      const bool resetCanRelease = !resetting ||
+          (state.durableActorTrees.empty() && (!state.wal || !state.wal->hasRegistrations()));
+      releaseCopy = resetCanRelease && state.admissionWalClosing.empty() &&
           shouldReleaseDurableCopy(home.reservedTrees, !state.durableRoots.empty(),
               state.durableSlot->planRevision, state.durableSlot->hasHostedDurableRoot,
-              home.releaseWarmCopy || home.pressure.resetting() || (home.reclaiming && !closingForAdmission) ||
+              home.releaseWarmCopy || resetting || (home.reclaiming && !closingForAdmission) ||
                   (idleMs && nowNs() - lastUse >= idleMs * 1000000));
       // Reserved trees include starts still queued or preparing. The home owns the event loop,
       // so no new JavaScript can enter before this maintenance turn ends.
