@@ -28,6 +28,7 @@ constexpr Admission::Limits limits{
   .residentTarget = 4,
   .mailboxDepth = 2,
   .mailboxBytes = 100,
+  .sharedMailboxBytes = 1024,
 };
 
 KJ_TEST("durable idle time follows the last completed event or blocker") {
@@ -67,6 +68,12 @@ Admission::Ticket queued(Admission::Result result, bool needsHome) {
   return *result.ticket;
 }
 
+uint64_t emptySharedMailboxEntry() {
+  Admission table(limits, 1);
+  queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
+  return table.state().waitingBytes;
+}
+
 KJ_TEST("shared events use the assigned home and no per-event transport descriptor") {
   auto settings = limits;
   settings.capacity.descriptors = 4;
@@ -91,7 +98,8 @@ KJ_TEST("shared events use the assigned home and no per-event transport descript
   const auto a = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
   const auto b = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
   const auto c = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
-  KJ_EXPECT(table.state().waiting == 3 && table.state().waitingBytes == 3 * (settings.event.memory + 7));
+  KJ_EXPECT(table.state().waiting == 3);
+  KJ_EXPECT(table.state().waitingBytes == 3 * (emptySharedMailboxEntry() + 7));
   KJ_EXPECT(table.state().reserved.descriptors == baseline.descriptors);
   KJ_EXPECT(table.state().reserved.memory == baseline.memory + 3 * (settings.event.memory + 7));
   KJ_EXPECT(table.next(a.tree) == a);
@@ -114,8 +122,9 @@ KJ_TEST("shared events use the assigned home and no per-event transport descript
 
 KJ_TEST("shared durable event admission names both mailbox and event memory limits") {
   auto settings = limits;
+  const auto entry = emptySharedMailboxEntry();
   settings.capacity.memory = 100;
-  settings.mailboxBytes = 60;
+  settings.sharedMailboxBytes = 3 * entry + 30;
   Admission table(settings, 1);
   const auto bootstrap = queued(table.queue(first, open, 0, deadline, now), true);
   KJ_REQUIRE(table.publishHome(bootstrap.tree, 1));
@@ -123,7 +132,8 @@ KJ_TEST("shared durable event admission names both mailbox and event memory limi
   KJ_REQUIRE(table.complete(bootstrap, 1));
   const auto a = queued(table.queueForHome(first, open, 1, 25, deadline, now), false);
   const auto beforeRefusal = table.state().reserved;
-  const auto mailbox = table.queueForHome(first, open, 1, 16, deadline, now);
+  const auto pastMailbox = settings.sharedMailboxBytes - table.state().waitingBytes - entry + 1;
+  const auto mailbox = table.queueForHome(first, open, 1, pastMailbox, deadline, now);
   KJ_EXPECT(mailbox.status == Status::OVERLOADED &&
       mailbox.refusal != nullptr && kj::StringPtr(mailbox.refusal) == "mailbox-bytes");
   const auto b = queued(table.queueForHome(first, open, 1, 5, deadline, now), false);
@@ -139,7 +149,9 @@ KJ_TEST("shared durable event admission names both mailbox and event memory limi
 
 KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery or cancellation") {
   auto settings = limits;
-  settings.mailboxBytes = 2 * settings.event.memory;
+  const auto entry = emptySharedMailboxEntry();
+  KJ_REQUIRE(entry > 0);
+  settings.sharedMailboxBytes = 2 * entry;
   Admission table(settings, 1);
   const auto a = queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
   KJ_REQUIRE(table.publishHome(a.tree, 1));
@@ -147,13 +159,13 @@ KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery 
   auto refused = table.queueForHome(first, open, 1, 0, deadline, now);
   KJ_REQUIRE(refused.status == Status::OVERLOADED);
   KJ_EXPECT(kj::StringPtr(refused.refusal) == "mailbox-bytes");
-  KJ_EXPECT(table.state().waitingBytes == settings.mailboxBytes);
+  KJ_EXPECT(table.state().waitingBytes == settings.sharedMailboxBytes);
   KJ_REQUIRE(table.cancel(b) == Cancellation::RELEASED);
   const auto c = queued(table.queueForHome(first, open, 1, 0, deadline, now), false);
   KJ_EXPECT(table.next(a.tree) == a);
   KJ_REQUIRE(table.begin(a, 1, first, open, now) == Delivery::ACCEPTED);
   KJ_EXPECT(table.next(c.tree) == c);
-  KJ_EXPECT(table.state().waitingBytes == settings.event.memory);
+  KJ_EXPECT(table.state().waitingBytes == entry);
   KJ_REQUIRE(table.cancel(c) == Cancellation::RELEASED);
   KJ_REQUIRE(table.complete(a, 1));
   KJ_EXPECT(table.state().waitingBytes == 0);
@@ -162,6 +174,7 @@ KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery 
 
 KJ_TEST("shared durable waiting capacity follows its byte budget beyond the old cap") {
   auto settings = limits;
+  const auto entry = emptySharedMailboxEntry();
   settings.capacity.memory = 8ull << 20;
   settings.event.memory = 4096;
   settings.mailboxBytes = 2ull << 20;
@@ -170,11 +183,16 @@ KJ_TEST("shared durable waiting capacity follows its byte budget beyond the old 
   const auto head = queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
   KJ_REQUIRE(table.publishHome(head.tree, 1));
   std::vector<Admission::Ticket> waiting{head};
+  uint64_t payload = 0;
   for (size_t i = 1; i < 600; ++i) {
-    waiting.push_back(queued(table.queueForHome(first, open, 1, 0, deadline, now), false));
+    const uint64_t bytes = i % 2 == 0 ? 0 : 1024;
+    waiting.push_back(queued(table.queueForHome(first, open, 1, bytes, deadline, now), false));
+    payload += bytes;
   }
   KJ_EXPECT(table.state().waiting == 600);
-  KJ_EXPECT(table.state().waitingBytes == 600 * settings.event.memory);
+  KJ_EXPECT(entry > 0 && entry < settings.event.memory);
+  KJ_EXPECT(table.state().waitingBytes == 600 * entry + payload);
+  KJ_EXPECT(table.state().reserved.memory == settings.tree.memory + 600 * settings.event.memory + payload);
   const auto remaining = settings.sharedMailboxBytes - table.state().waitingBytes;
   auto tooLarge = table.queueForHome(first, open, 1, remaining, deadline, now);
   KJ_REQUIRE(tooLarge.status == Status::OVERLOADED);

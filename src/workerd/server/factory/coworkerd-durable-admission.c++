@@ -7,6 +7,7 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace workerd::server {
 namespace {
@@ -96,7 +97,11 @@ DurableAdmission::Result DurableAdmission::queueImpl(
       .refusal = reason};
   };
   const bool sharedTransport = expectedHome.has_value();
-  const auto entryBytes = sharedTransport ? limits.event.memory : 0;
+  // Charge the stored event and its ordered index node to the mailbox. The
+  // node allowance covers its three links and bookkeeping. The process
+  // separately reserves the full attempt, including its other retained state.
+  constexpr auto sharedEntryBytes = sizeof(std::pair<const uint64_t, Event>) + 4 * sizeof(void*);
+  const auto entryBytes = sharedTransport ? sharedEntryBytes : 0;
   const auto maximum = sharedTransport && limits.sharedMailboxBytes != 0
       ? limits.sharedMailboxBytes : limits.mailboxBytes;
   const auto available = maximum - std::min(maximum, tree == nullptr ? 0 : tree->waitingBytes);
