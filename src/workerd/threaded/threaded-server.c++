@@ -10387,11 +10387,16 @@ public:
           const auto peer = state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation});
           const auto databaseBinding = database && peer != state.executionPeers.end() &&
               peer->second.endpoint == endpoint ? peer->second.databaseBinding : 0;
-          if (databaseBinding != 0 && (!binding || binding->id != databaseBinding ||
-              binding->home != state.durableHome || binding->open != route.open ||
-              !binding->sessions.contains(endpoint.sessionIncarnation))) {
-            refuse(Refusal::FENCED);
-            co_return;
+          if (databaseBinding != 0) {
+            const bool currentClaim = binding && binding->id == databaseBinding &&
+                binding->home == state.durableHome && binding->open == route.open &&
+                binding->sessions.contains(endpoint.sessionIncarnation);
+            const bool alreadyPlaced = server.durableAdmission->assignedHome(route.key, route.open) ==
+                state.durableHome;
+            if (!currentClaim && !alreadyPlaced) {
+              refuse(Refusal::FENCED);
+              co_return;
+            }
           }
           auto closingRoot = [&]() -> ThreadState::DurableRoot* {
             const auto closing = server.durableAdmission->closingTreeForHome(
@@ -10760,14 +10765,13 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         }
         // The same owner authenticates this route against its current peer.
         // No RPC system or invocation is created on the lookup socket.
-        if (incoming.durableRegistration && incoming.durableRegistration->databaseBinding != 0) {
-          current->second.databaseBinding = incoming.durableRegistration->databaseBinding;
-        }
         co_await sendEndpoint('H', existing);
         if (incoming.durableRegistration) {
           current = state.executionPeers.find(peer);
           if (current != state.executionPeers.end() && current->second.endpoint == existing) {
             incoming.durableRegistration->publish(existing.sessionIncarnation);
+            const auto databaseBinding = incoming.durableRegistration->databaseBinding;
+            if (databaseBinding != 0) current->second.databaseBinding = databaseBinding;
           }
         }
         co_return;

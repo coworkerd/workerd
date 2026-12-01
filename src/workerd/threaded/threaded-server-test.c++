@@ -685,6 +685,100 @@ KJ_TEST("an established durable open waits for copy reset without claiming an ev
   KJ_EXPECT(admission.state().reserved == Admission::Resources{});
 }
 
+KJ_TEST("a durable session prepares its pending open on the same home after copy reset") {
+  using Admission = server::DurableAdmission;
+  using Action = server::DurablePressure::Action;
+  ThreadedServer server{
+    1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
+  server.ready = true;
+  auto thread = std::make_unique<ThreadedServer::Thread>();
+  kj::AutoCloseFd homeWake(thread->wake);
+  thread->homeId = 1;
+  thread->home.emplace();
+  auto& home = *thread->home;
+  home.warmDefinition = "same-definition";
+  server.durableHomes.emplace(1, std::move(thread));
+  ThreadState state;
+  state.durableHome = 1;
+
+  const auto namespaceId = digest("reset-namespace"_kj.asBytes());
+  const auto objectId = digest("reset-object"_kj.asBytes());
+  const Admission::Key key{namespaceId, objectId};
+  const Admission::Open pin{1, 1, 1, 1, "same-definition", "Store"};
+  auto& admission = *server.durableAdmission;
+  const auto now = Admission::Clock::now();
+  const auto previous = admission.queue(key, pin, 0, now + std::chrono::seconds(5), now).ticket;
+  KJ_REQUIRE(previous.has_value());
+  KJ_REQUIRE(admission.publishHome(previous->tree, 1));
+  KJ_REQUIRE(admission.begin(*previous, 1, key, pin, now) == Admission::Delivery::ACCEPTED);
+  KJ_REQUIRE(admission.beginReset(previous->tree, 1));
+  state.durableRoots[previous->tree].resetting = true;
+  KJ_REQUIRE(home.pressure.sample(true, true, false) == Action::CLOSE_PLACEMENT);
+  KJ_REQUIRE(home.pressure.sample(true, true, false) == Action::RESET);
+
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+      server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+  constexpr auto source = R"(
+    import { DurableObject } from 'cloudflare:workers';
+    export class Store extends DurableObject { fetch() { return new Response('reopened'); } }
+    export default { fetch() { return new Response('ok'); } };
+  )"_kj;
+  JsonDoc descriptor(kj::str(R"({"invocationId":"after-reset","workerId":"test/reopen","versionId":"v1",
+      "mainModule":"index.js","compatibilityDate":"2026-11-01","memoryLimitMiB":128,"lease":{},
+      "contentHash":")", digest(source.asBytes()).c_str(), R"(",
+      "rootPlan":{"kind":"tenant","versionFingerprint":"same-definition"},
+      "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(), R"(","objectId":")",
+      objectId.c_str(), R"(","dataEpoch":"1"},
+      "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+      R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)", namespaceId.c_str(),
+      R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1","definition":"same-definition",
+      "className":"Store","invocationId":"after-reset","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+  auto open = session.openRequest();
+  auto attempt = open.initAttempt();
+  endpoint.write(attempt.initEndpoint());
+  attempt.setSequence(1);
+  attempt.setInvocationId("after-reset");
+  open.setCfBlobJson(descriptor.original);
+  auto result = open.send().dropPipeline();
+  auto& wait = state.io.waitScope;
+  KJ_REQUIRE(!result.poll(wait));
+  KJ_EXPECT(state.durableReopenWaiters == 1);
+  KJ_EXPECT(admission.state().active == 1 && admission.state().waiting == 0);
+
+  KJ_REQUIRE(admission.complete(*previous, 1));
+  KJ_REQUIRE(admission.releaseTree(previous->tree, 1));
+  state.durableRoots.erase(previous->tree);
+  // Supply the normal compiled source locally. The controlled reset changes
+  // only the routing state and does not induce memory pressure or process loss.
+  auto slot = std::make_shared<Slot>();
+  slot->planRevision = "same-definition";
+  slot->reservation = std::make_shared<ResourceReservation>(server.resources, 128);
+  KJ_REQUIRE(slot->reservation->registerPreparation());
+  slot->resetDurableRoot = [](Worker::Actor&) {};
+  slot->worker = server.compile(*slot, descriptor.get(), source);
+  slot->complete = true;
+  state.durableSlot = slot;
+  home.pressure.closed();
+  KJ_REQUIRE(state.durableCopyAvailability.has_value());
+  state.durableCopyAvailability->notification.fulfiller->fulfill(true);
+  state.durableCopyAvailability.reset();
+
+  {
+    auto reply = state.io.provider->getTimer().timeoutAfter(3 * kj::SECONDS, kj::mv(result)).wait(wait);
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    const auto echoed = reply.getResult().getAttempt();
+    KJ_EXPECT(ExecutionEndpoint::read(echoed.getEndpoint()) == endpoint);
+    KJ_EXPECT(echoed.getSequence() == 1 && echoed.getInvocationId() == "after-reset"_kj);
+    KJ_EXPECT(admission.assignedHome(key, pin) == 1);
+    KJ_EXPECT(admission.state().active == 1 && admission.state().waiting == 0);
+    KJ_EXPECT(!state.durableRoots.contains(previous->tree));
+    KJ_EXPECT(state.durableRoots.size() == 1 && state.durableReopenWaiters == 0);
+    KJ_EXPECT(server.durableRegistrations.empty() && home.registeredTrees == 0);
+  }
+  KJ_EXPECT(admission.state().active == 0 && admission.state().waiting == 0);
+}
+
 KJ_TEST("parent control interrupts only its matching synchronous SQL transaction") {
   NativeSqlCancellations cancellations;
   NativeExecutionControls control;
