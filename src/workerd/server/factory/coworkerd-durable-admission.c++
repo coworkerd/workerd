@@ -202,6 +202,16 @@ std::optional<uint64_t> DurableAdmission::assignedHome(const Key& key, const Ope
   return tree.home;
 }
 
+std::optional<uint64_t> DurableAdmission::closingTreeForHome(
+    const Key& key, const Open& open, uint64_t home) const {
+  const auto object = objects.find(key);
+  if (object == objects.end()) return std::nullopt;
+  const auto& tree = trees.at(object->second);
+  if (tree.open != open || tree.home != home || !tree.closing || tree.idleClosing)
+    return std::nullopt;
+  return object->second;
+}
+
 std::optional<DurableAdmission::Ticket> DurableAdmission::next(uint64_t tree) const {
   auto entry = trees.find(tree);
   if (entry == trees.end() || entry->second.home == 0 || entry->second.closing) {

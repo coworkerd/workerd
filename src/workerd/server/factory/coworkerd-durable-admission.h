@@ -99,6 +99,7 @@ class DurableAdmission {
   bool publishHome(uint64_t tree, uint64_t home);
   std::optional<uint64_t> homeFor(uint64_t tree) const;
   std::optional<uint64_t> assignedHome(const Key& key, const Open& open) const;
+  std::optional<uint64_t> closingTreeForHome(const Key& key, const Open& open, uint64_t home) const;
   bool hasTree(const Key& key) const { return objects.contains(key); }
   // Check the full descriptor and route the first live waiting event to an already published home.
   // Starting an event returns waiting credit while retaining its execution reservation.

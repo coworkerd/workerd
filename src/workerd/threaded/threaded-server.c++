@@ -2259,6 +2259,11 @@ struct ThreadState {
   };
   std::map<uint64_t, std::weak_ptr<WalPreparation>> preparingWal;
   std::map<uint64_t, std::map<uint64_t, std::weak_ptr<DurableAttemptScope>>> durableAttempts;
+  struct DurableResetClose {
+    DurableResetClose(): ready(notification.promise.fork()) {}
+    kj::PromiseFulfillerPair<bool> notification = kj::newPromiseAndFulfiller<bool>();
+    kj::ForkedPromise<bool> ready;
+  };
   struct DurableRoot {
     kj::Own<Worker::Actor> actor;
     std::shared_ptr<DurableTreeContext> tree;
@@ -2284,6 +2289,7 @@ struct ThreadState {
     std::shared_ptr<SocketAdoption> adopting;
     bool socketsRestored = false;
     kj::Maybe<kj::Promise<void>> broken;
+    std::optional<DurableResetClose> resetClose;
   };
   std::map<Worker::Actor *, uint64_t> durableActorTrees;
   std::map<uint64_t, DurableRoot> durableRoots;
@@ -4736,6 +4742,7 @@ struct ThreadedServer {
       }
       current->second.stopFacets(nullptr);
       actor.shutdown(0);
+      if (root.resetClose) root.resetClose->notification.fulfiller->fulfill(!root.closeRequested);
       state.durableRoots.erase(current);
       if (waitForWal) {
         waitForAdmissionWal(state, tree, std::move(closingTree));
@@ -9908,53 +9915,100 @@ public:
       scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
       std::optional<Admission::Ticket> reserved;
       KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, database));
-      {
-        std::lock_guard lock(server.durableRoutingMutex);
-        auto found = server.durableHomes.find(state.durableHome);
-        if (found == server.durableHomes.end() || state.durableHome != endpoint.owner ||
-            found->second->home->stopping || found->second->home->reclaiming ||
-            found->second->home->releaseWarmCopy || found->second->home->pressure.resetting()) {
-          refuse(Refusal::FENCED);
-          co_return;
-        }
-        auto refuseAdmission = [&](std::string_view resource) {
-          if (resource == "mailbox-bytes") refuse(Refusal::CAPACITY, Owner::MAILBOX, Resource::MEMORY);
-          else if (resource == "memory") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
-          else if (resource == "address-space") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ADDRESS_SPACE);
-          else if (resource == "descriptors") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::DESCRIPTORS);
-          else if (resource == "copy-memory") refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
-          else if (resource == "copy-address-space") refuse(Refusal::CAPACITY, Owner::COPY, Resource::ADDRESS_SPACE);
-          else refuse(Refusal::UNAVAILABLE);
-        };
-        const auto now = Admission::Clock::now();
-        auto admission = server.durableAdmission->queueForHome(
-            route.key, route.open, state.durableHome, bytes, deadline, now, true, database);
-        if (!admission.ticket) {
-          if (admission.status == Admission::Status::OVERLOADED) {
-            refuseAdmission(admission.refusal != nullptr ? admission.refusal : "");
-          } else {
-            refuse(admission.status == Admission::Status::EXPIRED ? Refusal::LEASE_EXPIRED : Refusal::FENCED);
+      while (!reserved) {
+        kj::Maybe<kj::Promise<bool>> resetClose;
+        kj::Own<ExecutionTransportCredit> closeCredit;
+        {
+          std::lock_guard lock(server.durableRoutingMutex);
+          if (server.executionDraining.load(std::memory_order_acquire)) {
+            refuse(Refusal::RETIRING);
+            co_return;
           }
-          co_return;
-        }
-        const char* placementRefusal = nullptr;
-        const auto placement = server.reserveDurableHome(
-            route, *admission.ticket, database, now, placementRefusal, state.durableHome);
-        if (placement != ThreadedServer::HomePlacement::PLACED) {
-          KJ_ASSERT(server.durableAdmission->refuseWaiting(*admission.ticket, false));
-          server.durableAdmission->releaseUnassigned(admission.ticket->tree);
-          if (placement == ThreadedServer::HomePlacement::RELEASING_WARM_COPY ||
-              kj::StringPtr(placementRefusal == nullptr ? "" : placementRefusal) == "home-changed")
+          auto found = server.durableHomes.find(state.durableHome);
+          if (found == server.durableHomes.end() || state.durableHome != endpoint.owner ||
+              found->second->home->stopping || found->second->home->reclaiming ||
+              found->second->home->releaseWarmCopy || found->second->home->pressure.resetting()) {
             refuse(Refusal::FENCED);
-          else
-            refuseAdmission(placementRefusal != nullptr ? placementRefusal : "");
-          co_return;
+            co_return;
+          }
+          auto refuseAdmission = [&](std::string_view resource) {
+            if (resource == "mailbox-bytes") refuse(Refusal::CAPACITY, Owner::MAILBOX, Resource::MEMORY);
+            else if (resource == "memory") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+            else if (resource == "address-space") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ADDRESS_SPACE);
+            else if (resource == "descriptors") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::DESCRIPTORS);
+            else if (resource == "copy-memory") refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
+            else if (resource == "copy-address-space") refuse(Refusal::CAPACITY, Owner::COPY, Resource::ADDRESS_SPACE);
+            else refuse(Refusal::UNAVAILABLE);
+          };
+          const auto now = Admission::Clock::now();
+          auto admission = server.durableAdmission->queueForHome(
+              route.key, route.open, state.durableHome, bytes, deadline, now, true, database);
+          if (!admission.ticket) {
+            if (admission.status == Admission::Status::OVERLOADED) {
+              refuseAdmission(admission.refusal != nullptr ? admission.refusal : "");
+              co_return;
+            }
+            if (admission.status == Admission::Status::EXPIRED) {
+              refuse(Refusal::LEASE_EXPIRED);
+              co_return;
+            }
+            // A resource reset keeps a tree fenced until its actor has closed.
+            // Keep the open on this home while that exact tree settles.
+            const auto closing = server.durableAdmission->closingTreeForHome(
+                route.key, route.open, state.durableHome);
+            auto root = closing ? state.durableRoots.find(*closing) : state.durableRoots.end();
+            if (root == state.durableRoots.end() || !root->second.resetting || root->second.closeRequested) {
+              refuse(Refusal::FENCED);
+              co_return;
+            }
+            const Admission::Resources amount{.memory = bytes + 4096};
+            closeCredit = kj::heap<ExecutionTransportCredit>([&server = server, amount] {
+              std::lock_guard lock(server.durableRoutingMutex);
+              server.durableAdmission->releaseAuxiliary(amount);
+            });
+            if (!server.durableAdmission->reserveAuxiliary(amount)) {
+              refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+              co_return;
+            }
+            closeCredit->held = true;
+            if (!root->second.resetClose) root->second.resetClose.emplace();
+            resetClose = root->second.resetClose->ready.addBranch();
+          } else {
+            const char* placementRefusal = nullptr;
+            const auto placement = server.reserveDurableHome(
+                route, *admission.ticket, database, now, placementRefusal, state.durableHome);
+            if (placement != ThreadedServer::HomePlacement::PLACED) {
+              KJ_ASSERT(server.durableAdmission->refuseWaiting(*admission.ticket, false));
+              server.durableAdmission->releaseUnassigned(admission.ticket->tree);
+              if (placement == ThreadedServer::HomePlacement::RELEASING_WARM_COPY ||
+                  kj::StringPtr(placementRefusal == nullptr ? "" : placementRefusal) == "home-changed")
+                refuse(Refusal::FENCED);
+              else
+                refuseAdmission(placementRefusal != nullptr ? placementRefusal : "");
+              co_return;
+            }
+            if (database && admission.needsHome) {
+              server.durableAdmission->claimDatabaseTree();
+              server.databaseHomePreferredUntil = {};
+            }
+            reserved = *admission.ticket;
+          }
         }
-        if (database && admission.needsHome) {
-          server.durableAdmission->claimDatabaseTree();
-          server.databaseHomePreferredUntil = {};
+        KJ_IF_SOME(closing, resetClose) {
+          auto& timer = state.io.provider->getTimer();
+          const auto remaining = deadline - Admission::Clock::now();
+          const auto received = co_await kj::mv(closing)
+              .exclusiveJoin(timer.afterDelay(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS)
+                  .then([] { return false; }))
+              .exclusiveJoin(revocation->whenRevoked().then([]() -> bool {
+                KJ_FAIL_REQUIRE("execution cancellation resolved");
+              }));
+          if (!received) {
+            refuse(Admission::Clock::now() >= deadline ? Refusal::LEASE_EXPIRED : Refusal::FENCED);
+            co_return;
+          }
         }
-        reserved = *admission.ticket;
       }
       if (handoff != nullptr) handoff->claimed();
       const auto ticket = *reserved;
