@@ -89,11 +89,17 @@ class DurableAdmission {
 
   Result queue(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
       bool database = false, bool deferNewTreeOverload = false);
+  // The session owns its transport descriptor. The router can admit an
+  // unassigned tree here only if it publishes placement under the same lock.
+  Result queueForHome(const Key& key, const Open& open, uint64_t home, uint64_t bytes,
+      Time deadline, Time now, bool allowUnassigned = false, bool database = false);
   void preferDatabaseTree(Time until) { databaseTreePreferredUntil = until; }
   void limitDatabaseTreePreference(Time until);
   void claimDatabaseTree() { databaseTreePreferredUntil = {}; }
   bool publishHome(uint64_t tree, uint64_t home);
   std::optional<uint64_t> homeFor(uint64_t tree) const;
+  std::optional<uint64_t> assignedHome(const Key& key, const Open& open) const;
+  bool hasTree(const Key& key) const { return objects.contains(key); }
   // Check the full descriptor and route the first live waiting event to an already published home.
   // Starting an event returns waiting credit while retaining its execution reservation.
   std::optional<Ticket> next(uint64_t tree) const;
@@ -108,7 +114,10 @@ class DurableAdmission {
   // A complete reply still owns its session and actor. Give those sessions a
   // brief chance to settle before treating the home as ordinarily busy again.
   void markResponseComplete(Ticket ticket, uint64_t home, Time now, bool holdResponseForTest = false);
-  bool isSettlingTree(uint64_t tree, uint64_t home, Time now) const;
+  std::optional<Time> settlingDeadline(uint64_t tree, uint64_t home, Time now) const;
+  bool isSettlingTree(uint64_t tree, uint64_t home, Time now) const {
+    return settlingDeadline(tree, home, now).has_value();
+  }
   std::vector<Ticket> expire(Time now);
 
   // Reset closes admission immediately, releases waiting calls, and retains active credits
@@ -128,6 +137,7 @@ class DurableAdmission {
   std::vector<Ticket> failOpen(uint64_t tree);
   bool releaseUnassigned(uint64_t tree);
   const char* auxiliaryRefusal(Resources amount) const;
+  const char* auxiliaryRefusalAfterRelease(Resources amount, Resources returned) const;
   bool reserveAuxiliary(Resources amount);
   void releaseAuxiliary(Resources amount);
 
@@ -140,10 +150,12 @@ class DurableAdmission {
 
   struct Event {
     uint64_t bytes;
+    uint64_t mailboxBytes;
     Time deadline;
     Phase phase = Phase::WAITING;
     bool socket = false;
     bool holdResponseForTest = false;
+    bool sharedTransport = false;
     std::optional<Time> responseCompletedAt;
   };
 
@@ -161,6 +173,9 @@ class DurableAdmission {
   void releaseWaiting(Tree& tree, const Event& event);
   void releaseEvent(Tree& tree, std::map<uint64_t, Event>::iterator event);
   void eraseTree(std::map<uint64_t, Tree>::iterator tree);
+  Result queueImpl(const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
+      bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome, bool allowUnassigned = false);
+  Resources eventReservation(bool sharedTransport) const;
 
   const Limits limits;
   const uint64_t generation;

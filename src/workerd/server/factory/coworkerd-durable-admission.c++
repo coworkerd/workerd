@@ -58,6 +58,25 @@ void DurableAdmission::limitDatabaseTreePreference(Time until) {
 DurableAdmission::Result DurableAdmission::queue(
     const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
     bool database, bool deferNewTreeOverload) {
+  return queueImpl(key, open, bytes, deadline, now, database, deferNewTreeOverload, std::nullopt);
+}
+
+DurableAdmission::Result DurableAdmission::queueForHome(
+    const Key& key, const Open& open, uint64_t home, uint64_t bytes, Time deadline, Time now,
+    bool allowUnassigned, bool database) {
+  KJ_REQUIRE(home != 0, "a shared event requires an assigned home");
+  return queueImpl(key, open, bytes, deadline, now, database, false, home, allowUnassigned);
+}
+
+DurableAdmission::Resources DurableAdmission::eventReservation(bool sharedTransport) const {
+  auto amount = limits.event;
+  if (sharedTransport) amount.descriptors = 0;
+  return amount;
+}
+
+DurableAdmission::Result DurableAdmission::queueImpl(
+    const Key& key, const Open& open, uint64_t bytes, Time deadline, Time now,
+    bool database, bool deferNewTreeOverload, std::optional<uint64_t> expectedHome, bool allowUnassigned) {
   if (open.generation != generation) return {Status::STALE};
   if (deadline <= now) {
     ++counters.expired;
@@ -65,6 +84,7 @@ DurableAdmission::Result DurableAdmission::queue(
   }
   auto existing = objects.find(key);
   auto* tree = existing == objects.end() ? nullptr : &trees.at(existing->second);
+  if (expectedHome && (tree == nullptr ? !allowUnassigned : tree->home != *expectedHome)) return {Status::STALE};
   if (tree != nullptr) {
     if (tree->open != open) return {Status::STALE};
     if (tree->closing) return {tree->idleClosing ? Status::RETIRING : Status::STALE};
@@ -75,20 +95,26 @@ DurableAdmission::Result DurableAdmission::queue(
     return {.status = Status::OVERLOADED, .newTreeCapacityRefused = newTreeCapacityRefused,
       .refusal = reason};
   };
-  if (bytes > limits.mailboxBytes ||
-      (tree != nullptr && bytes > limits.mailboxBytes - tree->waitingBytes)) {
+  const bool sharedTransport = expectedHome.has_value();
+  const auto entryBytes = sharedTransport ? limits.event.memory : 0;
+  const auto available = limits.mailboxBytes - (tree == nullptr ? 0 : tree->waitingBytes);
+  if (entryBytes > available || bytes > available - entryBytes) {
     return refuse("mailbox-bytes");
   }
-  if (tree != nullptr && tree->waiting >= limits.mailboxDepth) return refuse("mailbox-events");
+  const auto mailboxBytes = entryBytes + bytes;
+  if (!sharedTransport && tree != nullptr && tree->waiting >= limits.mailboxDepth) {
+    return refuse("mailbox-events");
+  }
 
   const bool newTree = tree == nullptr;
   auto reserved = counters.reserved;
   // An ordinary tree cannot make up missing event credit. Keep the database
   // path's existing copy and event reservation recovery.
-  if (auto reason = reservationRefusal(reserved, limits.capacity, limits.event)) {
+  const auto eventCredit = eventReservation(sharedTransport);
+  if (auto reason = reservationRefusal(reserved, limits.capacity, eventCredit)) {
     return refuse(reason, database && newTree);
   }
-  KJ_ASSERT(reserve(reserved, limits.capacity, limits.event));
+  KJ_ASSERT(reserve(reserved, limits.capacity, eventCredit));
   if (!reserve(reserved, limits.capacity, {.memory = bytes})) {
     return refuse("memory", database && newTree);
   }
@@ -111,9 +137,11 @@ DurableAdmission::Result DurableAdmission::queue(
   KJ_ASSERT(nextTree != 0 && nextEvent != 0);
   const uint64_t treeId = newTree ? nextTree++ : existing->second;
   const uint64_t eventId = nextEvent++;
+  Event event{.bytes = bytes, .mailboxBytes = mailboxBytes, .deadline = deadline,
+    .sharedTransport = sharedTransport};
   if (newTree) {
     Tree fresh{key, open, {}};
-    fresh.events.emplace(eventId, Event{bytes, deadline});
+    fresh.events.emplace(eventId, event);
     auto index = objects.emplace(key, treeId).first;
     try {
       tree = &trees.emplace(treeId, std::move(fresh)).first->second;
@@ -123,13 +151,13 @@ DurableAdmission::Result DurableAdmission::queue(
     }
     ++counters.trees;
   } else {
-    tree->events.emplace(eventId, Event{bytes, deadline});
+    tree->events.emplace(eventId, event);
   }
   counters.reserved = reserved;
   ++tree->waiting;
-  tree->waitingBytes += bytes;
+  tree->waitingBytes += mailboxBytes;
   ++counters.waiting;
-  counters.waitingBytes += bytes;
+  counters.waitingBytes += mailboxBytes;
   return {Status::QUEUED, Ticket{treeId, eventId}, newTree};
 }
 
@@ -142,6 +170,12 @@ bool DurableAdmission::publishHome(uint64_t tree, uint64_t home) {
 
 const char* DurableAdmission::auxiliaryRefusal(Resources amount) const {
   return reservationRefusal(counters.reserved, limits.capacity, amount);
+}
+
+const char* DurableAdmission::auxiliaryRefusalAfterRelease(Resources amount, Resources returned) const {
+  auto reserved = counters.reserved;
+  release(reserved, returned);
+  return reservationRefusal(reserved, limits.capacity, amount);
 }
 
 bool DurableAdmission::reserveAuxiliary(Resources amount) {
@@ -158,6 +192,14 @@ std::optional<uint64_t> DurableAdmission::homeFor(uint64_t tree) const {
   auto entry = trees.find(tree);
   if (entry == trees.end() || entry->second.home == 0) return std::nullopt;
   return entry->second.home;
+}
+
+std::optional<uint64_t> DurableAdmission::assignedHome(const Key& key, const Open& open) const {
+  const auto object = objects.find(key);
+  if (object == objects.end()) return std::nullopt;
+  const auto& tree = trees.at(object->second);
+  if (tree.open != open || tree.closing || tree.home == 0) return std::nullopt;
+  return tree.home;
 }
 
 std::optional<DurableAdmission::Ticket> DurableAdmission::next(uint64_t tree) const {
@@ -291,17 +333,20 @@ void DurableAdmission::markResponseComplete(
   }
 }
 
-bool DurableAdmission::isSettlingTree(uint64_t tree, uint64_t home, Time now) const {
+std::optional<DurableAdmission::Time> DurableAdmission::settlingDeadline(
+    uint64_t tree, uint64_t home, Time now) const {
   auto entry = trees.find(tree);
   if (entry == trees.end() || home == 0 || entry->second.home != home || entry->second.closing ||
-      entry->second.events.empty()) return false;
-  const auto& events = entry->second.events;
-  return std::all_of(events.begin(), events.end(), [&](const auto& row) {
-    const auto& event = row.second;
-    return event.phase == Phase::ACTIVE && !event.socket && event.responseCompletedAt &&
-        (event.holdResponseForTest || (*event.responseCompletedAt <= now &&
-            now - *event.responseCompletedAt < std::chrono::seconds(1)));
-  });
+      entry->second.events.empty()) return std::nullopt;
+  auto deadline = Time::max();
+  for (const auto& [_, event]: entry->second.events) {
+    if (event.phase != Phase::ACTIVE || event.socket || !event.responseCompletedAt) return std::nullopt;
+    if (event.holdResponseForTest) continue;
+    if (*event.responseCompletedAt > now ||
+        now - *event.responseCompletedAt >= std::chrono::seconds(1)) return std::nullopt;
+    deadline = std::min(deadline, *event.responseCompletedAt + std::chrono::seconds(1));
+  }
+  return deadline;
 }
 
 bool DurableAdmission::stopIdleTree(uint64_t tree, uint64_t home) {
@@ -382,9 +427,9 @@ bool DurableAdmission::releaseUnassigned(uint64_t tree) {
 
 void DurableAdmission::releaseWaiting(Tree& tree, const Event& event) {
   --tree.waiting;
-  tree.waitingBytes -= event.bytes;
+  tree.waitingBytes -= event.mailboxBytes;
   --counters.waiting;
-  counters.waitingBytes -= event.bytes;
+  counters.waitingBytes -= event.mailboxBytes;
   release(counters.reserved, {.memory = event.bytes});
 }
 
@@ -394,7 +439,7 @@ void DurableAdmission::releaseEvent(Tree& tree, std::map<uint64_t, Event>::itera
   } else {
     --counters.active;
   }
-  release(counters.reserved, limits.event);
+  release(counters.reserved, eventReservation(event->second.sharedTransport));
   tree.events.erase(event);
 }
 

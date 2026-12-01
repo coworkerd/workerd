@@ -66,6 +66,134 @@ Admission::Ticket queued(Admission::Result result, bool needsHome) {
   return *result.ticket;
 }
 
+KJ_TEST("shared events use the assigned home and no per-event transport descriptor") {
+  auto settings = limits;
+  settings.capacity.descriptors = 4;
+  Admission table(settings, 1);
+  const auto bootstrap = queued(table.queue(first, open, 0, deadline, now), true);
+  const uint64_t home = 1;
+  KJ_REQUIRE(table.publishHome(bootstrap.tree, home));
+  KJ_REQUIRE(table.begin(bootstrap, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(bootstrap, home));
+  const Admission::Resources transport{.descriptors = 1, .memory = 5};
+  KJ_REQUIRE(table.reserveAuxiliary(transport));
+  const auto baseline = table.state().reserved;
+  KJ_REQUIRE(baseline.descriptors == settings.capacity.descriptors);
+
+  KJ_EXPECT(table.queueForHome(first, open, home + 1, 7, deadline, now).status == Status::STALE);
+  KJ_EXPECT(table.queueForHome(second, open, home, 7, deadline, now).status == Status::STALE);
+  auto wrongEpoch = open;
+  ++wrongEpoch.shardEpoch;
+  KJ_EXPECT(table.queueForHome(first, wrongEpoch, home, 7, deadline, now).status == Status::STALE);
+  KJ_EXPECT(table.state().reserved == baseline);
+
+  const auto a = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  const auto b = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  const auto c = queued(table.queueForHome(first, open, home, 7, deadline, now), false);
+  KJ_EXPECT(table.state().waiting == 3 && table.state().waitingBytes == 3 * (settings.event.memory + 7));
+  KJ_EXPECT(table.state().reserved.descriptors == baseline.descriptors);
+  KJ_EXPECT(table.state().reserved.memory == baseline.memory + 3 * (settings.event.memory + 7));
+  KJ_EXPECT(table.next(a.tree) == a);
+  KJ_EXPECT(table.cancel(b) == Cancellation::RELEASED);
+  KJ_REQUIRE(table.begin(a, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(table.next(a.tree) == c);
+  KJ_REQUIRE(table.begin(c, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(table.cancel(a) == Cancellation::SIGNAL_HOME);
+  KJ_EXPECT(table.state().reserved.memory == baseline.memory + 2 * settings.event.memory);
+  KJ_REQUIRE(table.complete(a, home));
+  KJ_REQUIRE(table.complete(c, home));
+  KJ_EXPECT(table.state().reserved == baseline);
+  KJ_REQUIRE(table.stopIdleTree(bootstrap.tree, home));
+  KJ_EXPECT(table.queueForHome(first, open, home, 7, deadline, now).status == Status::RETIRING);
+  KJ_EXPECT(table.state().reserved == baseline);
+  table.releaseAuxiliary(transport);
+  KJ_REQUIRE(table.releaseTree(bootstrap.tree, home));
+  KJ_EXPECT(table.state().reserved == Admission::Resources{});
+}
+
+KJ_TEST("shared durable event admission names both mailbox and event memory limits") {
+  auto settings = limits;
+  settings.capacity.memory = 100;
+  settings.mailboxBytes = 60;
+  Admission table(settings, 1);
+  const auto bootstrap = queued(table.queue(first, open, 0, deadline, now), true);
+  KJ_REQUIRE(table.publishHome(bootstrap.tree, 1));
+  KJ_REQUIRE(table.begin(bootstrap, 1, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(bootstrap, 1));
+  const auto a = queued(table.queueForHome(first, open, 1, 25, deadline, now), false);
+  const auto beforeRefusal = table.state().reserved;
+  const auto mailbox = table.queueForHome(first, open, 1, 16, deadline, now);
+  KJ_EXPECT(mailbox.status == Status::OVERLOADED &&
+      mailbox.refusal != nullptr && kj::StringPtr(mailbox.refusal) == "mailbox-bytes");
+  const auto b = queued(table.queueForHome(first, open, 1, 5, deadline, now), false);
+  const auto reserved = beforeRefusal.memory + settings.event.memory + 5;
+  KJ_REQUIRE(reserved == settings.capacity.memory);
+  const auto full = table.queueForHome(first, open, 1, 0, deadline, now);
+  KJ_EXPECT(full.status == Status::OVERLOADED && full.refusal != nullptr && kj::StringPtr(full.refusal) == "memory");
+  KJ_EXPECT(table.cancel(a) == Cancellation::RELEASED);
+  KJ_EXPECT(table.cancel(b) == Cancellation::RELEASED);
+  KJ_EXPECT(table.state().reserved == settings.tree);
+  KJ_EXPECT(table.state().waitingBytes == 0);
+}
+
+KJ_TEST("empty shared durable events consume mailbox entry bytes until delivery or cancellation") {
+  auto settings = limits;
+  settings.mailboxBytes = 2 * settings.event.memory;
+  Admission table(settings, 1);
+  const auto a = queued(table.queueForHome(first, open, 1, 0, deadline, now, true), true);
+  KJ_REQUIRE(table.publishHome(a.tree, 1));
+  const auto b = queued(table.queueForHome(first, open, 1, 0, deadline, now), false);
+  auto refused = table.queueForHome(first, open, 1, 0, deadline, now);
+  KJ_REQUIRE(refused.status == Status::OVERLOADED);
+  KJ_EXPECT(kj::StringPtr(refused.refusal) == "mailbox-bytes");
+  KJ_EXPECT(table.state().waitingBytes == settings.mailboxBytes);
+  KJ_REQUIRE(table.cancel(b) == Cancellation::RELEASED);
+  const auto c = queued(table.queueForHome(first, open, 1, 0, deadline, now), false);
+  KJ_EXPECT(table.next(a.tree) == a);
+  KJ_REQUIRE(table.begin(a, 1, first, open, now) == Delivery::ACCEPTED);
+  KJ_EXPECT(table.next(c.tree) == c);
+  KJ_EXPECT(table.state().waitingBytes == settings.event.memory);
+  KJ_REQUIRE(table.cancel(c) == Cancellation::RELEASED);
+  KJ_REQUIRE(table.complete(a, 1));
+  KJ_EXPECT(table.state().waitingBytes == 0);
+  KJ_EXPECT(table.state().reserved == settings.tree);
+}
+
+KJ_TEST("a cold shared open can publish its tree without another descriptor") {
+  auto settings = limits;
+  const Admission::Resources transport{.descriptors = 1, .memory = 5};
+  settings.capacity.descriptors = settings.tree.descriptors + transport.descriptors;
+  Admission table(settings, 1);
+  KJ_REQUIRE(table.reserveAuxiliary(transport));
+  KJ_EXPECT(!table.hasTree(first));
+  KJ_EXPECT(table.state().waiting == 0);
+
+  const uint64_t home = 1;
+  const auto refused = queued(table.queueForHome(first, open, home, 7, deadline, now, true), true);
+  KJ_REQUIRE(table.refuseWaiting(refused, false));
+  KJ_REQUIRE(table.releaseUnassigned(refused.tree));
+  KJ_EXPECT(table.state().reserved == transport);
+  KJ_EXPECT(!table.hasTree(first));
+
+  const auto call = queued(table.queueForHome(first, open, home, 7, deadline, now, true), true);
+  KJ_EXPECT(table.state().reserved.descriptors == settings.capacity.descriptors);
+  KJ_REQUIRE(table.publishHome(call.tree, home));
+  KJ_EXPECT(table.assignedHome(first, open) == home);
+  const auto before = table.state().reserved;
+  KJ_EXPECT(table.queueForHome(first, open, home + 1, 7, deadline, now, true).status == Status::STALE);
+  auto fenced = open;
+  ++fenced.openId;
+  KJ_EXPECT(table.queueForHome(first, fenced, home, 7, deadline, now, true).status == Status::STALE);
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_REQUIRE(table.begin(call, home, first, open, now) == Delivery::ACCEPTED);
+  KJ_REQUIRE(table.complete(call, home));
+  KJ_REQUIRE(table.stopIdleTree(call.tree, home));
+  KJ_REQUIRE(table.releaseTree(call.tree, home));
+  KJ_EXPECT(table.state().reserved == transport);
+  table.releaseAuxiliary(transport);
+  KJ_EXPECT(table.state().reserved == Admission::Resources{});
+}
+
 KJ_TEST("answered events can settle without releasing the home or its credits early") {
   Admission table(limits, 1);
   const auto firstCall = queued(table.queue(first, open, 0, deadline, now), true);
@@ -82,8 +210,10 @@ KJ_TEST("answered events can settle without releasing the home or its credits ea
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_REQUIRE(table.begin(secondCall, 1, first, open, now) == Delivery::ACCEPTED);
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
-  table.markResponseComplete(secondCall, 1, now);
-  KJ_EXPECT(table.isSettlingTree(firstCall.tree, 1, now));
+  table.markResponseComplete(secondCall, 1, now + 250ms);
+  KJ_EXPECT(table.settlingDeadline(firstCall.tree, 1, now + 250ms) == now + 1s);
+  KJ_EXPECT(!table.settlingDeadline(firstCall.tree, 1, now + 1s));
+  KJ_EXPECT(!table.settlingDeadline(firstCall.tree, 2, now + 250ms));
   KJ_EXPECT(table.cancel(secondCall) == Cancellation::SIGNAL_HOME);
   KJ_EXPECT(!table.isSettlingTree(firstCall.tree, 1, now));
   KJ_EXPECT(table.complete(secondCall, 1));

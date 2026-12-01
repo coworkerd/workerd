@@ -228,8 +228,8 @@ KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
 }
 
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
-  constexpr auto route = "test-definition";
-  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC));
   KJ_REQUIRE(managerWake.get() >= 0);
   server.managerWake = managerWake.get();
@@ -277,13 +277,62 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(kj::StringPtr(failure) == "descriptors");
   KJ_EXPECT(rejected.get() >= 0);
   // This fixture exercises a warm owner's handoff. Its socket does not carry RPC.
-  server.ordinaryOwners.begin()->second->loaded = true;
+  auto& owner = *server.ordinaryOwners.begin()->second;
+  owner.instance = 23;
+  owner.loaded = true;
+  ++server.ordinaryDescriptorBudget;
+  {
+    capnp::MallocMessageBuilder registration;
+    auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity("p0:1");
+    offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+    offer.setOrdinaryRoute(route);
+    const ExecutionEndpoint requested{0, "fixture-epoch", 1, 0, 0, 0};
+    requested.write(offer.initEndpoint());
+    auto [nativeChild, nativeNode] = socket();
+    offer.getEndpoint().setProcessGeneration(2);
+    auto wrongGeneration = capnp::JsonCodec().encode(offer.asReader());
+    using Resource = threaded::rpc::NativeResource;
+    KJ_EXPECT(server.registerExecutionSocket(nativeChild, wrongGeneration.asArray()) ==
+        Resource::UNSPECIFIED);
+    offer.getEndpoint().setProcessGeneration(1);
+    auto request = capnp::JsonCodec().encode(offer.asReader());
+    KJ_REQUIRE(!server.registerExecutionSocket(nativeChild, request.asArray()));
+    KJ_EXPECT(nativeChild.get() < 0);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == server.ordinaryDescriptorBudget);
+    auto [limited, limitedPeer] = socket();
+    KJ_EXPECT(server.registerExecutionSocket(limited, request.asArray()) == Resource::DESCRIPTORS);
+    KJ_EXPECT(limited.get() >= 0);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == server.ordinaryDescriptorBudget);
+    auto io = kj::setupAsyncIo();
+    auto& timer = io.provider->getTimer();
+    auto stream = io.lowLevelProvider->wrapSocketFd(kj::mv(nativeNode));
+    kj::byte accepted;
+    timer.timeoutAfter(5 * kj::SECONDS, stream->read(kj::arrayPtr(&accepted, 1))).wait(io.waitScope);
+    KJ_REQUIRE(accepted == 'A');
+    auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
+    const ExecutionEndpoint expected{0, "fixture-epoch", 1, 1, owner.generation, 1};
+    KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
+    capnp::TwoPartyClient rpc(*stream);
+    auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
+    for (uint64_t sequence: {1u, 2u}) {
+      auto open = bootstrap.openRequest();
+      auto attempt = open.initAttempt();
+      expected.write(attempt.initEndpoint());
+      attempt.setSequence(sequence);
+      attempt.setInvocationId("registration-probe");
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(io.waitScope);
+      KJ_EXPECT(reply.getResult().getAttempt().getSequence() == sequence);
+      KJ_EXPECT(reply.getResult().isRefused());
+    }
+    std::lock_guard lock(owner.mailboxMutex);
+    KJ_EXPECT(owner.inFlight == 1, "registration claims no ordinary invocation");
+  }
   node = nullptr;
 
   // An otherwise lingering owner releases its resident pin on reclaim.
   bool idle = false;
   const auto deadline = nowNs() + 750000000;
-  auto& owner = *server.ordinaryOwners.begin()->second;
   while (!idle && nowNs() < deadline) {
     {
       std::lock_guard lock(owner.mailboxMutex);
@@ -330,6 +379,161 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(drained.get() >= 0);
   KJ_EXPECT(server.ordinaryOwners.empty());
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
+}
+
+KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  JsonDoc descriptor(kj::str(R"({
+    "invocationId":"cancel-before", "workerId":"tenant/worker", "versionId":"v1",
+    "definitionHash":"fixture", "nativeNamespaces":[],
+    "rootPlan":{"versionFingerprint":"fixture"},
+    "rootSelection":{"durableObjectBindings":[]}
+  })"));
+  ThreadedServer::OrdinaryOwner owner(ordinaryRouteKey(descriptor.get()) + "/1");
+  ThreadState state;
+  state.ordinaryCopy = owner.key;
+  owner.published = true;
+  owner.loaded = true;
+  owner.executionOwner = owner.generation = 1;
+  owner.instance = 2;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+  owner.notify = kj::AutoCloseFd(pair[0]);
+  owner.mailbox = kj::AutoCloseFd(pair[1]);
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session =
+      kj::heap<RegisteredExecutionBootstrap>(server, state, &owner, endpoint,
+          std::make_shared<ExecutionAbort>());
+  auto makeAttempt = [&](auto builder, kj::StringPtr invocation) {
+    endpoint.write(builder.initEndpoint());
+    builder.setSequence(1);
+    builder.setInvocationId(invocation);
+  };
+  auto& timer = state.io.provider->getTimer();
+  auto& wait = state.io.waitScope;
+  const auto before = server.resources->memoryReserved.load();
+  auto open = session.openRequest();
+  makeAttempt(open.initAttempt(), "cancel-before");
+  open.setCfBlobJson(descriptor.original);
+  auto receipt = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(wait);
+  KJ_REQUIRE(receipt.getResult().isPrepared());
+  KJ_EXPECT(owner.inFlight == 1);
+  auto dispatcher = receipt.getResult().getPrepared().getDispatcher();
+  auto cancel = [&](kj::StringPtr id) {
+    auto request = session.cancelRequest();
+    makeAttempt(request.initAttempt(), id);
+    return timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait).getDisposition();
+  };
+  using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+  KJ_EXPECT(cancel("another-invocation") == Disposition::UNKNOWN);
+  KJ_EXPECT(owner.inFlight == 1);
+  KJ_EXPECT(cancel("cancel-before") == Disposition::BEFORE_EXECUTION);
+  try {
+    (void)timer.timeoutAfter(5 * kj::SECONDS, dispatcher.getHttpServiceRequest().send()).wait(wait);
+    KJ_FAIL_REQUIRE("the canceled attempt still grants an HTTP service");
+  } catch (const kj::Exception& error) {
+    KJ_EXPECT(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+  KJ_EXPECT(owner.inFlight == 0 && owner.served == 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
+
+  server.beginExecutionDrain();
+  auto retiredOpen = session.openRequest();
+  auto retiredAttempt = retiredOpen.initAttempt();
+  makeAttempt(retiredAttempt, "cancel-before");
+  retiredAttempt.setSequence(2);
+  retiredOpen.setCfBlobJson(descriptor.original);
+  auto retiredReceipt = timer.timeoutAfter(5 * kj::SECONDS, retiredOpen.send()).wait(wait);
+  auto refused = retiredReceipt.getResult();
+  KJ_REQUIRE(refused.isRefused());
+  KJ_EXPECT(refused.getAttempt().getSequence() == 2);
+  KJ_EXPECT(refused.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::RETIRING);
+  KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
+}
+
+KJ_TEST("parent control interrupts only its matching synchronous SQL transaction") {
+  NativeSqlCancellations cancellations;
+  NativeExecutionControls control;
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 2, 2, 3};
+  capnp::MallocMessageBuilder message;
+  auto command = message.initRoot<threaded::rpc::NativeSqlCancel>();
+  auto attempt = command.initAttempt();
+  endpoint.write(attempt.initEndpoint());
+  attempt.setInvocationId("sql-to-cancel");
+  attempt.setSequence(1);
+  command.setBudgetTicket(10);
+  const auto first = cancellations.track(10, attempt.asReader());
+  attempt.setSequence(2);
+  const auto sibling = cancellations.track(20, attempt.asReader());
+  attempt.setSequence(1);
+
+  int descriptors[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+  kj::AutoCloseFd node(descriptors[0]), parent(descriptors[1]);
+  installSqliteCustomAllocator();
+  std::promise<void> inSql;
+  auto entered = inSql.get_future();
+  auto transaction = std::async(std::launch::async, [&] {
+    auto dir = kj::newInMemoryDirectory(kj::nullClock());
+    SqliteDatabase::Vfs vfs(*dir);
+    SqliteDatabase db(vfs, kj::Path({"control"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    db.run("CREATE TABLE ledger(id INTEGER); INSERT INTO ledger VALUES(1); BEGIN; INSERT INTO ledger VALUES(2)");
+    class Regulator final: public SqliteDatabase::Regulator {
+    public:
+      std::shared_ptr<SqlExecutionBudget> budget;
+      std::shared_ptr<SqlExecutionBudget> getSqlExecutionBudget() const override { return budget; }
+      bool isAllowedTrigger(kj::StringPtr name) const override { return name == "r"; }
+    };
+    static Regulator regulator;
+    KJ_DEFER(regulator.budget.reset());
+    unsigned checks = 0;
+    using Cause = SqlExecutionBudget::Cause;
+    regulator.budget = std::make_shared<SqlExecutionBudget>(30000000000, [&] {
+      if (++checks == 25) inSql.set_value();
+      return first->load(std::memory_order_acquire) ? Cause::DISCONNECTED : Cause::NONE;
+    });
+    const auto interrupted = kj::runCatchingExceptions([&] {
+      db.run({.regulator = regulator},
+          "WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n < 1000000000) "
+          "INSERT INTO ledger SELECT sum(n) FROM r");
+    });
+    KJ_REQUIRE(KJ_REQUIRE_NONNULL(interrupted).getDescription().contains("SQL client disconnected"));
+    KJ_REQUIRE(db.run("SELECT count(*) FROM ledger").getInt(0) == 1);
+    return checks;
+  });
+  KJ_DEFER(first->store(true, std::memory_order_release));
+  KJ_REQUIRE(entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+  auto sendControl = [&](bool fragmented) {
+    auto payload = capnp::messageToFlatArray(message);
+    const uint64_t length = payload.asBytes().size();
+    if (fragmented) {
+      KJ_REQUIRE(write(node.get(), &length, 3) == 3);
+      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+      KJ_REQUIRE(!first->load());
+      KJ_REQUIRE(write(node.get(), reinterpret_cast<const char*>(&length) + 3, 5) == 5);
+    } else {
+      KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
+    }
+    KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
+    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+  };
+
+  attempt.getEndpoint().setSessionIncarnation(99);
+  sendControl(false);
+  KJ_REQUIRE(!first->load() && !sibling->load());
+  endpoint.write(attempt.getEndpoint());
+  sendControl(true);
+  KJ_REQUIRE(transaction.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  KJ_EXPECT(transaction.get() >= 25);
+  KJ_EXPECT(first->load() && !sibling->load());
+  cancellations.forget(10, first);
+  KJ_EXPECT(!cancellations.cancel(command.asReader()));
 }
 
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
@@ -2265,61 +2469,73 @@ KJ_TEST("the maintenance pass's snapshot leaves an idle resident evictable") {
   KJ_EXPECT(snapshot[0].expired(), "an evicted resident leaves the snapshot");
 }
 
-KJ_TEST("subrequest quotas, recursive bindings, release wakeup and cancellation") {
-  kj::EventLoop loop;
-  kj::WaitScope waitScope(loop);
-  SubrequestBudget budget(512, 16);
-  auto parent = std::make_shared<uint32_t>(0);
-  std::vector<std::unique_ptr<SubrequestPermit>> bindings;
-  for (unsigned i = 0; i < 15; ++i) {
-    auto permit = std::make_unique<SubrequestPermit>(budget, parent, "a", false);
-    permit->acquire().wait(waitScope);
-    bindings.push_back(std::move(permit));
+KJ_TEST("child subrequest memory and descriptors admit recursive calls and return credit") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  auto& waitScope = state.io.waitScope;
+  auto& budget = server.subrequestBudget;
+  const auto baseline = server.resources->memoryReserved.load();
+  constexpr uint64_t bytes = 16 * 1024;
+
+  {
+    // Bindings can coexist with a nested egress request when resources fit.
+    // Neither the former per-invocation count nor a tenant share gates them.
+    std::vector<std::unique_ptr<SubrequestPermit>> bindings;
+    for (uint i = 0; i < 33; ++i) {
+      bindings.push_back(std::make_unique<SubrequestPermit>(server, bytes));
+    }
+    SubrequestPermit nestedEgress(server, bytes);
+    KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
-  auto child = std::make_shared<uint32_t>(0);
-  SubrequestPermit childEgress(budget, child, "a", true);
-  auto childReady = childEgress.acquire();
-  KJ_EXPECT(childReady.poll(waitScope));
-  childReady.wait(waitScope);
-  KJ_EXPECT(budget.tenants["a"] == 1 && *parent == 15 && *child == 1);
+  KJ_EXPECT(budget.active.load() == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
 
-  SubrequestBudget small(1, 16);
-  auto invocation = std::make_shared<uint32_t>(0);
-  auto active = std::make_unique<SubrequestPermit>(small, invocation, "a", true);
-  active->acquire().wait(waitScope);
-  SubrequestPermit queued(small, invocation, "a", true);
-  auto pending = queued.acquire();
-  KJ_EXPECT(!pending.poll(waitScope) && small.waiters.size() == 1);
-  active.reset();
-  pending.wait(waitScope);
-  KJ_EXPECT(small.active.load() == 1 && small.waiters.empty());
-  SubrequestPermit canceled(small, invocation, "a", true);
-  auto abandoned = canceled.acquire();
-  KJ_EXPECT(!abandoned.poll(waitScope) && small.waiters.size() == 1);
-  abandoned = nullptr;
-  KJ_EXPECT(small.waiters.empty());
+  {
+    KJ_REQUIRE(server.resources->admissionMaximum > baseline + bytes);
+    const auto remaining = server.resources->admissionMaximum - baseline;
+    SubrequestPermit held(server, remaining - bytes);
+    auto canceled = kj::Promise<void>(kj::NEVER_DONE)
+        .attach(std::make_unique<SubrequestPermit>(server, bytes));
+    KJ_EXPECT(!canceled.poll(waitScope));
+    KJ_EXPECT(budget.active.load() == 2);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
+    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE("child subrequest memory", SubrequestPermit(server, 1));
+    KJ_EXPECT(budget.active.load() == 2 && budget.rejected.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
 
-  // Without a per-tenant limit no per-tenant count is kept.
-  SubrequestBudget unlimited(512, 0);
-  auto calls = std::make_shared<uint32_t>(0);
-  SubrequestPermit egress(unlimited, calls, "a", true);
-  egress.acquire().wait(waitScope);
-  KJ_EXPECT(unlimited.tenants.empty() && unlimited.active.load() == 1 && egress.tenant.empty());
-
-  SubrequestBudget perCall(512, 128);
-  auto one = std::make_shared<uint32_t>(0);
-  std::vector<std::unique_ptr<SubrequestPermit>> held;
-  for (unsigned i = 0; i < 32; ++i) {
-    auto permit = std::make_unique<SubrequestPermit>(perCall, one, "a", false);
-    permit->acquire().wait(waitScope);
-    held.push_back(std::move(permit));
+    canceled = nullptr;
+    KJ_EXPECT(budget.active.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum - bytes);
+    SubrequestPermit replacement(server, bytes);
+    KJ_EXPECT(budget.active.load() == 2 && budget.rejected.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
   }
-  SubrequestPermit extra(perCall, one, "a", false);
-  auto waiting = extra.acquire();
-  KJ_EXPECT(!waiting.poll(waitScope));
-  held.pop_back();
-  waiting.wait(waitScope);
-  KJ_EXPECT(*one == 32);
+  KJ_EXPECT(budget.active.load() == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
+
+  {
+    auto& network = state.io.provider->getNetwork();
+    auto listener = network.parseAddress("127.0.0.1", 0).wait(waitScope)->listen();
+    SubrequestAddress address(server,
+        network.parseAddress("127.0.0.1", listener->getPort()).wait(waitScope));
+    server.ordinaryDescriptorBudget = 1;
+    auto stream = address.connect().wait(waitScope);
+    auto peer = listener->accept().wait(waitScope);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE(
+        "child subrequest descriptors", address.connect().wait(waitScope));
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1 && budget.rejected.load() == 2);
+    stream = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+    auto replacement = address.connect().wait(waitScope);
+    auto replacementPeer = listener->accept().wait(waitScope);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+  }
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+  KJ_EXPECT(budget.active.load() == 0 && budget.rejected.load() == 2);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
 }
 
 KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
