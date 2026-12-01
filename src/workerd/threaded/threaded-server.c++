@@ -4086,6 +4086,12 @@ struct ThreadedServer {
     auto& home = *thread.home;
     if (now >= selected.deadline ||
         selected.activity != home.activity || !canReclaimHome(thread)) return false;
+    // A database replacement waits for the exclusive copy's reservation to
+    // return, or for its existing retirement deadline to expire.
+    if (selected.forDatabase && !databaseVictim &&
+        home.warmDefinition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) {
+      requestDatabaseRetirement(now, false, selected.home);
+    }
     for (auto tree: home.resident) {
       KJ_ASSERT(durableAdmission->stopIdleTree(tree, selected.home));
     }
@@ -9956,6 +9962,7 @@ public:
             else if (resource == "descriptors") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::DESCRIPTORS);
             else if (resource == "copy-memory") refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
             else if (resource == "copy-address-space") refuse(Refusal::CAPACITY, Owner::COPY, Resource::ADDRESS_SPACE);
+            else if (resource == "resident-target") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::RESIDENT_OBJECTS);
             else refuse(Refusal::UNAVAILABLE);
           };
           const auto now = Admission::Clock::now();
@@ -9963,6 +9970,13 @@ public:
               route.key, route.open, state.durableHome, bytes, deadline, now, true, database);
           if (!admission.ticket) {
             if (admission.status == Admission::Status::OVERLOADED) {
+              if (admission.newTreeCapacityRefused) {
+                if (database) {
+                  if (!server.requestDatabaseRetirement(now, false)) server.durableAdmission->recordOverload();
+                } else {
+                  server.requestObjectRetirement(route, now, false);
+                }
+              }
               refuseAdmission(admission.refusal != nullptr ? admission.refusal : "");
               co_return;
             }
