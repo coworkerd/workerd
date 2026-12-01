@@ -10318,6 +10318,13 @@ private:
   capnp::AsyncIoMessageStream stream;
 };
 
+using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
+
+std::array<kj::byte, 2> registrationUnavailableReceipt(
+    RegistrationUnavailableCause cause = RegistrationUnavailableCause::UNSPECIFIED) {
+  return {'U', static_cast<kj::byte>(cause)};
+}
+
 kj::Promise<void> ThreadedServer::serveExecutionSocket(
     ThreadState& state, IncomingExecutionSocket incoming, OrdinaryOwner* ordinary) {
   auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(incoming.socket)).attach(kj::mv(incoming.credit));
@@ -10344,8 +10351,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         co_await sendEndpoint('H', existing);
         co_return;
       }
-      const kj::byte refused = 'R';
-      co_await stream->write(kj::arrayPtr(&refused, 1));
+      const auto refusal = registrationUnavailableReceipt();
+      co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
       co_return;
     }
     KJ_DEFER(state.executionPeers.erase(peer));
@@ -10712,16 +10719,13 @@ bool ordinaryPeerCanWait(int fd) {
   return peeked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
-using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
-
 void sendRegistrationRefusal(int fd, ThreadedServer::RegistrationResource resource,
     RegistrationUnavailableCause cause = RegistrationUnavailableCause::UNSPECIFIED) {
-  const char reply[] = {resource == ThreadedServer::RegistrationResource::UNSPECIFIED ? 'U' : 'L',
-    resource == ThreadedServer::RegistrationResource::UNSPECIFIED
-        ? static_cast<char>(cause) : static_cast<char>(resource)};
+  const auto reply = resource == ThreadedServer::RegistrationResource::UNSPECIFIED
+      ? registrationUnavailableReceipt(cause) : std::array<kj::byte, 2>{'L', static_cast<kj::byte>(resource)};
   ssize_t sent;
   do {
-    sent = send(fd, reply, sizeof(reply), MSG_DONTWAIT | MSG_NOSIGNAL);
+    sent = send(fd, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
   } while (sent < 0 && errno == EINTR);
 }
 

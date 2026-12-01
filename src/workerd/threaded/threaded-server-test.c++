@@ -313,6 +313,19 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     auto handshake = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
     const ExecutionEndpoint expected{0, "fixture-epoch", 1, 1, owner.generation, 1};
     KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
+
+    // Ordinary registration cannot reuse a second connection for this owner.
+    ++server.ordinaryDescriptorBudget;
+    auto [duplicateChild, duplicateNode] = socket();
+    server.ordinaryRssSampledAt = nowNs();
+    KJ_REQUIRE(!server.registerExecutionSocket(duplicateChild, request.asArray()));
+    auto duplicate = io.lowLevelProvider->wrapSocketFd(kj::mv(duplicateNode));
+    kj::byte refusal[2];
+    timer.timeoutAfter(5 * kj::SECONDS, duplicate->read(kj::arrayPtr(refusal, 2))).wait(io.waitScope);
+    KJ_EXPECT(refusal[0] == 'U' &&
+        refusal[1] == static_cast<kj::byte>(RegistrationUnavailableCause::UNSPECIFIED));
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS,
+        duplicate->tryRead(refusal, 1, 1)).wait(io.waitScope) == 0);
     capnp::TwoPartyClient rpc(*stream);
     auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
     for (uint64_t sequence: {1u, 2u}) {
