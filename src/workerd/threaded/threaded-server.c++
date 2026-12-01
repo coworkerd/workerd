@@ -5615,7 +5615,7 @@ struct ThreadedServer {
         return std::nullopt;
       }
       const char* refusal = nullptr;
-      target = startOrdinaryOwner(directory, prefix, refusal);
+      target = startOrdinaryOwner(directory, prefix, refusal, alreadyReserved);
       if (target == nullptr) return registrationResource(refusal);
     }
     auto& owner = *target;
@@ -5785,12 +5785,13 @@ struct ThreadedServer {
   }
 
   OrdinaryOwner* startOrdinaryOwner(std::unique_lock<std::mutex>& directory,
-      const std::string& prefix, const char*& refusal) {
+      const std::string& prefix, const char*& refusal, bool registrationSocketReserved = false) {
     if (ordinaryOwnerStarts.load() >= ordinaryStartLimit) {
       refusal = "generation-draining";
       return nullptr;
     }
-    if (ORDINARY_OWNER_DESCRIPTORS >= ordinaryDescriptorBudget - ordinaryDescriptorsReserved) {
+    const uint64_t socketDescriptors = registrationSocketReserved ? 0 : 1;
+    if (ordinaryDescriptorsReserved + ORDINARY_OWNER_DESCRIPTORS + socketDescriptors > ordinaryDescriptorBudget) {
       refusal = "descriptors";
       return nullptr;
     }

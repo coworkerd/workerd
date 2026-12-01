@@ -855,6 +855,8 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   const auto route = digest("ordinary-route"_kj.asBytes());
   auto old = std::make_unique<ThreadedServer::OrdinaryOwner>(route + "/1");
   const auto oldKey = old->key;
+  old->executionOwner = 1;
+  old->generation = 1;
   old->published = true;
   old->detaching = true;
   server.ordinaryOwners.emplace(oldKey, std::move(old));
@@ -929,7 +931,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   child = kj::mv(pending->socket);
   KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   pending.reset();
-  KJ_EXPECT(owner.executionSockets.size() == 1 && child.get() < 0);
+  KJ_REQUIRE(owner.executionSockets.size() == 1 && child.get() < 0);
   KJ_EXPECT(owner.executionSockets.front().socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
