@@ -196,6 +196,7 @@ KJ_TEST("shared durable mailbox bytes limit each object independently") {
     .threads = 2 * settings.tree.threads,
     .descriptors = 2 * settings.tree.descriptors,
     .memory = 2 * settings.tree.memory,
+    .addressSpace = 2 * settings.tree.addressSpace,
   }));
 }
 

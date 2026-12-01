@@ -3979,7 +3979,7 @@ struct ThreadedServer {
 
   bool durableHomeAvailableForPlacement(const Thread& thread, bool database, AdmissionTime now) const {
     const auto& home = *thread.home;
-    return !home.stopping && !home.reclaiming && !home.releaseWarmCopy && !home.pressure.resetting() &&
+    return !home.stopping && !home.reclaiming && !home.releaseWarmCopy && home.pressure.accepting() &&
         !home.walFull.load(std::memory_order_relaxed) &&
         !(databaseVictim && databaseVictim->home == thread.homeId) &&
         (database || now >= home.databasePreferredUntil);
@@ -10403,7 +10403,7 @@ public:
             return &root->second;
           };
           if (waitingThroughReset && now >= recoveryBy) {
-            refuse(now >= deadline ? Refusal::LEASE_EXPIRED : Refusal::UNAVAILABLE);
+            refuse(Refusal::UNAVAILABLE);
             co_return;
           }
           if (home.pressure.resetting()) {
@@ -10417,10 +10417,6 @@ public:
                 (!binding || (binding->home == state.durableHome && binding->open == route.open));
             if (!(root && root->resetting) && !awaitingCopy) {
               refuse(Refusal::FENCED);
-              co_return;
-            }
-            if (now >= recoveryBy) {
-              refuse(now >= deadline ? Refusal::LEASE_EXPIRED : Refusal::UNAVAILABLE);
               co_return;
             }
             holdHome();
