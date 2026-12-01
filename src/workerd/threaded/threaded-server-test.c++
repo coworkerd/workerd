@@ -385,6 +385,10 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     KJ_EXPECT(refused.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
     KJ_EXPECT(refused.getResult().getAttempt().getInvocationId() == "ordinary-drain-probe");
     timer.timeoutAfter(5 * kj::SECONDS, completion.ignoreResult()).wait(io.waitScope);
+    // Keep the node's socket and RPC system alive. The owner cuts this
+    // draining session itself, so a peer cannot prevent its copy from joining.
+    timer.timeoutAfter(2 * ORDINARY_OWNER_HANDOFF_LIMIT, rpc.onDisconnect()).wait(io.waitScope);
+    KJ_REQUIRE(stream->getFd() != kj::none);
   }
   node = nullptr;
 
@@ -485,6 +489,14 @@ KJ_TEST("a native reuse hint waits for the registering node to publish its sessi
 }
 
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
+  class Lease final: public threaded::rpc::NativeLeaseControl::Server {
+  public:
+    explicit Lease(kj::Own<kj::PromiseFulfiller<void>> released): released(kj::mv(released)) {}
+    ~Lease() noexcept(false) { released->fulfill(); }
+    kj::Promise<void> whenEnded(WhenEndedContext) override { return kj::NEVER_DONE; }
+  private:
+    kj::Own<kj::PromiseFulfiller<void>> released;
+  };
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   server.ready = true;
   server.ordinaryRssSampledAt = nowNs();
@@ -518,9 +530,11 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   auto& timer = state.io.provider->getTimer();
   auto& wait = state.io.waitScope;
   const auto before = server.resources->memoryReserved.load();
+  auto released = kj::newPromiseAndFulfiller<void>();
   auto open = session.openRequest();
   makeAttempt(open.initAttempt(), "cancel-before");
   open.setCfBlobJson(descriptor.original);
+  open.setLease(kj::heap<Lease>(kj::mv(released.fulfiller)));
   auto receipt = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(wait);
   KJ_REQUIRE(receipt.getResult().isPrepared());
   KJ_EXPECT(owner.inFlight == 1);
@@ -533,6 +547,7 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
   KJ_EXPECT(cancel("another-invocation") == Disposition::UNKNOWN);
   KJ_EXPECT(owner.inFlight == 1);
+  KJ_EXPECT(!released.promise.poll(wait), "a prepared, unentered attempt still needs cancellation");
   KJ_EXPECT(cancel("cancel-before") == Disposition::BEFORE_EXECUTION);
   try {
     (void)timer.timeoutAfter(5 * kj::SECONDS, dispatcher.getHttpServiceRequest().send()).wait(wait);
@@ -543,6 +558,7 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
   KJ_EXPECT(owner.inFlight == 0 && owner.served == 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(released.promise)).wait(wait);
   KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
 
   server.beginExecutionDrain();

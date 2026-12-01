@@ -248,6 +248,7 @@ using LimitState = std::shared_ptr<std::atomic<LimitCause>>;
 // Cloudflare); the backstop adds a margin for cancellation to complete.
 constexpr kj::Duration WAIT_UNTIL_LIMIT = 30 * kj::SECONDS;
 constexpr kj::Duration BACKGROUND_BACKSTOP = WAIT_UNTIL_LIMIT + 5 * kj::SECONDS;
+constexpr kj::Duration ORDINARY_OWNER_HANDOFF_LIMIT = 750 * kj::MILLISECONDS;
 constexpr uint64_t MAX_FIXED_ARRAY_ELEMENTS = 128ull * 1024 * 1024;
 constexpr uint64_t MAX_SINGLE_HEAP_OBJECT =
     (uint64_t(v8::String::kMaxLength) * sizeof(uint16_t) > MAX_FIXED_ARRAY_ELEMENTS * sizeof(double)
@@ -6219,6 +6220,7 @@ struct ThreadedServer {
     auto& timer = state.io.provider->getTimer();
     auto drain = kj::newPromiseAndFulfiller<void>();
     state.ordinaryDrain = drain.promise.fork();
+    kj::Maybe<kj::TimePoint> drainBy;
     startup.set_value(nullptr);
     for (;;) {
       std::vector<OrdinaryOwner::Call> incoming;
@@ -6254,11 +6256,14 @@ struct ThreadedServer {
       }
       if (checkRetirement && !state.ordinaryDraining && retireOrdinaryIfQuiet(owner)) {
         state.ordinaryDraining = true;
+        drainBy = timer.now() + ORDINARY_OWNER_HANDOFF_LIMIT;
         drain.fulfiller->fulfill();
       }
       // The node stops opening calls when it receives the notice. It keeps
       // the socket while any submitted open, reply or invocation still owns it.
-      if (state.ordinaryDraining && state.executionPeers.empty()) break;
+      KJ_IF_SOME(deadline, drainBy) {
+        if (state.executionPeers.empty() || timer.now() >= deadline) break;
+      }
       for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket), &owner));
       for (auto& call: incoming) {
         if (call.queuedAt != 0) {
@@ -6269,10 +6274,11 @@ struct ThreadedServer {
         auto settled = kj::defer([&] { settleOrdinaryCall(owner, nowNs()); });
         state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
-      if (state.ordinaryDraining) idleRemaining = kj::none;
       kj::byte notifications[256];
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
-      KJ_IF_SOME(remaining, idleRemaining) {
+      KJ_IF_SOME(deadline, drainBy) {
+        wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
+      } else KJ_IF_SOME(remaining, idleRemaining) {
         wait = kj::mv(wait).exclusiveJoin(timer.afterDelay(remaining));
       }
       wait.wait(state.io.waitScope);
@@ -10093,6 +10099,9 @@ struct ExecutionAttemptResources {
   ThreadState& state;
   kj::TaskSet background;
   kj::Maybe<kj::Function<void()>> settle;
+  // Keep the exported lease alive until the ordinary attempt's background
+  // tasks and accounting settle. Dropping the last import ends its cancel watch.
+  kj::Maybe<threaded::rpc::NativeLeaseControl::Client> ordinaryLease;
   std::shared_ptr<ExecutionAttemptRegistry> registry;
   std::shared_ptr<ExecutionStart> start;
   uint64_t sequence = 0;
@@ -10277,7 +10286,10 @@ public:
         work->settle = kj::mv(settle);
       }
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
-      if (params.hasLease()) lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
+      if (params.hasLease()) {
+        work->ordinaryLease = params.getLease();
+        lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
+      }
       auto budget = std::make_shared<capnp::Capability::Client>(
           capnp::reverseMembrane(params.getBudgetLifetime(), revocation->addRef()));
       dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
@@ -11081,7 +11093,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
 // The child settles before the node's lease deadline so it can deliver a
 // proof of non-dispatch. A cold wait never consumes the separate join window.
 struct OrdinaryWaitDeadline {
-  static constexpr uint64_t HANDOFF_NS = 750000000;
+  static constexpr uint64_t HANDOFF_NS = ORDINARY_OWNER_HANDOFF_LIMIT / kj::NANOSECONDS;
   static constexpr uint64_t RECEIPT_MARGIN_NS = 250000000;
   uint64_t requestBy;
   uint64_t join = UINT64_MAX;
