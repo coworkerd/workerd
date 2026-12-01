@@ -9924,11 +9924,16 @@ public:
       KJ_REQUIRE(deadlineNs <= uint64_t(INT64_MAX), "invalid native durable deadline");
       const auto deadline = Admission::Time(std::chrono::duration_cast<Admission::Clock::duration>(
           std::chrono::nanoseconds(deadlineNs)));
+      auto budget = server.retainDurableBudget(budgetTicket);
       auto scope = std::make_shared<DurableAttemptScope>();
       scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
       std::optional<Admission::Ticket> reserved;
       KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, database));
       while (!reserved) {
+        if (record->start->canceled) {
+          refuse(Refusal::LEASE_EXPIRED);
+          co_return;
+        }
         kj::Maybe<kj::Promise<bool>> treeReady;
         kj::Own<ExecutionTransportCredit> closeCredit;
         {
@@ -9970,7 +9975,7 @@ public:
             const auto closing = server.durableAdmission->closingTreeForHome(
                 route.key, route.open, state.durableHome);
             auto root = closing ? state.durableRoots.find(*closing) : state.durableRoots.end();
-            if (root == state.durableRoots.end() || root->second.closeRequested ||
+            if (root == state.durableRoots.end() || root->second.closeRequested || root->second.admissionClosing ||
                 (admission.status != Admission::Status::RETIRING && !root->second.resetting)) {
               refuse(Refusal::FENCED);
               co_return;
@@ -10011,13 +10016,20 @@ public:
         KJ_IF_SOME(closing, treeReady) {
           auto& timer = state.io.provider->getTimer();
           const auto remaining = deadline - Admission::Clock::now();
-          const auto received = co_await kj::mv(closing)
-              .exclusiveJoin(timer.afterDelay(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS)
-                  .then([] { return false; }))
-              .exclusiveJoin(revocation->whenRevoked().then([]() -> bool {
-                KJ_FAIL_REQUIRE("execution cancellation resolved");
-              }));
+          bool received;
+          try {
+            received = co_await kj::mv(closing)
+                .exclusiveJoin(timer.afterDelay(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS)
+                    .then([] { return false; }))
+                .exclusiveJoin(revocation->whenRevoked().then([]() -> bool {
+                  KJ_FAIL_REQUIRE("execution cancellation resolved");
+                }));
+          } catch (const kj::Exception&) {
+            if (!record->start->canceled) throw;
+            refuse(Refusal::LEASE_EXPIRED);
+            co_return;
+          }
           if (!received) {
             refuse(Admission::Clock::now() >= deadline ? Refusal::LEASE_EXPIRED : Refusal::FENCED);
             co_return;
@@ -10040,7 +10052,6 @@ public:
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
       if (sql) scope->sqlCancellation = server.sqlCancellations.track(budgetTicket, attempt);
-      auto budget = server.retainDurableBudget(budgetTicket);
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
       const auto remaining = deadline - Admission::Clock::now();
