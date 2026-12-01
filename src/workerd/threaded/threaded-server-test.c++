@@ -2464,61 +2464,73 @@ KJ_TEST("the maintenance pass's snapshot leaves an idle resident evictable") {
   KJ_EXPECT(snapshot[0].expired(), "an evicted resident leaves the snapshot");
 }
 
-KJ_TEST("subrequest quotas, recursive bindings, release wakeup and cancellation") {
-  kj::EventLoop loop;
-  kj::WaitScope waitScope(loop);
-  SubrequestBudget budget(512, 16);
-  auto parent = std::make_shared<uint32_t>(0);
-  std::vector<std::unique_ptr<SubrequestPermit>> bindings;
-  for (unsigned i = 0; i < 15; ++i) {
-    auto permit = std::make_unique<SubrequestPermit>(budget, parent, "a", false);
-    permit->acquire().wait(waitScope);
-    bindings.push_back(std::move(permit));
+KJ_TEST("child subrequest memory and descriptors admit recursive calls and return credit") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  auto& waitScope = state.io.waitScope;
+  auto& budget = server.subrequestBudget;
+  const auto baseline = server.resources->memoryReserved.load();
+  constexpr uint64_t bytes = 16 * 1024;
+
+  {
+    // Bindings can coexist with a nested egress request when resources fit.
+    // Neither the former per-invocation count nor a tenant share gates them.
+    std::vector<std::unique_ptr<SubrequestPermit>> bindings;
+    for (uint i = 0; i < 33; ++i) {
+      bindings.push_back(std::make_unique<SubrequestPermit>(server, bytes));
+    }
+    SubrequestPermit nestedEgress(server, bytes);
+    KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
-  auto child = std::make_shared<uint32_t>(0);
-  SubrequestPermit childEgress(budget, child, "a", true);
-  auto childReady = childEgress.acquire();
-  KJ_EXPECT(childReady.poll(waitScope));
-  childReady.wait(waitScope);
-  KJ_EXPECT(budget.tenants["a"] == 1 && *parent == 15 && *child == 1);
+  KJ_EXPECT(budget.active.load() == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
 
-  SubrequestBudget small(1, 16);
-  auto invocation = std::make_shared<uint32_t>(0);
-  auto active = std::make_unique<SubrequestPermit>(small, invocation, "a", true);
-  active->acquire().wait(waitScope);
-  SubrequestPermit queued(small, invocation, "a", true);
-  auto pending = queued.acquire();
-  KJ_EXPECT(!pending.poll(waitScope) && small.waiters.size() == 1);
-  active.reset();
-  pending.wait(waitScope);
-  KJ_EXPECT(small.active.load() == 1 && small.waiters.empty());
-  SubrequestPermit canceled(small, invocation, "a", true);
-  auto abandoned = canceled.acquire();
-  KJ_EXPECT(!abandoned.poll(waitScope) && small.waiters.size() == 1);
-  abandoned = nullptr;
-  KJ_EXPECT(small.waiters.empty());
+  {
+    KJ_REQUIRE(server.resources->admissionMaximum > baseline + bytes);
+    const auto remaining = server.resources->admissionMaximum - baseline;
+    SubrequestPermit held(server, remaining - bytes);
+    auto canceled = kj::Promise<void>(kj::NEVER_DONE)
+        .attach(std::make_unique<SubrequestPermit>(server, bytes));
+    KJ_EXPECT(!canceled.poll(waitScope));
+    KJ_EXPECT(budget.active.load() == 2);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
+    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE("child subrequest memory", SubrequestPermit(server, 1));
+    KJ_EXPECT(budget.active.load() == 2 && budget.rejected.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
 
-  // Without a per-tenant limit no per-tenant count is kept.
-  SubrequestBudget unlimited(512, 0);
-  auto calls = std::make_shared<uint32_t>(0);
-  SubrequestPermit egress(unlimited, calls, "a", true);
-  egress.acquire().wait(waitScope);
-  KJ_EXPECT(unlimited.tenants.empty() && unlimited.active.load() == 1 && egress.tenant.empty());
-
-  SubrequestBudget perCall(512, 128);
-  auto one = std::make_shared<uint32_t>(0);
-  std::vector<std::unique_ptr<SubrequestPermit>> held;
-  for (unsigned i = 0; i < 32; ++i) {
-    auto permit = std::make_unique<SubrequestPermit>(perCall, one, "a", false);
-    permit->acquire().wait(waitScope);
-    held.push_back(std::move(permit));
+    canceled = nullptr;
+    KJ_EXPECT(budget.active.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum - bytes);
+    SubrequestPermit replacement(server, bytes);
+    KJ_EXPECT(budget.active.load() == 2 && budget.rejected.load() == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() == server.resources->admissionMaximum);
   }
-  SubrequestPermit extra(perCall, one, "a", false);
-  auto waiting = extra.acquire();
-  KJ_EXPECT(!waiting.poll(waitScope));
-  held.pop_back();
-  waiting.wait(waitScope);
-  KJ_EXPECT(*one == 32);
+  KJ_EXPECT(budget.active.load() == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
+
+  {
+    auto& network = state.io.provider->getNetwork();
+    auto listener = network.parseAddress("127.0.0.1", 0).wait(waitScope)->listen();
+    SubrequestAddress address(server,
+        network.parseAddress("127.0.0.1", listener->getPort()).wait(waitScope));
+    server.ordinaryDescriptorBudget = 1;
+    auto stream = address.connect().wait(waitScope);
+    auto peer = listener->accept().wait(waitScope);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE(
+        "child subrequest descriptors", address.connect().wait(waitScope));
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1 && budget.rejected.load() == 2);
+    stream = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+    auto replacement = address.connect().wait(waitScope);
+    auto replacementPeer = listener->accept().wait(waitScope);
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+  }
+  KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+  KJ_EXPECT(budget.active.load() == 0 && budget.rejected.load() == 2);
+  KJ_EXPECT(server.resources->memoryReserved.load() == baseline);
 }
 
 KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
