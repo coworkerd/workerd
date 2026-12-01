@@ -559,6 +559,116 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
 }
 
+KJ_TEST("an established durable open waits for copy reset without claiming an event") {
+  using Admission = server::DurableAdmission;
+  using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+  using Refusal = threaded::rpc::NativeExecutionRefusal;
+  using Action = server::DurablePressure::Action;
+  ThreadedServer server{
+    1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
+  server.ready = true;
+  auto home = std::make_unique<ThreadedServer::Thread>();
+  kj::AutoCloseFd homeWake(home->wake);
+  home->homeId = 1;
+  home->home.emplace();
+  auto& pressure = home->home->pressure;
+  server.durableHomes.emplace(1, std::move(home));
+  ThreadState state;
+  state.durableHome = 1;
+
+  const auto namespaceId = digest("namespace"_kj.asBytes());
+  const auto objectId = digest("object"_kj.asBytes());
+  const Admission::Key key{namespaceId, objectId};
+  const Admission::Open pin{1, 1, 1, 1, "definition", "Store"};
+  auto& admission = *server.durableAdmission;
+  const auto now = Admission::Clock::now();
+  const auto deadline = now + std::chrono::seconds(3);
+  auto initial = admission.queue(key, pin, 0, deadline, now).ticket;
+  KJ_REQUIRE(initial.has_value());
+  KJ_REQUIRE(admission.publishHome(initial->tree, 1));
+  KJ_REQUIRE(admission.begin(*initial, 1, key, pin, now) == Admission::Delivery::ACCEPTED);
+  KJ_REQUIRE(admission.beginReset(initial->tree, 1));
+  state.durableRoots[initial->tree].resetting = true;
+  KJ_REQUIRE(pressure.sample(true, true, false) == Action::CLOSE_PLACEMENT);
+  KJ_REQUIRE(pressure.sample(true, true, false) == Action::RESET);
+
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+      server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+  auto setAttempt = [&](auto attempt, uint64_t sequence) {
+    endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId("fixture-read");
+  };
+  auto open = [&](uint64_t sequence, uint64_t dataEpoch, uint64_t expiresNs) {
+    auto request = session.openRequest();
+    setAttempt(request.initAttempt(), sequence);
+    request.setCfBlobJson(kj::str(R"({"invocationId":"fixture-read","durableTestRoute":{
+        "namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+        R"(","uniqueKey":"fixture-key","storageId":")", objectId.c_str(),
+        R"(","generation":"1","dataEpoch":")", dataEpoch,
+        R"(","shardEpoch":"1","openId":"1","definition":"definition","className":"Store",
+        "invocationId":"fixture-read","expiresMonotonicNs":")", expiresNs, "\"}}"));
+    return request.send().dropPipeline();
+  };
+  auto& wait = state.io.waitScope;
+  const auto expiresNs = nowNs() + 2'000'000'000;
+  const auto before = admission.state();
+  auto pending = open(1, 1, expiresNs);
+  KJ_REQUIRE(!pending.poll(wait));
+  KJ_EXPECT(state.durableReopenWaiters == 1);
+  KJ_EXPECT(admission.state().active == before.active && admission.state().waiting == before.waiting);
+  KJ_EXPECT(admission.state().reserved.memory > before.reserved.memory);
+  KJ_EXPECT(admission.state().reserved.descriptors == before.reserved.descriptors);
+
+  auto cancel = session.cancelRequest();
+  setAttempt(cancel.initAttempt(), 1);
+  KJ_EXPECT(cancel.send().wait(wait).getDisposition() == Disposition::BEFORE_EXECUTION);
+  auto canceledReply = pending.wait(wait);
+  KJ_REQUIRE(canceledReply.getResult().isRefused());
+  KJ_EXPECT(canceledReply.getResult().getAttempt().getSequence() == 1);
+  KJ_EXPECT(canceledReply.getResult().getAttempt().getInvocationId() == "fixture-read"_kj);
+  KJ_EXPECT(canceledReply.getResult().getRefused().getReason() == Refusal::LEASE_EXPIRED);
+  KJ_EXPECT(state.durableReopenWaiters == 0 && admission.state().reserved == before.reserved);
+
+  auto staleReply = open(2, 2, expiresNs).wait(wait);
+  KJ_REQUIRE(staleReply.getResult().isRefused());
+  KJ_EXPECT(staleReply.getResult().getRefused().getReason() == Refusal::FENCED);
+  auto expiredReply = open(3, 1, nowNs() - 1).wait(wait);
+  KJ_REQUIRE(expiredReply.getResult().isRefused());
+  KJ_EXPECT(expiredReply.getResult().getRefused().getReason() == Refusal::LEASE_EXPIRED);
+  KJ_EXPECT(state.durableReopenWaiters == 0 && admission.state().reserved == before.reserved);
+
+  auto duringClose = open(4, 1, expiresNs);
+  KJ_REQUIRE(!duringClose.poll(wait));
+  KJ_REQUIRE(state.durableReopenWaiters == 1);
+  KJ_REQUIRE(admission.complete(*initial, 1));
+  KJ_REQUIRE(admission.releaseTree(initial->tree, 1));
+  state.durableRoots.erase(initial->tree);
+  KJ_EXPECT(!duringClose.poll(wait));
+  KJ_REQUIRE(state.durableCopyAvailability.has_value());
+
+  // A different epoch may claim the object before this open wakes.
+  auto replacementPin = pin;
+  ++replacementPin.dataEpoch;
+  auto replacement = admission.queue(key, replacementPin, 0, deadline, now).ticket;
+  KJ_REQUIRE(replacement.has_value());
+  KJ_REQUIRE(admission.publishHome(replacement->tree, 2));
+  pressure.closed();
+  state.durableCopyAvailability->notification.fulfiller->fulfill(true);
+  state.durableCopyAvailability.reset();
+  auto movedReply = duringClose.wait(wait);
+  KJ_REQUIRE(movedReply.getResult().isRefused());
+  KJ_EXPECT(movedReply.getResult().getAttempt().getSequence() == 4);
+  KJ_EXPECT(movedReply.getResult().getRefused().getReason() == Refusal::FENCED);
+  KJ_EXPECT(state.durableReopenWaiters == 0);
+  KJ_EXPECT(admission.state().active == 0 && admission.state().waiting == 1);
+  KJ_EXPECT(admission.cancel(*replacement) == Admission::Cancellation::RELEASED);
+  KJ_REQUIRE(admission.stopIdleTree(replacement->tree, 2));
+  KJ_REQUIRE(admission.releaseTree(replacement->tree, 2));
+  KJ_EXPECT(admission.state().reserved == Admission::Resources{});
+}
+
 KJ_TEST("parent control interrupts only its matching synchronous SQL transaction") {
   NativeSqlCancellations cancellations;
   NativeExecutionControls control;

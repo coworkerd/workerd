@@ -2304,11 +2304,14 @@ struct ThreadState {
   };
   std::map<uint64_t, std::weak_ptr<WalPreparation>> preparingWal;
   std::map<uint64_t, std::map<uint64_t, std::weak_ptr<DurableAttemptScope>>> durableAttempts;
-  struct DurableTreeAvailability {
-    DurableTreeAvailability(): ready(notification.promise.fork()) {}
+  struct DurableAvailability {
+    DurableAvailability(): ready(notification.promise.fork()) {}
     kj::PromiseFulfillerPair<bool> notification = kj::newPromiseAndFulfiller<bool>();
     kj::ForkedPromise<bool> ready;
   };
+  std::optional<DurableAvailability> durableCopyAvailability;
+  // A closing tree may disappear before its open can reenter admission.
+  size_t durableReopenWaiters = 0;
   struct DurableRoot {
     kj::Own<Worker::Actor> actor;
     std::shared_ptr<DurableTreeContext> tree;
@@ -2334,7 +2337,7 @@ struct ThreadState {
     std::shared_ptr<SocketAdoption> adopting;
     bool socketsRestored = false;
     kj::Maybe<kj::Promise<void>> broken;
-    std::optional<DurableTreeAvailability> availability;
+    std::optional<DurableAvailability> availability;
   };
   std::map<Worker::Actor *, uint64_t> durableActorTrees;
   std::map<uint64_t, DurableRoot> durableRoots;
@@ -5052,6 +5055,10 @@ struct ThreadedServer {
       if (home.reservedTrees == 0) home.definition.clear();
       if (home.pressure.resetting()) durableIsolateResets.fetch_add(1);
       home.pressure.closed();
+      if (state.durableCopyAvailability) {
+        state.durableCopyAvailability->notification.fulfiller->fulfill(true);
+        state.durableCopyAvailability.reset();
+      }
     }
     if (drained || releaseCopy) {
       state.retiredActors = false;
@@ -6319,6 +6326,7 @@ struct ThreadedServer {
       if (!hasColdLookup) state.coldExecutionLookupUntil = kj::none;
       std::lock_guard lock(durableRoutingMutex);
       if (thread.home->executionSockets.empty() && state.coldExecutionHandoffs == 0 && !hasColdLookup &&
+          state.durableReopenWaiters == 0 &&
           !state.durableSlot && !state.durableLoad &&
           state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
@@ -10292,6 +10300,22 @@ public:
       KJ_REQUIRE(deadlineNs <= uint64_t(INT64_MAX), "invalid native durable deadline");
       const auto deadline = Admission::Time(std::chrono::duration_cast<Admission::Clock::duration>(
           std::chrono::nanoseconds(deadlineNs)));
+      const auto recoveryBy = std::min(deadline, Admission::Clock::now() + std::chrono::seconds(5));
+      const bool canWaitForCopy = !database && !alarm && !field(input, "durableSocket").isObject() &&
+          (handoff == nullptr || !handoff->pending);
+      bool heldHome = false;
+      bool waitingThroughReset = false;
+      auto holdHome = [&] {
+        if (heldHome) return;
+        ++state.durableReopenWaiters;
+        heldHome = true;
+      };
+      auto releaseHome = [&] {
+        if (!heldHome) return;
+        --state.durableReopenWaiters;
+        heldHome = false;
+      };
+      KJ_DEFER(releaseHome());
       auto budget = server.retainDurableBudget(budgetTicket);
       auto scope = std::make_shared<DurableAttemptScope>();
       scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
@@ -10316,7 +10340,7 @@ public:
         }
         kj::Maybe<kj::Promise<bool>> admissionReady;
         kj::Own<ExecutionTransportCredit> waiterCredit;
-        auto waitUntil = deadline;
+        auto waitUntil = waitingThroughReset ? recoveryBy : deadline;
         const char* retirementRefusal = nullptr;
         {
           std::lock_guard lock(server.durableRoutingMutex);
@@ -10327,14 +10351,45 @@ public:
           auto found = server.durableHomes.find(state.durableHome);
           if (found == server.durableHomes.end() || state.durableHome != endpoint.owner ||
               found->second->home->stopping || found->second->home->reclaiming ||
-              found->second->home->releaseWarmCopy || found->second->home->pressure.resetting()) {
+              found->second->home->releaseWarmCopy) {
             refuse(Refusal::FENCED);
             co_return;
           }
           const auto now = Admission::Clock::now();
-          auto admission = server.durableAdmission->queueForHome(
-              route.key, route.open, state.durableHome, bytes, deadline, now, true, database, true);
-          if (!admission.ticket) {
+          auto closingRoot = [&]() -> ThreadState::DurableRoot* {
+            const auto closing = server.durableAdmission->closingTreeForHome(
+                route.key, route.open, state.durableHome);
+            if (!closing) return nullptr;
+            const auto root = state.durableRoots.find(*closing);
+            if (root == state.durableRoots.end() || root->second.closeRequested ||
+                root->second.admissionClosing) return nullptr;
+            return &root->second;
+          };
+          if (waitingThroughReset && now >= recoveryBy) {
+            refuse(now >= deadline ? Refusal::LEASE_EXPIRED : Refusal::UNAVAILABLE);
+            co_return;
+          }
+          if (found->second->home->pressure.resetting()) {
+            const auto* root = closingRoot();
+            // An open already waiting for this tree can follow the copy after
+            // the tree returns its routing credit. Recheck any replacement tree.
+            if (!canWaitForCopy || (!(root && root->resetting) &&
+                (!heldHome || server.durableAdmission->hasTree(route.key)))) {
+              refuse(Refusal::FENCED);
+              co_return;
+            }
+            if (now >= recoveryBy) {
+              refuse(now >= deadline ? Refusal::LEASE_EXPIRED : Refusal::UNAVAILABLE);
+              co_return;
+            }
+            holdHome();
+            waitingThroughReset = true;
+            waitUntil = recoveryBy;
+            if (!state.durableCopyAvailability) state.durableCopyAvailability.emplace();
+            admissionReady = state.durableCopyAvailability->ready.addBranch();
+          } else if (auto admission = server.durableAdmission->queueForHome(
+                         route.key, route.open, state.durableHome, bytes, deadline, now, true, database, true);
+                     !admission.ticket) {
             if (admission.status == Admission::Status::OVERLOADED) {
               const auto reason = admission.refusal != nullptr ? admission.refusal : "";
               if (!admission.newTreeCapacityRefused) {
@@ -10360,7 +10415,7 @@ public:
               auto signal = kj::newPromiseAndCrossThreadFulfiller<bool>();
               server.objectRetirementWaiter = kj::mv(signal.fulfiller);
               admissionReady = kj::mv(signal.promise);
-              waitUntil = std::min(deadline, now + std::chrono::seconds(1) + OBJECT_ADMISSION_WAL_WAIT);
+              waitUntil = std::min(waitUntil, now + std::chrono::seconds(1) + OBJECT_ADMISSION_WAL_WAIT);
               retirementRefusal = reason;
               waitedForObjectRetirement = true;
             } else if (admission.status == Admission::Status::EXPIRED) {
@@ -10369,29 +10424,19 @@ public:
             } else {
               // Idle retirement and resource resets fence this tree during teardown.
               // Keep the open on its current home while that exact tree settles.
-              const auto closing = server.durableAdmission->closingTreeForHome(
-                  route.key, route.open, state.durableHome);
-              auto root = closing ? state.durableRoots.find(*closing) : state.durableRoots.end();
-              if (root == state.durableRoots.end() || root->second.closeRequested || root->second.admissionClosing ||
-                  (admission.status != Admission::Status::RETIRING && !root->second.resetting)) {
+              auto* root = closingRoot();
+              if (root == nullptr || (admission.status != Admission::Status::RETIRING && !root->resetting)) {
                 refuse(Refusal::FENCED);
                 co_return;
               }
-              if (!root->second.availability) root->second.availability.emplace();
-              admissionReady = root->second.availability->ready.addBranch();
+              if (canWaitForCopy) {
+                holdHome();
+                waitingThroughReset |= root->resetting;
+                if (waitingThroughReset) waitUntil = recoveryBy;
+              }
+              if (!root->availability) root->availability.emplace();
+              admissionReady = root->availability->ready.addBranch();
             }
-            const Admission::Resources amount{.memory = bytes + 4096};
-            waiterCredit = kj::heap<ExecutionTransportCredit>([&server = server, amount] {
-              std::lock_guard lock(server.durableRoutingMutex);
-              server.durableAdmission->releaseAuxiliary(amount);
-            });
-            if (auto blocked = server.durableAdmission->auxiliaryRefusal(amount)) {
-              if (retirementRefusal != nullptr) server.durableAdmission->recordOverload();
-              refuseAdmission(blocked);
-              co_return;
-            }
-            KJ_ASSERT(server.durableAdmission->reserveAuxiliary(amount));
-            waiterCredit->held = true;
           } else {
             const char* placementRefusal = nullptr;
             const auto placement = server.reserveDurableHome(
@@ -10411,6 +10456,20 @@ public:
               server.databaseHomePreferredUntil = {};
             }
             reserved = *admission.ticket;
+          }
+          if (admissionReady != kj::none) {
+            const Admission::Resources amount{.memory = bytes + 4096};
+            waiterCredit = kj::heap<ExecutionTransportCredit>([&server = server, amount] {
+              std::lock_guard lock(server.durableRoutingMutex);
+              server.durableAdmission->releaseAuxiliary(amount);
+            });
+            if (auto blocked = server.durableAdmission->auxiliaryRefusal(amount)) {
+              if (retirementRefusal != nullptr) server.durableAdmission->recordOverload();
+              refuseAdmission(blocked);
+              co_return;
+            }
+            KJ_ASSERT(server.durableAdmission->reserveAuxiliary(amount));
+            waiterCredit->held = true;
           }
         }
         KJ_IF_SOME(stillWaiting, admissionReady) {
@@ -10433,6 +10492,8 @@ public:
           if (!received) {
             if (Admission::Clock::now() >= deadline) {
               refuse(Refusal::LEASE_EXPIRED);
+            } else if (waitingThroughReset && Admission::Clock::now() >= recoveryBy) {
+              refuse(Refusal::UNAVAILABLE);
             } else if (retirementRefusal != nullptr) {
               std::lock_guard lock(server.durableRoutingMutex);
               server.durableAdmission->recordOverload();
@@ -10444,6 +10505,7 @@ public:
           }
         }
       }
+      releaseHome();
       if (handoff != nullptr) handoff->claimed();
       state.coldExecutionLookupUntil = kj::none;
       const auto ticket = *reserved;
@@ -10487,7 +10549,8 @@ public:
       if (sql) scope->sqlCancellation = server.sqlCancellations.track(budgetTicket, attempt);
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
-      const auto remaining = deadline - Admission::Clock::now();
+      const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
+      const auto remaining = prepareBy - Admission::Clock::now();
       auto& timer = state.io.provider->getTimer();
       preparation = timer.timeoutAfter(
           std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
@@ -10508,9 +10571,16 @@ public:
           refuse(Refusal::STORAGE_CLOSE_UNCONFIRMED);
         } else if (Admission::Clock::now() >= deadline) {
           refuse(Refusal::LEASE_EXPIRED);
+        } else if (waitingThroughReset && Admission::Clock::now() >= recoveryBy) {
+          refuse(Refusal::UNAVAILABLE);
         } else {
           throw;
         }
+        co_return;
+      }
+      const auto preparedAt = Admission::Clock::now();
+      if (waitingThroughReset && preparedAt >= recoveryBy) {
+        refuse(preparedAt >= deadline ? Refusal::LEASE_EXPIRED : Refusal::UNAVAILABLE);
         co_return;
       }
       budgetAccepted = budgetTicket != 0;
