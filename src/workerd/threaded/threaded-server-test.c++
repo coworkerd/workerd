@@ -721,7 +721,10 @@ KJ_TEST("a durable session prepares its pending open on the same home after copy
       server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
   constexpr auto source = R"(
     import { DurableObject } from 'cloudflare:workers';
-    export class Store extends DurableObject { fetch() { return new Response('reopened'); } }
+    export class Store extends DurableObject {
+      deliveries = 0;
+      fetch() { return new Response('reopened:' + ++this.deliveries); }
+    }
     export default { fetch() { return new Response('ok'); } };
   )"_kj;
   JsonDoc descriptor(kj::str(R"({"invocationId":"after-reset","workerId":"test/reopen","versionId":"v1","format":"v1",
@@ -765,7 +768,8 @@ KJ_TEST("a durable session prepares its pending open on the same home after copy
   state.durableCopyAvailability.reset();
 
   {
-    auto reply = state.io.provider->getTimer().timeoutAfter(3 * kj::SECONDS, kj::mv(result)).wait(wait);
+    auto& timer = state.io.provider->getTimer();
+    auto reply = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(result)).wait(wait);
     KJ_REQUIRE(reply.getResult().isPrepared());
     const auto echoed = reply.getResult().getAttempt();
     KJ_EXPECT(ExecutionEndpoint::read(echoed.getEndpoint()) == endpoint);
@@ -775,7 +779,17 @@ KJ_TEST("a durable session prepares its pending open on the same home after copy
     KJ_EXPECT(!state.durableRoots.contains(previous->tree));
     KJ_EXPECT(state.durableRoots.size() == 1 && state.durableReopenWaiters == 0);
     KJ_EXPECT(server.durableRegistrations.empty() && home.registeredTrees == 0);
+
+    auto dispatcher = reply.getResult().getPrepared().getDispatcher();
+    auto service = timer.timeoutAfter(3 * kj::SECONDS, dispatcher.getHttpServiceRequest().send()).wait(wait).getHttp();
+    auto httpService = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*httpService);
+    auto request = client->request(kj::HttpMethod::GET, "http://test/reopen", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(request.response)).wait(wait);
+    KJ_EXPECT(response.statusCode == 200);
+    KJ_EXPECT(timer.timeoutAfter(3 * kj::SECONDS, response.body->readAllText()).wait(wait) == "reopened:1"_kj);
   }
+  wait.poll();
   KJ_EXPECT(admission.state().active == 0 && admission.state().waiting == 0);
 }
 
