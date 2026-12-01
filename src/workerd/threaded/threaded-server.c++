@@ -2206,6 +2206,7 @@ struct IncomingExecutionSocket {
   ExecutionEndpoint endpoint;
   bool coldDurableHome = false;
   bool reuseRegisteredSession = false;
+  kj::Own<ExecutionTransportCredit> firstOrdinaryOpen;
 };
 
 struct PendingOrdinaryRegistration {
@@ -3156,6 +3157,7 @@ struct ThreadedServer {
     // mailbox callback only takes this owner's lock.
     std::mutex mailboxMutex;
     std::vector<Call> incoming;
+    std::atomic<uint64_t> unclaimedRegistrations{0};
     std::vector<IncomingExecutionSocket> executionSockets;
     uint64_t inFlight = 0;
     uint64_t idleSince = nowNs();
@@ -5134,7 +5136,7 @@ struct ThreadedServer {
     for (auto& [_, owner]: ordinaryOwners) {
       if (!owner->published) continue;
       std::lock_guard ownerLock(owner->mailboxMutex);
-      if (owner->inFlight != 0) continue;
+      if (owner->inFlight != 0 || owner->unclaimedRegistrations != 0) continue;
       if (!owner->detaching) {
         owner->detaching = true;
         wakeOwner(*owner);
@@ -5625,12 +5627,18 @@ struct ThreadedServer {
       return RegistrationResource::DESCRIPTORS;
     auto credit = alreadyReserved ? kj::mv(joinWait->value().credit) : reserveSocket();
     if (credit.get() == nullptr) return RegistrationResource::MEMORY;
+    auto first = kj::heap<ExecutionTransportCredit>([&owner] {
+      if (--owner.unclaimedRegistrations == 0) wakeOwner(owner);
+    });
     auto& pending = owner.executionSockets.emplace_back();
     KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
     wakeOwner(owner);
     endpoint.owner = owner.executionOwner;
     endpoint.ownerIncarnation = owner.generation;
-    pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};
+    ++owner.unclaimedRegistrations;
+    first->held = true;
+    pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
+      false, false, kj::mv(first)};
     return std::nullopt;
   }
 
@@ -5898,7 +5906,7 @@ struct ThreadedServer {
   bool retireOrdinaryIfQuiet(OrdinaryOwner& owner) {
     std::lock_guard directory(registryMutex);
     std::lock_guard lock(owner.mailboxMutex);
-    if (!owner.published || owner.inFlight != 0) return false;
+    if (!owner.published || owner.inFlight != 0 || owner.unclaimedRegistrations != 0) return false;
     if (owner.shrinking || !owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
     if (!owner.detaching) {
       const auto now = nowNs();
@@ -9860,9 +9868,11 @@ class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionS
 public:
   RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
       ExecutionEndpoint endpoint, std::shared_ptr<ExecutionAbort> session,
-      ColdExecutionHandoff* handoff = nullptr, std::shared_ptr<coworkerd::native::BulkTransport> bulk = {})
+      ColdExecutionHandoff* handoff = nullptr, std::shared_ptr<coworkerd::native::BulkTransport> bulk = {},
+      kj::Own<ExecutionTransportCredit> firstOrdinaryOpen = {})
       : server(server), state(state), owner(owner), endpoint(endpoint),
-        session(std::move(session)), handoff(handoff), bulk(std::move(bulk)) {}
+        session(std::move(session)), handoff(handoff), bulk(std::move(bulk)),
+        firstOrdinaryOpen(kj::mv(firstOrdinaryOpen)) {}
 
   kj::Promise<void> open(OpenContext context) override {
     using Refusal = threaded::rpc::NativeExecutionRefusal;
@@ -9886,6 +9896,9 @@ public:
       refuse(Refusal::FENCED);
       co_return;
     }
+    // The accept loop owns the registration until this authenticated open is
+    // refused or has transferred its claim to the ordinary attempt.
+    KJ_DEFER(firstOrdinaryOpen = nullptr);
     if (!server.ready.load(std::memory_order_acquire) ||
         server.executionDraining.load(std::memory_order_acquire)) {
       refuse(Refusal::RETIRING);
@@ -10268,6 +10281,7 @@ private:
   std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
   ColdExecutionHandoff* const handoff;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
+  kj::Own<ExecutionTransportCredit> firstOrdinaryOpen;
   uint64_t lastSequence = 0;
   bool observingDrain = false;
 };
@@ -10403,7 +10417,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     }
     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
-            *this, state, ordinary, endpoint, closed, handoff ? &*handoff : nullptr, std::move(bulk))));
+            *this, state, ordinary, endpoint, closed, handoff ? &*handoff : nullptr, std::move(bulk),
+            kj::mv(incoming.firstOrdinaryOpen))));
     KJ_DEFER({
       if (observed) observed->sample = kj::none;
       closed->cancel(KJ_EXCEPTION(DISCONNECTED, "native execution session closed"));

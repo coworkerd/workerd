@@ -948,9 +948,19 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_EXPECT(owner.executionSockets.front().socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
   KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
-  owner.executionSockets.clear();
+  // The run loop takes this batch before checking the idle owner. Until the
+  // first matching Open or disconnect, neither reclaimer can retire it.
+  std::vector<IncomingExecutionSocket> handedOff;
+  handedOff.swap(owner.executionSockets);
+  owner.loaded = false;
+  KJ_EXPECT(owner.unclaimedRegistrations == 1);
+  KJ_EXPECT(!server.retireOrdinaryIfQuiet(owner));
+  KJ_EXPECT(!server.retireIdleOrdinaryOwners());
+  handedOff.clear();
+  KJ_EXPECT(owner.unclaimedRegistrations == 0);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors);
   KJ_EXPECT(server.resources->memoryReserved.load() == memory);
+  KJ_EXPECT(server.retireOrdinaryIfQuiet(owner));
 }
 
 KJ_TEST("a parked ordinary call stops waiting when its peer becomes readable") {
