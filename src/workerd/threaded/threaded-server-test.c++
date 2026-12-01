@@ -227,6 +227,22 @@ KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
   });
 }
 
+class OrdinaryDrainNotice final: public threaded::rpc::NativeExecutionDrainObserver::Server {
+public:
+  OrdinaryDrainNotice(ExecutionEndpoint expected, kj::Own<kj::PromiseFulfiller<void>> received)
+      : expected(std::move(expected)), received(kj::mv(received)) {}
+
+  kj::Promise<void> draining(DrainingContext context) override {
+    KJ_REQUIRE(ExecutionEndpoint::read(context.getParams().getEndpoint()) == expected);
+    received->fulfill();
+    return kj::READY_NOW;
+  }
+
+private:
+  ExecutionEndpoint expected;
+  kj::Own<kj::PromiseFulfiller<void>> received;
+};
+
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
   constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
@@ -338,8 +354,37 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
       KJ_EXPECT(reply.getResult().getAttempt().getSequence() == sequence);
       KJ_EXPECT(reply.getResult().isRefused());
     }
-    std::lock_guard lock(owner.mailboxMutex);
-    KJ_EXPECT(owner.inFlight == 1, "registration claims no ordinary invocation");
+    {
+      std::lock_guard lock(owner.mailboxMutex);
+      KJ_EXPECT(owner.inFlight == 1, "registration claims no ordinary invocation");
+    }
+    auto notice = kj::newPromiseAndFulfiller<void>();
+    auto observe = bootstrap.observeDrainRequest();
+    observe.setObserver(kj::heap<OrdinaryDrainNotice>(expected, kj::mv(notice.fulfiller)));
+    auto completion = observe.send();
+    node = nullptr;
+    const auto quietBy = timer.now() + 5 * kj::SECONDS;
+    for (;;) {
+      {
+        std::lock_guard lock(owner.mailboxMutex);
+        if (owner.inFlight == 0) break;
+      }
+      KJ_REQUIRE(timer.now() < quietBy, "the accepted call should finish before owner drain");
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+    }
+    KJ_REQUIRE(server.retireIdleOrdinaryOwners());
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(notice.promise)).wait(io.waitScope);
+    KJ_EXPECT(!owner.exited.load(), "the old owner stays alive until the node releases its session");
+    auto crossing = bootstrap.openRequest();
+    auto attempt = crossing.initAttempt();
+    expected.write(attempt.initEndpoint());
+    attempt.setSequence(3);
+    attempt.setInvocationId("ordinary-drain-probe");
+    auto refused = timer.timeoutAfter(5 * kj::SECONDS, crossing.send()).wait(io.waitScope);
+    KJ_REQUIRE(refused.getResult().isRefused());
+    KJ_EXPECT(refused.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+    KJ_EXPECT(refused.getResult().getAttempt().getInvocationId() == "ordinary-drain-probe");
+    timer.timeoutAfter(5 * kj::SECONDS, completion.ignoreResult()).wait(io.waitScope);
   }
   node = nullptr;
 

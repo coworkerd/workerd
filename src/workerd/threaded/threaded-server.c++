@@ -2236,6 +2236,8 @@ struct ThreadState {
   std::string_view ordinaryCopy;
   std::shared_ptr<Slot>* ordinaryResident = nullptr;
   std::atomic<bool>* ordinaryLoaded = nullptr;
+  kj::Maybe<kj::ForkedPromise<void>> ordinaryDrain;
+  bool ordinaryDraining = false;
   kj::Maybe<kj::Function<void(uint64_t)>> publishOrdinaryWorker;
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
@@ -5981,6 +5983,8 @@ struct ThreadedServer {
       }
     }
     auto& timer = state.io.provider->getTimer();
+    auto drain = kj::newPromiseAndFulfiller<void>();
+    state.ordinaryDrain = drain.promise.fork();
     startup.set_value(nullptr);
     for (;;) {
       std::vector<OrdinaryOwner::Call> incoming;
@@ -6014,7 +6018,13 @@ struct ThreadedServer {
               : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS;
         }
       }
-      if (checkRetirement && retireOrdinaryIfQuiet(owner)) break;
+      if (checkRetirement && !state.ordinaryDraining && retireOrdinaryIfQuiet(owner)) {
+        state.ordinaryDraining = true;
+        drain.fulfiller->fulfill();
+      }
+      // The node stops opening calls when it receives the notice. It keeps
+      // the socket while any submitted open, reply or invocation still owns it.
+      if (state.ordinaryDraining && state.executionPeers.empty()) break;
       for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket), &owner));
       for (auto& call: incoming) {
         if (call.queuedAt != 0) {
@@ -6025,6 +6035,7 @@ struct ThreadedServer {
         auto settled = kj::defer([&] { settleOrdinaryCall(owner, nowNs()); });
         state.tasks.add(startOrdinarySession(state, kj::mv(call.socket)).attach(kj::mv(settled)));
       }
+      if (state.ordinaryDraining) idleRemaining = kj::none;
       kj::byte notifications[256];
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
       KJ_IF_SOME(remaining, idleRemaining) {
@@ -9904,6 +9915,10 @@ public:
       refuse(Refusal::RETIRING);
       co_return;
     }
+    if (state.ordinaryDraining) {
+      refuse(Refusal::FENCED);
+      co_return;
+    }
     if (params.getCfBlobJson().size() == 0) {
       refuse(Refusal::UNAVAILABLE);
       co_return;
@@ -10248,7 +10263,11 @@ public:
     observingDrain = true;
     auto observer = context.getParams().getObserver();
     context.releaseParams();
-    co_await server.whenExecutionDraining(endpoint.sessionIncarnation);
+    auto draining = server.whenExecutionDraining(endpoint.sessionIncarnation);
+    KJ_IF_SOME(local, state.ordinaryDrain) {
+      draining = kj::mv(draining).exclusiveJoin(local.addBranch());
+    }
+    co_await draining;
     auto notification = observer.drainingRequest();
     endpoint.write(notification.initEndpoint());
     co_await notification.send();
@@ -10369,7 +10388,10 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
       co_return;
     }
-    KJ_DEFER(state.executionPeers.erase(peer));
+    KJ_DEFER({
+      state.executionPeers.erase(peer);
+      if (ordinary && state.ordinaryDraining) wakeOwner(*ordinary);
+    });
     endpoint.sessionIncarnation = ++nextExecutionSession;
     KJ_REQUIRE(endpoint.sessionIncarnation != 0, "native execution session incarnation exhausted");
     at->second.sessionIncarnation = endpoint.sessionIncarnation;
