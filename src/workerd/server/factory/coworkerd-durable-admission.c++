@@ -207,7 +207,7 @@ std::optional<uint64_t> DurableAdmission::closingTreeForHome(
   const auto object = objects.find(key);
   if (object == objects.end()) return std::nullopt;
   const auto& tree = trees.at(object->second);
-  if (tree.open != open || tree.home != home || !tree.closing || tree.idleClosing)
+  if (tree.open != open || tree.home != home || !tree.closing)
     return std::nullopt;
   return object->second;
 }

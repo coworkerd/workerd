@@ -2260,8 +2260,8 @@ struct ThreadState {
   };
   std::map<uint64_t, std::weak_ptr<WalPreparation>> preparingWal;
   std::map<uint64_t, std::map<uint64_t, std::weak_ptr<DurableAttemptScope>>> durableAttempts;
-  struct DurableResetClose {
-    DurableResetClose(): ready(notification.promise.fork()) {}
+  struct DurableTreeAvailability {
+    DurableTreeAvailability(): ready(notification.promise.fork()) {}
     kj::PromiseFulfillerPair<bool> notification = kj::newPromiseAndFulfiller<bool>();
     kj::ForkedPromise<bool> ready;
   };
@@ -2290,7 +2290,7 @@ struct ThreadState {
     std::shared_ptr<SocketAdoption> adopting;
     bool socketsRestored = false;
     kj::Maybe<kj::Promise<void>> broken;
-    std::optional<DurableResetClose> resetClose;
+    std::optional<DurableTreeAvailability> availability;
   };
   std::map<Worker::Actor *, uint64_t> durableActorTrees;
   std::map<uint64_t, DurableRoot> durableRoots;
@@ -4636,6 +4636,10 @@ struct ThreadedServer {
           if (!root.resetting && !root.closeRequested) {
             std::lock_guard lock(durableRoutingMutex);
             KJ_ASSERT(durableAdmission->resumeIdleTree(current->first, homeId));
+            if (root.availability) {
+              root.availability->notification.fulfiller->fulfill(true);
+              root.availability.reset();
+            }
             root.idle->eventFinished(now);
             continue;
           }
@@ -4743,7 +4747,7 @@ struct ThreadedServer {
       }
       current->second.stopFacets(nullptr);
       actor.shutdown(0);
-      if (root.resetClose) root.resetClose->notification.fulfiller->fulfill(!root.closeRequested);
+      if (root.availability) root.availability->notification.fulfiller->fulfill(!root.closeRequested);
       state.durableRoots.erase(current);
       if (waitForWal) {
         waitForAdmissionWal(state, tree, std::move(closingTree));
@@ -9925,7 +9929,7 @@ public:
       std::optional<Admission::Ticket> reserved;
       KJ_DEFER(if (reserved) server.settleDurableAttempt(state, *reserved, database));
       while (!reserved) {
-        kj::Maybe<kj::Promise<bool>> resetClose;
+        kj::Maybe<kj::Promise<bool>> treeReady;
         kj::Own<ExecutionTransportCredit> closeCredit;
         {
           std::lock_guard lock(server.durableRoutingMutex);
@@ -9961,12 +9965,13 @@ public:
               refuse(Refusal::LEASE_EXPIRED);
               co_return;
             }
-            // A resource reset keeps a tree fenced until its actor has closed.
-            // Keep the open on this home while that exact tree settles.
+            // Idle retirement and resource resets fence this tree during teardown.
+            // Keep the open on its current home while that exact tree settles.
             const auto closing = server.durableAdmission->closingTreeForHome(
                 route.key, route.open, state.durableHome);
             auto root = closing ? state.durableRoots.find(*closing) : state.durableRoots.end();
-            if (root == state.durableRoots.end() || !root->second.resetting || root->second.closeRequested) {
+            if (root == state.durableRoots.end() || root->second.closeRequested ||
+                (admission.status != Admission::Status::RETIRING && !root->second.resetting)) {
               refuse(Refusal::FENCED);
               co_return;
             }
@@ -9980,8 +9985,8 @@ public:
               co_return;
             }
             closeCredit->held = true;
-            if (!root->second.resetClose) root->second.resetClose.emplace();
-            resetClose = root->second.resetClose->ready.addBranch();
+            if (!root->second.availability) root->second.availability.emplace();
+            treeReady = root->second.availability->ready.addBranch();
           } else {
             const char* placementRefusal = nullptr;
             const auto placement = server.reserveDurableHome(
@@ -10003,7 +10008,7 @@ public:
             reserved = *admission.ticket;
           }
         }
-        KJ_IF_SOME(closing, resetClose) {
+        KJ_IF_SOME(closing, treeReady) {
           auto& timer = state.io.provider->getTimer();
           const auto remaining = deadline - Admission::Clock::now();
           const auto received = co_await kj::mv(closing)
