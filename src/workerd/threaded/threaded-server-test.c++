@@ -1357,9 +1357,9 @@ struct ObjectAdmissionFixture {
       .treesPerCopy = 2, .placementBytes = 64, .busyThreshold = std::chrono::seconds(3),
     }};
 
-  explicit ObjectAdmissionFixture(uint32_t target = 2) {
+  explicit ObjectAdmissionFixture(uint32_t target = 2, uint64_t memory = 256) {
     server.durableAdmission.emplace(Admission::Limits{
-      .capacity = {.threads = 3, .descriptors = 32, .memory = 256},
+      .capacity = {.threads = 3, .descriptors = 32, .memory = memory},
       .tree = {.descriptors = 3, .memory = 16},
       .event = {.descriptors = 1, .memory = 4},
       .residentTarget = target,
@@ -1405,6 +1405,104 @@ struct ObjectAdmissionFixture {
     KJ_REQUIRE(server.finishDurable(ticket, false, lastUse));
   }
 };
+
+KJ_TEST("a registered first open keeps its home while later registrations see the reserved slots") {
+  using Admission = ObjectAdmissionFixture::Admission;
+  using Placement = ThreadedServer::HomePlacement;
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  auto first = test.route("first", "shared-definition");
+  const auto second = test.route("second", "shared-definition");
+  const auto third = test.route("third", "shared-definition");
+  const auto other = test.route("other", "different-definition");
+  kj::Own<DurableRegistrationHandoff> firstWaiter;
+
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    KJ_REQUIRE(server.findDurableHome(first, false, test.now) == 1);
+    firstWaiter = server.holdDurableRegistration(first, 1, test.lease, 24, nullptr);
+    KJ_EXPECT(server.findDurableHome(other, false, test.now) == 2);
+    KJ_REQUIRE(server.findDurableHome(second, false, test.now) == 1);
+    server.bindDurableRegistration(second, 1, test.lease, 24);
+    // A new selection now takes another home even though neither open has run.
+    KJ_EXPECT(server.findDurableHome(third, false, test.now) == 2);
+    KJ_EXPECT(server.findDurableHome(first, false, test.now) == 2);
+
+    auto wrong = first;
+    ++wrong.open.dataEpoch;
+    const auto stale = table.queueForHome(wrong.key, wrong.open, 1, 0, test.lease, test.now, true);
+    KJ_REQUIRE(stale.ticket.has_value());
+    const char* refusal = nullptr;
+    KJ_EXPECT(server.reserveDurableHome(wrong, *stale.ticket, false, test.now, refusal, 1) == Placement::REFUSED);
+    KJ_EXPECT(kj::StringPtr(refusal) == "home-changed");
+    KJ_REQUIRE(table.refuseWaiting(*stale.ticket, false));
+    KJ_REQUIRE(table.releaseUnassigned(stale.ticket->tree));
+
+    const auto open = table.queueForHome(first.key, first.open, 1, 0, test.lease, test.now, true);
+    KJ_REQUIRE(open.ticket.has_value());
+    refusal = nullptr;
+    KJ_REQUIRE(server.reserveDurableHome(first, *open.ticket, false, test.now, refusal, 1) == Placement::PLACED);
+    KJ_EXPECT(table.assignedHome(first.key, first.open) == 1);
+    KJ_EXPECT(table.queueForHome(first.key, first.open, 2, 0, test.lease, test.now, true).status == Admission::Status::STALE);
+    KJ_EXPECT(!server.durableRegistrations.contains(first.key));
+    KJ_EXPECT(server.durableHomes.at(1)->home->registeredTrees == 1);
+    KJ_EXPECT(table.state().reserved.memory == 16 + 4 + 24);
+  }
+
+  firstWaiter = nullptr;
+  KJ_EXPECT(table.state().reserved.memory == 16 + 4 + 24);
+
+  server.expireDurableAdmissions(test.lease);
+  KJ_EXPECT(server.durableRegistrations.empty());
+  KJ_EXPECT(server.durableHomes.at(1)->home->registeredTrees == 0);
+  KJ_EXPECT(table.state().reserved.memory == 16);
+}
+
+KJ_TEST("durable registration credit follows the lookup socket, session and lease") {
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  const auto route = test.route("first");
+  constexpr uint64_t base = 24;
+  constexpr auto holder = ThreadedServer::DURABLE_REGISTRATION_HOLDER_BYTES;
+  auto hold = [&](auto now, auto until) {
+    std::lock_guard lock(server.durableRoutingMutex);
+    return server.holdDurableRegistration(route, 1, until, base,
+        server.findDurableRegistration(route.key, now));
+  };
+
+  auto abandoned = hold(test.now, test.lease);
+  KJ_EXPECT(table.state().reserved.memory == base + holder);
+  abandoned = nullptr;
+  KJ_EXPECT(server.durableRegistrations.empty());
+  KJ_EXPECT(table.state().reserved.memory == 0);
+
+  auto primary = hold(test.now, test.lease);
+  auto lookup = hold(test.now, test.lease);
+  primary->publish(1);
+  lookup->publish(1);
+  KJ_EXPECT(table.state().reserved.memory == base + holder);
+  auto another = hold(test.now, test.lease);
+  server.closeDurableRegistrationSession(1, 1);
+  KJ_EXPECT(table.state().reserved.memory == base + holder);
+  another->publish(2);
+  server.closeDurableRegistrationSession(1, 2);
+  KJ_EXPECT(server.durableRegistrations.empty());
+  KJ_EXPECT(table.state().reserved.memory == 0);
+
+  auto expired = hold(test.now, test.lease);
+  auto laterLookup = hold(test.now, test.lease + std::chrono::seconds(5));
+  laterLookup->publish(3);
+  server.expireDurableAdmissions(test.lease);
+  auto replacement = hold(test.lease, test.lease + std::chrono::seconds(5));
+  expired = nullptr;
+  KJ_EXPECT(server.durableHomes.at(1)->home->registeredTrees == 1);
+  KJ_EXPECT(table.state().reserved.memory == base + holder);
+  replacement = nullptr;
+  KJ_EXPECT(server.durableRegistrations.empty());
+  KJ_EXPECT(table.state().reserved.memory == 0);
+}
 
 KJ_TEST("home admission takes the home with the oldest most recent use") {
   using Status = ObjectAdmissionFixture::Status;

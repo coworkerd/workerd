@@ -2200,6 +2200,23 @@ struct ExecutionTransportCredit {
   bool held = false;
 };
 
+struct DurableRegistrationHandoff {
+  explicit DurableRegistrationHandoff(kj::Function<void(uint64_t)> settle): settle(kj::mv(settle)) {}
+
+  ~DurableRegistrationHandoff() noexcept(false) {
+    if (armed) publish(0);
+  }
+
+  void publish(uint64_t session) {
+    KJ_ASSERT(armed);
+    armed = false;
+    settle(session);
+  }
+
+  kj::Function<void(uint64_t)> settle;
+  bool armed = false;
+};
+
 struct IncomingExecutionSocket {
   kj::Own<ExecutionTransportCredit> credit;
   kj::AutoCloseFd socket;
@@ -2207,6 +2224,7 @@ struct IncomingExecutionSocket {
   bool coldDurableHome = false;
   bool reuseRegisteredSession = false;
   kj::Own<ExecutionTransportCredit> firstOrdinaryOpen;
+  kj::Own<DurableRegistrationHandoff> durableRegistration;
 };
 
 using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
@@ -3121,6 +3139,8 @@ struct ThreadedServer {
       std::string definition;
       std::string warmDefinition;
       uint32_t reservedTrees = 0;
+      uint32_t registeredTrees = 0;
+      kj::String registeredDefinition;
       uint64_t memory = 0, heapBytes = 0, copyInstance = 0;
       bool admissionTurnDelayed = false;
       bool reclaiming = false;
@@ -3888,6 +3908,11 @@ struct ThreadedServer {
       std::optional<server::DurableAdmission::Time> at = std::nullopt) {
     std::lock_guard lock(durableRoutingMutex);
     const auto now = at ? *at : server::DurableAdmission::Clock::now();
+    std::erase_if(durableRegistrations, [&](const auto& entry) {
+      if (entry.second.until > now) return false;
+      releaseDurableRegistration(entry.second);
+      return true;
+    });
     if (databaseVictim && now >= databaseVictim->deadline) {
       finishDatabaseRetirement(databaseVictim->outcome(now, false, false), now);
     }
@@ -3934,6 +3959,107 @@ struct ThreadedServer {
       home.pressure.accepting()};
   }
 
+  // Protected by durableRoutingMutex. Each binding reserves one placement slot
+  // through the original route lease. A lookup socket holds it until the
+  // receipt is written, then the named session holds it until claim or close.
+  struct DurableRegistration {
+    server::DurableAdmission::Open open;
+    uint64_t home;
+    AdmissionTime until;
+    uint64_t bytes;
+    uint64_t id;
+    uint32_t waiting = 0;
+    std::set<uint64_t> sessions;
+  };
+  std::map<server::DurableAdmission::Key, DurableRegistration> durableRegistrations;
+  uint64_t nextDurableRegistration = 0;
+  static constexpr uint64_t DURABLE_REGISTRATION_HOLDER_BYTES = 256;
+
+  DurableRegistration* findDurableRegistration(const server::DurableAdmission::Key& key,
+      AdmissionTime now) {
+    auto entry = durableRegistrations.find(key);
+    if (entry == durableRegistrations.end()) return nullptr;
+    if (entry->second.until > now) return &entry->second;
+    releaseDurableRegistration(entry->second);
+    durableRegistrations.erase(entry);
+    return nullptr;
+  }
+
+  DurableRegistration& bindDurableRegistration(const DurableRoute& route, uint64_t homeId,
+      AdmissionTime until, uint64_t bytes) {
+    auto& home = *durableHomes.at(homeId)->home;
+    if (home.registeredTrees == 0) home.registeredDefinition = kj::str(route.open.definition.c_str());
+    KJ_ASSERT(home.registeredDefinition == route.open.definition.c_str());
+    const auto id = ++nextDurableRegistration;
+    KJ_REQUIRE(id != 0, "durable registration identity exhausted");
+    auto [entry, fresh] = durableRegistrations.emplace(route.key,
+        DurableRegistration{route.open, homeId, until, bytes, id});
+    KJ_ASSERT(fresh);
+    KJ_ASSERT(durableAdmission->reserveAuxiliary({.memory = bytes}));
+    ++home.registeredTrees;
+    ++home.activity;
+    invalidateSettlingPlacementLocked(homeId);
+    return entry->second;
+  }
+
+  void releaseDurableRegistration(const DurableRegistration& registration) {
+    auto& home = *durableHomes.at(registration.home)->home;
+    KJ_ASSERT(home.registeredTrees != 0);
+    if (--home.registeredTrees == 0) home.registeredDefinition = nullptr;
+    durableAdmission->releaseAuxiliary({.memory = registration.bytes +
+        DURABLE_REGISTRATION_HOLDER_BYTES * (registration.waiting + registration.sessions.size())});
+  }
+
+  void settleDurableRegistrationSocket(const server::DurableAdmission::Key& key,
+      uint64_t id, uint64_t session) {
+    std::lock_guard lock(durableRoutingMutex);
+    auto at = durableRegistrations.find(key);
+    if (at == durableRegistrations.end() || at->second.id != id) return;
+    auto& registration = at->second;
+    KJ_ASSERT(registration.waiting != 0);
+    bool transferred = false;
+    // Multiple lookup sockets can name the same session. Only the first
+    // publication transfers its holder credit to that session.
+    KJ_DEFER({
+      --registration.waiting;
+      if (!transferred) durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
+      if (registration.waiting == 0 && registration.sessions.empty()) {
+        releaseDurableRegistration(registration);
+        durableRegistrations.erase(at);
+      }
+    });
+    transferred = session != 0 && registration.sessions.insert(session).second;
+  }
+
+  void closeDurableRegistrationSession(uint64_t homeId, uint64_t session) {
+    std::lock_guard lock(durableRoutingMutex);
+    auto home = durableHomes.find(homeId);
+    if (home == durableHomes.end() || home->second->home->registeredTrees == 0) return;
+    for (auto it = durableRegistrations.begin(); it != durableRegistrations.end();) {
+      auto at = it++;
+      auto& registration = at->second;
+      if (registration.home != homeId || registration.sessions.erase(session) == 0) continue;
+      durableAdmission->releaseAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES});
+      if (registration.waiting == 0 && registration.sessions.empty()) {
+        releaseDurableRegistration(registration);
+        durableRegistrations.erase(at);
+      }
+    }
+  }
+
+  kj::Own<DurableRegistrationHandoff> holdDurableRegistration(const DurableRoute& route,
+      uint64_t home, AdmissionTime until, uint64_t bytes, DurableRegistration* binding) {
+    const auto id = binding ? binding->id : nextDurableRegistration + 1;
+    auto handoff = kj::heap<DurableRegistrationHandoff>([this, key = route.key, id](uint64_t session) {
+      settleDurableRegistrationSocket(key, id, session);
+    });
+    if (!binding) binding = &bindDurableRegistration(route, home, until, bytes);
+    KJ_ASSERT(durableAdmission->reserveAuxiliary({.memory = DURABLE_REGISTRATION_HOLDER_BYTES}));
+    ++binding->waiting;
+    handoff->armed = true;
+    return handoff;
+  }
+
   // Both placement and victim selection run under durableRoutingMutex.
   std::optional<uint64_t> findDurableHome(const DurableRoute& route, bool database,
       server::DurableAdmission::Time now) const {
@@ -3944,15 +4070,21 @@ struct ThreadedServer {
       const auto& home = *thread->home;
       if (home.stopping || home.reclaiming || home.walFull.load(std::memory_order_relaxed)) continue;
       if (!database && now < home.databasePreferredUntil) continue;
+      if (home.registeredTrees != 0 && home.registeredDefinition != route.open.definition.c_str()) continue;
       // New-root eligibility is checked here, including on the empty-home path.
       // The empty copy owns its old isolate until the home releases it.
-      if (home.reservedTrees == 0 && !home.pressure.resetting() &&
+      if (home.reservedTrees == 0 && home.registeredTrees == 0 && !home.pressure.resetting() &&
           (spare == 0 ||
               (home.definition.empty() && !durableHomes.at(spare)->home->definition.empty()))) {
         spare = id;
       }
-      if (!home.definition.empty() && !home.releaseWarmCopy) {
-        candidates.push_back(durableCopyCandidate(id, now));
+      if ((!home.definition.empty() || home.registeredTrees != 0) && !home.releaseWarmCopy) {
+        auto candidate = durableCopyCandidate(id, now);
+        candidate.residentTrees += home.registeredTrees;
+        if (home.reservedTrees == 0 && home.registeredTrees != 0) {
+          candidate.definition = std::string_view(home.registeredDefinition.begin(), home.registeredDefinition.size());
+        }
+        candidates.push_back(candidate);
       }
     }
     if (auto warm = server::chooseDurableCopy(candidates, route.open.definition, durablePlacement)) {
@@ -4012,7 +4144,7 @@ struct ThreadedServer {
     const auto& home = *thread.home;
     return !home.definition.empty() && !home.stopping && !home.reclaiming && !home.releaseWarmCopy &&
         !home.pressure.resetting() && !home.admissionTurnDelayed && !home.load.hasRunningTurn() &&
-        home.reservedTrees == home.resident.size();
+        home.registeredTrees == 0 && home.reservedTrees == home.resident.size();
   }
 
   bool canReclaimHome(const Thread& thread) const {
@@ -4151,7 +4283,13 @@ struct ThreadedServer {
       server::DurableAdmission::Time now, const char*& refusal, std::optional<uint64_t> expectedHome = std::nullopt) {
     auto assigned = durableAdmission->homeFor(ticket.tree);
     if (!assigned) {
-      assigned = findDurableHome(route, database, now);
+      auto* binding = database ? nullptr : findDurableRegistration(route.key, now);
+      if ((binding && (binding->open != route.open || (expectedHome && binding->home != *expectedHome))) ||
+          (expectedHome && !database && binding == nullptr)) {
+        refusal = "home-changed";
+        return HomePlacement::REFUSED;
+      }
+      assigned = binding ? std::optional(binding->home) : findDurableHome(route, database, now);
       if (expectedHome && assigned != expectedHome) {
         refusal = "home-changed";
         return HomePlacement::REFUSED;
@@ -4161,6 +4299,10 @@ struct ThreadedServer {
       if (assigned) {
         auto& thread = *durableHomes.at(*assigned);
         auto& home = *thread.home;
+        if (binding && home.walFull.load(std::memory_order_relaxed)) {
+          refusal = "wal-home";
+          return HomePlacement::REFUSED;
+        }
         cold = home.reservedTrees == 0 && home.warmDefinition != route.open.definition;
         const bool replacesWarmCopy = cold && !home.warmDefinition.empty();
         replaceOnOwner = replacesWarmCopy && expectedHome.has_value();
@@ -4199,6 +4341,10 @@ struct ThreadedServer {
       home.databasePreferredUntil = {};
       KJ_ASSERT(durableAdmission->publishHome(ticket.tree, *assigned));
       ++home.reservedTrees;
+      if (binding) {
+        releaseDurableRegistration(*binding);
+        durableRegistrations.erase(route.key);
+      }
     }
     auto& home = *durableHomes.at(*assigned)->home;
     if (home.pressure.resetting() || home.reclaiming) return HomePlacement::REFUSED;
@@ -5055,6 +5201,13 @@ struct ThreadedServer {
         }
         homeVictim.reset();
       }
+      if (thread->home->registeredTrees != 0) {
+        std::erase_if(durableRegistrations, [&](const auto& entry) {
+          if (entry.second.home != id) return false;
+          releaseDurableRegistration(entry.second);
+          return true;
+        });
+      }
       it = durableHomes.erase(it);
     }
   }
@@ -5512,20 +5665,40 @@ struct ThreadedServer {
       auto homeId = durableAdmission->assignedHome(route.key, route.open);
       const bool unassigned = !homeId;
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
+      auto total = amount;
+      DurableRegistration* binding = nullptr;
+      AdmissionTime lease;
       if (unassigned) {
         if (durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
-        homeId = findDurableHome(route, database, now);
+        if (!database) {
+          const auto expires = durableNumber(routeDocument.get(), "expiresMonotonicNs");
+          KJ_REQUIRE(expires <= uint64_t(INT64_MAX), "invalid registration lease");
+          lease = AdmissionTime(std::chrono::duration_cast<AdmissionTime::duration>(
+              std::chrono::nanoseconds(expires)));
+          if (lease <= now) return RegistrationResource::UNSPECIFIED;
+          total.memory += DURABLE_REGISTRATION_HOLDER_BYTES;
+          binding = findDurableRegistration(route.key, now);
+          if (binding) {
+            if (binding->open != route.open) return RegistrationResource::UNSPECIFIED;
+            homeId = binding->home;
+          } else {
+            // The binding outlives its lookup socket. Account for its route and index.
+            total.memory += 512 + route.key.namespaceId.size() + route.key.objectId.size() +
+                route.open.definition.size() + route.open.className.size();
+          }
+        }
+        if (!homeId) homeId = findDurableHome(route, database, now);
         if (!homeId) {
-          const server::DurableAdmission::Resources total{
+          const server::DurableAdmission::Resources withHome{
             .threads = HOME_RESERVATION.threads,
-            .descriptors = HOME_RESERVATION.descriptors + amount.descriptors,
-            .memory = HOME_RESERVATION.memory + amount.memory,
+            .descriptors = HOME_RESERVATION.descriptors + total.descriptors,
+            .memory = HOME_RESERVATION.memory + total.memory,
           };
-          const char* refusal = durableAdmission->auxiliaryRefusal(total);
+          const char* refusal = durableAdmission->auxiliaryRefusal(withHome);
           if (refusal || !canStartDurableHome(database, now, refusal)) {
             const auto resource = registrationResource(refusal);
             if (promoted || !settlingHome || resource == RegistrationResource::UNSPECIFIED ||
-                durableAdmission->auxiliaryRefusalAfterRelease(total, HOME_RESERVATION) != nullptr)
+                durableAdmission->auxiliaryRefusalAfterRelease(withHome, HOME_RESERVATION) != nullptr)
               return resource;
             const auto victim = selectSettlingObjectHome(now, true);
             if (!victim) return resource;
@@ -5559,7 +5732,7 @@ struct ThreadedServer {
       auto& thread = *found->second;
       auto& home = *thread.home;
       if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return RegistrationResource::UNSPECIFIED;
-      if (auto blocked = durableAdmission->auxiliaryRefusal(amount)) return registrationResource(blocked);
+      if (auto blocked = durableAdmission->auxiliaryRefusal(total)) return registrationResource(blocked);
       auto credit = kj::heap<ExecutionTransportCredit>([this, amount] {
         std::lock_guard releaseLock(durableRoutingMutex);
         durableAdmission->releaseAuxiliary(amount);
@@ -5569,13 +5742,19 @@ struct ThreadedServer {
       auto& pending = home.executionSockets.emplace_back();
       KJ_DEFER(if (pending.socket.get() < 0) home.executionSockets.pop_back());
       wake(thread.wake);
+      kj::Own<DurableRegistrationHandoff> handoff;
+      if (unassigned && !database) {
+        handoff = holdDurableRegistration(route, *homeId, lease,
+            total.memory - amount.memory - DURABLE_REGISTRATION_HOLDER_BYTES, binding);
+      }
       KJ_ASSERT(durableAdmission->reserveAuxiliary(amount));
       durableNativeSocketReserved.memory += amount.memory;
       durableNativeSocketReserved.descriptors += amount.descriptors;
       credit->held = true;
       endpoint.owner = endpoint.ownerIncarnation = *homeId;
-      pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
-        unassigned && home.reservedTrees == 0, offer.getReuseRegisteredSession()};
+      pending = {.credit = kj::mv(credit), .socket = kj::mv(socket), .endpoint = std::move(endpoint),
+        .coldDurableHome = database && unassigned && home.reservedTrees == 0,
+        .reuseRegisteredSession = offer.getReuseRegisteredSession(), .durableRegistration = kj::mv(handoff)};
       return std::nullopt;
     }
 
@@ -6138,6 +6317,7 @@ struct ThreadedServer {
           !state.durableSlot && !state.durableLoad &&
           state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
+          thread.home->registeredTrees == 0 &&
           (!state.wal || !state.wal->hasRegistrations()) &&
           !(databaseVictim && databaseVictim->home == thread.homeId)) {
         thread.home->stopping = true;
@@ -9934,8 +10114,8 @@ private:
   kj::Own<ExecutionAttemptResources> work;
 };
 
-// A session selected for an empty home needs time to submit its first open.
-// This hold carries no tree or event reservation.
+// Database registration may select an empty home before it has a tree claim.
+// Keep that home until its first open or the database handoff deadline.
 struct ColdExecutionHandoff {
   explicit ColdExecutionHandoff(ThreadState& state): state(state) { ++state.coldExecutionHandoffs; }
   ~ColdExecutionHandoff() {
@@ -10120,6 +10300,7 @@ public:
         else if (resource == "copy-memory") refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
         else if (resource == "copy-address-space") refuse(Refusal::CAPACITY, Owner::COPY, Resource::ADDRESS_SPACE);
         else if (resource == "resident-target") refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::RESIDENT_OBJECTS);
+        else if (resource == "wal-home") refuse(Refusal::CAPACITY, Owner::HOME, Resource::WAL_ENTRIES);
         else refuse(Refusal::UNAVAILABLE);
       };
       bool waitedForObjectRetirement = false;
@@ -10473,6 +10654,12 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
           state.coldExecutionLookupUntil = timer.now() + 250 * kj::MILLISECONDS;
         }
         co_await sendEndpoint('H', existing);
+        if (incoming.durableRegistration) {
+          current = state.executionPeers.find(peer);
+          if (current != state.executionPeers.end() && current->second.endpoint == existing) {
+            incoming.durableRegistration->publish(existing.sessionIncarnation);
+          }
+        }
         co_return;
       }
       const auto refusal = registrationUnavailableReceipt();
@@ -10480,6 +10667,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       co_return;
     }
     KJ_DEFER({
+      if (state.durableHome != 0) closeDurableRegistrationSession(state.durableHome, endpoint.sessionIncarnation);
       at->second.settlePublication(false);
       state.executionPeers.erase(at);
       if (ordinary && state.ordinaryDraining) wakeOwner(*ordinary);
@@ -10490,6 +10678,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     std::optional<ColdExecutionHandoff> handoff;
     if (incoming.coldDurableHome) handoff.emplace(state);
     co_await sendEndpoint('A', endpoint);
+    if (incoming.durableRegistration) incoming.durableRegistration->publish(endpoint.sessionIncarnation);
     capnp::ReaderOptions options;
     options.traversalLimitInWords = ORDINARY_RPC_WORDS;
     auto closed = std::make_shared<ExecutionAbort>();
