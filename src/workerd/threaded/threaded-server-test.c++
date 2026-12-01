@@ -1491,6 +1491,7 @@ struct ObjectAdmissionFixture {
       .residentTarget = target,
       .mailboxDepth = 3,
       .mailboxBytes = 64,
+      .sharedMailboxBytes = 1024,
     }, 1);
     for (uint64_t id = 1; id <= 3; ++id) {
       auto thread = std::make_unique<ThreadedServer::Thread>();
