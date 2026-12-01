@@ -505,6 +505,39 @@ struct ResourceBudget {
       int64_t sqliteDelta = 0,
       const char** refusal = nullptr) {
     std::lock_guard lock(mutex);
+    return changeLocked(oldMemory, newMemory, oldAddress, newAddress, admission, observe,
+        memoryBeforeRelease, sqliteDelta, refusal);
+  }
+
+  bool changeOrdinaryOwnerMemory(uint64_t oldMemory, uint64_t newMemory) {
+    std::lock_guard lock(mutex);
+    if (!changeLocked(oldMemory, newMemory, 0, 0, newMemory > oldMemory)) return false;
+    ordinaryOwnerMemoryReserved = ordinaryOwnerMemoryReserved - oldMemory + newMemory;
+    return true;
+  }
+
+  struct MemorySnapshot {
+    uint64_t total;
+    uint64_t ordinaryOwners;
+  };
+  MemorySnapshot snapshotMemory() {
+    std::lock_guard lock(mutex);
+    return {memoryReserved.load(), ordinaryOwnerMemoryReserved};
+  }
+
+ private:
+  // The part of memoryReserved charged until a copy owner's startup fails or it is joined.
+  uint64_t ordinaryOwnerMemoryReserved = 0;
+
+  bool changeLocked(uint64_t oldMemory,
+      uint64_t newMemory,
+      uint64_t oldAddress,
+      uint64_t newAddress,
+      bool admission,
+      bool observe = false,
+      uint64_t* memoryBeforeRelease = nullptr,
+      int64_t sqliteDelta = 0,
+      const char** refusal = nullptr) {
     const auto reserved = memoryReserved.load();
     if (memoryBeforeRelease != nullptr) *memoryBeforeRelease = reserved;
     auto memory = reserved - oldMemory;
@@ -3259,6 +3292,7 @@ struct ThreadedServer {
       }
       json += "}";
     }
+    const auto memory = resources->snapshotMemory();
     json += "],\"createdIsolates\":" + std::to_string(compilations.load()) +
         ",\"copyThreadStarts\":" + std::to_string(ordinaryOwnerStarts.load()) +
         ",\"copyThreads\":" + std::to_string(liveThreads.load()) +
@@ -3268,12 +3302,13 @@ struct ThreadedServer {
         ",\"copyCpuCapacityPermille\":" + std::to_string(ordinaryCpuPermille) +
         ",\"rotateForThreadStarts\":" +
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
-        ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
+        ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(memory.total) +
         ",\"processRssBytes\":" + std::to_string(residentBytes) +
         ",\"claimHeadroomBytes\":" + std::to_string(resources->memoryMaximum - resources->admissionMaximum) +
         ",\"descriptors\":" + std::to_string(descriptors) +
         ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
         ",\"copyThreadChargeBytes\":" + std::to_string(ordinaryOwnerBytes) +
+        ",\"copyThreadReservedBytes\":" + std::to_string(memory.ordinaryOwners) +
         ",\"memoryMaximum\":" + std::to_string(resources->memoryMaximum) +
         ",\"admissionMaximum\":" + std::to_string(resources->admissionMaximum) +
         ",\"pressureTerminations\":" + std::to_string(resources->pressureTerminations.load()) +
@@ -4753,7 +4788,7 @@ struct ThreadedServer {
       auto key = released->key;
       released.reset();
       ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
-      resources->change(ordinaryOwnerBytes, 0, 0, 0);
+      resources->changeOrdinaryOwnerMemory(ordinaryOwnerBytes, 0);
       notifyOrdinaryRoute(key);
     }
   }
@@ -4950,10 +4985,10 @@ struct ThreadedServer {
     return std::exchange(ordinaryChangedRoutes, {});
   }
 
-  bool reserveOrdinaryBytes(uint64_t bytes) {
-    if (resources->change(0, bytes, 0, 0, true)) return true;
+  bool reserveOrdinaryOwnerMemory() {
+    if (resources->changeOrdinaryOwnerMemory(0, ordinaryOwnerBytes)) return true;
     std::lock_guard lock(resources->mutex);
-    resources->requestReclaimLocked(bytes);
+    resources->requestReclaimLocked(ordinaryOwnerBytes);
     return false;
   }
 
@@ -5118,7 +5153,7 @@ struct ThreadedServer {
     owner->loaded = owner->resident != nullptr;
     if (owner->resident) owner->instance = owner->resident->instance;
     KJ_ASSERT(ordinaryOwners.emplace(key, std::move(reserved)).second);
-    if (!reserveOrdinaryBytes(ordinaryOwnerBytes)) {
+    if (!reserveOrdinaryOwnerMemory()) {
       ordinaryOwners.erase(key);
       refusal = "memory";
       return nullptr;
@@ -5138,7 +5173,7 @@ struct ThreadedServer {
       directory.unlock();
       released.reset();
       ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
-      resources->change(ordinaryOwnerBytes, 0, 0, 0);
+      resources->changeOrdinaryOwnerMemory(ordinaryOwnerBytes, 0);
       growthFailures.fetch_add(1);
       directory.lock();
       return nullptr;
