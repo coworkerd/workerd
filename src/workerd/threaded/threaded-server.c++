@@ -2110,9 +2110,9 @@ private:
   std::map<uint64_t, Entry> active;
 };
 
-class NativeSqlControls {
+class NativeExecutionControls {
 public:
-  bool receive(int parent, NativeSqlCancellations& sql) {
+  bool receive(int parent, NativeSqlCancellations& sql, kj::FunctionParam<void()> startDrain) {
     // Limit each turn while preserving partial reads. The parent socket is
     // level-triggered, so complete commands still queued get another turn.
     for (unsigned commands = 0; commands < 8;) {
@@ -2128,8 +2128,12 @@ public:
       if (used != size) continue;
       used = 0;
       if (readingLength) {
-        if (lengthBuffer == 0 || lengthBuffer > sizeof(payload) || lengthBuffer % sizeof(capnp::word) != 0)
-          return false;
+        if (lengthBuffer == threaded::rpc::NATIVE_EXECUTION_DRAIN_CONTROL) {
+          startDrain();
+          ++commands;
+          continue;
+        }
+        if (lengthBuffer > sizeof(payload) || lengthBuffer % sizeof(capnp::word) != 0) return false;
         length = lengthBuffer;
       } else {
         auto error = kj::runCatchingExceptions([&] {
@@ -3197,6 +3201,9 @@ struct ThreadedServer {
   int managerWake = -1;
   const int parent;
   NativeSqlCancellations sqlCancellations;
+  std::atomic<bool> executionDraining{false};
+  std::mutex executionDrainMutex;
+  std::map<uint64_t, kj::Own<kj::CrossThreadPromiseFulfiller<void>>> executionDrainObservers;
   std::mutex budgetReleaseMutex;
   std::deque<uint64_t> budgetReleases;
   std::atomic<bool> releaseDurableMemoryRequested{false};
@@ -5307,9 +5314,29 @@ struct ThreadedServer {
     return RegistrationResource::UNSPECIFIED;
   }
 
+  void beginExecutionDrain() {
+    std::lock_guard lock(executionDrainMutex);
+    if (executionDraining.exchange(true, std::memory_order_acq_rel)) return;
+    for (auto& [session, observer]: executionDrainObservers) observer->fulfill();
+    executionDrainObservers.clear();
+  }
+
+  kj::Promise<void> whenExecutionDraining(uint64_t session) {
+    std::lock_guard lock(executionDrainMutex);
+    if (executionDraining.load(std::memory_order_acquire)) return kj::READY_NOW;
+    auto signal = kj::newPromiseAndCrossThreadFulfiller<void>();
+    KJ_REQUIRE(executionDrainObservers.emplace(session, kj::mv(signal.fulfiller)).second,
+        "duplicate native execution drain observer");
+    return signal.promise.attach(kj::defer([this, session] {
+      std::lock_guard lock(executionDrainMutex);
+      executionDrainObservers.erase(session);
+    }));
+  }
+
   std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket,
       kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr) {
-    if (!ready.load(std::memory_order_acquire)) return RegistrationResource::UNSPECIFIED;
+    if (!ready.load(std::memory_order_acquire) || executionDraining.load(std::memory_order_acquire))
+      return RegistrationResource::UNSPECIFIED;
     capnp::MallocMessageBuilder message;
     auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
     capnp::JsonCodec().decode(preface, offer);
@@ -9711,7 +9738,8 @@ public:
       refuse(Refusal::FENCED);
       co_return;
     }
-    if (!server.ready.load(std::memory_order_acquire)) {
+    if (!server.ready.load(std::memory_order_acquire) ||
+        server.executionDraining.load(std::memory_order_acquire)) {
       refuse(Refusal::RETIRING);
       co_return;
     }
@@ -9924,6 +9952,18 @@ public:
     prepared.setBudgetAccepted(budgetAccepted);
   }
 
+  kj::Promise<void> observeDrain(ObserveDrainContext context) override {
+    context.allowCancellation();
+    KJ_REQUIRE(!observingDrain, "native execution drain observer already registered");
+    observingDrain = true;
+    auto observer = context.getParams().getObserver();
+    context.releaseParams();
+    co_await server.whenExecutionDraining(endpoint.sessionIncarnation);
+    auto notification = observer.drainingRequest();
+    endpoint.write(notification.initEndpoint());
+    co_await notification.send();
+  }
+
   kj::Promise<void> cancel(CancelContext context) override {
     using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
     const auto attempt = context.getParams().getAttempt();
@@ -9952,6 +9992,7 @@ private:
   ColdExecutionHandoff* const handoff;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   uint64_t lastSequence = 0;
+  bool observingDrain = false;
 };
 
 class ObservedExecutionWriter final: public capnp::MessageStream {
@@ -10405,7 +10446,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   };
   fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
   bool listening = add(listener);
-  NativeSqlControls sqlControls;
+  NativeExecutionControls parentControls;
   uint64_t retryAt = 0;
   if (parent >= 0) {
     KJ_REQUIRE(add(parent), "could not monitor parent during startup");
@@ -10636,12 +10677,9 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         continue;
       }
       if (fd == parent) {
-        if (server.durableAdmission) {
-          if (!sqlControls.receive(parent, server.sqlCancellations)) _exit(0);
-        } else {
-          char bytes[64];
-          if (read(parent, bytes, sizeof(bytes)) == 0) _exit(0);
-        }
+        if (!parentControls.receive(parent, server.sqlCancellations, [&server] {
+              server.beginExecutionDrain();
+            })) _exit(0);
         continue;
       }
       if (fd == listener) {

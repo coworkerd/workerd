@@ -439,7 +439,7 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   KJ_EXPECT(server.resources->memoryReserved.load() == before);
   KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
 
-  server.ready = false;
+  server.beginExecutionDrain();
   auto retiredOpen = session.openRequest();
   auto retiredAttempt = retiredOpen.initAttempt();
   makeAttempt(retiredAttempt, "cancel-before");
@@ -455,7 +455,7 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
 
 KJ_TEST("parent control interrupts only its matching synchronous SQL transaction") {
   NativeSqlCancellations cancellations;
-  NativeSqlControls control;
+  NativeExecutionControls control;
   const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 2, 2, 3};
   capnp::MallocMessageBuilder message;
   auto command = message.initRoot<threaded::rpc::NativeSqlCancel>();
@@ -511,14 +511,14 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
     const uint64_t length = payload.asBytes().size();
     if (fragmented) {
       KJ_REQUIRE(write(node.get(), &length, 3) == 3);
-      KJ_REQUIRE(control.receive(parent.get(), cancellations));
+      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
       KJ_REQUIRE(!first->load());
       KJ_REQUIRE(write(node.get(), reinterpret_cast<const char*>(&length) + 3, 5) == 5);
     } else {
       KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
     }
     KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
-    KJ_REQUIRE(control.receive(parent.get(), cancellations));
+    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
   };
 
   attempt.getEndpoint().setSessionIncarnation(99);
