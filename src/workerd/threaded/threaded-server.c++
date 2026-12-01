@@ -7113,7 +7113,7 @@ class DurableSocketHttp final: public kj::HttpService {
     KJ_REQUIRE(body.tryGetLength() == event.bytes, "invalid durable socket body length");
     // The node relay holds the queued frame. Charge the whole value when the home reads it.
     kj::Own<void> frameCredit;
-    if (execution && execution->bulk) frameCredit = execution->bulk->reserveMessage(event.bytes, false);
+    if (execution && execution->bulk) frameCredit = execution->bulk->reserveIncomingMessage(event.bytes);
     auto entry = kj::mv(worker);
     kj::Maybe<api::HibernatableSocketParams> params;
     using Kind = DurableSocketEvent::Kind;
