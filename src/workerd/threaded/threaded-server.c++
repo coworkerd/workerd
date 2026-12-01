@@ -2235,6 +2235,7 @@ struct ThreadState {
   uint64_t durableHome = 0;
   std::map<std::pair<uint64_t, std::string>, ExecutionEndpoint> executionPeers;
   uint32_t coldExecutionHandoffs = 0;
+  kj::Maybe<kj::TimePoint> coldExecutionLookupUntil;
   // Shippers and SQLite's deferred close callbacks borrow this channel. Keep it alive
   // until the home has canceled its tasks and destroyed its actors and isolate copy.
   kj::Own<server::ThreadedWalLog::HomeChannel> wal;
@@ -5979,13 +5980,18 @@ struct ThreadedServer {
       return;
     }
     auto& state = *storage;
+    auto& timer = state.io.provider->getTimer();
     thread.descriptor.store(-1, std::memory_order_release);
     startup->set_value(true);
     // The mailbox wait pumps this home's event loop and its idle maintenance.
     for (;;) {
       kj::byte notifications[sizeof(uint64_t)];
+      auto maintenance = 250 * kj::MILLISECONDS;
+      KJ_IF_SOME(until, state.coldExecutionLookupUntil) {
+        maintenance = kj::min(maintenance, kj::max(0 * kj::MILLISECONDS, until - timer.now()));
+      }
       signal->read(kj::arrayPtr(notifications))
-          .exclusiveJoin(state.io.provider->getTimer().afterDelay(250 * kj::MILLISECONDS))
+          .exclusiveJoin(timer.afterDelay(maintenance))
           .wait(state.io.waitScope);
       std::vector<DurableIncoming> incoming;
       std::vector<IncomingExecutionSocket> executionSockets;
@@ -5997,8 +6003,11 @@ struct ThreadedServer {
       for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket)));
       for (auto& call: incoming) state.tasks.add(startDurableSession(state, std::move(call)));
       retireIdleDurableRoots(state);
+      const bool hasColdLookup = state.coldExecutionLookupUntil
+          .map([&](kj::TimePoint until) { return timer.now() < until; }).orDefault(false);
+      if (!hasColdLookup) state.coldExecutionLookupUntil = kj::none;
       std::lock_guard lock(durableRoutingMutex);
-      if (thread.home->executionSockets.empty() && state.coldExecutionHandoffs == 0 &&
+      if (thread.home->executionSockets.empty() && state.coldExecutionHandoffs == 0 && !hasColdLookup &&
           !state.durableSlot && !state.durableLoad &&
           state.durableAttempts.empty() &&
           state.admissionWalClosing.empty() && thread.home->reservedTrees == 0 &&
@@ -10011,6 +10020,7 @@ public:
         }
       }
       if (handoff != nullptr) handoff->claimed();
+      state.coldExecutionLookupUntil = kj::none;
       const auto ticket = *reserved;
       work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database] {
         auto found = state.durableAttempts.find(ticket.tree);
@@ -10169,6 +10179,11 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       if (incoming.reuseRegisteredSession) {
         // The same owner authenticates this route against its current peer.
         // No RPC system or invocation is created on the lookup socket.
+        // An empty home can be between a canceled first load and the next open.
+        if (incoming.coldDurableHome && !state.durableSlot) {
+          auto& timer = state.io.provider->getTimer();
+          state.coldExecutionLookupUntil = timer.now() + 250 * kj::MILLISECONDS;
+        }
         auto existing = at->second;
         co_await sendEndpoint('H', existing);
         co_return;
