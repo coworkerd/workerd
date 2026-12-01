@@ -1029,6 +1029,191 @@ KJ_TEST("ordinary owners return the cached permanent initialization error") {
   KJ_EXPECT(!slot->reusableOrdinary());
 }
 
+void checkOrdinaryCompilerLoad(kj::StringPtr version, kj::StringPtr source, kj::StringPtr format,
+    kj::Maybe<CompilerAllocation::TestPoint> refusal = kj::none) {
+  KJ_CONTEXT("ordinary compiler fixture", version);
+  auto jsonString = [](kj::StringPtr value) {
+    capnp::MallocMessageBuilder arena;
+    auto json = arena.initRoot<Json>();
+    json.setString(value);
+    return encode(json.asReader());
+  };
+  auto moduleHash = digest(source.asBytes());
+  auto manifest = kj::str(R"({"modules":[{"name":"index.js","type":"esm","sha256":")",
+      moduleHash.c_str(), R"(","bytes":)", source.size(), "}]}");
+  auto package = format == "v2"
+      ? kj::str(R"({"manifest":)", jsonString(manifest), R"(,"modules":{")",
+            moduleHash.c_str(), R"(":)", jsonString(kj::encodeBase64(source.asBytes())), "}}")
+      : kj::str(source);
+  auto contentHash = format == "v2" ? digest(manifest.asBytes()) : moduleHash;
+  auto sourceReply = kj::str(
+      R"({"workerId":"test/compiler","versionId":")", version, R"(","contentHash":")",
+      contentHash.c_str(), R"(","source":)", jsonString(package), "}");
+  auto describe = [&](uint attempt) {
+    return kj::str(R"({"workerId":"test/compiler","versionId":")", version, R"(","format":")", format,
+        R"(","definitionHash":")", contentHash.c_str(), R"(","invocationId":"attempt-)", attempt,
+        R"(","processId":"process","processGeneration":1,"lease":null,
+        "dispatchReceipt":"0123456789abcdef0123456789abcdef",
+        "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
+        contentHash.c_str(), R"(","rootPlan":{"kind":"tenant","namespaces":[]},
+        "rootSelection":{"kind":"plain","dispatchChecked":true}})");
+  };
+
+  struct SourceAndReceipt final: kj::HttpService {
+    SourceAndReceipt(const kj::HttpHeaderTable& headers, kj::StringPtr source,
+        kj::StringPtr version, kj::StringPtr contentHash)
+        : headers(headers),
+          source(source),
+          versionQuery(kj::str("&versionId=", version, "&")),
+          contentQuery(kj::str("&contentHash=", contentHash, "&")) {}
+
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+        kj::AsyncInputStream& body, Response& response) override {
+      if (method == kj::HttpMethod::GET) {
+        KJ_REQUIRE(url.contains("/v1/source?") && url.contains(versionQuery) &&
+            url.contains(contentQuery), url);
+        ++fetches;
+        auto output = response.send(200, "OK", kj::HttpHeaders(headers), source.size());
+        co_await output->write(source.asBytes());
+        co_return;
+      }
+      KJ_REQUIRE(method == kj::HttpMethod::POST && url == "/v1/dispatch-state");
+      auto content = co_await body.readAllText(4096);
+      JsonDoc decision(content);
+      KJ_REQUIRE(text(decision.get(), "receipt") == "0123456789abcdef0123456789abcdef");
+      attempts.add(text(decision.get(), "invocationId"));
+      auto state = text(decision.get(), "state");
+      auto reason = text(decision.get(), "reason");
+      kj::StringPtr reply;
+      states.add(kj::str(state));
+      if (state == "capacity-rejected") {
+        KJ_REQUIRE(reason == "process admission budget is full", reason);
+        reply = R"({"accepted":true,"refusal":{"code":"OVERLOADED","dispatched":false,"retryable":true}})"_kj;
+      } else {
+        KJ_REQUIRE(state == "load-rejected", state, reason);
+        reply = R"({"accepted":true,"refusal":{"code":"LOAD_FAILED","dispatched":false,"retryable":false}})"_kj;
+      }
+      reasons.add(kj::mv(reason));
+      auto output = response.send(200, "OK", kj::HttpHeaders(headers), reply.size());
+      co_await output->write(reply.asBytes());
+    }
+    const kj::HttpHeaderTable& headers;
+    kj::StringPtr source;
+    kj::String versionQuery, contentQuery;
+    uint fetches = 0;
+    kj::Vector<kj::String> attempts;
+    kj::Vector<kj::String> states;
+    kj::Vector<kj::String> reasons;
+  };
+
+  ThreadState state;
+  SourceAndReceipt callback(*state.headers, sourceReply, version, contentHash.c_str());
+  auto& waitScope = state.io.waitScope;
+  auto listener =
+      state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(waitScope)->listen();
+  kj::HttpServer callbackServer(state.io.provider->getTimer(), *state.headers, callback);
+  auto listening = callbackServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  auto address = kj::str("127.0.0.1:", listener->getPort());
+  ThreadedServer server{4, address.cStr(), "", -1, {}, {}, &initializeV8()};
+  auto first = describe(1);
+  JsonDoc descriptor(first);
+  const auto key = ordinaryRouteKey(descriptor.get()) + "/1";
+  state.ordinaryCopy = key;
+  std::shared_ptr<Slot> resident;
+  std::atomic<bool> loaded{false};
+  state.ordinaryResident = &resident;
+  state.ordinaryLoaded = &loaded;
+  state.publishOrdinaryWorker = [&](uint64_t) { loaded = true; };
+  state.refuseCompilerArenaForTest = refusal;
+  kj::TaskSet background(state.errors);
+  auto invoke = [&](uint attempt, uint status) {
+    Invocation invocation(server, state, background, describe(attempt), Frankenvalue(), {}, kj::none);
+    auto client = kj::newHttpClient(invocation);
+    auto reply = client->request(
+        kj::HttpMethod::GET, "http://test/compiler", kj::HttpHeaders(*state.headers))
+                     .response.wait(waitScope);
+    auto body = reply.body->readAllText().wait(waitScope);
+    KJ_REQUIRE(reply.statusCode == status, reply.statusCode, body);
+    return body;
+  };
+  auto checkRefusal = [&](uint attempt, kj::StringPtr code, bool retryable) {
+    auto body = invoke(attempt, 503);
+    JsonDoc response(body);
+    KJ_REQUIRE(callback.states.size() != 0, body);
+    const auto last = callback.states.size() - 1;
+    KJ_REQUIRE(text(response.get(), "code") == code, callback.states[last], callback.reasons[last]);
+    auto dispatched = field(response.get(), "dispatched");
+    KJ_EXPECT(dispatched.isBoolean() && !dispatched.getBoolean());
+    auto retry = field(response.get(), "retryable");
+    KJ_EXPECT(retry.isBoolean() && retry.getBoolean() == retryable);
+  };
+
+  if (refusal != kj::none) {
+    const auto reservedBefore = server.resources->memoryReserved.load();
+    // The receipt exposes capacity. The original exception must preserve the
+    // allocator origin and load stage from both entry points.
+    bool coldLoaded = false;
+    auto rejected = kj::runCatchingExceptions([&] {
+      server.getWorker(descriptor.get(), state, coldLoaded).wait(waitScope);
+    });
+    const auto& failure = KJ_REQUIRE_NONNULL(rejected);
+    const auto description = failure.getDescription();
+    KJ_REQUIRE(state.refuseCompilerArenaForTest == kj::none, description);
+    KJ_REQUIRE(failure.getType() == kj::Exception::Type::OVERLOADED, description);
+    KJ_REQUIRE(description == "synthetic compiler arena refusal", description);
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(failure.getDetail(CAPACITY_DETAIL)).size() == 0);
+    auto stage = KJ_REQUIRE_NONNULL(failure.getDetail(LOAD_STAGE_DETAIL));
+    KJ_REQUIRE(stage.size() == 1);
+    KJ_EXPECT(stage[0] == static_cast<kj::byte>(threaded::LoadStage::EVALUATION));
+    KJ_EXPECT(callback.fetches == 1);
+    KJ_EXPECT(!server.registry.contains(key) && resident.get() == nullptr && !loaded);
+    state.refuseCompilerArenaForTest = refusal;
+    checkRefusal(1, "OVERLOADED", true);
+    KJ_EXPECT(callback.fetches == 2 && callback.attempts.size() == 1);
+    KJ_EXPECT(callback.attempts[0] == "attempt-1");
+    KJ_EXPECT(!server.registry.contains(key) && resident.get() == nullptr && !loaded);
+    KJ_EXPECT(server.resources->memoryReserved.load() == reservedBefore);
+    KJ_EXPECT(server.compilations.load() == 0);
+    KJ_EXPECT(invoke(2, 200) == "ready");
+    KJ_EXPECT(invoke(3, 200) == "ready");
+    KJ_EXPECT(callback.fetches == 3 && callback.attempts.size() == 1);
+    KJ_EXPECT(server.registry.contains(key) && resident.get() != nullptr && loaded);
+    KJ_EXPECT(server.compilations.load() == 1);
+  } else {
+    checkRefusal(1, "LOAD_FAILED", false);
+    KJ_REQUIRE(resident.get() != nullptr);
+    const auto slot = resident;
+    checkRefusal(2, "LOAD_FAILED", false);
+    KJ_EXPECT(server.registry.contains(key) && resident == slot && loaded);
+    KJ_EXPECT(callback.fetches == 1 && server.isolateCreationAttempts.load() == 1);
+    KJ_REQUIRE(callback.reasons.size() == 2);
+    KJ_EXPECT(callback.states[0] == "load-rejected" && callback.states[1] == "load-rejected");
+    KJ_EXPECT(callback.reasons[0].contains("fixture application startup error"), callback.reasons[0]);
+    KJ_EXPECT(callback.reasons[0] == callback.reasons[1]);
+  }
+}
+
+constexpr auto compilerFixtureHealthy =
+    R"(export default { fetch() { return new Response("ready"); } };)"_kj;
+
+KJ_TEST("ordinary config arena refusal releases its slot and retries") {
+  checkOrdinaryCompilerLoad(
+      "config-v1", compilerFixtureHealthy, "v1", CompilerAllocation::TestPoint::CONFIG);
+}
+
+KJ_TEST("ordinary bindings arena refusal keeps its origin across startup reporting") {
+  // Both the direct load and the HTTP load pass through the startup reporter.
+  KJ_EXPECT_LOG(ERROR, "overloaded: synthetic compiler arena refusal");
+  KJ_EXPECT_LOG(ERROR, "overloaded: synthetic compiler arena refusal");
+  checkOrdinaryCompilerLoad(
+      "bindings-v1", compilerFixtureHealthy, "v2", CompilerAllocation::TestPoint::BINDINGS);
+}
+
+KJ_TEST("ordinary compiler preserves a Worker application error in the cache") {
+  checkOrdinaryCompilerLoad("application-v1", R"(throw new Error("fixture application startup error");
+      export default { fetch() { return new Response("unused"); } };)"_kj, "v2");
+}
+
 KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
   enum class Transition { KEEP, FENCE, EXITED, REPLACE };
   for (auto transition: {Transition::KEEP, Transition::FENCE, Transition::EXITED, Transition::REPLACE}) {
@@ -3801,6 +3986,8 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
   KJ_EXPECT(loadFailureRetryable(script, true, false, true));
   kj::Maybe<kj::Exception> canceled = KJ_EXCEPTION(DISCONNECTED, "canceled before publication");
   KJ_EXPECT(loadFailureRetryable(canceled, true, false));
+  kj::Maybe<kj::Exception> otherOverload = KJ_EXCEPTION(OVERLOADED, "unclassified overload");
+  KJ_EXPECT(!loadFailureRetryable(otherOverload, true, false));
   // Memory pressure at startup becomes a capacity refusal, even of a load that succeeded.
   kj::Maybe<kj::Exception> loaded;
   KJ_EXPECT(!loadFailureRetryable(loaded, true, false) && loaded == kj::none);

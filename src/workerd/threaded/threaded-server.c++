@@ -796,6 +796,44 @@ bool loadFailureRetryable(kj::Maybe<kj::Exception> &error, bool fetched, bool me
   return retryable;
 }
 
+struct CompilerAllocation {
+  kj::Maybe<kj::Exception> refusal;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  enum class TestPoint { CONFIG, BINDINGS };
+  kj::Maybe<TestPoint> testPoint;
+#endif
+};
+
+class CompilerArena final: public capnp::MallocMessageBuilder {
+ public:
+  explicit CompilerArena(kj::Maybe<CompilerAllocation&> allocation = kj::none)
+      : allocation(allocation) {}
+
+  kj::ArrayPtr<capnp::word> allocateSegment(uint minimumSize) override {
+    try {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      if (std::exchange(refuseNextSegmentForTest, false)) {
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "synthetic compiler arena refusal"));
+      }
+#endif
+      return capnp::MallocMessageBuilder::allocateSegment(minimumSize);
+    } catch (const kj::Exception& error) {
+      // This allocator reports native ENOMEM as OVERLOADED. Record its origin before
+      // Worker startup can translate the exception through a JS validation reporter.
+      KJ_IF_SOME(load, allocation) {
+        if (error.getType() == kj::Exception::Type::OVERLOADED && load.refusal == kj::none)
+          load.refusal = error.clone();
+      }
+      throw;
+    }
+  }
+
+  kj::Maybe<CompilerAllocation&> allocation;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  bool refuseNextSegmentForTest = false;
+#endif
+};
+
 struct TenantBudget {
   explicit TenantBudget(uint32_t limit): limit(limit) {
     KJ_REQUIRE(limit <= 16384, "invalid per-tenant in-flight limit");
@@ -1612,7 +1650,7 @@ class BusyIsolateObserver final: public JsgIsolateObserver {
 };
 
 struct Slot {
-  capnp::MallocMessageBuilder configArena, flagsArena;
+  CompilerArena configArena, flagsArena;
   api::MemoryCacheProvider cache;
   std::mutex mutex;
   std::atomic<bool> complete{false};
@@ -2306,6 +2344,9 @@ struct ThreadState {
   kj::Maybe<kj::ForkedPromise<void>> ownerDrain;
   bool ownerDraining = false;
   kj::Maybe<kj::Function<void(uint64_t)>> publishOrdinaryWorker;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  kj::Maybe<CompilerAllocation::TestPoint> refuseCompilerArenaForTest;
+#endif
   kj::Maybe<kj::ForkedPromise<void>> decisionBusy;
   kj::AutoCloseFd decisionSpare{open("/dev/null", O_RDONLY | O_CLOEXEC)};
   uint64_t durableHome = 0;
@@ -2418,11 +2459,17 @@ bool flag(Json::Reader value, kj::StringPtr name) {
 kj::String encode(Json::Reader value) {
   return capnp::JsonCodec().encodeRaw(value);
 }
+Json::Reader decodeJson(kj::StringPtr input, capnp::MessageBuilder& arena) {
+  auto root = arena.initRoot<Json>();
+  capnp::JsonCodec().decodeRaw(input.asArray(), root);
+  return root.asReader();
+}
+
 struct JsonDoc {
   kj::String original;
   capnp::MallocMessageBuilder arena;
   explicit JsonDoc(kj::StringPtr input): original(kj::str(input)) {
-    capnp::JsonCodec().decodeRaw(input.asArray(), arena.initRoot<Json>());
+    decodeJson(input, arena);
   }
   Json::Reader get() {
     return arena.getRoot<Json>();
@@ -2500,7 +2547,7 @@ CompatibilityFlags::Builder compileTenantFlags(
   // Compatibility flags are tenant validation, before package decoding.
   slot.loadStage = threaded::LoadStage::EVALUATION;
   auto flags = slot.flagsArena.initRoot<CompatibilityFlags>();
-  capnp::MallocMessageBuilder flagMessage;
+  CompilerArena flagMessage{slot.flagsArena.allocation};
   auto given = field(descriptor, "compatibilityFlags");
   auto list =
       flagMessage.initRoot<capnp::List<capnp::Text>>(given.isArray() ? given.getArray().size() : 0);
@@ -6562,7 +6609,21 @@ struct ThreadedServer {
     co_return text(source->get(), "source");
   }
 
-  kj::Own<Worker> compile(Slot &slot, Json::Reader descriptor, kj::StringPtr source) {
+  kj::Own<Worker> compile(Slot &slot, Json::Reader descriptor, kj::StringPtr source,
+      kj::Maybe<CompilerAllocation&> allocation = kj::none) {
+    // The slot keeps these arenas after the synchronous compiler releases its load state.
+    slot.flagsArena.allocation = allocation;
+    slot.configArena.allocation = allocation;
+    KJ_DEFER({
+      slot.flagsArena.allocation = kj::none;
+      slot.configArena.allocation = kj::none;
+    });
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    KJ_IF_SOME(load, allocation) {
+      slot.configArena.refuseNextSegmentForTest =
+          load.testPoint == CompilerAllocation::TestPoint::CONFIG;
+    }
+#endif
     slot.loadStage = threaded::LoadStage::PACKAGE;
     Reporter reporter;
     // A durable package reaches this compiler after DurableBootstrap has checked the trusted root plan.
@@ -6572,12 +6633,13 @@ struct ThreadedServer {
     auto main = text(descriptor, "mainModule");
     if (field(descriptor, "format").isString() && text(descriptor, "format") == "v2") {
       slot.loadStage = threaded::LoadStage::PACKAGE;
-      JsonDoc payload(source);
-      auto manifestText = text(payload.get(), "manifest");
+      CompilerArena payloadArena{allocation}, manifestArena{allocation};
+      auto payload = decodeJson(source, payloadArena);
+      auto manifestText = text(payload, "manifest");
       KJ_REQUIRE(digest(manifestText.asBytes()) == str(descriptor, "contentHash"),
           "Trusted package manifest hash mismatch");
-      JsonDoc manifest(manifestText);
-      auto declarations = field(manifest.get(), "modules");
+      auto manifest = decodeJson(manifestText, manifestArena);
+      auto declarations = field(manifest, "modules");
       KJ_REQUIRE(declarations.isArray(), "invalid module manifest");
       auto modules = config.initModules(declarations.getArray().size());
       uint next = 1;
@@ -6588,7 +6650,7 @@ struct ThreadedServer {
         if (name == main) foundMain = true;
         KJ_REQUIRE(index < modules.size(), "missing main module");
         auto hash = text(declaration, "sha256");
-        auto encoded = field(field(payload.get(), "modules"), hash);
+        auto encoded = field(field(payload, "modules"), hash);
         KJ_REQUIRE(encoded.isString(), "missing module bytes");
         auto bytes = decode64(encoded.getString());
         auto view = kj::arrayPtr(reinterpret_cast<const kj::byte *>(bytes.data()), bytes.size());
@@ -6704,7 +6766,13 @@ struct ThreadedServer {
       auto objects = field(field(descriptor, "rootPlan"), "durableObjects");
       uint serviceCount = services.isArray() ? services.getArray().size() : 0;
       uint objectCount = objects.isArray() ? objects.getArray().size() : 0;
-      capnp::MallocMessageBuilder globalsArena;
+      CompilerArena globalsArena{allocation};
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      KJ_IF_SOME(load, allocation) {
+        globalsArena.refuseNextSegmentForTest =
+            load.testPoint == CompilerAllocation::TestPoint::BINDINGS;
+      }
+#endif
       auto globals = globalsArena.initRoot<capnp::List<server::Global>>(serviceCount + objectCount);
       for (uint i = 0; i < serviceCount; ++i) {
         auto global = globals[i];
@@ -6768,7 +6836,7 @@ struct ThreadedServer {
         if (values.isArray()) base += values.getArray().size();
       }
       JSG_WITHIN_CONTEXT_SCOPE(lock, lock.getContext(), [&](jsg::Lock &js) {
-        capnp::MallocMessageBuilder arena;
+        CompilerArena arena{allocation};
         auto globals = arena.initRoot<capnp::List<server::Global>>(
             slot.loopbacks.size() + slot.loopbackActors.size());
         for (uint i = 0; i < slot.loopbacks.size(); ++i) {
@@ -7049,6 +7117,8 @@ struct ThreadedServer {
           }
         });
         bool fetched = false;
+        CompilerAllocation allocation;
+        bool compilerAllocationRefused = false;
         const auto loadBy = nowNs() + ORDINARY_LOAD_NS;
         try {
           trace("source-start");
@@ -7057,7 +7127,13 @@ struct ThreadedServer {
               int64_t(ORDINARY_LOAD_NS) * kj::NANOSECONDS, fetchSource(descriptor, state, *slot));
           trace("source-end");
           fetched = true;
-          auto worker = compile(*slot, descriptor, source);
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+          allocation.testPoint = std::exchange(state.refuseCompilerArenaForTest, kj::none);
+#endif
+          auto worker = compile(*slot, descriptor, source, allocation);
+          KJ_IF_SOME(refusal, allocation.refusal) {
+            kj::throwRecoverableException(refusal.clone());
+          }
           KJ_REQUIRE(nowNs() < loadBy, "ordinary Worker initialization timed out");
           slot->worker = kj::mv(worker);
           // All startup locks have been released. Clear their time before the slot is
@@ -7065,12 +7141,18 @@ struct ThreadedServer {
           KJ_ASSERT_NONNULL(slot->busy)->window.reset();
           trace("compiled");
         } catch (kj::Exception &error) {
+          // KJ treats an exception moved out of a Maybe as none.
+          compilerAllocationRefused = allocation.refusal != kj::none;
+          auto failure = kj::mv(allocation.refusal.orDefault(error));
+          if (compilerAllocationRefused)
+            failure.setDetail(CAPACITY_DETAIL, kj::heapArray<kj::byte>(0));
           auto stage = kj::heapArray<kj::byte>(1);
           stage[0] = static_cast<kj::byte>(slot->loadStage);
-          error.setDetail(LOAD_STAGE_DETAIL, kj::mv(stage));
-          slot->error = kj::mv(error);
+          failure.setDetail(LOAD_STAGE_DETAIL, kj::mv(stage));
+          slot->error.emplace(kj::mv(failure));
         }
-        const bool pressure = slot->limits &&
+        // An allocator-origin refusal already carries process capacity and a load stage.
+        const bool pressure = !compilerAllocationRefused && slot->limits &&
             (slot->limits->startupCause.load() == LimitCause::PROCESS_MEMORY ||
                 slot->limits->memory->pendingPressure.load());
         const bool deadlineExpired = slot->error != kj::none && nowNs() >= loadBy;
