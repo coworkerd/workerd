@@ -92,7 +92,8 @@ class DurableAdmission {
   // The session owns its transport descriptor. The router can admit an
   // unassigned tree here only if it publishes placement under the same lock.
   Result queueForHome(const Key& key, const Open& open, uint64_t home, uint64_t bytes,
-      Time deadline, Time now, bool allowUnassigned = false, bool database = false);
+      Time deadline, Time now, bool allowUnassigned = false, bool database = false,
+      bool deferNewTreeOverload = false);
   void preferDatabaseTree(Time until) { databaseTreePreferredUntil = until; }
   void limitDatabaseTreePreference(Time until);
   void claimDatabaseTree() { databaseTreePreferredUntil = {}; }
