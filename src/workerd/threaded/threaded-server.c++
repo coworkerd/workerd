@@ -5369,6 +5369,13 @@ struct ThreadedServer {
   static constexpr const char* ORDINARY_LOAD_PENDING = "copy-load-pending";
   static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
 
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  bool ordinaryTestDescriptorRefusal() const {
+    return ordinaryJoinGateForTest != nullptr &&
+        access(kj::str(ordinaryJoinGateForTest, ".descriptors").cStr(), F_OK) == 0;
+  }
+#endif
+
   const char* ordinaryRssRefusal() {
     std::lock_guard lock(ordinaryRssMutex);
     if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
@@ -5545,9 +5552,14 @@ struct ThreadedServer {
     if (route.size() != 64 || !std::all_of(route.begin(), route.end(),
         [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) return RegistrationResource::UNSPECIFIED;
     if (auto blocked = ordinaryRssRefusal()) return registrationResource(blocked);
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    if (ordinaryTestDescriptorRefusal()) return RegistrationResource::DESCRIPTORS;
+#endif
     const auto prefix = std::string(route.cStr()) + "/";
     std::unique_lock directory(registryMutex);
-    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
+    const bool alreadyReserved = joinWait != nullptr && joinWait->has_value();
+    if (!alreadyReserved && ordinaryDescriptorsReserved >= ordinaryDescriptorBudget)
+      return RegistrationResource::DESCRIPTORS;
     auto reserveSocket = [&]() -> kj::Own<ExecutionTransportCredit> {
       auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
         resources->change(bytes, 0, 0, 0);
@@ -5591,8 +5603,12 @@ struct ThreadedServer {
       if (starting) return RegistrationResource::UNSPECIFIED;
       // The accept-loop adapter owns the deadline and wakes the original
       // socket when this route changes. No execution attempt exists yet.
-      if (joining && joinWait != nullptr) {
-        KJ_REQUIRE(!joinWait->has_value(), "native registration is already waiting for a join");
+      if (joining) {
+        if (joinWait == nullptr) return RegistrationResource::UNSPECIFIED;
+        if (alreadyReserved) {
+          joinWait->value().socket = kj::mv(socket);
+          return std::nullopt;
+        }
         auto credit = reserveSocket();
         if (credit.get() == nullptr) return RegistrationResource::MEMORY;
         joinWait->emplace(PendingOrdinaryRegistration{route.cStr(), kj::mv(credit), kj::mv(socket)});
@@ -5605,8 +5621,9 @@ struct ThreadedServer {
     auto& owner = *target;
     std::lock_guard lock(owner.mailboxMutex);
     if (!owner.accepting() || owner.shrinking) return RegistrationResource::UNSPECIFIED;
-    if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
-    auto credit = reserveSocket();
+    if (!alreadyReserved && ordinaryDescriptorsReserved >= ordinaryDescriptorBudget)
+      return RegistrationResource::DESCRIPTORS;
+    auto credit = alreadyReserved ? kj::mv(joinWait->value().credit) : reserveSocket();
     if (credit.get() == nullptr) return RegistrationResource::MEMORY;
     auto& pending = owner.executionSockets.emplace_back();
     KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
@@ -5665,15 +5682,11 @@ struct ThreadedServer {
       bool nodeCpuHeadroom = true) {
     const auto routingAt = traceForTest() ? nowNs() : 0;
     if (!ready.load(std::memory_order_acquire)) return "startup";
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-    const bool injectDescriptors = ordinaryJoinGateForTest != nullptr &&
-        access(kj::str(ordinaryJoinGateForTest, ".descriptors").cStr(), F_OK) == 0;
-#endif
     if (auto refusal = ordinaryRssRefusal()) return refusal;
     std::unique_lock lock(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-        || injectDescriptors
+        || ordinaryTestDescriptorRefusal()
 #endif
     ) return "descriptors";
 
@@ -9929,6 +9942,12 @@ public:
         refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
         co_return;
       }
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      if (server.ordinaryTestDescriptorRefusal()) {
+        refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::DESCRIPTORS);
+        co_return;
+      }
+#endif
       {
         std::lock_guard directory(server.registryMutex);
         std::lock_guard lock(owner->mailboxMutex);
@@ -10692,6 +10711,19 @@ bool ordinaryPeerCanWait(int fd) {
   return peeked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
+using RegistrationUnavailableCause = threaded::rpc::NativeRegistrationUnavailableCause;
+
+void sendRegistrationRefusal(int fd, ThreadedServer::RegistrationResource resource,
+    RegistrationUnavailableCause cause = RegistrationUnavailableCause::UNSPECIFIED) {
+  const char reply[] = {resource == ThreadedServer::RegistrationResource::UNSPECIFIED ? 'U' : 'L',
+    resource == ThreadedServer::RegistrationResource::UNSPECIFIED
+        ? static_cast<char>(cause) : static_cast<char>(resource)};
+  ssize_t sent;
+  do {
+    sent = send(fd, reply, sizeof(reply), MSG_DONTWAIT | MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
+}
+
 void acceptLoop(ThreadedServer &server, int listener, int parent) {
   using Admission = workerd::server::DurableAdmission;
   int epoll = epoll_create1(EPOLL_CLOEXEC);
@@ -10743,6 +10775,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
     bool holdReceipt = false;
 #endif
+    std::optional<PendingOrdinaryRegistration> registration;
   };
   std::map<int, PendingOrdinary> ordinaryWaiting;
   std::set<std::pair<uint64_t, int>> ordinaryDeadlines;
@@ -10758,6 +10791,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   uint64_t nextDurableReport = 0;
   auto closeConnection = [&](auto found) {
     const int fd = found->first;
+    epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
     if (auto home = found->second.settlingHome) {
       server.cancelSettlingPlacement(*home, fd);
       settlingRegistrations.erase(fd);
@@ -10767,26 +10801,46 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       server.finishDurable(*credit);
     }
     const auto pending = ordinaryWaiting.find(fd);
+    bool registeredWait = false;
     if (pending != ordinaryWaiting.end()) {
+      registeredWait = pending->second.registration.has_value();
       removeOrdinary(pending);
-      --server.ordinaryDescriptorsReserved;
+      if (!registeredWait) --server.ordinaryDescriptorsReserved;
     }
-    epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-    ::close(fd);
+    if (!registeredWait) ::close(fd);
     connections.erase(found);
+  };
+  using Resource = threaded::rpc::NativeResource;
+  auto tryRegistration = [&](kj::AutoCloseFd& socket, Connection& connection,
+      std::optional<PendingOrdinaryRegistration>& joinWait) {
+    std::optional<Resource> refused = Resource::UNSPECIFIED;
+    (void)kj::runCatchingExceptions([&] {
+      refused = server.registerExecutionSocket(socket,
+          kj::arrayPtr(connection.input.data() + 1, connection.input.size() - 2),
+          &connection.settlingHome, &joinWait);
+    });
+    return refused;
   };
   auto registerExecution = [&](auto found) {
     const auto fd = found->first;
     auto& connection = found->second;
     kj::AutoCloseFd socket(fd);
     epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
-    using Resource = threaded::rpc::NativeResource;
-    std::optional<Resource> refused = Resource::UNSPECIFIED;
-    (void)kj::runCatchingExceptions([&] {
-      refused = server.registerExecutionSocket(socket,
-          kj::arrayPtr(connection.input.data() + 1, connection.input.size() - 2),
-          &connection.settlingHome);
-    });
+    std::optional<PendingOrdinaryRegistration> joinWait;
+    auto refused = tryRegistration(socket, connection, joinWait);
+    if (joinWait && add(fd)) {
+      // The node's registration timeout and its last waiter's cancellation
+      // close this socket independently of the route's fixed join deadline.
+      OrdinaryWaitDeadline deadline{UINT64_MAX};
+      deadline.waitForJoin(nowNs());
+      auto route = std::move(joinWait->route);
+      ordinaryByRoute[route].insert(fd);
+      ordinaryDeadlines.emplace(deadline.next(), fd);
+      PendingOrdinary pending{std::move(route), false, deadline};
+      pending.registration = std::move(joinWait);
+      KJ_ASSERT(ordinaryWaiting.emplace(fd, std::move(pending)).second);
+      return;
+    }
     if (!refused && connection.settlingHome && add(fd)) {
       (void)socket.release();
       settlingRegistrations.insert(fd);
@@ -10795,15 +10849,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     if (connection.settlingHome)
       server.cancelSettlingPlacement(*connection.settlingHome, fd);
     settlingRegistrations.erase(fd);
-    if (refused && socket.get() >= 0) {
-      const char rejected[] = {'L', static_cast<char>(*refused)};
-      if (*refused == Resource::UNSPECIFIED) {
-        const char unavailable = 'R';
-        (void)!send(fd, &unavailable, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-      } else {
-        (void)!send(fd, rejected, sizeof(rejected), MSG_DONTWAIT | MSG_NOSIGNAL);
-      }
-    }
+    if (refused && socket.get() >= 0) sendRegistrationRefusal(fd, *refused);
     connections.erase(found);
   };
   auto finishOrdinary = [&](int fd, kj::AutoCloseFd& socket, const char* refusal) {
@@ -10874,6 +10920,20 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       return;
     }
     auto& pending = at->second;
+    if (pending.registration) {
+      epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr);
+      auto socket = kj::mv(pending.registration->socket);
+      if (pending.deadline.expired(nowNs()) != nullptr) {
+        sendRegistrationRefusal(fd, Resource::UNSPECIFIED, RegistrationUnavailableCause::COPY_HANDOFF_TIMEOUT);
+      } else {
+        auto refusal = tryRegistration(socket, connections.at(fd), pending.registration);
+        if (!refusal && pending.registration->socket.get() >= 0 && add(fd)) return;
+        if (refusal && socket.get() >= 0) sendRegistrationRefusal(fd, *refusal);
+      }
+      removeOrdinary(at);
+      connections.erase(fd);
+      return;
+    }
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
     if (pending.holdReceipt) {
       if (pending.deadline.expired(nowNs()) != nullptr) closeConnection(connections.find(fd));

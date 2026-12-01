@@ -893,6 +893,12 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_EXPECT(wait.expired(start + OrdinaryWaitDeadline::HANDOFF_NS - 1) == nullptr);
   KJ_EXPECT(kj::StringPtr(wait.expired(start + OrdinaryWaitDeadline::HANDOFF_NS)) ==
       "copy-handoff-timeout");
+  sendRegistrationRefusal(pending->socket.get(), ThreadedServer::RegistrationResource::UNSPECIFIED,
+      RegistrationUnavailableCause::COPY_HANDOFF_TIMEOUT);
+  char reply[2];
+  KJ_REQUIRE(read(node.get(), reply, sizeof(reply)) == sizeof(reply));
+  KJ_EXPECT(reply[0] == 'U' &&
+      reply[1] == static_cast<char>(RegistrationUnavailableCause::COPY_HANDOFF_TIMEOUT));
 
   node = nullptr;
   KJ_EXPECT(!ordinaryPeerCanWait(pending->socket.get()));
@@ -901,6 +907,35 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors);
   KJ_EXPECT(server.resources->memoryReserved.load() == memory);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
+
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  node = kj::AutoCloseFd(pair[0]);
+  child = kj::AutoCloseFd(pair[1]);
+  KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
+  KJ_REQUIRE(pending.has_value());
+  child = kj::mv(pending->socket);
+  KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
+  KJ_EXPECT(pending->socket.get() == pair[1]);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+
+  auto& owner = *server.ordinaryOwners.at(oldKey);
+  int mailboxes[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mailboxes));
+  owner.notify = kj::AutoCloseFd(mailboxes[0]);
+  owner.mailbox = kj::AutoCloseFd(mailboxes[1]);
+  owner.detaching = false;
+  owner.loaded = true;
+  child = kj::mv(pending->socket);
+  KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
+  pending.reset();
+  KJ_EXPECT(owner.executionSockets.size() == 1 && child.get() < 0);
+  KJ_EXPECT(owner.executionSockets.front().socket.get() == pair[1]);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  owner.executionSockets.clear();
+  KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
 }
 
 KJ_TEST("a parked ordinary call stops waiting when its peer becomes readable") {
