@@ -10523,6 +10523,8 @@ public:
               waitUntil = std::min(waitUntil, now + std::chrono::seconds(1) + OBJECT_ADMISSION_WAL_WAIT);
               retirementRefusal = reason;
               waitedForObjectRetirement = true;
+              // A cached session may have neither a tree nor a binding yet.
+              holdHome();
             } else if (admission.status == Admission::Status::EXPIRED) {
               refuse(Refusal::LEASE_EXPIRED);
               co_return;

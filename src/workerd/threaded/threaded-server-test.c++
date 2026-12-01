@@ -1939,6 +1939,145 @@ KJ_TEST("a late cold database open gets a matching fenced receipt on its peer") 
   KJ_EXPECT(server.durableAdmission->state().reserved == Admission::Resources{});
 }
 
+KJ_TEST("a cached durable open holds its empty home during object retirement") {
+  using Admission = server::DurableAdmission;
+  using Refusal = threaded::rpc::NativeExecutionRefusal;
+  ThreadedServer server{
+    1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
+  server.ready = true;
+  const Admission::Resources treeCharge{.descriptors = 4, .memory = 16384};
+  auto& admission = server.durableAdmission.emplace(Admission::Limits{
+    .capacity = {.threads = 2, .descriptors = 32, .memory = 1 << 20},
+    .tree = treeCharge, .event = {.descriptors = 1, .memory = 4096},
+    .residentTarget = 1, .mailboxDepth = 64, .mailboxBytes = 16 << 10,
+  }, 1);
+  kj::Vector<kj::AutoCloseFd> wakes;
+  for (uint64_t id: {1, 2}) {
+    auto thread = std::make_unique<ThreadedServer::Thread>();
+    wakes.add(kj::AutoCloseFd(thread->wake));
+    thread->homeId = id;
+    thread->home.emplace();
+    server.durableHomes.emplace(id, std::move(thread));
+  }
+
+  const auto namespaceId = digest("retirement-namespace"_kj.asBytes());
+  const auto objectId = digest("new-object"_kj.asBytes());
+  const Admission::Key victimKey{namespaceId, digest("idle-object"_kj.asBytes())};
+  const Admission::Key key{namespaceId, objectId};
+  const Admission::Open pin{1, 1, 1, 1, "definition", "Store"};
+  const auto now = Admission::Clock::now();
+  const auto victim = admission.queue(victimKey, pin, 0, now + std::chrono::seconds(5), now).ticket;
+  KJ_REQUIRE(victim.has_value());
+  KJ_REQUIRE(admission.publishHome(victim->tree, 1));
+  server.durableHomes.at(1)->home->reservedTrees = 1;
+  KJ_REQUIRE(admission.begin(*victim, 1, victimKey, pin, now) == Admission::Delivery::ACCEPTED);
+  server.publishDurableRoot(1, victim->tree);
+  KJ_REQUIRE(server.finishDurable(*victim, false, now));
+  KJ_EXPECT(admission.state().reserved == treeCharge);
+
+  ThreadState state;
+  state.durableHome = 2;
+  auto& cachedHome = *server.durableHomes.at(2)->home;
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 2, 2, 1};
+  threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+      server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+  constexpr auto source = R"(
+    import { DurableObject } from 'cloudflare:workers';
+    export class Store extends DurableObject {
+      deliveries = 0;
+      fetch() { return new Response('retirement:' + ++this.deliveries); }
+    }
+    export default { fetch() { return new Response('ok'); } };
+  )"_kj;
+  const auto invocation = "after-retirement"_kj;
+  JsonDoc descriptor(kj::str(R"({"invocationId":"after-retirement","workerId":"test/retirement","versionId":"v1",
+      "format":"v1","mainModule":"index.js","compatibilityDate":"2026-11-01","memoryLimitMiB":128,"lease":{},
+      "contentHash":")", digest(source.asBytes()).c_str(), R"(",
+      "rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+      "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(), R"(","objectId":")",
+      objectId.c_str(), R"(","dataEpoch":"1"},
+      "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+      R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)", namespaceId.c_str(),
+      R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1","definition":"definition",
+      "className":"Store","invocationId":"after-retirement","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+  auto setAttempt = [&](auto attempt, uint64_t sequence) {
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId(invocation);
+    attempt.setSequence(sequence);
+  };
+  auto open = [&](uint64_t sequence) {
+    auto request = session.openRequest();
+    setAttempt(request.initAttempt(), sequence);
+    request.setCfBlobJson(descriptor.original);
+    return request.send().dropPipeline();
+  };
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  auto assertWaiting = [&] {
+    KJ_REQUIRE(server.objectVictim && server.objectVictim->tree == victim->tree);
+    KJ_EXPECT(!state.durableSlot && !state.durableLoad);
+    KJ_EXPECT(cachedHome.reservedTrees == 0 && cachedHome.registeredTrees == 0);
+    KJ_EXPECT(state.durableReopenWaiters == 1);
+    KJ_EXPECT(admission.state().active == 0 && admission.state().waiting == 0);
+    KJ_EXPECT(admission.state().reserved.memory > treeCharge.memory);
+    KJ_EXPECT(admission.state().reserved.descriptors == treeCharge.descriptors);
+  };
+
+  auto slot = std::make_shared<Slot>();
+  slot->planRevision = pin.definition;
+  slot->reservation = std::make_shared<ResourceReservation>(server.resources, 128);
+  KJ_REQUIRE(slot->reservation->registerPreparation());
+  slot->resetDurableRoot = [](Worker::Actor&) {};
+  slot->worker = server.compile(*slot, descriptor.get(), source);
+  slot->complete = true;
+
+  auto canceled = open(1);
+  KJ_REQUIRE(!canceled.poll(wait));
+  assertWaiting();
+  auto cancel = session.cancelRequest();
+  setAttempt(cancel.initAttempt(), 1);
+  KJ_EXPECT(cancel.send().wait(wait).getDisposition() ==
+      threaded::rpc::NativeExecutionCancelDisposition::BEFORE_EXECUTION);
+  auto canceledReply = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(canceled)).wait(wait);
+  KJ_REQUIRE(canceledReply.getResult().isRefused());
+  KJ_EXPECT(canceledReply.getResult().getRefused().getReason() == Refusal::LEASE_EXPIRED);
+  KJ_EXPECT(canceledReply.getResult().getAttempt().getSequence() == 1);
+  KJ_EXPECT(state.durableReopenWaiters == 0 && admission.state().reserved == treeCharge);
+
+  auto pending = open(2);
+  KJ_REQUIRE(!pending.poll(wait));
+  assertWaiting();
+  state.durableSlot = slot;
+  cachedHome.warmDefinition = pin.definition;
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    KJ_REQUIRE(server.stopObjectAdmissionVictim(*server.objectVictim, Admission::Clock::now()));
+    KJ_REQUIRE(server.releaseDurableTree(victim->tree, 1, true));
+  }
+  {
+    auto reply = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(pending)).wait(wait);
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    const auto echoed = reply.getResult().getAttempt();
+    KJ_EXPECT(ExecutionEndpoint::read(echoed.getEndpoint()) == endpoint);
+    KJ_EXPECT(echoed.getSequence() == 2 && echoed.getInvocationId() == invocation);
+    KJ_EXPECT(admission.assignedHome(key, pin) == 2);
+    KJ_EXPECT(state.durableReopenWaiters == 0 && cachedHome.reservedTrees == 1);
+    KJ_EXPECT(server.durableRegistrations.empty());
+
+    auto dispatcher = reply.getResult().getPrepared().getDispatcher();
+    auto service = timer.timeoutAfter(2 * kj::SECONDS, dispatcher.getHttpServiceRequest().send()).wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(kj::HttpMethod::GET, "http://test/retirement", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_EXPECT(response.statusCode == 200);
+    KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) == "retirement:1"_kj);
+  }
+  wait.poll();
+  KJ_EXPECT(admission.state().active == 0 && admission.state().waiting == 0);
+  KJ_EXPECT(admission.state().reserved == treeCharge);
+}
+
 KJ_TEST("database reuse hints transfer before they can be read and settle only their own binding") {
   using Admission = ObjectAdmissionFixture::Admission;
   using Refusal = threaded::rpc::NativeExecutionRefusal;
