@@ -2208,6 +2208,12 @@ struct IncomingExecutionSocket {
   bool reuseRegisteredSession = false;
 };
 
+struct PendingOrdinaryRegistration {
+  std::string route;
+  kj::Own<ExecutionTransportCredit> credit;
+  kj::AutoCloseFd socket;
+};
+
 struct ThreadState {
   kj::AsyncIoContext io = kj::setupAsyncIo();
   Entropy entropy;
@@ -5421,7 +5427,8 @@ struct ThreadedServer {
   }
 
   std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket,
-      kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr) {
+      kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr,
+      std::optional<PendingOrdinaryRegistration>* joinWait = nullptr) {
     if (!ready.load(std::memory_order_acquire) || executionDraining.load(std::memory_order_acquire))
       return RegistrationResource::UNSPECIFIED;
     capnp::MallocMessageBuilder message;
@@ -5541,16 +5548,31 @@ struct ThreadedServer {
     const auto prefix = std::string(route.cStr()) + "/";
     std::unique_lock directory(registryMutex);
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
+    auto reserveSocket = [&]() -> kj::Own<ExecutionTransportCredit> {
+      auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
+        resources->change(bytes, 0, 0, 0);
+        --ordinaryDescriptorsReserved;
+      });
+      if (!reserveOrdinaryBytes(bytes)) return {};
+      ++ordinaryDescriptorsReserved;
+      credit->held = true;
+      return credit;
+    };
     OrdinaryOwner* target = nullptr;
     OrdinaryOwner* cold = nullptr;
     uint64_t bestScore = UINT64_MAX;
     bool starting = false;
+    bool joining = false;
     for (auto at = ordinaryOwners.lower_bound(prefix);
          at != ordinaryOwners.end() && at->first.starts_with(prefix); ++at) {
       auto& owner = *at->second;
       std::lock_guard lock(owner.mailboxMutex);
       starting |= !owner.published;
-      if (!owner.accepting() || owner.shrinking ||
+      if (!owner.accepting()) {
+        joining |= owner.published;
+        continue;
+      }
+      if (owner.shrinking ||
           (owner.executionOwner == offer.getExcludedOrdinaryOwner() &&
            owner.generation == offer.getExcludedOrdinaryIncarnation())) continue;
       if (!owner.loaded.load(std::memory_order_acquire)) {
@@ -5567,6 +5589,15 @@ struct ThreadedServer {
       target = cold;
     if (target == nullptr) {
       if (starting) return RegistrationResource::UNSPECIFIED;
+      // The accept-loop adapter owns the deadline and wakes the original
+      // socket when this route changes. No execution attempt exists yet.
+      if (joining && joinWait != nullptr) {
+        KJ_REQUIRE(!joinWait->has_value(), "native registration is already waiting for a join");
+        auto credit = reserveSocket();
+        if (credit.get() == nullptr) return RegistrationResource::MEMORY;
+        joinWait->emplace(PendingOrdinaryRegistration{route.cStr(), kj::mv(credit), kj::mv(socket)});
+        return std::nullopt;
+      }
       const char* refusal = nullptr;
       target = startOrdinaryOwner(directory, prefix, refusal);
       if (target == nullptr) return registrationResource(refusal);
@@ -5575,16 +5606,11 @@ struct ThreadedServer {
     std::lock_guard lock(owner.mailboxMutex);
     if (!owner.accepting() || owner.shrinking) return RegistrationResource::UNSPECIFIED;
     if (ordinaryDescriptorsReserved >= ordinaryDescriptorBudget) return RegistrationResource::DESCRIPTORS;
-    auto credit = kj::heap<ExecutionTransportCredit>([this, bytes] {
-      resources->change(bytes, 0, 0, 0);
-      --ordinaryDescriptorsReserved;
-    });
+    auto credit = reserveSocket();
+    if (credit.get() == nullptr) return RegistrationResource::MEMORY;
     auto& pending = owner.executionSockets.emplace_back();
     KJ_DEFER(if (pending.socket.get() < 0) owner.executionSockets.pop_back());
     wakeOwner(owner);
-    if (!reserveOrdinaryBytes(bytes)) return RegistrationResource::MEMORY;
-    ++ordinaryDescriptorsReserved;
-    credit->held = true;
     endpoint.owner = owner.executionOwner;
     endpoint.ownerIncarnation = owner.generation;
     pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint)};

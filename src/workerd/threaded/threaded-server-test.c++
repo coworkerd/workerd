@@ -844,6 +844,65 @@ KJ_TEST("ordinary route changes coalesce and only name affected routes") {
   KJ_EXPECT(server.takeOrdinaryRouteChanges().empty());
 }
 
+KJ_TEST("native ordinary registration can park its one socket behind an owner join") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRouteWake = kj::AutoCloseFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(server.ordinaryRouteWake.get() >= 0);
+  server.ordinaryDescriptorBudget = 1;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  const auto route = digest("ordinary-route"_kj.asBytes());
+  auto old = std::make_unique<ThreadedServer::OrdinaryOwner>(route + "/1");
+  const auto oldKey = old->key;
+  old->published = true;
+  old->detaching = true;
+  server.ordinaryOwners.emplace(oldKey, std::move(old));
+
+  capnp::MallocMessageBuilder message;
+  auto offer = message.initRoot<threaded::rpc::NativeExecutionRegistration>();
+  offer.setProcessIdentity("p0:1");
+  offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+  offer.setOrdinaryRoute(route.c_str());
+  ExecutionEndpoint{0, "fixture-epoch", 1, 0, 0, 0}.write(offer.initEndpoint());
+  auto preface = capnp::JsonCodec().encode(offer.asReader());
+
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+  kj::AutoCloseFd node(pair[0]), child(pair[1]);
+  const auto memory = server.resources->memoryReserved.load();
+  const auto descriptors = server.ordinaryDescriptorsReserved.load();
+  const auto bytes = server.executionSocketBytes(child.get());
+  std::optional<PendingOrdinaryRegistration> pending;
+  KJ_EXPECT(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
+  KJ_REQUIRE(pending.has_value());
+  KJ_EXPECT(child.get() == -1 && pending->socket.get() == pair[1] && pending->route == route);
+  KJ_EXPECT(ordinaryPeerCanWait(pending->socket.get()));
+  KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0 && server.ordinaryOwners.size() == 1);
+
+  const auto start = nowNs();
+  OrdinaryWaitDeadline wait{OrdinaryWaitDeadline::beforeReceipt(start + 2'000'000'000)};
+  wait.waitForJoin(start);
+  server.notifyOrdinaryRoute("another-route/2");
+  KJ_EXPECT(!server.takeOrdinaryRouteChanges().contains(pending->route));
+  server.notifyOrdinaryRoute(oldKey);
+  KJ_EXPECT(server.takeOrdinaryRouteChanges().contains(pending->route));
+  wait.waitForJoin(start + OrdinaryWaitDeadline::HANDOFF_NS - 1);
+  KJ_EXPECT(wait.expired(start + OrdinaryWaitDeadline::HANDOFF_NS - 1) == nullptr);
+  KJ_EXPECT(kj::StringPtr(wait.expired(start + OrdinaryWaitDeadline::HANDOFF_NS)) ==
+      "copy-handoff-timeout");
+
+  node = nullptr;
+  KJ_EXPECT(!ordinaryPeerCanWait(pending->socket.get()));
+  pending.reset();
+  KJ_EXPECT(fcntl(pair[1], F_GETFD) < 0 && errno == EBADF);
+  KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
+  KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0);
+}
+
 KJ_TEST("a parked ordinary call stops waiting when its peer becomes readable") {
   int pair[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
