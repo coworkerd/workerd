@@ -439,6 +439,51 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
 }
 
+KJ_TEST("a native reuse hint waits for the registering node to publish its session") {
+  struct DrainObserver final: threaded::rpc::NativeExecutionDrainObserver::Server {
+    kj::Promise<void> draining(DrainingContext) override { return kj::READY_NOW; }
+  };
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  auto& timer = state.io.provider->getTimer();
+  auto& wait = state.io.waitScope;
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 0};
+  auto connect = [&] {
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+    auto node = state.io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(pair[0]));
+    IncomingExecutionSocket incoming{{}, kj::AutoCloseFd(pair[1]), endpoint, false, true};
+    state.tasks.add(server.serveExecutionSocket(state, kj::mv(incoming)));
+    return node;
+  };
+  auto node = connect();
+  kj::byte accepted;
+  timer.timeoutAfter(5 * kj::SECONDS, node->read(kj::arrayPtr(&accepted, 1))).wait(wait);
+  KJ_REQUIRE(accepted == 'A');
+
+  // The node has yet to read A's endpoint envelope. Drive all runnable I/O
+  // on a different lookup socket without allowing that publication first.
+  auto lookup = connect();
+  kj::byte hint;
+  auto decision = lookup->read(kj::arrayPtr(&hint, 1));
+  KJ_EXPECT(!decision.poll(wait), "the lookup advertised an unpublished session");
+
+  auto enrolled = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*node)).wait(wait);
+  const auto confirmed = ExecutionEndpoint::read(enrolled->getRoot<threaded::rpc::NativeExecutionEndpoint>());
+  KJ_REQUIRE(confirmed.sessionIncarnation > 0);
+  capnp::TwoPartyClient rpc(*node);
+  auto bootstrap = rpc.bootstrap().castAs<threaded::rpc::NativeExecutionSession>();
+  auto request = bootstrap.observeDrainRequest();
+  request.setObserver(kj::heap<DrainObserver>());
+  auto observing = request.send().ignoreResult().eagerlyEvaluate(nullptr);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(decision)).wait(wait);
+  KJ_REQUIRE(hint == 'H');
+  auto received = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*lookup)).wait(wait);
+  KJ_EXPECT(ExecutionEndpoint::read(received->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == confirmed);
+  server.beginExecutionDrain();
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(observing)).wait(wait);
+}
+
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   server.ready = true;
