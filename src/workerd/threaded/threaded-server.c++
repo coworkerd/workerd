@@ -5108,8 +5108,8 @@ struct ThreadedServer {
     const auto samplePressure = [&](auto &home, bool onlyIfRelieved) {
       home.heapBytes = memory.heap.load();
       home.memory = home.heapBytes + memory.external.load();
-      const bool rejectedGrowth =
-          memory.cause->load() == LimitCause::MEMORY || memory.durableProcessPressure.load();
+      if (memory.cause->load() == LimitCause::MEMORY) return home.pressure.invalidate();
+      const bool rejectedGrowth = memory.durableProcessPressure.load();
       const bool abovePlacement = home.memory >= placementLimit || rejectedGrowth;
       if (onlyIfRelieved && abovePlacement) return Action::WAIT;
       return home.pressure.sample(abovePlacement,
@@ -5163,7 +5163,9 @@ struct ThreadedServer {
       std::lock_guard lock(durableRoutingMutex);
       // Idle collection can reopen placement after relieving pressure. A still-pressured copy
       // keeps the decision already made for this turn.
-      pressureAction = samplePressure(*durableHomes.at(homeId)->home, !reclaimed);
+      if (pressureAction != Action::RESET) {
+        pressureAction = samplePressure(*durableHomes.at(homeId)->home, !reclaimed);
+      }
     }
     if (pressureAction == server::DurablePressure::Action::RESET) {
       for (auto &[tree, root]: state.durableRoots) {

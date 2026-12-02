@@ -87,6 +87,11 @@ DurablePressure::Action DurablePressure::sample(
     return Action::CLOSE_PLACEMENT;
   }
   if (!aboveHardLimit) return Action::WAIT;
+  return invalidate();
+}
+
+DurablePressure::Action DurablePressure::invalidate() {
+  if (phase == Phase::RESETTING) return Action::WAIT;
   phase = Phase::RESETTING;
   return Action::RESET;
 }
