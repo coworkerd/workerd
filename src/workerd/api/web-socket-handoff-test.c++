@@ -186,7 +186,10 @@ KJ_TEST("node socket handoff follows an untouched actor stub WebSocket through R
 }
 
 KJ_TEST("node socket handoff declines a WebSocket with an own event handler") {
-  expectOrdinaryUpgrade({.edit = "socket.onmessage = () => {};"_kj});
+  expectOrdinaryUpgrade({.edit = R"JS(
+    socket.onmessage = () => {};
+    if (!Object.hasOwn(socket, 'onmessage')) throw new Error('expected own handler');
+  )JS"_kj});
 }
 
 KJ_TEST("node socket handoff declines a WebSocket with an inherited event handler") {
@@ -220,8 +223,11 @@ KJ_TEST("node socket handoff declines an offer received from a non-actor fetcher
   expectOrdinaryUpgrade({.actorStub = false});
 }
 
-KJ_TEST("node socket handoff declines malformed offer length and alphabet") {
+KJ_TEST("node socket handoff declines an offer with the wrong length") {
   expectOrdinaryUpgrade({.offer = "handoff:0123456789abcdef"_kj});
+}
+
+KJ_TEST("node socket handoff declines an offer with the wrong alphabet") {
   expectOrdinaryUpgrade({.offer = "handoff:0123456789abcdef0123456789abcdeF"_kj});
 }
 
