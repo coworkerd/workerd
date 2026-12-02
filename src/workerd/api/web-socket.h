@@ -191,7 +191,7 @@ class WebSocket: public EventTarget {
   // object to be kept live while waiting for the promise returned by couple() to complete. Instead,
   // the promise takes direct ownership of the underlying KJ-native WebSocket (as well as `other`).
   kj::Promise<DeferredProxy<void>> couple(
-      jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request);
+      jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request, kj::String handoffProof);
 
   // The kj::WebSocket is shared with the HibernationManager so both it and this api::WebSocket
   // retain ownership.
@@ -212,6 +212,12 @@ class WebSocket: public EventTarget {
   kj::StringPtr getStagedNodeUpgrade() const {
     return stagedNodeUpgrade;
   }
+  // A node offer follows the received socket end through Response construction.
+  // It never supplies a transport on its own.
+  void setNodeHandoffOffer(kj::StringPtr token) {
+    nodeHandoffOffer = kj::str(token);
+  }
+  kj::StringPtr getUntouchedNodeHandoffOffer(jsg::Lock& js);
   kj::Maybe<kj::ArrayPtr<const byte>> getSerializedAttachment() const;
   bool isOutputClosed() const;
 
@@ -384,6 +390,10 @@ class WebSocket: public EventTarget {
   void setPeer(jsg::WeakRef<WebSocket> peer);
 
  private:
+  void listenerCountChanged(jsg::Lock&, kj::StringPtr, size_t count) override {
+    if (nodeHandoffOffer.size() != 0 && count != 0) handoffSocketListened = true;
+  }
+
   // The operational implementation. Today this is always a `LegacyWebSocketAdapter` (created
   // in each `WebSocket` constructor below); a follow-up commit introduces a
   // `HibernatableWebSocketAdapter` swapped in at `acceptAsHibernatable()` and on revival.
@@ -397,7 +407,9 @@ class WebSocket: public EventTarget {
   // cppgc to handle this correctly, or (c) re-trigger tracing post-swap.
   kj::Own<WebSocketAdapter> impl;
   bool peerMustUpgrade = false;
+  bool handoffSocketListened = false;
   kj::String stagedNodeUpgrade;
+  kj::String nodeHandoffOffer;
 };
 
 #define EW_WEBSOCKET_ISOLATE_TYPES                                                                 \
@@ -588,6 +600,10 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   void initConnection(jsg::Lock& js, kj::Promise<PackedWebSocket> packedWsPromise) override;
   kj::Promise<DeferredProxy<void>> couple(
       jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request) override;
+  kj::Promise<DeferredProxy<void>> coupleWithHandoff(jsg::Lock& js,
+      kj::Own<kj::WebSocket> other,
+      RequestObserver& request,
+      kj::String handoffProof);
   void internalAccept(jsg::Lock& js, kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs) override;
 
   bool isAccepted() override;
