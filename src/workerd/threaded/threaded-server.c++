@@ -1,3 +1,5 @@
+#include <workerd/util/cow283-wire.h>
+#include <workerd/util/cow283-stage.h>
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
@@ -10339,6 +10341,7 @@ public:
     using Admission = server::DurableAdmission;
     auto params = context.getParams();
     auto attempt = params.getAttempt();
+    cow283::markJson(1, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
     KJ_REQUIRE(attempt.getInvocationId().size() > 0 && attempt.getSequence() > lastSequence,
         "duplicate or invalid native execution attempt");
     lastSequence = attempt.getSequence();
@@ -10804,6 +10807,7 @@ public:
     if (values.get() != nullptr) dispatcher = capnp::membrane(kj::mv(dispatcher), kj::mv(values));
     prepared.setDispatcher(kj::mv(dispatcher));
     prepared.setBudgetAccepted(budgetAccepted);
+    cow283::markJson(2, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
   }
 
   kj::Promise<void> observeDrain(ObserveDrainContext context) override {
@@ -11018,6 +11022,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       credit->held = true;
       return credit;
     });
+    stream = cow283::wire(kj::mv(stream));
     std::optional<ObservedExecutionWriter> observed;
     std::optional<capnp::TwoPartyVatNetwork> network;
     if (getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
@@ -11136,14 +11141,15 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
 // object, before the turn's final limit check. Check before committing headers.
 class LimitedResponse final: public kj::HttpService::Response {
  public:
-  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation)
+  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation, cow283::Id stageId)
       : inner(inner),
-        invocation(invocation) {}
+        invocation(invocation), stageId(stageId) {}
   kj::Own<kj::AsyncOutputStream> send(uint status,
       kj::StringPtr text,
       const kj::HttpHeaders &headers,
       kj::Maybe<uint64_t> length) override {
     check();
+    cow283::mark(8, stageId);
     return inner.send(status, text, headers, length);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
@@ -11162,6 +11168,7 @@ class LimitedResponse final: public kj::HttpService::Response {
   }
   kj::HttpService::Response &inner;
   InvocationState &invocation;
+  cow283::Id stageId;
 };
 
 kj::Promise<void> Invocation::request(kj::HttpMethod method,
@@ -11171,6 +11178,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     Response &response) {
   KJ_REQUIRE(!used, "NOT_SUPPORTED: one request per invocation");
   used = true;
+  cow283::markJson(3, {descriptor.begin(), descriptor.size()});
   const auto decodeAt = traceForTest() ? nowNs() : 0;
   JsonDoc document(descriptor);
   const auto decodedAt = decodeAt == 0 ? 0 : nowNs();
@@ -11277,7 +11285,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   auto &entry = prepared.entry;
   watchRequestLease(invocation->measurement, kj::mv(lease));
   kj::Maybe<kj::Exception> failure;
-  LimitedResponse checkedResponse(response, *invocation);
+  LimitedResponse checkedResponse(response, *invocation, cow283::identity({descriptor.begin(), descriptor.size()}));
   // workerd's request() returns once the response body is sent; a client that
   // goes away cancels this coroutine. Either ends the response for the drain
   // limit (RequestLimits::limitDrain).
@@ -11286,7 +11294,9 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
   try {
     if (execution) execution->begin();
+    cow283::markJson(4, {descriptor.begin(), descriptor.size()});
     co_await entry->request(method, url, headers, body, checkedResponse);
+    cow283::markJson(9, {descriptor.begin(), descriptor.size()});
   } catch (const kj::Exception &error) {
     failure = error.clone();
   }

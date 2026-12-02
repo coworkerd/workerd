@@ -3,6 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "global-scope.h"
+#include <workerd/util/cow283-stage.h>
 
 #include "simdutf.h"
 
@@ -445,6 +446,8 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
 
   auto event = js.alloc<FetchEvent>(kj::mv(jsRequest));
 
+  cow283::Id stageId{};
+  KJ_IF_SOME(blob, cfBlobJson) { stageId = cow283::identity({blob.begin(), blob.size()}); }
   uint tasksBefore = ioContext.taskCount();
 
   // We'll drop our span once the promise (fetch handler result) resolves.
@@ -452,7 +455,9 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
   bool useDefaultHandling;
   KJ_IF_SOME(h, exportedHandler) {
     KJ_IF_SOME(f, h.fetch) {
+      cow283::mark(5, stageId);
       auto promise = f(lock, event->getRequest(), h.env.addRef(js), h.getCtx());
+      cow283::mark(6, stageId);
       event->respondWith(lock, kj::mv(promise));
       useDefaultHandling = false;
     } else {
@@ -508,12 +513,13 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
     // disconnected, in which case `response` would be a dangling reference.
     return ioContext
         .awaitJs(lock, kj::mv(promise),
-            [&response, allowWebSocket = headers.isWebSocket(), &headers, span = kj::mv(span)](
+            [&response, allowWebSocket = headers.isWebSocket(), &headers, span = kj::mv(span), stageId](
                 jsg::Lock& js,
                 jsg::Ref<Response> innerResponse) mutable -> kj::Promise<DeferredProxy<void>> {
       JSG_REQUIRE(innerResponse->getType() != "error"_kj, TypeError,
           "Return value from serve handler must not be an error response (like Response.error())");
 
+      cow283::mark(7, stageId);
       // Drop our fetch_handler span now that the promise has resolved.
       span = kj::none;
       return innerResponse->send(js, response, {.allowWebSocket = allowWebSocket}, headers);

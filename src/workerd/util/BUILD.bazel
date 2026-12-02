@@ -561,3 +561,16 @@ kj_test(
     src = "setup-async-io-test.c++",
     deps = ["//src/rust/cxx/kj-rs-io"],
 )
+
+wd_cc_library(
+    name = "cow283-stage",
+    hdrs = ["cow283-stage.h"],
+    visibility = ["//visibility:public"],
+)
+
+wd_cc_library(
+    name = "cow283-wire",
+    hdrs = ["cow283-wire.h"],
+    visibility = ["//visibility:public"],
+    deps = [":cow283-stage", "@capnp-cpp//src/kj:kj-async-io"],
+)
