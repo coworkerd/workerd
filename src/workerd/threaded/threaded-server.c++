@@ -8,6 +8,7 @@
 #include "isolate-busy.h"
 #include "durable-reply.h"
 #include "protocol.h"
+#include "session-read-boundary.h"
 
 #include <workerd/api/actor-state.h>
 #include <workerd/api/memory-cache.h>
@@ -11023,11 +11024,14 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       return credit;
     });
     stream = cow283::wire(kj::mv(stream));
+    capnp::AsyncIoMessageStream plain(*stream);
     std::optional<ObservedExecutionWriter> observed;
+    std::optional<threaded::SessionReadBoundary> boundary;
     std::optional<capnp::TwoPartyVatNetwork> network;
     if (getenv("COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST") != nullptr) {
       observed.emplace(*stream);
-      network.emplace(*observed, capnp::rpc::twoparty::Side::SERVER, options);
+      boundary.emplace(*observed, [&network] { return network->getCurrentQueueCount() != 0; });
+      network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
       observed->sample = kj::Function<void(size_t, size_t, size_t)>(
           [&network, endpoint, bulk, trace = coworkerd::native::WireTrace{}](
               size_t active, size_t largest, size_t framing) mutable {
@@ -11035,7 +11039,8 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
             bulk->writeCredits(), network->getCurrentQueueSize(), active, largest, framing);
       });
     } else {
-      network.emplace(*stream, capnp::rpc::twoparty::Side::SERVER, options);
+      boundary.emplace(plain, [&network] { return network->getCurrentQueueCount() != 0; });
+      network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
     }
     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
