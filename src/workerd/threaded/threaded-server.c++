@@ -11019,7 +11019,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       credit->held = true;
       return credit;
     });
-    capnp::AsyncIoMessageStream plain(*stream);
+    capnp::BufferedMessageStream plain(*stream, capnp::IncomingRpcMessage::getShortLivedCallback());
     std::optional<ObservedExecutionWriter> observed;
     std::optional<threaded::SessionReadBoundary> boundary;
     std::optional<capnp::TwoPartyVatNetwork> network;
