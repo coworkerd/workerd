@@ -4374,7 +4374,7 @@ struct ThreadedServer {
   bool requestHomeRetirement(server::DurableAdmission::Time now, bool database, bool needsCopyCredit) {
     if (homeVictim || (database && databaseVictim) ||
         std::ranges::any_of(durableHomes, [](const auto& entry) {
-      return entry.second->home->stopping;
+      return entry.second->home->stopping || entry.second->home->releaseWarmCopy;
     })) return true;
     Thread* oldest = nullptr;
     for (const auto& [id, thread]: durableHomes) {
