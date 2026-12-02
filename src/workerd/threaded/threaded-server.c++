@@ -11024,7 +11024,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       return credit;
     });
     stream = cow283::wire(kj::mv(stream));
-    capnp::AsyncIoMessageStream plain(*stream);
+    capnp::BufferedMessageStream plain(*stream, capnp::IncomingRpcMessage::getShortLivedCallback());
     std::optional<ObservedExecutionWriter> observed;
     std::optional<threaded::SessionReadBoundary> boundary;
     std::optional<capnp::TwoPartyVatNetwork> network;
