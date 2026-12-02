@@ -5129,8 +5129,8 @@ struct ThreadedServer {
         home.reclaiming = false;
         if (homeVictim && homeVictim->home == homeId) homeVictim.reset();
       }
-      // A pressure reclamation can reopen placement or request another eviction. It cannot
-      // start a reset, so a retained copy can be sampled after its collection.
+      // Reclaimed actors can relieve process pressure. An isolate already
+      // invalidated by its own limit still needs a reset after collection.
       if (!reclaimed) pressureAction = samplePressure(home, false);
       const auto idleMs = configuredCount("COWORKERD_THREADED_IDLE_EVICT_MS", 300000);
       const auto lastUse = state.durableSlot->lastUseNs.load();
