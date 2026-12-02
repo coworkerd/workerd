@@ -69,6 +69,9 @@ class DurablePressure {
   enum class Action { ACCEPT, EVICT_IDLE, CLOSE_PLACEMENT, WAIT, RESET };
 
   Action sample(bool abovePlacement, bool aboveHardLimit, bool idleTree);
+  // An isolate that has exceeded its own limit cannot accept more work, even
+  // if destroying an idle actor reduced its memory usage.
+  Action invalidate();
   bool accepting() const {
     return phase == Phase::OPEN;
   }

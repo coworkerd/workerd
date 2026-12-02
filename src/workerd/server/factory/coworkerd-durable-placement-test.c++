@@ -77,5 +77,17 @@ KJ_TEST(
   KJ_EXPECT(pressure.accepting());
 }
 
+KJ_TEST("an invalidated durable isolate stays closed after idle actor reclamation") {
+  using Action = DurablePressure::Action;
+  DurablePressure pressure;
+  KJ_EXPECT(pressure.sample(true, true, true) == Action::EVICT_IDLE);
+  KJ_EXPECT(pressure.invalidate() == Action::RESET);
+  KJ_EXPECT(pressure.sample(false, false, false) == Action::WAIT);
+  KJ_EXPECT(pressure.invalidate() == Action::WAIT);
+  KJ_EXPECT(!pressure.accepting());
+  pressure.closed();
+  KJ_EXPECT(pressure.accepting());
+}
+
 }  // namespace
 }  // namespace workerd::server
