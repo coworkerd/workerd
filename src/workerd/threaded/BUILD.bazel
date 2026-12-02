@@ -4,6 +4,8 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    "//src/workerd/util:cow283-wire",
+    "//src/workerd/util:cow283-stage",
     ":durable-reply",
     ":fatal-attribution",
     ":isolate-busy",

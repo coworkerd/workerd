@@ -1,3 +1,5 @@
+#include <workerd/util/cow283-wire.h>
+#include <workerd/util/cow283-stage.h>
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
@@ -2668,11 +2670,13 @@ class Bootstrap final: public threaded::rpc::Bootstrap::Server {
     KJ_REQUIRE(!used, "one startEvent per connection");
     used = true;
     auto params = context.getParams();
+    cow283::markJson(1, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
     kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
     if (params.hasLease()) lease = params.getLease();
     context.getResults().setDispatcher(kj::heap<Dispatcher>(server, state, background,
         kj::str(params.getCfBlobJson()), readNativeProps(state, params.getCoworkerdProps()),
         std::make_shared<capnp::Capability::Client>(params.getBudgetLifetime()), kj::mv(lease)));
+    cow283::markJson(2, {params.getCfBlobJson().begin(), params.getCfBlobJson().size()});
     return kj::READY_NOW;
   }
 
@@ -5427,6 +5431,7 @@ struct ThreadedServer {
       auto stream = state.io.lowLevelProvider->wrapSocketFd(kj::mv(fd));
       capnp::ReaderOptions options;
       options.traversalLimitInWords = ORDINARY_RPC_WORDS;
+      stream = cow283::wire(kj::mv(stream));
       capnp::TwoPartyVatNetwork network(*stream, capnp::rpc::twoparty::Side::SERVER, options);
       auto rpc = capnp::makeRpcServer(network,
           capnp::Capability::Client(kj::heap<Bootstrap>(*this, state, background)));
@@ -9117,14 +9122,15 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
 // object, before the turn's final limit check. Check before committing headers.
 class LimitedResponse final: public kj::HttpService::Response {
  public:
-  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation)
+  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation, cow283::Id stageId)
       : inner(inner),
-        invocation(invocation) {}
+        invocation(invocation), stageId(stageId) {}
   kj::Own<kj::AsyncOutputStream> send(uint status,
       kj::StringPtr text,
       const kj::HttpHeaders &headers,
       kj::Maybe<uint64_t> length) override {
     check();
+    cow283::mark(8, stageId);
     return inner.send(status, text, headers, length);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
@@ -9143,6 +9149,7 @@ class LimitedResponse final: public kj::HttpService::Response {
   }
   kj::HttpService::Response &inner;
   InvocationState &invocation;
+  cow283::Id stageId;
 };
 
 kj::Promise<void> Invocation::request(kj::HttpMethod method,
@@ -9152,6 +9159,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     Response &response) {
   KJ_REQUIRE(!used, "NOT_SUPPORTED: one request per invocation");
   used = true;
+  cow283::markJson(3, {descriptor.begin(), descriptor.size()});
   const auto decodeAt = traceForTest() ? nowNs() : 0;
   JsonDoc document(descriptor);
   const auto decodedAt = decodeAt == 0 ? 0 : nowNs();
@@ -9258,7 +9266,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   auto &entry = prepared.entry;
   watchRequestLease(invocation->measurement, kj::mv(lease));
   kj::Maybe<kj::Exception> failure;
-  LimitedResponse checkedResponse(response, *invocation);
+  LimitedResponse checkedResponse(response, *invocation, cow283::identity({descriptor.begin(), descriptor.size()}));
   // workerd's request() returns once the response body is sent; a client that
   // goes away cancels this coroutine. Either ends the response for the drain
   // limit (RequestLimits::limitDrain).
@@ -9266,7 +9274,9 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   invocation->measurement.responseEnded = responseEnd.promise.fork();
   KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
   try {
+    cow283::markJson(4, {descriptor.begin(), descriptor.size()});
     co_await entry->request(method, url, headers, body, checkedResponse);
+    cow283::markJson(9, {descriptor.begin(), descriptor.size()});
   } catch (const kj::Exception &error) {
     failure = error.clone();
   }

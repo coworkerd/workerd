@@ -70,6 +70,7 @@ wd_cc_library(
         "worker-fs.h",
     ] + ["//src/workerd/api:hdrs"],
     implementation_deps = [
+        "//src/workerd/util:cow283-stage",
         ":async-trace-perfetto",
         "//src/per_isolate",
         "//src/rust/histogram",
