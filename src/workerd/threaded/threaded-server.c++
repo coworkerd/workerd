@@ -5702,10 +5702,12 @@ struct ThreadedServer {
   static constexpr uint64_t ORDINARY_LOAD_NS = 25000000000;
 
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-  bool ordinaryTestDescriptorRefusal() const {
+  bool ordinaryTestGate(kj::StringPtr suffix) const {
     return ordinaryJoinGateForTest != nullptr &&
-        access(kj::str(ordinaryJoinGateForTest, ".descriptors").cStr(), F_OK) == 0;
+        access(kj::str(ordinaryJoinGateForTest, suffix).cStr(), F_OK) == 0;
   }
+
+  bool ordinaryTestDescriptorRefusal() const { return ordinaryTestGate(".descriptors"); }
 #endif
 
   const char* ordinaryRssRefusal() {
@@ -10447,6 +10449,16 @@ public:
         work->ordinaryLease = params.getLease();
         lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
       }
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      if (server.ordinaryTestGate(".receipt") || server.ordinaryTestGate(".peer-receipt")) {
+        // Hold only this Open past both fixture deadlines. Cancellation still
+        // gets its own disposition and no dispatcher ever leaves the owner.
+        co_await state.io.provider->getTimer().afterDelay(8 * kj::SECONDS)
+            .exclusiveJoin(session->failed.addBranch());
+        refuse(Refusal::LEASE_EXPIRED);
+        co_return;
+      }
+#endif
       auto budget = std::make_shared<capnp::Capability::Client>(
           capnp::reverseMembrane(params.getBudgetLifetime(), revocation->addRef()));
       dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
@@ -11490,19 +11502,13 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
     return refusal;
   };
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-  auto ordinaryTestGate = [&](kj::StringPtr suffix) {
-    return server.ordinaryJoinGateForTest != nullptr &&
-        access(kj::str(server.ordinaryJoinGateForTest, suffix).cStr(), F_OK) == 0;
-  };
-#endif
   auto keepWaiting = [&](int fd, PendingOrdinary& pending, const char*& refusal) {
     const auto now = nowNs();
     if (refusal == ThreadedServer::ORDINARY_HANDOFF_PENDING) {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
       // The success case holds the join until the harness observes parking.
       // It uses the normal extended receipt so host scheduling cannot race it.
-      if (!ordinaryTestGate(".handoff")) {
+      if (!server.ordinaryTestGate(".handoff")) {
 #endif
         pending.deadline.waitForJoin(now);
         return true;
@@ -11744,8 +11750,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
         PendingOrdinary pending{std::string(route), growth == 'g',
             {OrdinaryWaitDeadline::beforeReceipt(receiptDeadline)}};
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-        const bool holdPeerReceipt = ordinaryTestGate(".peer-receipt");
-        if ((holdPeerReceipt || ordinaryTestGate(".receipt")) &&
+        const bool holdPeerReceipt = server.ordinaryTestGate(".peer-receipt");
+        if ((holdPeerReceipt || server.ordinaryTestGate(".receipt")) &&
             pending.deadline.expired(nowNs()) == nullptr) {
           // Model a missing admission receipt without pausing the owner, node or listener.
           // The peer variant extends its underlying native wait, so the peer
