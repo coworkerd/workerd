@@ -32,6 +32,8 @@ struct TestPlatform {
   jsg::V8System system{platform, {}, base.get()};
 };
 jsg::V8System& initializeV8() {
+  // DurableStorage constructs a SQLite VFS before any actor is prepared.
+  installSqliteCustomAllocator();
   static auto* platform = new TestPlatform;
   return platform->system;
 }
@@ -688,7 +690,6 @@ KJ_TEST("an established durable open waits for copy reset without claiming an ev
 KJ_TEST("a durable session prepares its pending open on the same home after copy reset") {
   using Admission = server::DurableAdmission;
   using Action = server::DurablePressure::Action;
-  installSqliteCustomAllocator();
   ThreadedServer server{
     1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
   server.ready = true;
