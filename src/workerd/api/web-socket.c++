@@ -28,6 +28,59 @@ namespace workerd::api {
 
 namespace {
 
+class NodeHandoffSocket final: public kj::WebSocket {
+ public:
+  NodeHandoffSocket(kj::Own<kj::WebSocket> inner,
+      kj::String proof,
+      kj::Own<kj::PromiseFulfiller<void>> committed)
+      : inner(kj::mv(inner)), proof(kj::mv(proof)), committed(kj::mv(committed)) {}
+
+  kj::Promise<void> send(kj::ArrayPtr<const byte> message) override {
+    return inner->send(message);
+  }
+  kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
+    return inner->send(message);
+  }
+  kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    return inner->close(code, reason);
+  }
+  void disconnect() override {
+    inner->disconnect();
+  }
+  void abort() override {
+    inner->abort();
+  }
+  kj::Promise<void> whenAborted() override {
+    return inner->whenAborted();
+  }
+  uint64_t sentByteCount() override {
+    return inner->sentByteCount();
+  }
+  uint64_t receivedByteCount() override {
+    return inner->receivedByteCount();
+  }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext context) override {
+    return inner->getPreferredExtensions(context);
+  }
+  kj::Promise<Message> receive(size_t limit) override {
+    auto message = co_await inner->receive(limit);
+    KJ_IF_SOME(close, message.tryGet<Close>()) {
+      // The node sends this close on the retired response bridge after commit.
+      // The proof is private to the bridge and the original Binding socket.
+      if (close.code == 1000 && close.reason == proof && committed->isWaiting()) {
+        committed->fulfill();
+        co_await kj::Promise<void>(kj::NEVER_DONE);
+      }
+    }
+    co_return message;
+  }
+
+ private:
+  kj::Own<kj::WebSocket> inner;
+  kj::String proof;
+  kj::Own<kj::PromiseFulfiller<void>> committed;
+};
+
 // Dispatches a UA-fired WebSocket event with spec semantics (listener exceptions are
 // reported and the remaining listeners still run), then rethrows the first listener
 // exception, if any, so the caller's fail-fast error path engages and errors out the
@@ -176,7 +229,11 @@ void WebSocket::setBinaryType(kj::String value) {
 }
 
 kj::Promise<DeferredProxy<void>> WebSocket::couple(
-    jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request) {
+    jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request, kj::String handoffProof) {
+  if (handoffProof.size() != 0) {
+    return kj::downcast<LegacyWebSocketAdapter>(*impl).coupleWithHandoff(
+        js, kj::mv(other), request, kj::mv(handoffProof));
+  }
   return impl->couple(js, kj::mv(other), request);
 }
 
@@ -680,6 +737,13 @@ jsg::Ref<WebSocket> WebSocket::constructor(jsg::Lock& js,
 
 kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
     jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request) {
+  return coupleWithHandoff(js, kj::mv(other), request, {});
+}
+
+kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::Lock& js,
+    kj::Own<kj::WebSocket> other,
+    RequestObserver& request,
+    kj::String handoffProof) {
   auto& native = *farNative;
   JSG_REQUIRE(!native.state.is<AwaitingConnection>(), TypeError,
       "Can't return WebSocket in a Response if it was created with `new WebSocket()`");
@@ -714,13 +778,21 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
           kj::Maybe<workerd::jsg::Ref<workerd::api::WebSocket>> maybePeerRef,
           kj::Maybe<kj::Ptr<bool>> peerDispatchFailed,
           kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake,
-          RequestObserver& request) -> kj::Promise<DeferredProxy<void>> {
+          RequestObserver& request,
+          kj::String handoffProof) -> kj::Promise<DeferredProxy<void>> {
     // Tear down the IoOwn since we now need to extend the WebSocket to a `DeferredProxy` promise.
     // This works because the `DeferredProxy` ends on the same event loop, but after the request
     // context goes away.
 
     auto& context = IoContext::current();
 
+    kj::Maybe<kj::Promise<void>> handoff;
+    if (handoffProof.size() != 0) {
+      KJ_ASSERT(maybePeerRef == kj::none);
+      auto retired = kj::newPromiseAndFulfiller<void>();
+      handoff = kj::mv(retired.promise);
+      other = kj::heap<NodeHandoffSocket>(kj::mv(other), kj::mv(handoffProof), kj::mv(retired.fulfiller));
+    }
     auto upstream = other->pumpTo(*self);
     auto downstream = self->pumpTo(*other);
 
@@ -815,8 +887,11 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
     //   direction can leave the proxy task waiting on the other indefinitely. Consider failing fast,
     //   as for a locally terminated WebSocket above.
     auto promise = kj::joinPromises(
-        kj::arr(upstream.eagerlyEvaluate(nullptr), downstream.eagerlyEvaluate(nullptr)))
-                       .attach(kj::mv(self), kj::mv(other));
+        kj::arr(upstream.eagerlyEvaluate(nullptr), downstream.eagerlyEvaluate(nullptr)));
+    KJ_IF_SOME(committed, handoff) {
+      promise = kj::mv(promise).exclusiveJoin(kj::mv(committed));
+    }
+    promise = kj::mv(promise).attach(kj::mv(self), kj::mv(other));
 
     // Either:
     // 1. This websocket is just proxying through, in which case we can allow the IoContext to go
@@ -835,7 +910,7 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
   auto self = kj::mv(KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>()).ws);
   native.state.init<Released>();
   return coupleImpl(kj::mv(self), kj::mv(other), kj::mv(maybePeerRef), kj::mv(peerDispatchFailed),
-      peerCloseHandshake, request);
+      peerCloseHandshake, request, kj::mv(handoffProof));
 }
 
 void LegacyWebSocketAdapter::accept(

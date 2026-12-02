@@ -191,7 +191,7 @@ class WebSocket: public EventTarget {
   // object to be kept live while waiting for the promise returned by couple() to complete. Instead,
   // the promise takes direct ownership of the underlying KJ-native WebSocket (as well as `other`).
   kj::Promise<DeferredProxy<void>> couple(
-      jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request);
+      jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request, kj::String handoffProof);
 
   // The kj::WebSocket is shared with the HibernationManager so both it and this api::WebSocket
   // retain ownership.
@@ -601,6 +601,10 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   void initConnection(jsg::Lock& js, kj::Promise<PackedWebSocket> packedWsPromise) override;
   kj::Promise<DeferredProxy<void>> couple(
       jsg::Lock& js, kj::Own<kj::WebSocket> other, RequestObserver& request) override;
+  kj::Promise<DeferredProxy<void>> coupleWithHandoff(jsg::Lock& js,
+      kj::Own<kj::WebSocket> other,
+      RequestObserver& request,
+      kj::String handoffProof);
   void internalAccept(jsg::Lock& js, kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs) override;
 
   bool isAccepted() override;

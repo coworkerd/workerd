@@ -1355,7 +1355,7 @@ kj::Promise<DeferredProxy<void>> Response::send(jsg::Lock& js,
       }
     }
     auto clientSocket = outer.acceptWebSocket(upgradeHeaders);
-    auto wsPromise = ws->couple(js, kj::mv(clientSocket), context.getMetrics());
+    auto wsPromise = ws->couple(js, kj::mv(clientSocket), context.getMetrics(), kj::mv(handoffProof));
 
     KJ_IF_SOME(a, context.getActor()) {
       KJ_IF_SOME(hib, a.getHibernationManager()) {
