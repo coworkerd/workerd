@@ -4176,17 +4176,19 @@ constexpr kj::StringPtr REPLACE_FUNCTION =
     "globalThis.retained = 'x'.repeat(2**27 + 1).replace(/x/g, () => ''); retained.length"_kj;
 constexpr kj::StringPtr MATCH_ATOM =
     "globalThis.retained = 'x'.repeat(2**27 + 1).match(/x/g); retained.length"_kj;
-// Loops that allocate nothing while they run: their interrupt checks are what
-// lets a short CPU limit end the call (each takes about a second unchecked).
-// The numbers' fast path: long decimals, about 2 s of parsing after about 0.15 s of flattening the text.
-// Its CPU limit (500 ms, below) expires inside the number loop, so only that loop's check can end the call in time;
-// with the 50 ms of the others the limit expired while the text was flattened and the first value's check ended it.
+// Prepare and flatten the input before starting the CPU clock. The timed script
+// then enters JSON.parse directly, so its number loop must handle the interrupt.
+// The numeric input has 2^27 values, far more than can be parsed in 20 ms.
+constexpr kj::StringPtr CPU_JSON_NUMBERS_SETUP =
+    "globalThis.jsonText = '[' + '1,'.repeat(2**27 - 1) + '1]'; jsonText.indexOf('z')"_kj;
 constexpr kj::StringPtr CPU_JSON_NUMBERS =
-    "globalThis.retained = JSON.parse('[' + '1.2345678901234567890123e10,'.repeat(2**23) + '1]'); retained.length"_kj;
+    "globalThis.parseStarted = true; globalThis.retained = JSON.parse(jsonText); retained.length"_kj;
+constexpr kj::StringPtr CPU_JSON_SLOW_SETUP =
+    "globalThis.jsonText = '[' + '\"a\",'.repeat(2**24) + '\"a\"]'; jsonText.indexOf('z')"_kj;
 constexpr kj::StringPtr CPU_JSON_SLOW =
-    "globalThis.retained = JSON.parse('[' + '\"a\",'.repeat(2**24) + '\"a\"]'); retained.length"_kj;
+    "globalThis.parseStarted = true; globalThis.retained = JSON.parse(jsonText); retained.length"_kj;
 constexpr kj::StringPtr CPU_JSON_REVIVER =
-    "globalThis.retained = JSON.parse('[' + '\"a\",'.repeat(2**24) + '\"a\"]', (k, v) => v); retained.length"_kj;
+    "globalThis.parseStarted = true; globalThis.retained = JSON.parse(jsonText, (k, v) => v); retained.length"_kj;
 // An array-like object's length alone: a work array of that length ended the
 // process at once; now the loop over its indices takes interrupts.
 constexpr kj::StringPtr CPU_SORT_LENGTH = "Array.prototype.sort.call({length: 2**30}); 1"_kj;
@@ -4218,11 +4220,12 @@ void cloneForTest(const v8::FunctionCallbackInfo<v8::Value>& info) {
 // (an exploration run).
 enum class Outcome { MEMORY, MEMORY_OR_RANGE, RANGE, CPU, ANY };
 // A child's limits: the process budget, each allocating isolate's memory and
-// CPU limits, and (CPU outcome) how long its call may run at most.
+// CPU limits.
 struct ChildLimits {
   uint64_t budgetBytes = 16ull << 30;
   uint32_t memoryMiB = 128, cpuMs = 10000;
-  double maxSeconds = 0;
+  // An optional thread CPU ceiling for cases that could terminate after the guarded loop.
+  uint32_t maxCpuMs = 0;
   // When set, the largest heap the isolate may reach: a limit that took effect late (an interrupt check missing)
   // still ends the call at the memory limit, only far above it.
   uint64_t maxPeakBytes = 0;
@@ -4237,11 +4240,13 @@ struct ChildLimits {
 // collection (the 500 MB young one) does. Without this check the callback
 // would hide a missing reserve.
 void simultaneousAllocations(size_t count, kj::StringPtr code, int raised = -1,
-    Outcome outcome = Outcome::MEMORY, ChildLimits childLimits = {}) {
+    Outcome outcome = Outcome::MEMORY, ChildLimits childLimits = {}, kj::StringPtr setup = ""_kj) {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(childLimits.budgetBytes, 8, count + 1);
   std::vector<double> seconds(count);
+  std::vector<double> cpuSeconds(count);
   std::vector<char> cpuEnded(count);
+  std::vector<char> terminated(count), parseStarted(count);
   std::vector<kj::Own<IsolateLimits>> limits;
   std::vector<v8::Isolate*> isolates;
   std::vector<uint64_t> peaks(count);
@@ -4317,28 +4322,41 @@ void simultaneousAllocations(size_t count, kj::StringPtr code, int raised = -1,
           v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
               .ToLocalChecked();
       auto script = v8::Script::Compile(context, source).ToLocalChecked();
+      if (setup.size() != 0) {
+        auto setupSource =
+            v8::String::NewFromUtf8(isolate, setup.begin(), v8::NewStringType::kNormal, setup.size())
+                .ToLocalChecked();
+        KJ_ASSERT(!v8::Script::Compile(context, setupSource).ToLocalChecked()->Run(context).IsEmpty());
+      }
       start.arrive_and_wait();
       std::atomic<LimitCause> cause{LimitCause::NONE};
       CpuExecution execution(isolate, cause, limits[i]->memoryState, limits[i]->memory, 0,
           childLimits.cpuMs, childLimits.memoryMiB, limits[i]->identity);
       v8::TryCatch caught(isolate);
       const auto began = std::chrono::steady_clock::now();
+      const auto cpuBegan = nowNs(CLOCK_THREAD_CPUTIME_ID);
       auto result = script->Run(context);
+      cpuSeconds[i] = double(nowNs(CLOCK_THREAD_CPUTIME_ID) - cpuBegan) / 1e9;
       seconds[i] = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
       cpuEnded[i] = cause.load() == LimitCause::CPU;
+      terminated[i] = caught.HasTerminated();
       std::string thrown;
       if (result.IsEmpty() && caught.HasCaught() && !caught.HasTerminated()) {
         v8::String::Utf8Value text(isolate, caught.Exception());
         if (*text != nullptr) thrown = *text;
       }
       rangeError[i] = thrown.starts_with("RangeError");
-      fprintf(stdout, "ALLOCATION_RESULT worker=%zu completed=%d terminated=%d cpu=%d seconds=%.3f thrown=\"%s\"\n", i,
-          !result.IsEmpty(), caught.HasTerminated(), int(cpuEnded[i]), seconds[i], thrown.c_str());
+      fprintf(stdout, "ALLOCATION_RESULT worker=%zu completed=%d terminated=%d cpu=%d seconds=%.3f cpuSeconds=%.3f thrown=\"%s\"\n", i,
+          !result.IsEmpty(), int(terminated[i]), int(cpuEnded[i]), seconds[i], cpuSeconds[i], thrown.c_str());
       fflush(stdout);
       completed.arrive_and_wait();
       release.arrive_and_wait();
       caught.Reset();
       execution.finish();
+      if (setup.size() != 0) {
+        auto marker = v8::String::NewFromUtf8Literal(isolate, "parseStarted");
+        parseStarted[i] = context->Global()->Get(context, marker).ToLocalChecked()->IsTrue();
+      }
       peaks[i] = limits[i]->memory->peakUsedBytes.load();
       refused[i] = limits[i]->memoryState->load() == LimitCause::MEMORY ||
           cause.load() == LimitCause::PROCESS_MEMORY;
@@ -4359,8 +4377,15 @@ void simultaneousAllocations(size_t count, kj::StringPtr code, int raised = -1,
       KJ_EXPECT(limited || rangeError[i], i, peaks[i], int(refused[i]));
     if (outcome == Outcome::RANGE) KJ_EXPECT(rangeError[i], i, peaks[i]);
     if (childLimits.maxPeakBytes != 0) KJ_EXPECT(peaks[i] <= childLimits.maxPeakBytes, i, peaks[i]);
+    // For numbers, plain strings, and the two sort loops, missing the loop's
+    // interrupt check lets the operation complete or throw before the pending
+    // CPU termination is observed. The terminated result rejects that path.
+    // The reviver can observe termination after parsing, so it also needs a
+    // thread CPU ceiling that rejects a late interruption in its callback.
     if (outcome == Outcome::CPU)
-      KJ_EXPECT(cpuEnded[i] && seconds[i] <= childLimits.maxSeconds, i, seconds[i], int(cpuEnded[i]));
+      KJ_EXPECT(cpuEnded[i] && terminated[i] && (setup.size() == 0 || parseStarted[i]) &&
+              (childLimits.maxCpuMs == 0 || cpuSeconds[i] * 1000 <= childLimits.maxCpuMs),
+          i, seconds[i], cpuSeconds[i], int(cpuEnded[i]), int(terminated[i]), int(parseStarted[i]));
     const int ceilingRaised = limits[i]->memory->ceilingRaised.load();
     if (raised >= 0) KJ_EXPECT(ceilingRaised == raised, i, ceilingRaised, raised);
     fprintf(stdout, "CONCURRENT_HEAP worker=%zu peak=%llu separateCages=%d ceilingRaised=%d\n", i,
@@ -4384,10 +4409,10 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     int raised;
     Outcome outcome;
     ChildLimits limits = {};
+    kj::StringPtr setup = ""_kj;
   };
-  // The CPU shapes: a 50 ms limit and a 1 GiB heap (no memory limit gets in
-  // the way); the call must end within 0.4 s.
-  const ChildLimits cpu{.memoryMiB = 1024, .cpuMs = 50, .maxSeconds = 0.4};
+  // The CPU shapes have a 50 ms limit and a 1 GiB heap.
+  const ChildLimits cpu{.memoryMiB = 1024, .cpuMs = 50};
   // `raised` only for one isolate: -1 is not checked.
   const Shape shapes[] = {
     {"string"_kj, NEAR_GIB_STRING, 0, Outcome::MEMORY},
@@ -4409,9 +4434,15 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     {"json-reviver"_kj, JSON_REVIVER, -1, Outcome::MEMORY_OR_RANGE},
     {"json-properties"_kj, JSON_PROPERTIES, -1, Outcome::RANGE},
     {"json-properties-reviver"_kj, JSON_PROPERTIES_REVIVER, -1, Outcome::RANGE},
-    {"cpu-json-numbers"_kj, CPU_JSON_NUMBERS, -1, Outcome::CPU, {.memoryMiB = 1024, .cpuMs = 500, .maxSeconds = 1.2}},
-    {"cpu-json-slow"_kj, CPU_JSON_SLOW, -1, Outcome::CPU, cpu},
-    {"cpu-json-reviver"_kj, CPU_JSON_REVIVER, -1, Outcome::CPU, cpu},
+    {"cpu-json-numbers"_kj, CPU_JSON_NUMBERS, -1, Outcome::CPU, {.memoryMiB = 1024, .cpuMs = 20}, CPU_JSON_NUMBERS_SETUP},
+    {"cpu-json-slow"_kj, CPU_JSON_SLOW, -1, Outcome::CPU, cpu, CPU_JSON_SLOW_SETUP},
+    // The 50 ms allowance ends inside parsing at 52-64 ms thread CPU locally.
+    // Without parser interruption, parsing this preflattened input alone took
+    // 310 ms thread CPU locally before any reviver callback. The 200 ms ceiling
+    // allows four times the CPU budget for scheduler delay but rejects a late interruption
+    // at the first callback without using wall time.
+    {"cpu-json-reviver"_kj, CPU_JSON_REVIVER, -1, Outcome::CPU,
+        {.memoryMiB = 1024, .cpuMs = 50, .maxCpuMs = 200}, CPU_JSON_SLOW_SETUP},
     {"sort-string"_kj, SORT_STRING, -1, Outcome::MEMORY},
     // The matches' collection takes interrupts: it ends near the limit (about 135 MB), not after the builder's
     // last doubling past 1 GB.
@@ -4446,7 +4477,8 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     for (auto& shape: shapes)
       if (shape.name == kind) found = &shape;
     KJ_REQUIRE(found != nullptr, "unknown allocation shape", kind);
-    simultaneousAllocations(count, found->code, count == 1 ? found->raised : -1, found->outcome, found->limits);
+    simultaneousAllocations(count, found->code, count == 1 ? found->raised : -1,
+        found->outcome, found->limits, found->setup);
   }
   fprintf(stdout, "ALLOCATION_CHILD survived count=%u kind=%s\n", count, kind.cStr());
   fflush(stdout);
