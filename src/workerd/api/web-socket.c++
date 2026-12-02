@@ -125,7 +125,7 @@ WebSocket::WebSocket(jsg::Lock& js, kj::String url)
     : impl(kj::heap<LegacyWebSocketAdapter>(js, *this, kj::mv(url))) {}
 
 void WebSocket::accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> options) {
-  JSG_REQUIRE(stagedNodeUpgrade.size() == 0, DOMNotSupportedError,
+  JSG_REQUIRE(getStagedNodeUpgrade().size() == 0, DOMNotSupportedError,
       "A threaded hibernatable WebSocket must be returned in an HTTP upgrade.");
   impl->accept(js, kj::mv(options));
 }
@@ -194,6 +194,26 @@ bool WebSocket::isReleased() {
 
 bool WebSocket::isAwaitingCoupling() {
   return impl->isAwaitingCoupling();
+}
+
+kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
+  if (!nodeHandoffOffer || handoffSocketListened || !isAwaitingCoupling()) return {};
+  auto handle = JSG_THIS.tryGetHandle(js);
+  KJ_IF_SOME(socket, handle) {
+    const auto context = js.v8Context();
+    for (auto name : {"onopen"_kj, "onmessage"_kj, "onclose"_kj, "onerror"_kj}) {
+      v8::Local<v8::String> key = js.strIntern(name);
+      // Legacy event handlers are reflected properties. Check their presence
+      // without evaluating accessors on the socket.
+      if (socket->HasRealNamedProperty(context, key).FromMaybe(true) ||
+          socket->GetRealNamedPropertyAttributesInPrototypeChain(context, key).IsJust()) {
+        return {};
+      }
+    }
+  } else {
+    return {};
+  }
+  return stagedNodeUpgrade;
 }
 
 bool WebSocket::isHibernatable() {

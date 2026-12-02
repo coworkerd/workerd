@@ -33,6 +33,7 @@
 #include <kj/memory.h>
 #include <kj/parse/char.h>
 
+#include <algorithm>
 #include <random>
 
 namespace workerd::api {
@@ -1345,6 +1346,14 @@ kj::Promise<DeferredProxy<void>> Response::send(jsg::Lock& js,
       }
     }
 
+    kj::String handoffProof;
+    if (context.getActor() == kj::none) {
+      const auto offer = ws->getUntouchedNodeHandoffOffer(js);
+      if (offer.size() != 0) {
+        handoffProof = kj::str("handoff:", offer);
+        upgradeHeaders.addPtrPtr(marker, handoffProof);
+      }
+    }
     auto clientSocket = outer.acceptWebSocket(upgradeHeaders);
     auto wsPromise = ws->couple(js, kj::mv(clientSocket), context.getMetrics());
 
@@ -1733,9 +1742,21 @@ jsg::Promise<jsg::Ref<Response>> handleWebSocketFetchResponse(jsg::Lock& js,
       auto& context = IoContext::current();
       kj::HttpHeaders publicHeaders(context.getHeaderTable());
       kj::Maybe<kj::StringPtr> stagedUpgrade;
+      kj::Maybe<kj::StringPtr> handoffOffer;
       response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
         if (strcasecmp(name.cStr(), marker.cStr()) != 0) {
           publicHeaders.addPtrPtr(name, value);
+          return;
+        }
+        if (value.startsWith("handoff:"_kj)) {
+          const auto token = value.slice("handoff:"_kj.size());
+          if (context.getActor() == kj::none && signal == kj::none &&
+              fetcher->getActorTargetRetryability() != kj::none && token.size() == 32 &&
+              std::all_of(token.begin(), token.end(), [](char digit) {
+                return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+              })) {
+            handoffOffer = token;
+          }
           return;
         }
         KJ_IF_SOME(actor, context.getActor()) {
@@ -1759,7 +1780,11 @@ jsg::Promise<jsg::Ref<Response>> handleWebSocketFetchResponse(jsg::Lock& js,
           webSocket = kj::refcounted<AbortableWebSocket>(kj::mv(webSocket),
               kj::mv(cancellation.canceler), kj::mv(cancellation.registration));
         }
-        socket = js.alloc<WebSocket>(js, kj::mv(webSocket));
+        auto received = js.alloc<WebSocket>(js, kj::mv(webSocket));
+        KJ_IF_SOME(offer, handoffOffer) {
+          received->setNodeHandoffOffer(offer);
+        }
+        socket = kj::mv(received);
       }
       return js.resolvedPromise(makeHttpResponse(js, jsRequest->getMethodEnum(), kj::mv(urlList),
           response.statusCode, response.statusText, publicHeaders, newNullInputStream(),
