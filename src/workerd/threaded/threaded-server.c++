@@ -10981,6 +10981,15 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         co_await sendEndpoint('H', existing);
         co_return;
       }
+      static std::atomic<unsigned> duplicateRegistrationSamples{0};
+      if (duplicateRegistrationSamples.fetch_add(1, std::memory_order_relaxed) < 32) {
+        const auto& existing = at->second.endpoint;
+        fprintf(stderr, "[cow283-registration-refusal] {\"monotonicNs\":%llu,\"nodeOwner\":%llu,\"processGeneration\":%llu,\"incomingOwner\":%llu,\"incomingIncarnation\":%llu,\"existingOwner\":%llu,\"existingIncarnation\":%llu,\"existingSession\":%llu,\"reuseRegisteredSession\":false,\"receipt\":\"U-unspecified\"}\n",
+            (unsigned long long)nowNs(), (unsigned long long)endpoint.nodeOwner,
+            (unsigned long long)endpoint.processGeneration, (unsigned long long)endpoint.owner,
+            (unsigned long long)endpoint.ownerIncarnation, (unsigned long long)existing.owner,
+            (unsigned long long)existing.ownerIncarnation, (unsigned long long)existing.sessionIncarnation);
+      }
       const auto refusal = registrationUnavailableReceipt();
       co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
       co_return;
