@@ -4100,9 +4100,16 @@ struct ThreadedServer {
   }
 
   void releaseDurableRegistration(const DurableRegistration& registration) {
-    auto& home = *durableHomes.at(registration.home)->home;
+    auto& thread = *durableHomes.at(registration.home);
+    auto& home = *thread.home;
     KJ_ASSERT(home.registeredTrees != 0);
-    if (--home.registeredTrees == 0) home.registeredDefinition = nullptr;
+    if (--home.registeredTrees == 0) {
+      home.registeredDefinition = nullptr;
+      // The last first-open claim can be the only thing keeping an empty home
+      // alive. Start its quiet drain now rather than on the next idle tick.
+      // Reaping a stopped home may already have closed its wake descriptor.
+      if (thread.descriptor.load(std::memory_order_acquire) != STOPPED) wake(thread.wake);
+    }
     durableAdmission->releaseAuxiliary({.memory = registration.bytes +
         DURABLE_REGISTRATION_HOLDER_BYTES * (registration.waiting + registration.sessions.size())});
   }

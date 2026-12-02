@@ -11,6 +11,7 @@
 #include <workerd/jsg/type-wrapper.h>
 #include <workerd/server/factory/coworkerd-wal-wire.h>
 
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -1879,6 +1880,48 @@ KJ_TEST("a registered first open keeps its home while later registrations see th
   KJ_EXPECT(server.durableRegistrations.empty());
   KJ_EXPECT(server.durableHomes.at(1)->home->registeredTrees == 0);
   KJ_EXPECT(table.state().reserved.memory == 16);
+}
+
+KJ_TEST("the final expired registration wakes its empty home without an idle tick") {
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& home = *server.durableHomes.at(1)->home;
+  const auto first = test.route("first", "same-worker");
+  const auto second = test.route("second", "same-worker");
+  const auto firstExpiry = test.now + std::chrono::seconds(1);
+  const auto secondExpiry = test.now + std::chrono::seconds(2);
+  pollfd notification{server.durableHomes.at(1)->wake, POLLIN, 0};
+  KJ_REQUIRE(poll(&notification, 1, 0) == 0);
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    server.bindDurableRegistration(first, 1, firstExpiry, 24);
+    server.bindDurableRegistration(second, 1, secondExpiry, 24);
+  }
+  server.expireDurableAdmissions(firstExpiry);
+  KJ_EXPECT(home.registeredTrees == 1);
+  KJ_EXPECT(server.durableAdmission->state().reserved.memory == 24);
+  KJ_EXPECT(poll(&notification, 1, 0) == 0);
+  server.expireDurableAdmissions(secondExpiry);
+  KJ_EXPECT(home.registeredTrees == 0);
+  KJ_EXPECT(server.durableAdmission->state().reserved.memory == 0);
+  KJ_REQUIRE(poll(&notification, 1, 0) == 1);
+  uint64_t notices;
+  KJ_SYSCALL(read(notification.fd, &notices, sizeof(notices)));
+  KJ_EXPECT(notices == 1);
+  server.expireDurableAdmissions(secondExpiry);
+  KJ_EXPECT(poll(&notification, 1, 0) == 0);
+
+  // Reaping can release an unclaimed binding after its loop and wake descriptor closed.
+  server.durableHomes.at(1)->descriptor.store(ThreadedServer::STOPPED);
+  const auto stopped = test.route("stopped", "same-worker");
+  {
+    std::lock_guard lock(server.durableRoutingMutex);
+    server.bindDurableRegistration(stopped, 1, test.lease, 24);
+    KJ_EXPECT(server.findDurableRegistration(stopped.key, test.lease) == nullptr);
+  }
+  KJ_EXPECT(home.registeredTrees == 0);
+  KJ_EXPECT(server.durableAdmission->state().reserved.memory == 0);
+  KJ_EXPECT(poll(&notification, 1, 0) == 0);
 }
 
 KJ_TEST("durable registration credit follows the lookup socket, session and lease") {
