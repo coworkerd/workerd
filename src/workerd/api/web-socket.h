@@ -210,13 +210,12 @@ class WebSocket: public EventTarget {
     stagedNodeUpgrade = kj::str(token);
   }
   kj::StringPtr getStagedNodeUpgrade() const {
-    return nodeHandoffOffer ? kj::StringPtr() : kj::StringPtr(stagedNodeUpgrade);
+    return stagedNodeUpgrade;
   }
   // A node offer follows the received socket end through Response construction.
   // It never supplies a transport on its own.
   void setNodeHandoffOffer(kj::StringPtr token) {
-    stagedNodeUpgrade = kj::str(token);
-    nodeHandoffOffer = true;
+    nodeHandoffOffer = kj::str(token);
   }
   kj::StringPtr getUntouchedNodeHandoffOffer(jsg::Lock& js);
   kj::Maybe<kj::ArrayPtr<const byte>> getSerializedAttachment() const;
@@ -392,7 +391,7 @@ class WebSocket: public EventTarget {
 
  private:
   void listenerCountChanged(jsg::Lock&, kj::StringPtr, size_t count) override {
-    if (nodeHandoffOffer && count != 0) handoffSocketListened = true;
+    if (nodeHandoffOffer.size() != 0 && count != 0) handoffSocketListened = true;
   }
 
   // The operational implementation. Today this is always a `LegacyWebSocketAdapter` (created
@@ -408,9 +407,9 @@ class WebSocket: public EventTarget {
   // cppgc to handle this correctly, or (c) re-trigger tracing post-swap.
   kj::Own<WebSocketAdapter> impl;
   bool peerMustUpgrade = false;
-  bool nodeHandoffOffer = false;
   bool handoffSocketListened = false;
   kj::String stagedNodeUpgrade;
+  kj::String nodeHandoffOffer;
 };
 
 #define EW_WEBSOCKET_ISOLATE_TYPES                                                                 \

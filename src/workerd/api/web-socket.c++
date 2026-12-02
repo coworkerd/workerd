@@ -254,23 +254,29 @@ bool WebSocket::isAwaitingCoupling() {
 }
 
 kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
-  if (!nodeHandoffOffer || handoffSocketListened || !isAwaitingCoupling()) return {};
-  auto handle = JSG_THIS.tryGetHandle(js);
-  KJ_IF_SOME(socket, handle) {
+  if (nodeHandoffOffer.size() == 0) return {};
+  KJ_IF_SOME(socket, JSG_THIS.tryGetHandle(js)) {
+    v8::TryCatch catchException(js.v8Isolate);
+    v8::Isolate::DisallowJavascriptExecutionScope noScript(
+        js.v8Isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
     const auto context = js.v8Context();
-    for (auto name : {"onopen"_kj, "onmessage"_kj, "onclose"_kj, "onerror"_kj}) {
-      v8::Local<v8::String> key = js.strIntern(name);
-      // Legacy event handlers are reflected properties. Check their presence
-      // without evaluating accessors on the socket.
-      if (socket->HasRealNamedProperty(context, key).FromMaybe(true) ||
-          socket->GetRealNamedPropertyAttributesInPrototypeChain(context, key).IsJust()) {
-        return {};
+    const v8::Local<v8::String> names[] = {js.strIntern("onopen"_kj), js.strIntern("onmessage"_kj),
+      js.strIntern("onclose"_kj), js.strIntern("onerror"_kj)};
+    // Inspect only own properties. Looking through the prototype chain in
+    // one V8 call could reach a Proxy, whose property trap can run user code.
+    for (v8::Local<v8::Value> current = socket; !current->IsNull();) {
+      if (!current->IsObject() || current->IsProxy()) return {};
+      auto object = current.As<v8::Object>();
+      for (auto name: names) {
+        if (object->HasRealNamedProperty(context, name).FromMaybe(true)) return {};
       }
+      current = object->GetPrototype();
     }
-  } else {
-    return {};
+    if (!catchException.HasCaught() && !handoffSocketListened && isAwaitingCoupling()) {
+      return nodeHandoffOffer;
+    }
   }
-  return stagedNodeUpgrade;
+  return {};
 }
 
 bool WebSocket::isHibernatable() {
