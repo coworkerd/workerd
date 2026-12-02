@@ -31,7 +31,6 @@ public:
     return inner->write(pieces).then([this, seq] { record(3, seq, nullptr, 0); });
   }
   kj::Promise<void> whenWriteDisconnected() override { return inner->whenWriteDisconnected(); }
-  kj::Promise<void> whenPeerClosedWrite() override { return inner->whenPeerClosedWrite(); }
   void shutdownWrite() override { inner->shutdownWrite(); }
   void abortRead() override { inner->abortRead(); }
   void abortWrite(kj::Exception&& e) override { inner->abortWrite(kj::mv(e)); }
