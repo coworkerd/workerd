@@ -3,15 +3,18 @@
 //     https://opensource.org/licenses/Apache-2.0
 #pragma once
 
+#include <capnp/rpc.capnp.h>
 #include <capnp/serialize-async.h>
 #include <kj/debug.h>
 
 namespace workerd::threaded {
 
-// Yield each held read for at most one completed write, without changing RPC flow control.
-// The peer must keep reading independently of its writes: the node implements this
-// in common/rpc-clock.h, CountedRpcStream::tryReadMessage(), which calls its inner
-// AsyncIoMessageStream directly and never waits for RpcWriteObservation.
+// Read controls immediately; delay only Call/Bootstrap/Provide/Accept (which open questions)
+// behind at most one queued or in-flight write. Preserve wire order and retain only one
+// message, including its FD storage, when a caller cancels a held read.
+// A call already buffered behind a queued reply is not read ahead of a handler dispatched
+// before it. This is an ordering boundary, not preemption of synchronous handler execution.
+// The peer must keep reading independently of writes (node CountedRpcStream does).
 // This adapter must outlive its read/write promises, as in serveExecutionSocket().
 class SessionReadBoundary final: public capnp::MessageStream {
  public:
@@ -22,23 +25,37 @@ class SessionReadBoundary final: public capnp::MessageStream {
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(kj::ArrayPtr<kj::OwnFd> fds,
       capnp::ReaderOptions options,
       kj::ArrayPtr<capnp::word> scratch) override {
+    KJ_REQUIRE(!reading, "concurrent session message reads");
+    reading = true;
+    auto lifetime = kj::defer([this] { reading = false; });
     KJ_IF_SOME(error, failed) {
-      return error.clone();
+      return kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>>(error.clone())
+          .attach(kj::mv(lifetime));
     }
-    if (!writing && !queued()) return inner.tryReadMessage(fds, options, scratch);
-    KJ_IF_SOME(waiter, waitingRead) {
-      KJ_REQUIRE(!waiter->isWaiting(), "concurrent session message reads");
+    // The retained message cannot borrow the canceled caller's scratch or FD storage.
+    kj::Promise<void> input = kj::READY_NOW;
+    if (held == kj::none) {
+      heldFds = kj::heapArray<kj::OwnFd>(fds.size());
+      input = inner.tryReadMessage(heldFds, options, nullptr)
+                  .then([this](kj::Maybe<capnp::MessageReaderAndFds>&& message) {
+        held = kj::mv(message);
+        heldReady = false;
+      });
     }
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    waitingRead = kj::mv(gate.fulfiller);
-    // One completed write admits this read even if more replies arrived meanwhile.
-    // In particular a continuous producer cannot keep an incoming Finish behind it.
-    return gate.promise.then([this, fds, options, scratch]() mutable {
-      KJ_IF_SOME(error, failed) {
-        return kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>>(error.clone());
+    return input
+        .then([this, fds]() mutable -> kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> {
+      KJ_IF_SOME(message, held) {
+        auto root = message.reader->getRoot<capnp::rpc::Message>();
+        const bool work =
+            root.isCall() || root.isBootstrap() || root.isProvide() || root.isAccept();
+        if (work && !heldReady && (writing || queued())) {
+          auto gate = kj::newPromiseAndFulfiller<void>();
+          waitingRead = kj::mv(gate.fulfiller);
+          return gate.promise.then([this, fds]() mutable { return deliver(fds); });
+        }
       }
-      return inner.tryReadMessage(fds, options, scratch);
-    });
+      return deliver(fds);
+    }).attach(kj::mv(lifetime));
   }
 
   kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
@@ -64,6 +81,27 @@ class SessionReadBoundary final: public capnp::MessageStream {
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> waitingRead;
   kj::Maybe<kj::Exception> failed;
   bool writing = false;
+  bool reading = false;
+  bool heldReady = false;
+  kj::Maybe<capnp::MessageReaderAndFds> held;
+  kj::Array<kj::OwnFd> heldFds;
+
+  kj::Maybe<capnp::MessageReaderAndFds> deliver(kj::ArrayPtr<kj::OwnFd> fds) {
+    KJ_IF_SOME(error, failed) {
+      kj::throwRecoverableException(error.clone());
+    }
+    KJ_IF_SOME(message, held) {
+      KJ_REQUIRE(
+          fds.size() >= message.fds.size(), "retained message requires original FD capacity");
+      const auto count = message.fds.size();
+      for (size_t i = 0; i < count; ++i) fds[i] = kj::mv(message.fds[i]);
+      capnp::MessageReaderAndFds result{kj::mv(message.reader), fds.first(count)};
+      held = kj::none;
+      heldFds = nullptr;
+      return kj::mv(result);
+    }
+    return kj::none;
+  }
 
   void failWrite(const kj::Exception& error) {
     writing = false;
@@ -92,6 +130,7 @@ class SessionReadBoundary final: public capnp::MessageStream {
         .then([this, state]() {
       state->settled = true;
       writing = false;
+      heldReady = true;
       KJ_IF_SOME(waiter, waitingRead) {
         if (waiter->isWaiting()) waiter->fulfill();
       }
