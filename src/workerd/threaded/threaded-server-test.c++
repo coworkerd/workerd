@@ -5391,7 +5391,7 @@ KJ_TEST("an invocation drain cancels its own background work and leaves its neig
   // Work that ends in time is awaited, not canceled.
   auto finished = kj::newPromiseAndFulfiller<void>();
   tasks.add(kj::mv(finished.promise));
-  auto settled = settleBackground(clock, tasks);
+  auto settled = settleBackground(clock, tasks, clock.now());
   clock.advanceTo(clock.now() + WAIT_UNTIL_LIMIT);
   KJ_EXPECT(!settled.poll(waitScope));
   finished.fulfiller->fulfill();
@@ -5407,8 +5407,11 @@ KJ_TEST("an invocation drain cancels its own background work and leaves its neig
   neighbor.add(wakeNeighbor.promise.then([&] { neighborFinished = true; }));
   bool canceled = false;
   tasks.add(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&canceled] { canceled = true; })));
-  auto start = clock.now();
-  auto backstop = settleBackground(clock, tasks);
+  // The loop clock is stale after a synchronous turn; the live clock is ahead.
+  auto start = clock.now() + 30 * kj::SECONDS;
+  auto backstop = settleBackground(clock, tasks, start);
+  clock.advanceTo(start);
+  KJ_EXPECT(!backstop.poll(waitScope) && !canceled);
   clock.advanceTo(start + BACKGROUND_BACKSTOP - 1 * kj::MILLISECONDS);
   KJ_EXPECT(!backstop.poll(waitScope) && !canceled);
   clock.advanceTo(start + BACKGROUND_BACKSTOP);

@@ -2065,8 +2065,9 @@ struct Errors final: kj::TaskSet::ErrorHandler {
 
 // The drain limit above normally ends every waitUntil task. After an invocation
 // ends, this backstop cancels only its own background tasks.
-kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks) {
-  return timer.timeoutAt(threaded::deadlineAfter(BACKGROUND_BACKSTOP), tasks.onEmpty())
+kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks,
+    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now()) {
+  return timer.timeoutAt(threaded::deadlineAfter(BACKGROUND_BACKSTOP, liveNow), tasks.onEmpty())
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
 }
 
