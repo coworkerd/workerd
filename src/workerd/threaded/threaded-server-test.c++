@@ -333,7 +333,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     const ExecutionEndpoint expected{0, "fixture-epoch", 1, 1, owner.generation, 1};
     KJ_EXPECT(ExecutionEndpoint::read(handshake->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
 
-    // Ordinary registration cannot reuse a second connection for this owner.
+    // A peer that did not request reuse cannot replace its registered session.
     ++server.ordinaryDescriptorBudget;
     auto [duplicateChild, duplicateNode] = socket();
     server.ordinaryRssSampledAt = nowNs();
@@ -365,6 +365,25 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     auto observe = bootstrap.observeDrainRequest();
     observe.setObserver(kj::heap<OrdinaryDrainNotice>(expected, kj::mv(notice.fulfiller)));
     auto completion = observe.send();
+    // A returning route asks for the published session on this exact owner.
+    offer.setReuseRegisteredSession(true);
+    auto reuseRequest = capnp::JsonCodec().encode(offer.asReader());
+    auto [lookupChild, lookupNode] = socket();
+    server.ordinaryRssSampledAt = nowNs();
+    KJ_REQUIRE(!server.registerExecutionSocket(lookupChild, reuseRequest.asArray()));
+    auto lookup = io.lowLevelProvider->wrapSocketFd(kj::mv(lookupNode));
+    kj::byte hint;
+    timer.timeoutAfter(5 * kj::SECONDS, lookup->read(kj::arrayPtr(&hint, 1))).wait(io.waitScope);
+    KJ_REQUIRE(hint == 'H');
+    auto reused = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*lookup)).wait(io.waitScope);
+    KJ_EXPECT(ExecutionEndpoint::read(reused->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS,
+        lookup->tryRead(&hint, 1, 1)).wait(io.waitScope) == 0);
+    {
+      std::lock_guard lock(owner.mailboxMutex);
+      KJ_EXPECT(owner.unclaimedRegistrations == 0, "lookup does not keep an unclaimed first open");
+      KJ_EXPECT(owner.inFlight == 1, "lookup does not create an invocation");
+    }
     node = nullptr;
     const auto quietBy = timer.now() + 5 * kj::SECONDS;
     for (;;) {

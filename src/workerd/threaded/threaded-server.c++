@@ -6018,7 +6018,7 @@ struct ThreadedServer {
     ++owner.unclaimedRegistrations;
     first->held = true;
     pending = {kj::mv(credit), kj::mv(socket), std::move(endpoint),
-      false, kj::mv(first)};
+      offer.getReuseRegisteredSession(), kj::mv(first)};
     return std::nullopt;
   }
 
