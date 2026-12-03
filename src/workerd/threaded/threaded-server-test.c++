@@ -2291,6 +2291,156 @@ KJ_TEST("a late cold database open gets a matching fenced receipt on its peer") 
   KJ_EXPECT(server.durableAdmission->state().reserved == Admission::Resources{});
 }
 
+KJ_TEST("durable compiler arena refusal gives process-memory proof and permits reload") {
+  using Refusal = threaded::rpc::NativeExecutionRefusal;
+  using Owner = threaded::rpc::NativeResourceOwner;
+  using Resource = threaded::rpc::NativeResource;
+  constexpr auto healthy = R"(
+    import { DurableObject } from 'cloudflare:workers';
+    export class Store extends DurableObject {
+      deliveries = 0;
+      fetch() { return new Response('delivery:' + ++this.deliveries); }
+    }
+    export default { fetch() { return new Response('ok'); } };
+  )"_kj;
+  for (bool applicationError: {false, true}) {
+    KJ_CONTEXT(applicationError);
+    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // server alive until that loop and all of its queued callbacks have been destroyed.
+    std::unique_ptr<ThreadedServer> serverStorage;
+    ThreadState state;
+    state.durableHome = 1;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    auto jsonString = [](kj::StringPtr value) {
+      capnp::MallocMessageBuilder arena;
+      auto json = arena.initRoot<Json>();
+      json.setString(value);
+      return encode(json.asReader());
+    };
+    auto source = applicationError
+        ? kj::str(R"(throw new Error("fixture durable application error");)", healthy)
+        : kj::str(healthy);
+    const auto moduleHash = digest(source.asBytes());
+    auto manifest = kj::str(R"({"modules":[{"name":"index.js","type":"esm","sha256":")",
+        moduleHash.c_str(), R"(","bytes":)", source.size(), "}]}");
+    const auto contentHash = digest(manifest.asBytes());
+    auto package = kj::str(R"({"manifest":)", jsonString(manifest), R"(,"modules":{")",
+        moduleHash.c_str(), R"(":)", jsonString(kj::encodeBase64(source.asBytes())), "}}");
+
+    struct Source final: public kj::HttpService {
+      Source(const kj::HttpHeaderTable& headers, kj::String payload)
+          : headers(headers), payload(kj::mv(payload)) {}
+      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+          kj::AsyncInputStream&, Response& response) override {
+        KJ_REQUIRE(method == kj::HttpMethod::GET && url.contains("/v1/source?"), url);
+        ++fetches;
+        auto body = response.send(200, "OK", kj::HttpHeaders(headers), payload.size());
+        co_await body->write(payload.asBytes());
+      }
+      const kj::HttpHeaderTable& headers;
+      kj::String payload;
+      uint fetches = 0;
+    } sourceService(*state.headers, kj::str(
+        R"({"workerId":"test/durable-compiler","versionId":"v1","contentHash":")",
+        contentHash.c_str(), R"(","source":)", jsonString(package), "}"));
+    auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+      kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    auto home = std::make_unique<ThreadedServer::Thread>();
+    kj::AutoCloseFd homeWake(home->wake);
+    home->homeId = 1;
+    home->home.emplace();
+    server.durableHomes.emplace(1, std::move(home));
+    const auto reserved = server.durableAdmission->state().reserved;
+
+    const auto namespaceId = digest("compiler-namespace"_kj.asBytes());
+    const auto objectId = digest("compiler-object"_kj.asBytes());
+    const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+    threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    auto open = [&](uint64_t sequence) {
+      auto invocation = kj::str("compiler-", sequence);
+      auto request = session.openRequest();
+      auto attempt = request.initAttempt();
+      endpoint.write(attempt.initEndpoint());
+      attempt.setInvocationId(invocation);
+      attempt.setSequence(sequence);
+      request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
+          R"(","workerId":"test/durable-compiler","versionId":"v1","format":"v2","mainModule":"index.js",
+          "compatibilityDate":"2026-11-01","memoryLimitMiB":128,"lease":{},"definitionHash":")",
+          contentHash.c_str(), R"(","processId":"d0","processGeneration":1,"contentHash":")",
+          contentHash.c_str(), R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+          "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
+          R"(","objectId":")", objectId.c_str(), R"(","dataEpoch":"1"},
+          "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+          R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)",
+          namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+          "definition":"definition","className":"Store","invocationId":")", invocation,
+          R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    };
+    auto checkUnpublished = [&] {
+      wait.poll();
+      KJ_EXPECT(!state.durableSlot && !state.durableLoad && state.durableRoots.empty());
+      KJ_EXPECT(state.durableAttempts.empty() && state.preparingWal.empty());
+      const auto admission = server.durableAdmission->state();
+      KJ_EXPECT(admission.active == 0 && admission.waiting == 0 && admission.reserved == reserved);
+    };
+
+    if (applicationError) {
+      for (uint64_t i: {1, 2}) {
+        auto thrown = kj::runCatchingExceptions([&] { open(i); });
+        auto& exception = KJ_REQUIRE_NONNULL(thrown);
+        KJ_EXPECT(exception.getType() == kj::Exception::Type::FAILED, exception);
+        KJ_EXPECT(exception.getDescription().contains("fixture durable application error"), exception);
+        checkUnpublished();
+      }
+      KJ_EXPECT(sourceService.fetches == 2);
+    } else {
+      KJ_EXPECT_LOG(ERROR, "overloaded: synthetic compiler arena refusal");
+      state.refuseCompilerArenaForTest = CompilerAllocation::TestPoint::BINDINGS;
+      {
+        auto reply = open(1);
+        const auto result = reply.getResult();
+        KJ_REQUIRE(result.isRefused());
+        KJ_EXPECT(result.getRefused().getReason() == Refusal::CAPACITY);
+        KJ_EXPECT(result.getRefused().getOwner() == Owner::PROCESS);
+        KJ_EXPECT(result.getRefused().getResource() == Resource::MEMORY);
+        const auto attempt = result.getAttempt();
+        KJ_EXPECT(ExecutionEndpoint::read(attempt.getEndpoint()) == endpoint);
+        KJ_EXPECT(attempt.getSequence() == 1 && attempt.getInvocationId() == "compiler-1");
+      }
+      KJ_EXPECT(sourceService.fetches == 1);
+      checkUnpublished();
+
+      for (uint64_t i: {2, 3}) {
+        {
+          auto reply = open(i);
+          const auto result = reply.getResult();
+          KJ_REQUIRE(result.isPrepared());
+          auto dispatcher = result.getPrepared().getDispatcher();
+          auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+          auto http = state.http.capnpToKj(kj::mv(service));
+          auto client = kj::newHttpClient(*http);
+          auto call = client->request(kj::HttpMethod::GET, "http://test/compiler", kj::HttpHeaders(*state.headers));
+          auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+          KJ_EXPECT(response.statusCode == 200);
+          KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait)
+              == kj::str("delivery:", i - 1));
+          KJ_EXPECT(sourceService.fetches == 2);
+        }
+        wait.poll();
+      }
+    }
+  }
+}
+
 KJ_TEST("a cached durable open holds its empty home during object retirement") {
   using Admission = server::DurableAdmission;
   using Refusal = threaded::rpc::NativeExecutionRefusal;
