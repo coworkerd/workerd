@@ -7,6 +7,7 @@
 #include "durable-reply.h"
 #include "protocol.h"
 #include "session-read-boundary.h"
+#include "execution-deadline.h"
 
 #include <workerd/api/actor-state.h>
 #include <workerd/api/memory-cache.h>
@@ -10768,11 +10769,11 @@ public:
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
-      const auto remaining = prepareBy - Admission::Clock::now();
+      const auto liveNow = Admission::Clock::now();
+      const auto expires = threaded::executionDeadline(
+          prepareBy, liveNow, kj::systemPreciseMonotonicClock().now());
       auto& timer = state.io.provider->getTimer();
-      preparation = timer.timeoutAfter(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
-          kj::mv(preparation));
+      preparation = timer.timeoutAt(expires, kj::mv(preparation));
       try {
         dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
             .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
