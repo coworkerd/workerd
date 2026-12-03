@@ -4,6 +4,7 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    ":session-read-boundary",
     ":execution-deadline",
     ":native-web-socket",
     ":durable-reply",
@@ -197,4 +198,20 @@ kj_test(
         ":execution-deadline",
         "@capnp-cpp//src/kj:kj-async",
     ],
+)
+
+wd_cc_library(
+    name = "session-read-boundary",
+    hdrs = ["session-read-boundary.h"],
+    deps = ["@capnp-cpp//src/capnp:capnp-rpc"],
+)
+
+kj_test(
+    size = "small",
+    src = "session-read-boundary-test.c++",
+    deps = [":session-read-boundary", ":session-read-boundary-test_capnp"],
+)
+
+wd_capnp_library(
+    src = "session-read-boundary-test.capnp",
 )
