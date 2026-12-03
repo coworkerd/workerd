@@ -375,10 +375,12 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
     kj::byte hint;
     timer.timeoutAfter(5 * kj::SECONDS, lookup->read(kj::arrayPtr(&hint, 1))).wait(io.waitScope);
     KJ_REQUIRE(hint == 'H');
-    auto reused = timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*lookup)).wait(io.waitScope);
-    KJ_EXPECT(ExecutionEndpoint::read(reused->getRoot<threaded::rpc::NativeExecutionEndpoint>()) == expected);
-    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS,
-        lookup->tryRead(&hint, 1, 1)).wait(io.waitScope) == 0);
+    auto reused =
+        timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*lookup)).wait(io.waitScope);
+    KJ_EXPECT(ExecutionEndpoint::read(reused->getRoot<threaded::rpc::NativeExecutionEndpoint>()) ==
+        expected);
+    KJ_EXPECT(
+        timer.timeoutAfter(5 * kj::SECONDS, lookup->tryRead(&hint, 1, 1)).wait(io.waitScope) == 0);
     {
       std::lock_guard lock(owner.mailboxMutex);
       KJ_EXPECT(owner.unclaimedRegistrations == 0, "lookup does not keep an unclaimed first open");
