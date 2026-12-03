@@ -9,6 +9,7 @@
 #include <capnp/rpc-twoparty.h>
 #include <capnp/rpc.capnp.h>
 #include <capnp/rpc.h>
+#include <capnp/serialize.h>
 #include <kj/async-io.h>
 #include <kj/test.h>
 
@@ -18,11 +19,21 @@ class FakeStream final: public capnp::MessageStream {
  public:
   unsigned reads = 0;
   unsigned writes = 0;
+  bool control = false;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> completion;
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
       kj::ArrayPtr<kj::OwnFd>, capnp::ReaderOptions, kj::ArrayPtr<capnp::word>) override {
     ++reads;
-    return kj::Maybe<capnp::MessageReaderAndFds>(kj::none);
+    capnp::MallocMessageBuilder builder;
+    auto root = builder.initRoot<capnp::rpc::Message>();
+    if (control)
+      root.initFinish().setQuestionId(reads);
+    else
+      root.initCall().setQuestionId(reads);
+    auto words = capnp::messageToFlatArray(builder);
+    auto reader = kj::heap<capnp::FlatArrayMessageReader>(words).attach(kj::mv(words));
+    return kj::Maybe<capnp::MessageReaderAndFds>(
+        capnp::MessageReaderAndFds{kj::mv(reader), nullptr});
   }
   kj::Promise<void> writeMessage(
       kj::ArrayPtr<const int>, kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>) override {
@@ -43,6 +54,25 @@ class FakeStream final: public capnp::MessageStream {
   }
 };
 
+KJ_TEST("control message bypasses queued and stalled writes") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  stream.control = true;
+  SessionReadBoundary boundary(stream, [] { return true; });
+  auto first = boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(first).reader->getRoot<capnp::rpc::Message>().isFinish());
+  auto write = boundary.writeMessage(nullptr, nullptr).eagerlyEvaluate(nullptr);
+  auto second = boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(second)
+                .reader->getRoot<capnp::rpc::Message>()
+                .getFinish()
+                .getQuestionId() == 2);
+  KJ_EXPECT(!write.poll(wait));
+  KJ_ASSERT_NONNULL(stream.completion)->fulfill();
+  write.wait(wait);
+}
+
 KJ_TEST("session read yields to an idle-queue write and waits for socket completion") {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
@@ -55,10 +85,10 @@ KJ_TEST("session read yields to an idle-queue write and waits for socket complet
     return boundary.writeMessage(nullptr, nullptr);
   }).eagerlyEvaluate(nullptr);
   KJ_EXPECT(!read.poll(wait));
-  KJ_EXPECT(stream.writes == 1 && stream.reads == 0);
+  KJ_EXPECT(stream.writes == 1 && stream.reads == 1);
   KJ_ASSERT_NONNULL(stream.completion)->fulfill();
   flush.wait(wait);
-  KJ_EXPECT(read.wait(wait) == kj::none);
+  KJ_EXPECT(read.wait(wait) != kj::none);
   KJ_EXPECT(stream.reads == 1);
   KJ_EXPECT(boundary.getSendBufferSize() == 4096);
 }
@@ -76,10 +106,10 @@ KJ_TEST("continuous queued output holds each read for only one slow write") {
       return boundary.writeMessage(nullptr, nullptr);
     }).eagerlyEvaluate(nullptr);
     KJ_EXPECT(!read.poll(wait));
-    KJ_EXPECT(stream.writes == message + 1 && stream.reads == message);
+    KJ_EXPECT(stream.writes == message + 1 && stream.reads == message + 1);
     KJ_ASSERT_NONNULL(stream.completion)->fulfill();
     write.wait(wait);
-    KJ_EXPECT(read.wait(wait) == kj::none);
+    KJ_EXPECT(read.wait(wait) != kj::none);
     KJ_EXPECT(stream.reads == message + 1);
   }
 }
@@ -97,7 +127,7 @@ KJ_TEST("session write failure rejects blocked and future reads") {
   KJ_EXPECT_THROW_MESSAGE("broken socket", read.wait(wait));
   KJ_EXPECT_THROW_MESSAGE(
       "broken socket", boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait));
-  KJ_EXPECT(stream.reads == 0);
+  KJ_EXPECT(stream.reads == 1);
 }
 
 KJ_TEST("canceling a blocked session read does not consume the next message") {
@@ -110,12 +140,20 @@ KJ_TEST("canceling a blocked session read does not consume the next message") {
     auto canceled = boundary.tryReadMessage(nullptr, {}, nullptr);
     KJ_EXPECT(!canceled.poll(wait));
   }
+  stream.control = true;  // This later Finish must not overtake the retained Call.
   auto read = boundary.tryReadMessage(nullptr, {}, nullptr);
   queued = false;
   auto write = boundary.writeMessage(nullptr, nullptr).eagerlyEvaluate(nullptr);
   KJ_ASSERT_NONNULL(stream.completion)->fulfill();
   write.wait(wait);
-  KJ_EXPECT(read.wait(wait) == kj::none && stream.reads == 1);
+  auto resumed = read.wait(wait);
+  KJ_EXPECT(
+      KJ_ASSERT_NONNULL(resumed).reader->getRoot<capnp::rpc::Message>().getCall().getQuestionId() ==
+      1);
+  KJ_EXPECT(stream.reads == 1);
+  auto following = boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(following).reader->getRoot<capnp::rpc::Message>().isFinish());
+  KJ_EXPECT(stream.reads == 2);
 }
 KJ_TEST("dropping an unsettled write rejects a surviving held read") {
   kj::EventLoop loop;
@@ -147,11 +185,11 @@ KJ_TEST("two sessions start both idle-queue flushes before either slow write set
   KJ_EXPECT(a.writes == 1 && b.writes == 1);
   KJ_ASSERT_NONNULL(b.completion)->fulfill();
   writeB.wait(wait);
-  KJ_EXPECT(readB.wait(wait) == kj::none);
+  KJ_EXPECT(readB.wait(wait) != kj::none);
   KJ_EXPECT(!readA.poll(wait));
   KJ_ASSERT_NONNULL(a.completion)->fulfill();
   writeA.wait(wait);
-  KJ_EXPECT(readA.wait(wait) == kj::none);
+  KJ_EXPECT(readA.wait(wait) != kj::none);
 }
 
 KJ_TEST("independent peer reads drain a four MiB reply while its four MiB call is blocked") {
@@ -171,7 +209,9 @@ KJ_TEST("independent peer reads drain a four MiB reply while its four MiB call i
       boundary.writeMessage(nullptr, reply.getSegmentsForOutput()).eagerlyEvaluate(nullptr);
   auto callWrite = peer.writeMessage(nullptr, call.getSegmentsForOutput()).eagerlyEvaluate(nullptr);
   auto callRead = boundary.tryReadMessage(nullptr, {}, nullptr);
-  KJ_EXPECT(!replyWrite.poll(wait) && !callWrite.poll(wait) && !callRead.poll(wait));
+  KJ_EXPECT(!callRead.poll(wait));
+  KJ_EXPECT(callWrite.poll(wait));  // Input is consumed; only Call delivery is held.
+  KJ_EXPECT(!replyWrite.poll(wait));
   auto replyRead = peer.tryReadMessage(nullptr, {}, nullptr).wait(wait);
   KJ_EXPECT(KJ_ASSERT_NONNULL(replyRead).reader->getRoot<capnp::Data>().size() == 4 * 1024 * 1024);
   replyWrite.wait(wait);
@@ -185,9 +225,8 @@ KJ_TEST("independent peer reads drain a four MiB reply while its four MiB call i
   auto finishWrite =
       peer.writeMessage(nullptr, finish.getSegmentsForOutput()).eagerlyEvaluate(nullptr);
   auto heldFinish = boundary.tryReadMessage(nullptr, {}, nullptr);
-  KJ_EXPECT(!heldFinish.poll(wait));
-  // The producer queues a reply again. Even with a permanently nonempty queue,
-  // the second completed write must let Finish through.
+  // A control message must pass even before the next slow write completes.
+  KJ_EXPECT(heldFinish.poll(wait));
   auto secondWrite =
       boundary.writeMessage(nullptr, reply.getSegmentsForOutput()).eagerlyEvaluate(nullptr);
   auto secondReply = peer.tryReadMessage(nullptr, {}, nullptr).wait(wait);
@@ -255,10 +294,10 @@ KJ_TEST("two actual RPC networks flush both sessions at the idle boundary") {
   KJ_EXPECT(!readA.poll(wait) && !readB.poll(wait));
   KJ_EXPECT(a.writes == 1 && b.writes == 1);
   KJ_ASSERT_NONNULL(b.completion)->fulfill();
-  KJ_EXPECT(readB.wait(wait) == kj::none);
+  KJ_EXPECT(readB.wait(wait) != kj::none);
   KJ_EXPECT(!readA.poll(wait));
   KJ_ASSERT_NONNULL(a.completion)->fulfill();
-  KJ_EXPECT(readA.wait(wait) == kj::none);
+  KJ_EXPECT(readA.wait(wait) != kj::none);
 }
 
 KJ_TEST("RPC network teardown cancels its write and rejects a surviving adapter read") {
