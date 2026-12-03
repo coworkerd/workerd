@@ -381,6 +381,14 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
         expected);
     KJ_EXPECT(
         timer.timeoutAfter(5 * kj::SECONDS, lookup->tryRead(&hint, 1, 1)).wait(io.waitScope) == 0);
+    // EOF observes the local stream's destruction, not the later destruction
+    // of serveExecutionSocket's incoming parameter and its first-open credit.
+    // Wait for that credit to be released before checking the owner's state.
+    const auto lookupReleasedBy = timer.now() + 5 * kj::SECONDS;
+    while (owner.unclaimedRegistrations.load() != 0) {
+      KJ_REQUIRE(timer.now() < lookupReleasedBy, "the lookup must release its first-open credit");
+      timer.afterDelay(1 * kj::MILLISECONDS).wait(io.waitScope);
+    }
     {
       std::lock_guard lock(owner.mailboxMutex);
       KJ_EXPECT(owner.unclaimedRegistrations == 0, "lookup does not keep an unclaimed first open");
