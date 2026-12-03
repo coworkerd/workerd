@@ -7,6 +7,12 @@
 #include <chrono>
 
 namespace workerd::threaded {
+// Operation timeouts start from the live clock even before the event loop refreshes.
+inline kj::TimePoint deadlineAfter(kj::Duration delay,
+    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now()) {
+  return liveNow + delay;
+}
+
 // Translate the absolute admission expiry using two live clock samples. Timer::now()
 // is cached by the event loop and may predate a synchronous SQL statement. Adding a
 // freshly computed remaining duration to that cached value can expire a call early.

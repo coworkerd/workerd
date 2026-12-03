@@ -32,5 +32,25 @@ KJ_TEST("SQL preparation keeps its absolute expiry after the loop clock falls be
   KJ_EXPECT(executionDeadline(live - std::chrono::seconds(1), live, origin + 30 * kj::SECONDS) ==
       origin + 29 * kj::SECONDS);
 }
+KJ_TEST("fixed operation timeout receives its full duration after a long turn") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  const auto origin = kj::origin<kj::TimePoint>();
+  kj::TimerImpl timer(origin);
+  auto old = timer.timeoutAfter(8 * kj::SECONDS, kj::Promise<void>(kj::NEVER_DONE));
+  auto corrected = timer.timeoutAt(deadlineAfter(8 * kj::SECONDS, origin + 30 * kj::SECONDS),
+      kj::Promise<void>(kj::NEVER_DONE));
+  auto delay = timer.atTime(deadlineAfter(10 * kj::SECONDS, origin + 30 * kj::SECONDS));
+  timer.advanceTo(origin + 30 * kj::SECONDS);
+  KJ_EXPECT_THROW_MESSAGE("operation timed out", old.wait(wait));
+  KJ_EXPECT(!corrected.poll(wait));
+  timer.advanceTo(origin + 37999 * kj::MILLISECONDS);
+  KJ_EXPECT(!corrected.poll(wait));
+  timer.advanceTo(origin + 38 * kj::SECONDS);
+  KJ_EXPECT_THROW_MESSAGE("operation timed out", corrected.wait(wait));
+  KJ_EXPECT(!delay.poll(wait));
+  timer.advanceTo(origin + 40 * kj::SECONDS);
+  delay.wait(wait);
+}
 }  // namespace
 }  // namespace workerd::threaded
