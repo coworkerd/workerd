@@ -10411,9 +10411,16 @@ public:
       // CPU samples can reverse while the node reselects an owner. Keep that
       // bounded retry on its selected live owner instead of balancing it back
       // again. Identity, retirement and resource admission still fence below.
-      if (route != state.ordinaryCopy.substr(0, 64) ||
-          (!params.getOrdinaryReselected() &&
-              server.rebalanceOrdinarySession(*owner, route, params.getOrdinaryCpuHeadroom()))) {
+      const bool wrongRoute = route != state.ordinaryCopy.substr(0, 64);
+      const bool balancing = !wrongRoute && !params.getOrdinaryReselected() &&
+          server.rebalanceOrdinarySession(*owner, route, params.getOrdinaryCpuHeadroom());
+      if (balancing && getenv("COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST") != nullptr) {
+        auto line = kj::str("[ordinary-balance-test] invocation=", attempt.getInvocationId(),
+            " generation=", endpoint.processGeneration, " owner=", endpoint.owner,
+            " session=", endpoint.sessionIncarnation, " sequence=", attempt.getSequence(), "\n");
+        (void)!write(STDERR_FILENO, line.begin(), line.size());
+      }
+      if (wrongRoute || balancing) {
         refuse(Refusal::FENCED);
         co_return;
       }
