@@ -756,6 +756,7 @@ void noSandboxRoom(ResourceBudget &budget) {
 constexpr kj::Exception::DetailTypeId CAPACITY_DETAIL = 0x9f232974b0ac7143ull;
 // The node reads this detail on the private durable bootstrap, before it has an event dispatcher.
 constexpr kj::Exception::DetailTypeId DURABLE_COPY_RESERVATION_REFUSED = 0xe05c5dbb242a7eb4ull;
+constexpr kj::Exception::DetailTypeId DURABLE_COMPILER_ALLOCATION_REFUSED = 0xa7e2db7bc248f5b1ull;
 enum class CapacityScope { PROCESS, TENANT };
 bool isCapacityError(const kj::Exception &error) {
   return error.getDetail(CAPACITY_DETAIL) != kj::none;
@@ -6953,7 +6954,21 @@ struct ThreadedServer {
         trackDurableTurn(state.durableHome, false,
             memory ? memory->heap.load() : 0, memory ? memory->external.load() : 0);
       });
-      slot->worker = compile(*slot, input, source);
+      CompilerAllocation allocation;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      allocation.testPoint = std::exchange(state.refuseCompilerArenaForTest, kj::none);
+#endif
+      try {
+        slot->worker = compile(*slot, input, source, allocation);
+      } catch (const kj::Exception&) {
+        if (allocation.refusal == kj::none) throw;
+      }
+      KJ_IF_SOME(refusal, allocation.refusal) {
+        // Trust the arena's record even if startup translated or recovered from the error.
+        auto failure = kj::mv(refusal);
+        failure.setDetail(DURABLE_COMPILER_ALLOCATION_REFUSED, kj::heapArray<kj::byte>(0));
+        kj::throwRecoverableException(kj::mv(failure));
+      }
     }
     slot->complete = true;
     co_return slot;
@@ -10778,6 +10793,10 @@ public:
       } catch (const kj::Exception& error) {
         // The event dispatcher has not left the owner. These internal
         // failures prove that the application handler cannot have started.
+        if (error.getDetail(DURABLE_COMPILER_ALLOCATION_REFUSED) != kj::none) {
+          refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
+          co_return;
+        }
         KJ_IF_SOME(detail, error.getDetail(DURABLE_COPY_RESERVATION_REFUSED)) {
           const auto resource = kj::str(detail.asChars()) == "copy-address-space"
               ? Resource::ADDRESS_SPACE : Resource::MEMORY;
