@@ -3,6 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "fatal-attribution.h"
+#include "execution-deadline.h"
 #include "isolate-busy.h"
 #include "durable-reply.h"
 #include "protocol.h"
@@ -190,7 +191,7 @@ struct Timer final: TimerChannel {
     return timer.atTime(originMono + (when - originWall));
   }
   kj::Promise<void> afterLimitTimeout(kj::Duration delay) override {
-    return timer.afterDelay(delay);
+    return timer.atTime(threaded::deadlineAfter(delay));
   }
   kj::Timer &timer;
   kj::TimePoint originMono;
@@ -2064,8 +2065,9 @@ struct Errors final: kj::TaskSet::ErrorHandler {
 
 // The drain limit above normally ends every waitUntil task. After an invocation
 // ends, this backstop cancels only its own background tasks.
-kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks) {
-  return timer.timeoutAfter(BACKGROUND_BACKSTOP, tasks.onEmpty())
+kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks,
+    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now()) {
+  return timer.timeoutAt(threaded::deadlineAfter(BACKGROUND_BACKSTOP, liveNow), tasks.onEmpty())
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
 }
 
@@ -3789,8 +3791,7 @@ struct ThreadedServer {
       kj::StringPtr decision,
       kj::StringPtr reason,
       threaded::LoadStage stage = threaded::LoadStage::LOAD) {
-    return state.io.provider->getTimer().timeoutAfter(
-        250 * kj::MILLISECONDS, confirmDecisionImpl(input, state, decision, reason, stage));
+    return state.io.provider->getTimer().timeoutAt(threaded::deadlineAfter(250 * kj::MILLISECONDS), confirmDecisionImpl(input, state, decision, reason, stage));
   }
   kj::Promise<kj::String> confirmCapacity(
       Json::Reader input, ThreadState &state, CapacityScope scope = CapacityScope::PROCESS) {
@@ -4700,7 +4701,7 @@ struct ThreadedServer {
   static kj::Promise<void> holdAnsweredForTest(kj::Timer& timer) {
     const auto deadline = timer.now() + 10 * kj::SECONDS;
     while (timer.now() < deadline && readDurableLifecycleSetting("hold-response-session") != 0)
-      co_await timer.afterDelay(5 * kj::MILLISECONDS);
+      co_await timer.atTime(threaded::deadlineAfter(5 * kj::MILLISECONDS));
   }
 
   kj::Promise<void> startDurableSession(ThreadState &state, DurableIncoming call) {
@@ -4717,8 +4718,10 @@ struct ThreadedServer {
       scope->ended = true;
       scope->preparing.cancel("durable session ended before its event was prepared");
     });
-    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        call.deadline - server::DurableAdmission::Clock::now());
+    const auto liveNow = server::DurableAdmission::Clock::now();
+    const auto expires = threaded::executionDeadline(
+        call.deadline, liveNow, kj::systemPreciseMonotonicClock().now());
+    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(call.deadline - liveNow);
     if (remaining.count() <= 0) co_return;
     durableHomeSessions.fetch_add(1);
     KJ_DEFER(durableHomeSessions.fetch_sub(1));
@@ -4731,7 +4734,7 @@ struct ThreadedServer {
     try {
       auto serving =
           state.io.provider->getTimer()
-              .timeoutAfter(remaining.count() * kj::NANOSECONDS, kj::mv(accepted.promise))
+              .timeoutAt(expires, kj::mv(accepted.promise))
               .exclusiveJoin(disconnected.addBranch())
               .then([&disconnected] { return disconnected.addBranch(); });
       // The membrane keeps streams and capabilities alive independently of
@@ -4762,7 +4765,7 @@ struct ThreadedServer {
     // closing capabilities that still hold the drained definition. Resource
     // resets leave the regular typed-error path in charge of their sessions.
     state.tasks.add(state.io.provider->getTimer()
-                        .afterDelay(100 * kj::MILLISECONDS)
+                        .atTime(threaded::deadlineAfter(100 * kj::MILLISECONDS))
                         .then([&state, tree, reason = reason.clone()] {
       const auto at = state.durableAttempts.find(tree);
       if (at == state.durableAttempts.end()) return;
@@ -5190,7 +5193,7 @@ struct ThreadedServer {
           if (fd >= 0) {
             close(fd);
             // Exercise the deadline while a real reservation outlives the copy.
-            state.tasks.add(state.io.provider->getTimer().afterDelay(10 * kj::SECONDS).then(
+            state.tasks.add(state.io.provider->getTimer().atTime(threaded::deadlineAfter(10 * kj::SECONDS)).then(
                 [hold = state.durableSlot->reservation]() mutable { hold.reset(); }));
           }
         }
@@ -6387,7 +6390,7 @@ struct ThreadedServer {
         std::lock_guard lock(owner.mailboxMutex);
         owner.detaching = true;
       });
-      kj::Maybe<kj::Duration> idleRemaining;
+      kj::Maybe<kj::TimePoint> idleDeadline;
       bool checkRetirement = false;
       {
         std::lock_guard lock(owner.mailboxMutex);
@@ -6396,8 +6399,8 @@ struct ThreadedServer {
         if (owner.inFlight == 0) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
-          idleRemaining = checkRetirement ? 250 * kj::MILLISECONDS
-              : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS;
+          idleDeadline = kj::systemPreciseMonotonicClock().now() + (checkRetirement ? 250 * kj::MILLISECONDS
+              : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS);
         }
       }
       if (checkRetirement && !state.ownerDraining && retireOrdinaryIfQuiet(owner)) {
@@ -6424,8 +6427,8 @@ struct ThreadedServer {
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
       KJ_IF_SOME(deadline, drainBy) {
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
-      } else KJ_IF_SOME(remaining, idleRemaining) {
-        wait = kj::mv(wait).exclusiveJoin(timer.afterDelay(remaining));
+      } else KJ_IF_SOME(deadline, idleDeadline) {
+        wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
       }
       wait.wait(state.io.waitScope);
     }
@@ -6464,7 +6467,7 @@ struct ThreadedServer {
         if (state.executionPeers.empty() || timer.now() >= deadline) break;
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
       } else {
-        wait = kj::mv(wait).exclusiveJoin(timer.afterDelay(250 * kj::MILLISECONDS));
+        wait = kj::mv(wait).exclusiveJoin(timer.atTime(threaded::deadlineAfter(250 * kj::MILLISECONDS)));
       }
       wait.wait(state.io.waitScope);
       if (state.ownerDraining) continue;
@@ -6548,7 +6551,7 @@ struct ThreadedServer {
     if (!durableStorage && ordinaryJoinGateForTest != nullptr) {
       const auto gate = kj::str(ordinaryJoinGateForTest, ".load");
       while (access(gate.cStr(), F_OK) == 0) {
-        co_await state.io.provider->getTimer().afterDelay(10 * kj::MILLISECONDS);
+        co_await state.io.provider->getTimer().atTime(threaded::deadlineAfter(10 * kj::MILLISECONDS));
       }
     }
 #endif
@@ -6556,7 +6559,7 @@ struct ThreadedServer {
       const auto milliseconds = strtoul(delay, nullptr, 10);
       KJ_REQUIRE(milliseconds <= 10000, "invalid source test delay");
       if (!delayedSourceForTest.exchange(true))
-        co_await state.io.provider->getTimer().afterDelay(milliseconds * kj::MILLISECONDS);
+        co_await state.io.provider->getTimer().atTime(threaded::deadlineAfter(milliseconds * kj::MILLISECONDS));
     }
     auto invocation = text(descriptor, "invocationId");
     auto forInvocation = field(descriptor, "sourceInvocationId");
@@ -7149,8 +7152,7 @@ struct ThreadedServer {
         try {
           trace("source-start");
           slot->loadStage = threaded::LoadStage::PACKAGE;
-          auto source = co_await state.io.provider->getTimer().timeoutAfter(
-              int64_t(ORDINARY_LOAD_NS) * kj::NANOSECONDS, fetchSource(descriptor, state, *slot));
+          auto source = co_await state.io.provider->getTimer().timeoutAt(threaded::deadlineAfter(int64_t(ORDINARY_LOAD_NS) * kj::NANOSECONDS), fetchSource(descriptor, state, *slot));
           trace("source-end");
           fetched = true;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
@@ -7427,7 +7429,8 @@ class DurableAlarmHttp final: public kj::HttpService {
       const auto deadline = *event.admissionDeadlineNs;
       const auto now = nowNs();
       KJ_REQUIRE(now < deadline, "alarm expired before execution");
-      co_await timer.timeoutAfter((deadline - now) * kj::NANOSECONDS, gate.wait(nullptr));
+      const auto expires = kj::systemPreciseMonotonicClock().now() + (deadline - now) * kj::NANOSECONDS;
+      co_await timer.timeoutAt(expires, gate.wait(nullptr));
       KJ_REQUIRE(nowNs() < deadline, "alarm expired before execution");
     } else {
       co_await gate.wait(nullptr);
@@ -7834,7 +7837,7 @@ class DurableNodeSockets final {
   kj::Promise<void> ready() {
     if (!connected) {
       connected =
-          std::make_shared<ConnectAttempt>(clock().timeoutAfter(CONTROL_TIMEOUT, connect()));
+          std::make_shared<ConnectAttempt>(clock().timeoutAt(threaded::deadlineAfter(CONTROL_TIMEOUT), connect()));
     }
     auto attempt = connected;
     try {
@@ -7891,7 +7894,7 @@ class DurableNodeSockets final {
     }
     auto attempt = connected;
     try {
-      co_return (co_await clock().timeoutAfter(CONTROL_TIMEOUT, call.send())).getAccepted()
+      co_return (co_await clock().timeoutAt(threaded::deadlineAfter(CONTROL_TIMEOUT), call.send())).getAccepted()
           ? SocketParkResult::PARKED
           : SocketParkResult::REFUSED;
     } catch (const kj::Exception &error) {
@@ -7899,7 +7902,7 @@ class DurableNodeSockets final {
       forget(attempt);
     }
     try {
-      co_return (co_await clock().timeoutAfter(CONTROL_TIMEOUT, resolvePark(parkAttempt)))
+      co_return (co_await clock().timeoutAt(threaded::deadlineAfter(CONTROL_TIMEOUT), resolvePark(parkAttempt)))
           ? SocketParkResult::PARKED
           : SocketParkResult::REFUSED;
     } catch (const kj::Exception &error) {
@@ -7914,14 +7917,14 @@ class DurableNodeSockets final {
     auto attempt = connected;
     kj::Maybe<DurableSocketAdoption> answer;
     try {
-      answer = co_await clock().timeoutAfter(CONTROL_TIMEOUT, requestAdopt(adoption, false));
+      answer = co_await clock().timeoutAt(threaded::deadlineAfter(CONTROL_TIMEOUT), requestAdopt(adoption, false));
     } catch (const kj::Exception &error) {
       reportDurableFailureForTest("WebSocket adoption reply", error);
       forget(attempt);
     }
     if (answer == kj::none) {
       try {
-        answer = co_await clock().timeoutAfter(CONTROL_TIMEOUT, requestAdopt(adoption, true));
+        answer = co_await clock().timeoutAt(threaded::deadlineAfter(CONTROL_TIMEOUT), requestAdopt(adoption, true));
       } catch (const kj::Exception &error) {
         reportDurableFailureForTest("WebSocket adoption resolution", error);
         co_return kj::none;
@@ -8137,7 +8140,7 @@ class DurableNodeWebSocket final: public LegacyHibernationManagerImpl::NodeSocke
       if ((co_await control->awaitReply(call.send(), deadline)).getAccepted()) co_return;
       KJ_REQUIRE(attaching.fulfiller->isWaiting() && timer.now() < deadline,
           "the node refused to configure the WebSocket transport");
-      co_await timer.afterDelay(10 * kj::MILLISECONDS);
+      co_await timer.atTime(threaded::deadlineAfter(10 * kj::MILLISECONDS));
     }
   }
 
@@ -9924,8 +9927,7 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
       if (server->durableCommitDelayMs == 0) co_return;
       server->durablePendingCommits.fetch_add(1);
       KJ_DEFER(server->durablePendingCommits.fetch_sub(1));
-      co_await state->io.provider->getTimer().afterDelay(
-          server->durableCommitDelayMs * kj::MILLISECONDS);
+      co_await state->io.provider->getTimer().atTime(threaded::deadlineAfter(server->durableCommitDelayMs * kj::MILLISECONDS));
     });
   };
   auto makeStorage = [](jsg::Lock &js, const Worker::Api &, ActorCacheInterface &cache) {
@@ -10479,7 +10481,7 @@ public:
       if (server.ordinaryTestGate(".receipt") || server.ordinaryTestGate(".peer-receipt")) {
         // Hold only this Open past both fixture deadlines. Cancellation still
         // gets its own disposition and no dispatcher ever leaves the owner.
-        co_await state.io.provider->getTimer().afterDelay(8 * kj::SECONDS)
+        co_await state.io.provider->getTimer().atTime(threaded::deadlineAfter(8 * kj::SECONDS))
             .exclusiveJoin(session->failed.addBranch());
         refuse(Refusal::LEASE_EXPIRED);
         co_return;
@@ -10708,12 +10710,12 @@ public:
         }
         KJ_IF_SOME(stillWaiting, admissionReady) {
           auto& timer = state.io.provider->getTimer();
-          const auto remaining = waitUntil - Admission::Clock::now();
+          const auto expires = threaded::executionDeadline(
+              waitUntil, Admission::Clock::now(), kj::systemPreciseMonotonicClock().now());
           bool received;
           try {
             received = co_await kj::mv(stillWaiting)
-                .exclusiveJoin(timer.afterDelay(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS)
+                .exclusiveJoin(timer.atTime(expires)
                     .then([] { return false; }))
                 .exclusiveJoin(revocation->whenRevoked().then([]() -> bool {
                   KJ_FAIL_REQUIRE("execution cancellation resolved");
@@ -10782,11 +10784,11 @@ public:
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
-      const auto remaining = prepareBy - Admission::Clock::now();
+      const auto liveNow = Admission::Clock::now();
+      const auto expires = threaded::executionDeadline(
+          prepareBy, liveNow, kj::systemPreciseMonotonicClock().now());
       auto& timer = state.io.provider->getTimer();
-      preparation = timer.timeoutAfter(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
-          kj::mv(preparation));
+      preparation = timer.timeoutAt(expires, kj::mv(preparation));
       try {
         dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
             .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));

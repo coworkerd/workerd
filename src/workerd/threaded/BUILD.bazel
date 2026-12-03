@@ -4,6 +4,7 @@ load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 
 THREADED_DEPS = [
+    ":execution-deadline",
     ":native-web-socket",
     ":durable-reply",
     ":fatal-attribution",
@@ -180,5 +181,20 @@ kj_test(
     deps = [
         ":isolate-thread-metadata-for-test",
         ":server-source",
+    ],
+)
+
+wd_cc_library(
+    name = "execution-deadline",
+    hdrs = ["execution-deadline.h"],
+    deps = ["@capnp-cpp//src/kj:kj"],
+)
+
+kj_test(
+    size = "small",
+    src = "execution-deadline-test.c++",
+    deps = [
+        ":execution-deadline",
+        "@capnp-cpp//src/kj:kj-async",
     ],
 )
