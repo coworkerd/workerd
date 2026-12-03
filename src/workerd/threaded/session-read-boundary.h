@@ -8,26 +8,36 @@
 
 namespace workerd::threaded {
 
-// Yield the session reader to queued replies without changing RPC flow control.
+// Yield each held read for at most one completed write, without changing RPC flow control.
+// The peer must keep reading independently of its writes: the node implements this
+// in common/rpc-clock.h, CountedRpcStream::tryReadMessage(), which calls its inner
+// AsyncIoMessageStream directly and never waits for RpcWriteObservation.
+// This adapter must outlive its read/write promises, as in serveExecutionSocket().
 class SessionReadBoundary final: public capnp::MessageStream {
-public:
+ public:
   SessionReadBoundary(capnp::MessageStream& inner, kj::Function<bool()> queued)
-      : inner(inner), queued(kj::mv(queued)) {}
+      : inner(inner),
+        queued(kj::mv(queued)) {}
 
-  kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
-      kj::ArrayPtr<kj::OwnFd> fds, capnp::ReaderOptions options,
+  kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(kj::ArrayPtr<kj::OwnFd> fds,
+      capnp::ReaderOptions options,
       kj::ArrayPtr<capnp::word> scratch) override {
-    KJ_IF_SOME(error, failed) { return error.clone(); }
+    KJ_IF_SOME(error, failed) {
+      return error.clone();
+    }
     if (!writing && !queued()) return inner.tryReadMessage(fds, options, scratch);
     KJ_IF_SOME(waiter, waitingRead) {
       KJ_REQUIRE(!waiter->isWaiting(), "concurrent session message reads");
     }
     auto gate = kj::newPromiseAndFulfiller<void>();
     waitingRead = kj::mv(gate.fulfiller);
-    // Suspending here lets the library's idle-queue write run. Recheck the queue
-    // after completion, since another reply may have arrived during that write.
+    // One completed write admits this read even if more replies arrived meanwhile.
+    // In particular a continuous producer cannot keep an incoming Finish behind it.
     return gate.promise.then([this, fds, options, scratch]() mutable {
-      return tryReadMessage(fds, options, scratch);
+      KJ_IF_SOME(error, failed) {
+        return kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>>(error.clone());
+      }
+      return inner.tryReadMessage(fds, options, scratch);
     });
   }
 
@@ -41,34 +51,56 @@ public:
     return track(inner.writeMessages(messages));
   }
 
-  kj::Maybe<int> getSendBufferSize() override { return inner.getSendBufferSize(); }
-  kj::Promise<void> end() override { return inner.end(); }
+  kj::Maybe<int> getSendBufferSize() override {
+    return inner.getSendBufferSize();
+  }
+  kj::Promise<void> end() override {
+    return inner.end();
+  }
 
-private:
+ private:
   capnp::MessageStream& inner;
   kj::Function<bool()> queued;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> waitingRead;
   kj::Maybe<kj::Exception> failed;
   bool writing = false;
 
+  void failWrite(const kj::Exception& error) {
+    writing = false;
+    failed = error.clone();
+    KJ_IF_SOME(waiter, waitingRead) {
+      if (waiter->isWaiting()) waiter->reject(error.clone());
+    }
+    waitingRead = kj::none;
+  }
+
+  struct WriteLifetime {
+    SessionReadBoundary& boundary;
+    bool settled = false;
+    explicit WriteLifetime(SessionReadBoundary& boundary): boundary(boundary) {}
+    ~WriteLifetime() noexcept(false) {
+      if (!settled) boundary.failWrite(KJ_EXCEPTION(DISCONNECTED, "session write canceled"));
+    }
+  };
+
   kj::Promise<void> track(kj::Promise<void> write) {
     KJ_REQUIRE(!writing, "concurrent session message writes");
     writing = true;
-    return write.then([this]() {
+    auto lifetime = kj::heap<WriteLifetime>(*this);
+    auto* state = lifetime.get();
+    return write
+        .then([this, state]() {
+      state->settled = true;
       writing = false;
       KJ_IF_SOME(waiter, waitingRead) {
         if (waiter->isWaiting()) waiter->fulfill();
       }
       waitingRead = kj::none;
-    }, [this](kj::Exception&& error) {
-      writing = false;
-      failed = error.clone();
-      KJ_IF_SOME(waiter, waitingRead) {
-        if (waiter->isWaiting()) waiter->reject(error.clone());
-      }
-      waitingRead = kj::none;
+    }, [this, state](kj::Exception&& error) {
+      state->settled = true;
+      failWrite(error);
       kj::throwRecoverableException(kj::mv(error));
-    });
+    }).attach(kj::mv(lifetime));
   }
 };
 
