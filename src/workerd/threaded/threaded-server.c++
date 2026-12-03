@@ -3,6 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "fatal-attribution.h"
+#include "execution-deadline.h"
 #include "isolate-busy.h"
 #include "durable-reply.h"
 #include "protocol.h"
@@ -4717,8 +4718,10 @@ struct ThreadedServer {
       scope->ended = true;
       scope->preparing.cancel("durable session ended before its event was prepared");
     });
-    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        call.deadline - server::DurableAdmission::Clock::now());
+    const auto liveNow = server::DurableAdmission::Clock::now();
+    const auto expires = threaded::executionDeadline(
+        call.deadline, liveNow, kj::systemPreciseMonotonicClock().now());
+    const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(call.deadline - liveNow);
     if (remaining.count() <= 0) co_return;
     durableHomeSessions.fetch_add(1);
     KJ_DEFER(durableHomeSessions.fetch_sub(1));
@@ -4731,7 +4734,7 @@ struct ThreadedServer {
     try {
       auto serving =
           state.io.provider->getTimer()
-              .timeoutAfter(remaining.count() * kj::NANOSECONDS, kj::mv(accepted.promise))
+              .timeoutAt(expires, kj::mv(accepted.promise))
               .exclusiveJoin(disconnected.addBranch())
               .then([&disconnected] { return disconnected.addBranch(); });
       // The membrane keeps streams and capabilities alive independently of
@@ -6387,7 +6390,7 @@ struct ThreadedServer {
         std::lock_guard lock(owner.mailboxMutex);
         owner.detaching = true;
       });
-      kj::Maybe<kj::Duration> idleRemaining;
+      kj::Maybe<kj::TimePoint> idleDeadline;
       bool checkRetirement = false;
       {
         std::lock_guard lock(owner.mailboxMutex);
@@ -6396,8 +6399,8 @@ struct ThreadedServer {
         if (owner.inFlight == 0) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
-          idleRemaining = checkRetirement ? 250 * kj::MILLISECONDS
-              : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS;
+          idleDeadline = kj::systemPreciseMonotonicClock().now() + (checkRetirement ? 250 * kj::MILLISECONDS
+              : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS);
         }
       }
       if (checkRetirement && !state.ownerDraining && retireOrdinaryIfQuiet(owner)) {
@@ -6424,8 +6427,8 @@ struct ThreadedServer {
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
       KJ_IF_SOME(deadline, drainBy) {
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
-      } else KJ_IF_SOME(remaining, idleRemaining) {
-        wait = kj::mv(wait).exclusiveJoin(timer.afterDelay(remaining));
+      } else KJ_IF_SOME(deadline, idleDeadline) {
+        wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
       }
       wait.wait(state.io.waitScope);
     }
@@ -7427,7 +7430,8 @@ class DurableAlarmHttp final: public kj::HttpService {
       const auto deadline = *event.admissionDeadlineNs;
       const auto now = nowNs();
       KJ_REQUIRE(now < deadline, "alarm expired before execution");
-      co_await timer.timeoutAfter((deadline - now) * kj::NANOSECONDS, gate.wait(nullptr));
+      const auto expires = kj::systemPreciseMonotonicClock().now() + (deadline - now) * kj::NANOSECONDS;
+      co_await timer.timeoutAt(expires, gate.wait(nullptr));
       KJ_REQUIRE(nowNs() < deadline, "alarm expired before execution");
     } else {
       co_await gate.wait(nullptr);
@@ -10708,12 +10712,12 @@ public:
         }
         KJ_IF_SOME(stillWaiting, admissionReady) {
           auto& timer = state.io.provider->getTimer();
-          const auto remaining = waitUntil - Admission::Clock::now();
+          const auto expires = threaded::executionDeadline(
+              waitUntil, Admission::Clock::now(), kj::systemPreciseMonotonicClock().now());
           bool received;
           try {
             received = co_await kj::mv(stillWaiting)
-                .exclusiveJoin(timer.afterDelay(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS)
+                .exclusiveJoin(timer.atTime(expires)
                     .then([] { return false; }))
                 .exclusiveJoin(revocation->whenRevoked().then([]() -> bool {
                   KJ_FAIL_REQUIRE("execution cancellation resolved");
@@ -10782,11 +10786,11 @@ public:
       auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
-      const auto remaining = prepareBy - Admission::Clock::now();
+      const auto liveNow = Admission::Clock::now();
+      const auto expires = threaded::executionDeadline(
+          prepareBy, liveNow, kj::systemPreciseMonotonicClock().now());
       auto& timer = state.io.provider->getTimer();
-      preparation = timer.timeoutAfter(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() * kj::NANOSECONDS,
-          kj::mv(preparation));
+      preparation = timer.timeoutAt(expires, kj::mv(preparation));
       try {
         dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
             .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
