@@ -512,6 +512,99 @@ KJ_TEST("a native reuse hint waits for the registering node to publish its sessi
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(observing)).wait(wait);
 }
 
+KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse") {
+  using Refusal = threaded::rpc::NativeExecutionRefusal;
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+  JsonDoc descriptor(kj::str(R"({
+    "invocationId":"reselected", "workerId":"tenant/worker", "versionId":"v1",
+    "definitionHash":"fixture", "nativeNamespaces":[],
+    "rootPlan":{"versionFingerprint":"fixture"},
+    "rootSelection":{"durableObjectBindings":[]}
+  })"));
+  const auto route = ordinaryRouteKey(descriptor.get());
+  auto publish = [&](uint64_t id) -> auto& {
+    auto owner = std::make_unique<ThreadedServer::OrdinaryOwner>(route + "/" + std::to_string(id));
+    owner->published = true;
+    owner->loaded = true;
+    owner->executionOwner = owner->instance = id;
+    owner->generation = 1;
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+    owner->notify = kj::AutoCloseFd(pair[0]);
+    owner->mailbox = kj::AutoCloseFd(pair[1]);
+    auto key = owner->key;
+    return *server.ordinaryOwners.emplace(std::move(key), std::move(owner)).first->second;
+  };
+  auto& first = publish(1);
+  auto& second = publish(2);
+  ThreadState state;
+  const ExecutionEndpoint firstEndpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  const ExecutionEndpoint secondEndpoint{0, "fixture-epoch", 1, 2, 1, 2};
+  threaded::rpc::NativeExecutionSession::Client firstSession =
+      kj::heap<RegisteredExecutionBootstrap>(
+          server, state, &first, firstEndpoint, std::make_shared<ExecutionAbort>());
+  threaded::rpc::NativeExecutionSession::Client secondSession =
+      kj::heap<RegisteredExecutionBootstrap>(
+          server, state, &second, secondEndpoint, std::make_shared<ExecutionAbort>());
+  auto& timer = state.io.provider->getTimer();
+  auto& wait = state.io.waitScope;
+  auto open = [&](auto& session, const ExecutionEndpoint& endpoint, uint64_t sequence,
+                  bool reselected) {
+    auto request = session.openRequest();
+    auto attempt = request.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId("reselected");
+    request.setCfBlobJson(descriptor.original);
+    request.setOrdinaryReselected(reselected);
+    return timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+  };
+  auto expectRefusal = [&](auto& session, const ExecutionEndpoint& endpoint, uint64_t sequence,
+                           bool reselected, Refusal reason) {
+    auto reply = open(session, endpoint, sequence, reselected);
+    KJ_REQUIRE(reply.getResult().isRefused());
+    KJ_EXPECT(reply.getResult().getRefused().getReason() == reason);
+    KJ_EXPECT(first.inFlight == 0 && second.inFlight == 0);
+  };
+  state.ordinaryCopy = first.key;
+  first.busyPermille = 990;
+  second.busyPermille = 100;
+  expectRefusal(firstSession, firstEndpoint, 1, false, Refusal::FENCED);
+  // Both endpoints stay valid. Only the CPU samples reverse before the retry.
+  state.ordinaryCopy = second.key;
+  first.busyPermille = 100;
+  second.busyPermille = 990;
+  expectRefusal(secondSession, secondEndpoint, 1, false, Refusal::FENCED);
+  const auto before = server.resources->memoryReserved.load();
+  auto reply = open(secondSession, secondEndpoint, 2, true);
+  KJ_REQUIRE(reply.getResult().isPrepared());
+  KJ_EXPECT(first.inFlight == 0 && second.inFlight == 1);
+  auto cancel = secondSession.cancelRequest();
+  auto attempt = cancel.initAttempt();
+  secondEndpoint.write(attempt.initEndpoint());
+  attempt.setSequence(2);
+  attempt.setInvocationId("reselected");
+  KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, cancel.send()).wait(wait).getDisposition() ==
+      threaded::rpc::NativeExecutionCancelDisposition::BEFORE_EXECUTION);
+  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+  KJ_EXPECT(second.inFlight == 0 && server.resources->memoryReserved.load() == before);
+
+  auto stale = secondEndpoint;
+  ++stale.ownerIncarnation;
+  expectRefusal(secondSession, stale, 3, true, Refusal::FENCED);
+  second.shrinking = true;
+  expectRefusal(secondSession, secondEndpoint, 4, true, Refusal::FENCED);
+  second.shrinking = false;
+  state.ownerDraining = true;
+  expectRefusal(secondSession, secondEndpoint, 5, true, Refusal::FENCED);
+  state.ownerDraining = false;
+  server.beginExecutionDrain();
+  expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
+}
+
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   class Lease final: public threaded::rpc::NativeLeaseControl::Server {
   public:

@@ -10408,8 +10408,12 @@ public:
     bool budgetAccepted = false;
     if (owner != nullptr) {
       const auto route = ordinaryRouteKey(input);
+      // CPU samples can reverse while the node reselects an owner. Keep that
+      // bounded retry on its selected live owner instead of balancing it back
+      // again. Identity, retirement and resource admission still fence below.
       if (route != state.ordinaryCopy.substr(0, 64) ||
-          server.rebalanceOrdinarySession(*owner, route, params.getOrdinaryCpuHeadroom())) {
+          (!params.getOrdinaryReselected() &&
+              server.rebalanceOrdinarySession(*owner, route, params.getOrdinaryCpuHeadroom()))) {
         refuse(Refusal::FENCED);
         co_return;
       }
