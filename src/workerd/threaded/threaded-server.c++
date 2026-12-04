@@ -1124,6 +1124,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   uint64_t nextEpilogueSettleAt = 0;
   uint64_t epilogueSettles = 0;
   uint64_t eligibleEpilogues = 0;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  struct SettleRecordForTest { uint64_t trigger; uint64_t previousLive; bool hasPrevious; };
+  kj::Maybe<kj::Vector<SettleRecordForTest>> settleRecordsForTest;
+  kj::Maybe<uint64_t> lastSettledLiveForTest;
+#endif
   uint64_t allocationRefusals = 0;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1241,6 +1246,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (processPressure()) return;
     auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
     auto pending = settled ? refusedSize.load() : 0;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    if (settled) lastSettledLiveForTest = bytes;
+#endif
     if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
       terminateMemory();
     } else if (settled) {
@@ -1286,6 +1294,12 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (maximum != 0 && stats.used_heap_size() + total >= kj::max(maximum, nextEpilogueSettleAt)) {
       // GC callbacks permit collection but are not reentrant. Settle here:
       // a queued interrupt need not run before a finite allocation loop ends.
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+      KJ_IF_SOME(records, settleRecordsForTest) {
+        records.add(SettleRecordForTest{stats.used_heap_size() + total,
+            lastSettledLiveForTest.orDefault(0), lastSettledLiveForTest != kj::none});
+      }
+#endif
       ++epilogueSettles;
       settleObservation();
     }
