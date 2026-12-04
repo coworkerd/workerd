@@ -611,6 +611,14 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     auto address = kj::max(2 * MiB, heap);
     bool fits = budget->change(
         memoryCharge, memory, addressCharge, address, admission, observe, nullptr, sqliteDelta, refusal);
+    if (sqliteDelta != 0) {
+      fprintf(stderr, "[sql-budget-diagnostic] {\"reservation\":\"%p\",\"fits\":%s,\"sqliteDelta\":%lld,\"heap\":%llu,\"otherExternal\":%llu,\"ownedExternal\":%llu,\"source\":%llu,\"logs\":%llu,\"sqliteBytes\":%llu,\"memory\":%llu,\"processMemory\":%llu}\n",
+          static_cast<void*>(this), fits ? "true" : "false", (long long)sqliteDelta,
+          (unsigned long long)heap, (unsigned long long)otherExternal,
+          (unsigned long long)ownedExternal, (unsigned long long)source,
+          (unsigned long long)logs, (unsigned long long)sqliteBytes,
+          (unsigned long long)memory, (unsigned long long)budget->memoryReserved.load());
+    }
     if (fits || observe) {
       memoryCharge = memory;
       addressCharge = address;
