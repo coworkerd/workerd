@@ -4245,6 +4245,12 @@ void allocationComponent(kj::StringPtr code) {
           .ToLocalChecked();
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   auto result = script->Run(context);
+  v8::HeapStatistics diagnostic;
+  isolate->GetHeapStatistics(&diagnostic);
+  fprintf(stdout, "ALLOCATION_COUNTERS heap=%zu statsExternal=%zu totalExternal=%lld owned=%llu empty=%d\n",
+      diagnostic.used_heap_size(), diagnostic.external_memory(),
+      static_cast<long long>(isolate->GetExternalMemory()),
+      static_cast<unsigned long long>(limits.memory->external.load()), result.IsEmpty());
   caught.Reset();
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
@@ -4399,6 +4405,8 @@ KJ_TEST("post-collection limit includes the refused store and clears a successfu
   v8::Locker locker(isolate);
   v8::Isolate::Scope entered(isolate);
   v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
   auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
   KJ_ASSERT(kept->ByteLength() == (24ull << 20));
   // Refuse outside V8's retry loop: its last-resort near-heap callback must not

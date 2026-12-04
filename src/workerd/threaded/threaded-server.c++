@@ -1182,8 +1182,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // corresponding counter updates have completed before this GC epilogue.
     // V8 reports strings and all backing stores (including resizable/Wasm).
     // JSG separately tracks our embedder adjustments, including deferred ones.
-    auto tracked = stats.external_memory() + uint64_t(kj::max(int64_t(0),
-        jsg::IsolateBase::getExternalMemoryUsage(isolate)));
+    auto tracked = stats.external_memory() +
+        uint64_t(kj::max(int64_t(0), jsg::IsolateBase::getExternalMemoryUsage(isolate)));
     auto other = tracked > owned ? tracked - owned : 0;
     auto bytes = stats.used_heap_size() + other + owned;
     auto peak = peakUsedBytes.load();

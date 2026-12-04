@@ -2685,7 +2685,9 @@ class ExternalMemoryTarget: public IsolateLiveness {
 
   // All live embedder adjustments, including updates not yet delivered to V8.
   // Independent of V8's backing-store/string count; safe to read under an isolate lock.
-  int64_t getMemoryUsage() const { return externalMemoryUsage.load(std::memory_order_relaxed); }
+  int64_t getMemoryUsage() const {
+    return externalMemoryUsage.load(std::memory_order_relaxed);
+  }
 
   // This method is for tests only.
   int64_t getPendingMemoryUpdateForTest() const;
