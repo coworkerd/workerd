@@ -4289,6 +4289,83 @@ KJ_TEST("one ArrayBuffer above the memory limit ends the execution as MEMORY_LIM
       "try { globalThis.retained = new ArrayBuffer(64 * 1024 * 1024); } catch (e) { globalThis.caught = e; }");
 }
 
+// Exercise real V8 retry/exception behavior, including JS catch and continuation.
+void bufferRetryComponent(kj::StringPtr code, LimitCause expected) {
+  initializeV8();
+  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+                    .ToLocalChecked();
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto started = std::chrono::steady_clock::now();
+  auto result = script->Run(context);
+  auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  KJ_EXPECT(result.IsEmpty() == (expected == LimitCause::MEMORY));
+  KJ_EXPECT(caught.HasTerminated() == (expected == LimitCause::MEMORY));
+  caught.Reset();
+  execution.finish();
+  KJ_EXPECT(limits.memoryState->load() == expected);
+  // Execution is over and termination has been canceled before querying JS.
+  auto query = v8::String::NewFromUtf8Literal(isolate,
+      "globalThis.caught === true ? -1 : globalThis.completed");
+  auto completed = v8::Script::Compile(context, query).ToLocalChecked()->Run(context)
+                       .ToLocalChecked()->Int32Value(context).FromJust();
+  KJ_EXPECT(completed >= 0);  // A RangeError must not escape through JS catch.
+  if (expected == LimitCause::NONE) {
+    KJ_EXPECT(completed == 8192);  // 512 MiB allocated and dropped at a 128 MiB limit.
+  } else if (completed != 0) {
+    // The successful retained payload approaches 128 MiB but cannot exceed it.
+    // Allow 8 MiB for heap and bookkeeping; record wall time for before/after.
+    KJ_EXPECT(completed >= 1920 && completed <= 2048, completed);
+  }
+  fprintf(stdout, "BUFFER_RETRY completed=%d seconds=%.6f cause=%u\n", completed, seconds,
+      unsigned(limits.memoryState->load()));
+}
+
+KJ_TEST("collectible ArrayBuffer chunks survive repeated allocation retries") {
+  bufferRetryComponent(
+      "globalThis.completed=0; try { for(let i=0;i<8192;i++) {"
+      "new Uint8Array(65536).fill(97); completed++; } } catch(e) { globalThis.caught=true; }",
+      LimitCause::NONE);
+}
+
+KJ_TEST("retained ArrayBuffer chunks terminate before exceeding the live limit") {
+  bufferRetryComponent(
+      "globalThis.completed=0; globalThis.kept=[]; try { for(let i=0;i<8192;i++) {"
+      "kept.push(new Uint8Array(65536).fill(97)); completed++; } } catch(e) { globalThis.caught=true; }",
+      LimitCause::MEMORY);
+}
+
+KJ_TEST("final oversized ArrayBuffer failure cannot be caught or continued") {
+  bufferRetryComponent(
+      "globalThis.completed=0; try { globalThis.kept=new ArrayBuffer(256*1024*1024);"
+      "completed++; } catch(e) { globalThis.caught=true; } completed++;",
+      LimitCause::MEMORY);
+}
+
+KJ_TEST("buffer allocation retry preserves process memory pressure") {
+  initializeV8();
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, nullptr, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  KJ_EXPECT(!budget.reserve(65536));
+  KJ_EXPECT(!budget.reserve(256ull << 20));
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+  KJ_EXPECT(budget.external.load() == 0 && budget.refusedSize.load() == 0);
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
