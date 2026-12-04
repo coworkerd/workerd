@@ -4516,6 +4516,7 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   auto result = script->Run(context);
   // Check before finish(): neither the host boundary nor the near-heap reserve
   // (about 1 GiB) can supply this result or hide an excessive live peak.
+  KJ_EXPECT(collections > 0);
   KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
@@ -4525,10 +4526,10 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   execution.finish();
 }
 
-KJ_TEST("resizable growth is bounded and process charged inside one synchronous turn") {
+KJ_TEST("resizable growth with collections is bounded and process charged inside one turn") {
   synchronousGrowthComponent(
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
-      "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);", true);
+      "for(let i=1;i<=256;i++) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }", true);
 }
 
 KJ_TEST("retained heap growth ends near the tenant limit before a host boundary") {
