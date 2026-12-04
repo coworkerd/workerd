@@ -4596,10 +4596,12 @@ KJ_TEST("settled resizable backing remains charged through the next epilogue") {
 
 KJ_TEST("released settled backing lowers the carry without another settle") {
   initializeV8();
-  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4636,10 +4638,12 @@ KJ_TEST("released settled backing lowers the carry without another settle") {
 
 KJ_TEST("each collection refreshes process heap during a turn") {
   initializeV8();
-  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/heap-refresh\","), reservation, newGroup());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/heap-refresh\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4650,14 +4654,15 @@ KJ_TEST("each collection refreshes process heap during a turn") {
   v8::Context::Scope inContext(context);
   limits.memory->observe();
   auto before = reservation->heap;
-  auto source = v8::String::NewFromUtf8Literal(isolate,
-      "globalThis.kept=new Array(4*1024*1024).fill(7);");
+  auto source =
+      v8::String::NewFromUtf8Literal(isolate, "globalThis.kept=new Array(4*1024*1024).fill(7);");
   KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
   isolate->LowMemoryNotification();
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
   KJ_ASSERT(stats.total_heap_size() > before + (8ull << 20));
-  KJ_EXPECT(reservation->heap == stats.total_heap_size(), reservation->heap, stats.total_heap_size());
+  KJ_EXPECT(
+      reservation->heap == stats.total_heap_size(), reservation->heap, stats.total_heap_size());
   KJ_EXPECT(reservation->heap > before + (8ull << 20), before, reservation->heap);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
 }
