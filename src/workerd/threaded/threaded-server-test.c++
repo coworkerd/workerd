@@ -4434,6 +4434,11 @@ KJ_TEST("resizable growth is bounded across JavaScript call interrupt checks") {
       "for(let i=1;i<=256;i++) step(i);", true);
 }
 
+KJ_TEST("retained heap builtin loop termination diagnostic") {
+  synchronousGrowthComponent(
+      "globalThis.kept=[]; while(true) kept.push(new Array(4096).fill(7));", false);
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
