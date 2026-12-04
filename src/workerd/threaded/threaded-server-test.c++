@@ -4557,9 +4557,11 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  unsigned collections = 0;
-  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
-    ++*static_cast<unsigned*>(data);
+  struct Collections { unsigned all = 0; unsigned young = 0; } collections;
+  auto countCollection = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+    auto& counts = *static_cast<Collections*>(data);
+    ++counts.all;
+    if (type == v8::kGCTypeScavenge || type == v8::kGCTypeMinorMarkSweep) ++counts.young;
   };
   isolate->AddGCEpilogueCallback(countCollection, &collections);
   KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
@@ -4572,19 +4574,20 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
   CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
-  KJ_EXPECT(!result.IsEmpty(), collections, limits.memory->epilogueSettles);
+  KJ_EXPECT(!result.IsEmpty(), collections.all, limits.memory->epilogueSettles);
   if (!result.IsEmpty()) {
     KJ_ASSERT(result.ToLocalChecked()->IsInt32());
     KJ_EXPECT(result.ToLocalChecked().As<v8::Int32>()->Value() == 2048);
   }
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(collections > 8, collections);
+  KJ_EXPECT(collections.young > 8, collections.young);
   kj::getExceptionCallback().logMessage(kj::LogSeverity::INFO, __FILE__, __LINE__, 0,
       kj::str("settle-frequency: settles=", limits.memory->epilogueSettles,
-          " eligible=", limits.memory->eligibleEpilogues, " collections=", collections));
-  KJ_EXPECT(limits.memory->epilogueSettles > 0, collections);
-  KJ_EXPECT(limits.memory->epilogueSettles * 2 < limits.memory->eligibleEpilogues,
-      limits.memory->epilogueSettles, limits.memory->eligibleEpilogues, collections);
+          " eligible=", limits.memory->eligibleEpilogues, " collections=", collections.all, " young=", collections.young));
+  KJ_EXPECT(limits.memory->epilogueSettles > 0, collections.all);
+  // Full collections initiated by settling must not inflate this denominator.
+  KJ_EXPECT(limits.memory->epilogueSettles * 3 < collections.young,
+      limits.memory->epilogueSettles, collections.young, collections.all);
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   caught.Reset();
   execution.finish();
