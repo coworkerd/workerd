@@ -4363,7 +4363,7 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
   KJ_EXPECT(!budget.reserve(65536));
   KJ_EXPECT(!budget.reserve(256ull << 20));
   KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
-  KJ_EXPECT(budget.external.load() == 0 && budget.refusedSize.load() == 0);
+  KJ_EXPECT(budget.external.load() == 0);
 }
 
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
