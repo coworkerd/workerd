@@ -4417,25 +4417,21 @@ KJ_TEST("post-collection limit includes the refused store and clears a successfu
 }
 
 KJ_TEST("embedder external adjustments count toward tenant and process memory") {
-  initializeV8();
+  auto& system = initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
   IsolateLimits limits(
       10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
-  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
-  KJ_DEFER(isolate->Dispose());
-  customizeEntered(limits, isolate);
-  v8::Locker locker(isolate);
-  v8::Isolate::Scope entered(isolate);
-  v8::HandleScope handles(isolate);
-  v8::ExternalMemoryAccounter account;
-  account.Increase(isolate, 64ull << 20);
-  limits.memory->observe();
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
-  KJ_EXPECT(reservation->otherExternal >= (64ull << 20));
-  account.Decrease(isolate, 64ull << 20);
-  isolate->CancelTerminateExecution();
+  StartupEntryIsolate isolate(system, newGroup(), nullptr, kj::heap<jsg::IsolateObserver>());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    limits.customizeIsolate(lock.v8Isolate);
+    auto adjustment = lock.getExternalMemoryAdjustment(64ull << 20);
+    limits.memory->observe();
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(reservation->otherExternal >= (64ull << 20));
+    lock.v8Isolate->CancelTerminateExecution();
+  });
 }
 
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {

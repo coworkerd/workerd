@@ -590,24 +590,29 @@ KJ_TEST("External memory adjustment - defered") {
     auto adjuster1 = target->getAdjustment(1000);
     KJ_ASSERT(adjuster1.getAmount() == 1000);
     KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 1000);
+    KJ_ASSERT(target->getMemoryUsage() == 1000);
 
     {
       // This adjustment has no effect because the adjuster is destroyed before we take the lock again
       auto adjuster2 = target->getAdjustment(1000);
       KJ_ASSERT(adjuster2.getAmount() == 1000);
       KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 2000);
+      KJ_ASSERT(target->getMemoryUsage() == 2000);
     }
 
     KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 1000);
+    KJ_ASSERT(target->getMemoryUsage() == 1000);
     KJ_ASSERT(target->isIsolateAlive());
 
     isolate.runInLockScope([&](IsolateUuidIsolate::Lock& lock) {
-      // Once lock is taken, the amount is applied
+      // Once lock is taken, the amount is applied without charging the ledger twice.
       KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 0);
+      KJ_ASSERT(target->getMemoryUsage() == 1000);
 
       // Adjustment made while holding lock applies immediately
       adjuster1.adjust(-500);
       KJ_ASSERT(adjuster1.getAmount() == 500);
+      KJ_ASSERT(target->getMemoryUsage() == 500);
       KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 0);
       KJ_ASSERT(target->isIsolateAlive());
     });
@@ -625,6 +630,7 @@ KJ_TEST("External memory adjustment - defered") {
   // Making an adjustment anyway won't do anything but also won't crash
   auto adjuster3 = target->getAdjustment(500);
   KJ_ASSERT(target->getPendingMemoryUpdateForTest() == 400);
+  KJ_ASSERT(target->getMemoryUsage() == 500);
 }
 
 KJ_TEST("strong jsg::Data destroyed after isolate teardown") {

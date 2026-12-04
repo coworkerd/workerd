@@ -306,6 +306,11 @@ void V8System::setFatalErrorCallback(FatalErrorCallback* callback) {
   v8FatalErrorCallback = callback;
 }
 
+int64_t IsolateBase::getExternalMemoryUsage(v8::Isolate* isolate) {
+  auto* base = static_cast<IsolateBase*>(isolate->GetData(SET_DATA_ISOLATE_BASE));
+  return base == nullptr ? 0 : base->externalMemoryTarget->getMemoryUsage();
+}
+
 IsolateBase& IsolateBase::from(v8::Isolate* isolate) {
   return *static_cast<IsolateBase*>(isolate->GetData(SET_DATA_ISOLATE_BASE));
 }

@@ -2683,6 +2683,10 @@ class ExternalMemoryTarget: public IsolateLiveness {
   // Apply any deferred external memory updates. Must be called with isolate locked.
   void applyDeferredMemoryUpdate() const;
 
+  // All live embedder adjustments, including updates not yet delivered to V8.
+  // Independent of V8's backing-store/string count; safe to read under an isolate lock.
+  int64_t getMemoryUsage() const { return externalMemoryUsage.load(std::memory_order_relaxed); }
+
   // This method is for tests only.
   int64_t getPendingMemoryUpdateForTest() const;
 
@@ -2693,6 +2697,7 @@ class ExternalMemoryTarget: public IsolateLiveness {
   // Tracks changes to external memory that were applied from a thread that did not hold the
   // isolate lock. These will be applied the next time the lock is taken.
   mutable std::atomic<int64_t> pendingExternalMemoryUpdate = {0};
+  mutable std::atomic<int64_t> externalMemoryUsage = {0};
   static_assert(std::atomic<int64_t>::is_always_lock_free);
 
   friend class ExternalMemoryAdjustment;

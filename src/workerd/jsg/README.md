@@ -720,3 +720,12 @@ Process-lifetime in-memory cache for V8 compilation data (built-in modules only)
 - Store: `cache.add(key, shared_ptr<CachedData>)`
 - Thread-safe (mutex-guarded)
 - Entries never removed or replaced
+
+### External memory accounting
+
+`ExternalMemoryTarget` records the total live embedder adjustments when they are made,
+including changes deferred until the isolate is locked. Applying deferred changes to V8
+does not charge the ledger a second time. The total remains valid for adjustment objects
+that outlive their isolate. Threaded memory budgets add this ledger to V8's backing-store
+and external-string statistics, subtracting allocator-owned stores once. ArrayBuffer
+sweeping is synchronous so GC-epilogue checks observe completed frees and V8 updates.

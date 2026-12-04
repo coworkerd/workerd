@@ -235,6 +235,10 @@ class IsolateBase {
 
   static IsolateBase& from(v8::Isolate* isolate);
 
+  // Kernel-owned external adjustments, including deferred updates. A raw V8 isolate
+  // has no JSG adjustment target and returns zero. Call while holding the isolate lock.
+  static int64_t getExternalMemoryUsage(v8::Isolate* isolate);
+
   // Unwraps a JavaScript exception as a kj::Exception.
   virtual kj::Exception unwrapException(
       Lock& js, v8::Local<v8::Context> context, v8::Local<v8::Value> exception) = 0;

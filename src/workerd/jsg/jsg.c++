@@ -577,6 +577,7 @@ void ExternalMemoryTarget::maybeDeferAdjustment(ssize_t amount) const {
   // safely call `v8::Locekr::IsLocked()` on it.
   if (amount == 0) return;
   checkReasonableExternalMemoryDelta(amount);
+  externalMemoryUsage.fetch_add(amount, std::memory_order_relaxed);
   v8::Isolate* current = v8::Isolate::TryGetCurrent();
   v8::Isolate* target = isolate.load(std::memory_order_relaxed);  // could be null!
 
@@ -608,6 +609,7 @@ void ExternalMemoryTarget::adjustNow(Lock& js, ssize_t amount) const {
 #endif
   if (amount == 0) return;
   checkReasonableExternalMemoryDelta(amount);
+  externalMemoryUsage.fetch_add(amount, std::memory_order_relaxed);
   js.v8Isolate->AdjustAmountOfExternalAllocatedMemoryImpl(amount);
 }
 
