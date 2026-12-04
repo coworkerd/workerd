@@ -4504,13 +4504,19 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   v8::Context::Scope inContext(context);
   auto source = v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size()).ToLocalChecked();
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  unsigned collections = 0;
+  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+    ++*static_cast<unsigned*>(data);
+  };
+  isolate->AddGCEpilogueCallback(countCollection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
   // Check before finish(): neither the host boundary nor the near-heap reserve
   // (about 1 GiB) can supply this result or hide an excessive live peak.
-  KJ_EXPECT(result.IsEmpty());
+  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
