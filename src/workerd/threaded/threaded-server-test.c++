@@ -4656,13 +4656,13 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   KJ_ASSERT(pending.refusedSize.load() != 0);
   KJ_ASSERT(state->load() == LimitCause::NONE);
   auto check = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
-    auto& pending = *static_cast<MemoryBudget*>(args.Data().As<v8::External>()->Value());
+    auto& pending = *static_cast<MemoryBudget*>(args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
     v8::HeapStatistics stats;
     args.GetIsolate()->GetHeapStatistics(&stats);
     KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
     // Exercise the young-epilogue decision during the same JavaScript entry.
     pending.afterCollection(v8::kGCTypeScavenge);
-  }, v8::External::New(isolate, &pending)).ToLocalChecked();
+  }, v8::External::New(isolate, &pending, v8::kExternalPointerTypeTagDefault)).ToLocalChecked();
   KJ_ASSERT(context->Global()->Set(context,
       v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check).FromJust());
   auto source = v8::String::NewFromUtf8Literal(isolate,
