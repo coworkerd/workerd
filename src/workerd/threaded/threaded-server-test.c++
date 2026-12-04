@@ -4378,6 +4378,49 @@ KJ_TEST("WebAssembly memory growth is charged to the tenant memory limit") {
       "globalThis.kept=new WebAssembly.Memory({initial:1,maximum:1024}); kept.grow(1023);");
 }
 
+void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size()).ToLocalChecked();
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  unsigned collections = 0;
+  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+    ++*static_cast<unsigned*>(data);
+  };
+  isolate->AddGCEpilogueCallback(countCollection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto result = script->Run(context);
+  // Check before finish(): neither the host boundary nor the near-heap reserve
+  // (about 1 GiB) can supply this result or hide an excessive live peak.
+  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
+  KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
+  KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
+  if (externalGrowth) KJ_EXPECT(reservation->otherExternal >= (32ull << 20));
+  caught.Reset();
+  execution.finish();
+}
+
+KJ_TEST("resizable growth is bounded and process charged inside one synchronous turn") {
+  synchronousGrowthComponent(
+      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
+      "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);", true);
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
