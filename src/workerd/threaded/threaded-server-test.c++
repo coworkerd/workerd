@@ -4247,7 +4247,8 @@ void allocationComponent(kj::StringPtr code) {
   auto result = script->Run(context);
   v8::HeapStatistics diagnostic;
   isolate->GetHeapStatistics(&diagnostic);
-  fprintf(stderr, "ALLOCATION_COUNTERS heap=%zu statsExternal=%zu totalExternal=%lld owned=%llu empty=%d\n",
+  fprintf(stderr,
+      "ALLOCATION_COUNTERS heap=%zu statsExternal=%zu totalExternal=%lld owned=%llu empty=%d\n",
       diagnostic.used_heap_size(), diagnostic.external_memory(),
       static_cast<long long>(isolate->GetExternalMemory()),
       static_cast<unsigned long long>(limits.memory->external.load()), result.IsEmpty());
@@ -4444,7 +4445,8 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
 
 KJ_TEST("settled external accounter includes ordinary and resizable backing stores") {
   initializeV8();
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4453,8 +4455,9 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  for (auto code: {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
-           "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
+  for (auto code:
+      {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
+        "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
     auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
     KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
     isolate->LowMemoryNotification();
@@ -4463,7 +4466,8 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
     auto owned = limits.memory->external.load();
     auto total = isolate->GetExternalMemory();
     fprintf(stderr, "SETTLED_BUFFER_COUNTERS stats=%zu total=%lld owned=%llu\n",
-        stats.external_memory(), static_cast<long long>(total), static_cast<unsigned long long>(owned));
+        stats.external_memory(), static_cast<long long>(total),
+        static_cast<unsigned long long>(owned));
     KJ_EXPECT(total >= static_cast<int64_t>(stats.external_memory()));
     KJ_EXPECT(owned == (16ull << 20));
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
