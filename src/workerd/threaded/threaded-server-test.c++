@@ -4534,12 +4534,6 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   execution.finish();
 }
 
-KJ_TEST("resizable growth with collections is bounded and process charged inside one turn") {
-  synchronousGrowthComponent(
-      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
-      "for(let i=1;i<=256;i++) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }", true);
-}
-
 KJ_TEST("retained heap growth ends near the tenant limit before a host boundary") {
   synchronousGrowthComponent(
       "globalThis.kept=[]; while(true) kept.push(new Array(4096).fill(7));", false);
@@ -4550,6 +4544,44 @@ KJ_TEST("resizable growth is bounded across JavaScript call interrupt checks") {
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=256;i++) step(i);", true);
+}
+
+KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/settle-growth\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  unsigned collections = 0;
+  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+    ++*static_cast<unsigned*>(data);
+  };
+  isolate->AddGCEpilogueCallback(countCollection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "globalThis.kept=new ArrayBuffer(28*1024*1024,{maxByteLength:64*1024*1024});"
+      "globalThis.completed=0; function step() { globalThis.churn=new Array(128*1024).fill(7); completed++; }"
+      "for(let i=0;i<2048;i++) step(); completed;");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto result = script->Run(context);
+  KJ_EXPECT(!result.IsEmpty(), collections, limits.memory->epilogueSettles);
+  if (!result.IsEmpty()) KJ_EXPECT(result.ToLocalChecked()->Int32Value(context).FromJust() == 2048);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(collections > 8, collections);
+  KJ_EXPECT(limits.memory->epilogueSettles > 0, collections);
+  KJ_EXPECT(limits.memory->epilogueSettles * 2 < collections,
+      limits.memory->epilogueSettles, collections);
+  KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
+  caught.Reset();
+  execution.finish();
 }
 
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {

@@ -1121,6 +1121,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
+  uint64_t nextEpilogueSettleAt = 0;
+  uint64_t epilogueSettles = 0;
   uint64_t allocationRefusals = 0;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1241,6 +1243,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
       terminateMemory();
     } else if (settled) {
+      // Require allocation growth after a completed settle before requesting
+      // another full collection. The gate is based on settled live bytes, not
+      // an earlier garbage-inflated high water mark. Its maximum slack is one
+      // eighth of the tenant limit; host boundaries still check the exact limit.
+      nextEpilogueSettleAt = kj::max(maximum, bytes + kj::max(uint64_t(1), maximum / 8));
       clearRefusal();
     }
   }
@@ -1259,7 +1266,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
     updateReservation(stats, independent);
-    if (processPressure() || settlingObservation) return;
+    if (processPressure() || settlingObservation || cause->load() == LimitCause::MEMORY) return;
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
@@ -1270,9 +1277,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
           refusedFullCollections.fetch_add(1) + 1 >= 2) observe(true);
       return;
     }
-    if (maximum != 0 && stats.used_heap_size() + total >= maximum) {
+    if (maximum != 0 && stats.used_heap_size() + total >= kj::max(maximum, nextEpilogueSettleAt)) {
       // GC callbacks permit collection but are not reentrant. Settle here:
       // a queued interrupt need not run before a finite allocation loop ends.
+      ++epilogueSettles;
       settleObservation();
     }
   }
