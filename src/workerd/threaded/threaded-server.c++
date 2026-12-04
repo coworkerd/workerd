@@ -1222,7 +1222,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   void observe(bool settled = false) {
     // A host boundary ends an allocator retry episode even if no subsequent
     // allocation succeeded (direct calls and V8 always_allocate are examples).
-    if (!settled) clearRefusal();
+    // Mutation control: omit the observe-boundary refusal clear.
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto owned = external.load();
