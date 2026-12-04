@@ -4536,7 +4536,7 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
 
 KJ_TEST("retained heap growth ends near the tenant limit before a host boundary") {
   synchronousGrowthComponent(
-      "globalThis.kept=[]; while(true) kept.push(new Array(4096).fill(7));", false);
+      "globalThis.kept=[]; function step() { kept.push(new Array(4096).fill(7)); } while(true) step();", false);
 }
 
 KJ_TEST("resizable growth is bounded across JavaScript call interrupt checks") {
