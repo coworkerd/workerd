@@ -4562,10 +4562,12 @@ KJ_TEST("resizable growth is charged at a settled host boundary") {
 
 KJ_TEST("settled resizable backing remains charged through the next epilogue") {
   initializeV8();
-  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4574,11 +4576,12 @@ KJ_TEST("settled resizable backing remains charged through the next epilogue") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto source = v8::String::NewFromUtf8Literal(isolate,
-      "globalThis.kept=new ArrayBuffer(32*1024*1024,{maxByteLength:64*1024*1024});");
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.kept=new ArrayBuffer(32*1024*1024,{maxByteLength:64*1024*1024});");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   std::atomic<LimitCause> cause{LimitCause::NONE};
-  CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   KJ_ASSERT(!script->Run(context).IsEmpty());
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
@@ -4594,7 +4597,8 @@ KJ_TEST("settled resizable backing remains charged through the next epilogue") {
 enum class RefusalBoundaryForTest { OBSERVE, FINISH_COLLECTION };
 void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   initializeV8();
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/clear-boundary\","), nullptr, newGroup());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/clear-boundary\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4606,14 +4610,18 @@ void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
   KJ_ASSERT(kept->ByteLength() == (24ull << 20));
   std::atomic<LimitCause> cause{LimitCause::NONE};
-  CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   KJ_ASSERT(limits.memory->Allocate(12ull << 20) == nullptr);
   KJ_ASSERT(limits.memory->refusedSize.load() != 0);
   if (boundary == RefusalBoundaryForTest::OBSERVE) {
     limits.memory->observe();
     KJ_EXPECT(limits.memory->refusedSize.load() == 0);
   } else {
-    struct Check { MemoryBudget* memory; unsigned collections = 0; } check{limits.memory.get()};
+    struct Check {
+      MemoryBudget* memory;
+      unsigned collections = 0;
+    } check{limits.memory.get()};
     auto callback = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
       auto& check = *static_cast<Check*>(data);
       ++check.collections;
@@ -4637,7 +4645,8 @@ KJ_TEST("finish clears a refusal before its process-pressure collection") {
 
 KJ_TEST("young heap limit remains active while an allocator refusal is pending") {
   initializeV8();
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/pending-heap\","), nullptr, newGroup());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/pending-heap\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4646,7 +4655,8 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto initial = v8::String::NewFromUtf8Literal(isolate, "globalThis.kept=[new Array(2*1024*1024).fill(7)];");
+  auto initial =
+      v8::String::NewFromUtf8Literal(isolate, "globalThis.kept=[new Array(2*1024*1024).fill(7)];");
   KJ_ASSERT(!v8::Script::Compile(context, initial).ToLocalChecked()->Run(context).IsEmpty());
   auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
   MemoryBudget pending(32, state, nullptr, limits.group);
@@ -4655,16 +4665,20 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   KJ_ASSERT(pending.Allocate(32ull << 20) == nullptr);
   KJ_ASSERT(pending.refusedSize.load() != 0);
   KJ_ASSERT(state->load() == LimitCause::NONE);
-  auto check = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
-    auto& pending = *static_cast<MemoryBudget*>(args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  auto check = v8::Function::New(context,
+      [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+    auto& pending = *static_cast<MemoryBudget*>(
+        args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
     v8::HeapStatistics stats;
     args.GetIsolate()->GetHeapStatistics(&stats);
     KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
     // Exercise the young-epilogue decision during the same JavaScript entry.
     pending.afterCollection(v8::kGCTypeScavenge);
-  }, v8::External::New(isolate, &pending, v8::kExternalPointerTypeTagDefault)).ToLocalChecked();
-  KJ_ASSERT(context->Global()->Set(context,
-      v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check).FromJust());
+  }, v8::External::New(isolate, &pending, v8::kExternalPointerTypeTagDefault))
+                   .ToLocalChecked();
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check)
+                .FromJust());
   auto source = v8::String::NewFromUtf8Literal(isolate,
       "function checkpoint() { return 1; } kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest(); checkpoint();");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();

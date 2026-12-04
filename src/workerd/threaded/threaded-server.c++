@@ -1193,7 +1193,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY);
   }
   enum class PressureDecision { ALLOW, DEFER };
-  void updateReservation(v8::HeapStatistics& stats, uint64_t other,
+  void updateReservation(v8::HeapStatistics &stats,
+      uint64_t other,
       PressureDecision decision = PressureDecision::ALLOW) {
     if (reservation && !reservation->observe(stats, other) && decision == PressureDecision::ALLOW) {
       while (!reservation->budget->withinMaximum()) {
