@@ -655,11 +655,11 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     KJ_ASSERT(preparing > 0);
     --preparing;
   }
-  bool observe(v8::HeapStatistics &stats, uint64_t owned) {
+  bool observe(v8::HeapStatistics &stats, uint64_t other) {
     std::lock_guard lock(mutex);
     heap = stats.total_heap_size();
     heapPhysical = stats.total_physical_size();
-    otherExternal = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
+    otherExternal = other;
     return resize(false, true);
   }
   bool retainSource(uint64_t length, const char** refusal = nullptr) {
@@ -1116,18 +1116,37 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     } else
       pendingPressure.store(true);
   }
+  // Preserve an episode across failed allocator retries. A successful retry
+  // clears it; incremental and young collections cannot settle a full sweep.
+  std::atomic<uint64_t> refusedSize{0};
+  std::atomic<uint32_t> refusedFullCollections{0};
+  bool settlingObservation = false;
+  uint64_t settledNonOwnedBacking = 0;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+  uint64_t allocationRefusals = 0;
+#endif
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     for (;;) {
       auto base = heap.load();
-      if (size > maximum || base > maximum - size || used > maximum - size - base) {
+      if (size > maximum) {
+        // No collection can make a single store larger than the limit fit.
         cause->store(LimitCause::MEMORY);
         if (isolate) isolate->TerminateExecution();
         return false;
       }
+      if (base > maximum - size || used > maximum - size - base) {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+        ++allocationRefusals;
+#endif
+        if (refusedSize.exchange(size) == 0) refusedFullCollections.store(0);
+        return false;
+      }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
+    refusedSize.store(0);
+    refusedFullCollections.store(0);
     if (reservation) {
       while (!reservation->allocateExternal(size)) {
         // The reservation lock has been released before waiting. Only the
@@ -1165,18 +1184,19 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     external.fetch_sub(size);
     if (reservation) reservation->freeExternal(size);
   }
-  void observe(bool afterGc = false) {
-    v8::HeapStatistics stats;
-    isolate->GetHeapStatistics(&stats);
-    auto owned = external.load();
-    auto other = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
-    auto bytes = stats.used_heap_size() + other + owned;
-    auto peak = peakUsedBytes.load();
-    while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
-    // The allocator compares against live bytes observed after collection;
-    // unreclaimed garbage from an ordinary turn is not an isolate violation.
-    if (afterGc) heap.store(stats.used_heap_size() + other);
-    if (reservation && !reservation->observe(stats, owned)) {
+  void clearRefusal() {
+    refusedSize.store(0);
+    refusedFullCollections.store(0);
+  }
+  bool processPressure() const {
+    return pendingPressure.load() ||
+        (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY);
+  }
+  enum class PressureDecision { ALLOW, DEFER };
+  void updateReservation(v8::HeapStatistics &stats,
+      uint64_t other,
+      PressureDecision decision = PressureDecision::ALLOW) {
+    if (reservation && !reservation->observe(stats, other) && decision == PressureDecision::ALLOW) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
           pressure();
@@ -1184,17 +1204,87 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         }
       }
     }
-    if (pendingPressure.load() ||
-        (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY))
+  }
+  void recordPeak(uint64_t bytes) {
+    auto peak = peakUsedBytes.load();
+    while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
+  }
+  void terminateMemory() {
+    if (processPressure()) return;
+    cause->store(LimitCause::MEMORY);
+    isolate->TerminateExecution();
+  }
+  void settleObservation() {
+    settlingObservation = true;
+    isolate->LowMemoryNotification();
+    settlingObservation = false;
+    observe(true);
+  }
+  void observe(bool settled = false) {
+    // A host boundary ends an allocator retry episode even if no subsequent
+    // allocation succeeded (direct calls and V8 always_allocate are examples).
+    if (!settled) clearRefusal();
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    auto owned = external.load();
+    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
+    // Buffer frees can precede the main-thread V8 counter update. Both V8
+    // counters retain that charge until sweep finalization, so their difference
+    // excludes it. External strings reduce this lower bound; their separate
+    // process source reservation remains in force.
+    auto backing = stats.external_memory();
+    auto independent = total > backing ? total - backing : 0;
+    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
+    auto upper = stats.used_heap_size() + kj::max(total, owned);
+    if (!settled && maximum != 0 && upper >= maximum) {
+      settleObservation();
       return;
-    if (maximum != 0 && stats.used_heap_size() + other + owned >= maximum) {
-      if (!afterGc) {
-        isolate->LowMemoryNotification();
+    }
+    if (settled) settledNonOwnedBacking = nonOwnedBacking;
+    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
+    auto other = independent + carried;
+    heap.store(stats.used_heap_size() + other);
+    recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
+    updateReservation(stats, other);
+    if (processPressure()) return;
+    auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
+    auto pending = settled ? refusedSize.load() : 0;
+    if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
+      terminateMemory();
+    } else if (settled) {
+      clearRefusal();
+    }
+  }
+  void afterCollection(v8::GCType type) {
+    if (type != v8::kGCTypeMarkSweepCompact && type != v8::kGCTypeScavenge &&
+        type != v8::kGCTypeMinorMarkSweep)
+      return;
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
+    auto backing = stats.external_memory();
+    auto independent = total > backing ? total - backing : 0;
+    auto owned = external.load();
+    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
+    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
+    auto floor = stats.used_heap_size() + independent;
+    heap.store(floor + carried);
+    recordPeak(floor + carried + owned);
+    // Every real collection updates process figures. The separately maintained
+    // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
+    // added to it until the sweep is known to have settled.
+    updateReservation(stats, independent + carried,
+        settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
+    if (processPressure() || settlingObservation) return;
+    // Young collections must retain the heap-only limit even during a refusal.
+    if (maximum != 0 && floor >= maximum) {
+      terminateMemory();
+      return;
+    }
+    if (refusedSize.load() != 0) {
+      if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
         observe(true);
-        return;
-      }
-      cause->store(LimitCause::MEMORY);
-      isolate->TerminateExecution();
+      return;
     }
   }
   void install(v8::Isolate *value) {
@@ -1202,8 +1292,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // Soft tenant checks run after collection. The fixed hard reserve covers
     // one maximum-sized V8 object.
     value->SetOOMErrorHandler(&nativeOom);
-    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *opaque) {
-      static_cast<MemoryBudget *>(opaque)->observe(true);
+    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType type, v8::GCCallbackFlags, void *opaque) {
+      static_cast<MemoryBudget *>(opaque)->afterCollection(type);
     }, this);
     // V8 takes the first object of the young large-object space without a
     // collection, so no tenant check sees it until the next one, and the next
@@ -1446,6 +1536,7 @@ struct CpuExecution {
     // remove() synchronizes with the watchdog before a new invocation can take
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
+      memory->clearRefusal();
       if (cause.load() == LimitCause::PROCESS_MEMORY) {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();

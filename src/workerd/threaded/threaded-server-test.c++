@@ -4289,6 +4289,482 @@ KJ_TEST("one ArrayBuffer above the memory limit ends the execution as MEMORY_LIM
       "try { globalThis.retained = new ArrayBuffer(64 * 1024 * 1024); } catch (e) { globalThis.caught = e; }");
 }
 
+// Exercise real V8 retry/exception behavior, including JS catch and continuation.
+void collectibleBufferComponent(kj::StringPtr code, bool requireRefusal = false) {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto gcName = v8::String::NewFromUtf8Literal(isolate, "collectForTest");
+  auto gc = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+    args.GetIsolate()->LowMemoryNotification();
+  }).ToLocalChecked();
+  KJ_ASSERT(context->Global()->Set(context, gcName, gc).FromJust());
+  auto source =
+      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+          .ToLocalChecked();
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto result = script->Run(context);
+  KJ_EXPECT(!result.IsEmpty());
+  KJ_EXPECT(!caught.HasTerminated());
+  caught.Reset();
+  execution.finish();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  // Execution is over and termination has been canceled before querying JS.
+  auto query = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.caught === true ? -1 : globalThis.completed");
+  auto completed = v8::Script::Compile(context, query)
+                       .ToLocalChecked()
+                       ->Run(context)
+                       .ToLocalChecked()
+                       ->Int32Value(context)
+                       .FromJust();
+  KJ_EXPECT(completed >= 0);     // A RangeError must not escape through JS catch.
+  KJ_EXPECT(completed == 8192);  // 512 MiB allocated and dropped at a 32 MiB limit.
+  if (requireRefusal) KJ_EXPECT(limits.memory->allocationRefusals > 0);
+}
+
+KJ_TEST("collectible ArrayBuffer chunks survive repeated allocation retries") {
+  collectibleBufferComponent(
+      "globalThis.completed=0; try { for(let i=0;i<8192;i++) {"
+      "new Uint8Array(65536).fill(97); completed++; } } catch(e) { globalThis.caught=true; }",
+      true);
+}
+
+// Strict catch/continuation assertions are preserved separately in #337. This
+// regression checks the established call-level MEMORY result for retained stores.
+KJ_TEST("retained ArrayBuffer chunks still report the tenant memory limit") {
+  allocationComponent(
+      "globalThis.retained=[]; try { for(let i=0;i<1024;i++) "
+      "retained.push(new Uint8Array(65536).fill(97)); } catch(e) { globalThis.caught=e; }");
+}
+
+KJ_TEST("buffer allocation retry preserves process memory pressure") {
+  initializeV8();
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, nullptr, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  KJ_EXPECT(!budget.reserve(65536));
+  KJ_EXPECT(!budget.reserve(256ull << 20));
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+  KJ_EXPECT(budget.external.load() == 0);
+}
+
+KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
+  collectibleBufferComponent("globalThis.completed=0; const ring=new Array(256);"
+                             "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
+                             "if(i%256===255) collectForTest(); completed++; }");
+}
+
+KJ_TEST("resizable ArrayBuffer growth is charged to the tenant memory limit") {
+  allocationComponent("globalThis.kept=new ArrayBuffer(65536,{maxByteLength:64*1024*1024});"
+                      "kept.resize(64*1024*1024);");
+}
+
+KJ_TEST("WebAssembly memory growth is charged to the tenant memory limit") {
+  allocationComponent(
+      "globalThis.kept=new WebAssembly.Memory({initial:1,maximum:1024}); kept.grow(1023);");
+}
+
+KJ_TEST("an oversized store is refused without allocating backing memory") {
+  initializeV8();
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(32, state, nullptr, newGroup());
+  auto* store = budget.Allocate(64ull << 20);
+  KJ_EXPECT(store == nullptr && budget.external.load() == 0);
+  KJ_EXPECT(state->load() == LimitCause::MEMORY);
+  if (store != nullptr) budget.Free(store, 64ull << 20);
+}
+
+KJ_TEST("post-collection limit includes the refused store and clears a successful retry") {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/refused-size\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+  KJ_ASSERT(kept->ByteLength() == (24ull << 20));
+  // Refuse outside V8's retry loop: its last-resort near-heap callback must not
+  // supply the MEMORY result and hide a missing refused-size comparison.
+  auto* refused = limits.memory->Allocate(12ull << 20);
+  KJ_ASSERT(refused == nullptr);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  isolate->LowMemoryNotification();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+  isolate->CancelTerminateExecution();
+  limits.memoryState->store(LimitCause::NONE);
+  auto* small = limits.memory->Allocate(65536);
+  KJ_ASSERT(small != nullptr);
+  KJ_EXPECT(limits.memory->refusedSize.load() == 0);
+  limits.memory->Free(small, 65536);
+}
+
+KJ_TEST("embedder external adjustments count toward tenant and process memory") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, newGroup(), nullptr, kj::heap<jsg::IsolateObserver>());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    limits.customizeIsolate(lock.v8Isolate);
+    auto adjustment = lock.getExternalMemoryAdjustment(64ull << 20);
+    limits.memory->observe();
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(reservation->otherExternal >= (64ull << 20));
+    lock.v8Isolate->CancelTerminateExecution();
+  });
+}
+
+KJ_TEST("settled external accounter includes ordinary and resizable backing stores") {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  for (auto code:
+      {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
+        "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
+    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+    isolate->LowMemoryNotification();
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    auto owned = limits.memory->external.load();
+    auto total = isolate->GetExternalMemory();
+    KJ_EXPECT(total >= static_cast<int64_t>(stats.external_memory()));
+    KJ_EXPECT(owned == (16ull << 20));
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  }
+  KJ_EXPECT(isolate->GetExternalMemory() >= (32ll << 20));
+}
+
+KJ_TEST("a direct refused allocation does not survive a host boundary") {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/stale-refusal\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+  KJ_ASSERT(kept->ByteLength() == (24ull << 20));
+  std::atomic<LimitCause> firstCause{LimitCause::NONE};
+  CpuExecution first(
+      isolate, firstCause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  KJ_ASSERT(limits.memory->Allocate(12ull << 20) == nullptr);
+  first.finish();
+  KJ_EXPECT(limits.memory->refusedSize.load() == 0);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  std::atomic<LimitCause> nextCause{LimitCause::NONE};
+  CpuExecution next(
+      isolate, nextCause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  isolate->LowMemoryNotification();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  next.finish();
+}
+
+void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
+  initializeV8();
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source =
+      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+          .ToLocalChecked();
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  unsigned collections = 0;
+  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+    ++*static_cast<unsigned*>(data);
+  };
+  isolate->AddGCEpilogueCallback(countCollection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto result = script->Run(context);
+  KJ_EXPECT(collections > 0);
+  if (externalGrowth) {
+    KJ_EXPECT(!result.IsEmpty());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    caught.Reset();
+    execution.finish();
+  } else {
+    KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  }
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
+      unsigned(cause.load()), isolate->GetExternalMemory());
+  KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
+  KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
+  if (externalGrowth) {
+    // This fixture only retains a resizable backing store. The tenant ceiling
+    // includes heap bytes, so its external component can be below 32 MiB.
+    KJ_EXPECT(reservation->otherExternal > 0);
+    KJ_EXPECT(reservation->otherExternal == uint64_t(isolate->GetExternalMemory()),
+        reservation->otherExternal, isolate->GetExternalMemory());
+  }
+  caught.Reset();
+  execution.finish();
+}
+
+KJ_TEST("retained heap growth ends near the tenant limit before a host boundary") {
+  synchronousGrowthComponent(
+      "globalThis.kept=[]; function step() { kept.push(new Array(4096).fill(7)); } while(true) step();",
+      false);
+}
+
+KJ_TEST("resizable growth is charged at a settled host boundary") {
+  synchronousGrowthComponent(
+      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024});"
+      "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
+      "for(let i=1;i<=64;i++) step(i);",
+      true);
+}
+
+KJ_TEST("settled resizable backing remains charged through the next epilogue") {
+  initializeV8();
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.kept=new ArrayBuffer(32*1024*1024,{maxByteLength:64*1024*1024});");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  KJ_ASSERT(!script->Run(context).IsEmpty());
+  execution.finish();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+  KJ_EXPECT(limits.memory->external.load() == 0);
+  KJ_EXPECT(isolate->GetExternalMemory() == (32ll << 20));
+  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
+  limits.memory->afterCollection(v8::kGCTypeScavenge);
+  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
+  limits.memory->observe();
+  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
+}
+
+KJ_TEST("released settled backing lowers the carry without another settle") {
+  initializeV8();
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto run = [&](const char* code) {
+    v8::HandleScope temporary(isolate);
+    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  };
+  run("globalThis.kept=new ArrayBuffer(20*1024*1024,{maxByteLength:32*1024*1024});");
+  limits.memory->settleObservation();
+  KJ_ASSERT(reservation->otherExternal == (20ull << 20));
+  run("kept=null;");
+  isolate->LowMemoryNotification();
+  // Sweeping has completed, but no settled observation refreshes the carry.
+  KJ_ASSERT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+  limits.memory->afterCollection(v8::kGCTypeScavenge);
+  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
+  run("globalThis.heapKept=new Array(4*1024*1024).fill(7);");
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  KJ_ASSERT(stats.used_heap_size() > (13ull << 20));
+  KJ_ASSERT(stats.used_heap_size() < (32ull << 20));
+  limits.memory->observe();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
+  KJ_EXPECT(limits.memory->heap.load() < (32ull << 20));
+  KJ_EXPECT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+}
+
+KJ_TEST("each collection refreshes process heap during a turn") {
+  initializeV8();
+  auto budget =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/heap-refresh\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  limits.memory->observe();
+  auto before = reservation->heap;
+  auto source =
+      v8::String::NewFromUtf8Literal(isolate, "globalThis.kept=new Array(4*1024*1024).fill(7);");
+  KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  isolate->LowMemoryNotification();
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  KJ_ASSERT(stats.total_heap_size() > before + (8ull << 20));
+  KJ_EXPECT(
+      reservation->heap == stats.total_heap_size(), reservation->heap, stats.total_heap_size());
+  KJ_EXPECT(reservation->heap > before + (8ull << 20), before, reservation->heap);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+}
+
+enum class RefusalBoundaryForTest { OBSERVE, FINISH_COLLECTION };
+void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/clear-boundary\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+  KJ_ASSERT(kept->ByteLength() == (24ull << 20));
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  KJ_ASSERT(limits.memory->Allocate(12ull << 20) == nullptr);
+  KJ_ASSERT(limits.memory->refusedSize.load() != 0);
+  if (boundary == RefusalBoundaryForTest::OBSERVE) {
+    limits.memory->observe();
+    KJ_EXPECT(limits.memory->refusedSize.load() == 0);
+  } else {
+    struct Check {
+      MemoryBudget* memory;
+      unsigned collections = 0;
+    } check{limits.memory.get()};
+    auto callback = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
+      auto& check = *static_cast<Check*>(data);
+      ++check.collections;
+      KJ_EXPECT(check.memory->refusedSize.load() == 0, check.memory->refusedSize.load());
+    };
+    isolate->AddGCPrologueCallback(callback, &check);
+    KJ_DEFER(isolate->RemoveGCPrologueCallback(callback, &check));
+    cause.store(LimitCause::PROCESS_MEMORY);
+    execution.finish();
+    KJ_EXPECT(check.collections > 0);
+  }
+  execution.finish();
+}
+
+KJ_TEST("observe clears a direct refusal without relying on execution finish") {
+  refusalBoundaryComponent(RefusalBoundaryForTest::OBSERVE);
+}
+KJ_TEST("finish clears a refusal before its process-pressure collection") {
+  refusalBoundaryComponent(RefusalBoundaryForTest::FINISH_COLLECTION);
+}
+
+KJ_TEST("young heap limit remains active while an allocator refusal is pending") {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/pending-heap\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto initial =
+      v8::String::NewFromUtf8Literal(isolate, "globalThis.kept=[new Array(2*1024*1024).fill(7)];");
+  KJ_ASSERT(!v8::Script::Compile(context, initial).ToLocalChecked()->Run(context).IsEmpty());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget pending(32, state, nullptr, limits.group);
+  pending.isolate = isolate;
+  pending.observe();
+  KJ_ASSERT(pending.Allocate(32ull << 20) == nullptr);
+  KJ_ASSERT(pending.refusedSize.load() != 0);
+  KJ_ASSERT(state->load() == LimitCause::NONE);
+  auto check = v8::Function::New(context,
+      [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+    auto& pending = *static_cast<MemoryBudget*>(
+        args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+    v8::HeapStatistics stats;
+    args.GetIsolate()->GetHeapStatistics(&stats);
+    KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
+    // Exercise the young-epilogue decision during the same JavaScript entry.
+    pending.afterCollection(v8::kGCTypeScavenge);
+  }, v8::External::New(isolate, &pending, v8::kExternalPointerTypeTagDefault))
+                   .ToLocalChecked();
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check)
+                .FromJust());
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "function checkpoint() { return 1; } kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest(); checkpoint();");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  v8::TryCatch caught(isolate);
+  KJ_EXPECT(script->Run(context).IsEmpty());
+  KJ_EXPECT(caught.HasTerminated());
+  KJ_EXPECT(state->load() == LimitCause::MEMORY);
+  KJ_EXPECT(pending.refusedSize.load() != 0);
+  KJ_EXPECT(pending.peakUsedBytes.load() <= (96ull << 20));
+  caught.Reset();
+  isolate->CancelTerminateExecution();
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
