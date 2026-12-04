@@ -1121,18 +1121,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
-  uint64_t nextEpilogueSettleAt = 0;
+  uint64_t settledNonOwnedBacking = 0;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-  uint64_t epilogueSettles = 0;
-  uint64_t eligibleEpilogues = 0;
   uint64_t allocationRefusals = 0;
-  struct SettleRecordForTest {
-    uint64_t trigger;
-    uint64_t previousLive;
-    bool hasPrevious;
-  };
-  kj::Maybe<kj::Vector<SettleRecordForTest>> settleRecordsForTest;
-  kj::Maybe<uint64_t> lastSettledLiveForTest;
 #endif
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1240,29 +1231,24 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // process source reservation remains in force.
     auto backing = stats.external_memory();
     auto independent = total > backing ? total - backing : 0;
-    auto other = settled ? (total > owned ? total - owned : 0) : independent;
+    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
     auto upper = stats.used_heap_size() + kj::max(total, owned);
-    if (!settled && maximum != 0 && upper >= maximum) {
+    if (!settled && (nonOwnedBacking != settledNonOwnedBacking ||
+        (maximum != 0 && upper >= maximum))) {
       settleObservation();
       return;
     }
+    if (settled) settledNonOwnedBacking = nonOwnedBacking;
+    auto other = independent + settledNonOwnedBacking;
     heap.store(stats.used_heap_size() + other);
     recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
     updateReservation(stats, other);
     if (processPressure()) return;
     auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
     auto pending = settled ? refusedSize.load() : 0;
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-    if (settled) lastSettledLiveForTest = bytes;
-#endif
     if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
       terminateMemory();
     } else if (settled) {
-      // Require allocation growth after a completed settle before requesting
-      // another full collection. The gate is based on settled live bytes, not
-      // an earlier garbage-inflated high water mark. Its maximum slack is one
-      // eighth of the tenant limit; host boundaries still check the exact limit.
-      nextEpilogueSettleAt = kj::max(maximum, bytes + kj::max(uint64_t(1), maximum / 8));
       clearRefusal();
     }
   }
@@ -1276,41 +1262,23 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto backing = stats.external_memory();
     auto independent = total > backing ? total - backing : 0;
     auto floor = stats.used_heap_size() + independent;
-    heap.store(floor);
-    recordPeak(floor + external.load());
+    heap.store(floor + settledNonOwnedBacking);
+    recordPeak(floor + settledNonOwnedBacking + external.load());
     // Every real collection updates process figures. The separately maintained
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
-    updateReservation(stats, independent);
+    updateReservation(stats, independent + settledNonOwnedBacking,
+        settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     if (processPressure() || settlingObservation) return;
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-    ++eligibleEpilogues;
-#endif
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
-      return;
-    }
-    if (cause->load() == LimitCause::MEMORY) {
-      isolate->TerminateExecution();
       return;
     }
     if (refusedSize.load() != 0) {
       if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
         observe(true);
       return;
-    }
-    if (maximum != 0 && stats.used_heap_size() + total >= kj::max(maximum, nextEpilogueSettleAt)) {
-      // GC callbacks permit collection but are not reentrant. Settle here:
-      // a queued interrupt need not run before a finite allocation loop ends.
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-      KJ_IF_SOME(records, settleRecordsForTest) {
-        records.add(SettleRecordForTest{stats.used_heap_size() + total,
-          lastSettledLiveForTest.orDefault(0), lastSettledLiveForTest != kj::none});
-      }
-      ++epilogueSettles;
-#endif
-      settleObservation();
     }
   }
   void install(v8::Isolate *value) {
