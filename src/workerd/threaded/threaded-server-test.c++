@@ -4539,6 +4539,13 @@ KJ_TEST("retained heap growth ends near the tenant limit before a host boundary"
       "globalThis.kept=[]; while(true) kept.push(new Array(4096).fill(7));", false);
 }
 
+KJ_TEST("resizable growth is bounded across JavaScript call interrupt checks") {
+  synchronousGrowthComponent(
+      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
+      "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
+      "for(let i=1;i<=256;i++) step(i);", true);
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
