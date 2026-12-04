@@ -4573,11 +4573,15 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
   KJ_EXPECT(!result.IsEmpty(), collections, limits.memory->epilogueSettles);
-  if (!result.IsEmpty()) KJ_EXPECT(result.ToLocalChecked()->Int32Value(context).FromJust() == 2048);
+  if (!result.IsEmpty()) {
+    KJ_ASSERT(result.ToLocalChecked()->IsInt32());
+    KJ_EXPECT(result.ToLocalChecked().As<v8::Int32>()->Value() == 2048);
+  }
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   KJ_EXPECT(collections > 8, collections);
-  KJ_LOG(INFO, "settle frequency workload", limits.memory->epilogueSettles,
-      limits.memory->eligibleEpilogues, collections);
+  kj::getExceptionCallback().logMessage(kj::LogSeverity::INFO, __FILE__, __LINE__, 0,
+      kj::str("settle-frequency: settles=", limits.memory->epilogueSettles,
+          " eligible=", limits.memory->eligibleEpilogues, " collections=", collections));
   KJ_EXPECT(limits.memory->epilogueSettles > 0, collections);
   KJ_EXPECT(limits.memory->epilogueSettles * 2 < limits.memory->eligibleEpilogues,
       limits.memory->epilogueSettles, limits.memory->eligibleEpilogues, collections);
