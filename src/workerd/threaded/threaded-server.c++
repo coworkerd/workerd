@@ -1227,7 +1227,20 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   }
   void afterCollection(v8::GCType type) {
     if (settlingObservation || type != v8::kGCTypeMarkSweepCompact) return;
-    if (refusedSize.load() == 0) return;
+    if (refusedSize.load() == 0) {
+      // The live V8 heap is already measured at the pause; deciding from the
+      // heap alone does not depend on pending external-buffer frees. Keep the
+      // ordinary heap limit active even when JavaScript never returns to a host
+      // boundary (for example, an unbounded retained-array loop).
+      v8::HeapStatistics stats;
+      isolate->GetHeapStatistics(&stats);
+      if (maximum != 0 && stats.used_heap_size() >= maximum && !pendingPressure.load() &&
+          !(currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY)) {
+        cause->store(LimitCause::MEMORY);
+        isolate->TerminateExecution();
+      }
+      return;
+    }
     // The first epilogue may precede asynchronous frees. V8's next full GC
     // settles that sweep before marking, with no intervening JS in the retry.
     if (refusedFullCollections.fetch_add(1) + 1 >= 2) observe(true);
