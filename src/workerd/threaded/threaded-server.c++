@@ -1180,10 +1180,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto owned = external.load();
     // ArrayBuffer sweeping is synchronous (jsg/setup.c++), so frees and V8's
     // corresponding counter updates have completed before this GC epilogue.
-    // The accounter covers buffers (including resizable/Wasm) and embedder
-    // adjustments. Default external strings use a separate V8 table.
-    auto tracked = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory())) +
-        isolate->GetExternalStringMemory();
+    // The total accounter covers ordinary/resizable buffers, Wasm managed
+    // stores, and embedder adjustments. Module-source external strings remain
+    // charged by the process source reservation, outside this tenant limit.
+    auto tracked = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
     auto other = tracked > owned ? tracked - owned : 0;
     auto bytes = stats.used_heap_size() + other + owned;
     auto peak = peakUsedBytes.load();

@@ -80,7 +80,6 @@ PATCHES = [
     "0055-Make-the-sandbox-size-and-the-additional-trailing-guard-build-parameters.patch",
     "0056-Let-JSON-parse-and-split-take-interrupts.patch",
     "0057-Add-IsolateGroup-TryCreate-which-can-fail-instead-of-aborting.patch",
-    "0058-Expose-external-string-memory.patch",
 ]
 
 http_archive(
