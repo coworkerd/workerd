@@ -4656,7 +4656,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   KJ_ASSERT(pending.refusedSize.load() != 0);
   KJ_ASSERT(state->load() == LimitCause::NONE);
   auto source = v8::String::NewFromUtf8Literal(isolate,
-      "kept.push(new Array(4*1024*1024).fill(7));");
+      "kept.push(new Array(8*1024*1024).fill(7));");
   KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
