@@ -1121,7 +1121,6 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
-  bool observationInterruptPending = false;
   uint64_t allocationRefusals = 0;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1213,17 +1212,6 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     settlingObservation = false;
     observe(true);
   }
-  void requestSettledObservation() {
-    if (observationInterruptPending || settlingObservation) return;
-    observationInterruptPending = true;
-    isolate->RequestInterrupt([](v8::Isolate*, void* opaque) {
-      auto& self = *static_cast<MemoryBudget*>(opaque);
-      self.observationInterruptPending = false;
-      // This callback executes outside the allocator's retry/GC stack.
-      self.clearRefusal();
-      self.settleObservation();
-    }, this);
-  }
   void observe(bool settled = false) {
     // A host boundary ends an allocator retry episode even if no subsequent
     // allocation succeeded (direct calls and V8 always_allocate are examples).
@@ -1283,7 +1271,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       return;
     }
     if (maximum != 0 && stats.used_heap_size() + total >= maximum) {
-      requestSettledObservation();
+      // GC callbacks permit collection but are not reentrant. Settle here:
+      // a queued interrupt need not run before a finite allocation loop ends.
+      settleObservation();
     }
   }
   void install(v8::Isolate *value) {
