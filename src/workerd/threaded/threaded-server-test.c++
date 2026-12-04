@@ -4292,7 +4292,8 @@ KJ_TEST("one ArrayBuffer above the memory limit ends the execution as MEMORY_LIM
 // Exercise real V8 retry/exception behavior, including JS catch and continuation.
 void collectibleBufferComponent(kj::StringPtr code) {
   initializeV8();
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4301,8 +4302,9 @@ void collectibleBufferComponent(kj::StringPtr code) {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto source = v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
-                    .ToLocalChecked();
+  auto source =
+      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+          .ToLocalChecked();
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
@@ -4317,11 +4319,15 @@ void collectibleBufferComponent(kj::StringPtr code) {
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   // Execution is over and termination has been canceled before querying JS.
-  auto query = v8::String::NewFromUtf8Literal(isolate,
-      "globalThis.caught === true ? -1 : globalThis.completed");
-  auto completed = v8::Script::Compile(context, query).ToLocalChecked()->Run(context)
-                       .ToLocalChecked()->Int32Value(context).FromJust();
-  KJ_EXPECT(completed >= 0);  // A RangeError must not escape through JS catch.
+  auto query = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.caught === true ? -1 : globalThis.completed");
+  auto completed = v8::Script::Compile(context, query)
+                       .ToLocalChecked()
+                       ->Run(context)
+                       .ToLocalChecked()
+                       ->Int32Value(context)
+                       .FromJust();
+  KJ_EXPECT(completed >= 0);     // A RangeError must not escape through JS catch.
   KJ_EXPECT(completed == 8192);  // 512 MiB allocated and dropped at a 128 MiB limit.
   fprintf(stdout, "BUFFER_RETRY completed=%d seconds=%.6f cause=%u\n", completed, seconds,
       unsigned(limits.memoryState->load()));
