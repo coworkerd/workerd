@@ -1283,7 +1283,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
           refusedFullCollections.fetch_add(1) + 1 >= 2) observe(true);
       return;
     }
-    if (maximum != 0 && stats.used_heap_size() + total >= kj::max(maximum, nextEpilogueSettleAt)) {
+    if (maximum != 0 && stats.used_heap_size() + total >= maximum) {
       // GC callbacks permit collection but are not reentrant. Settle here:
       // a queued interrupt need not run before a finite allocation loop ends.
       ++epilogueSettles;
