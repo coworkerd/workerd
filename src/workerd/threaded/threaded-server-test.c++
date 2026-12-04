@@ -4617,6 +4617,33 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
   execution.finish();
 }
 
+KJ_TEST("below-limit resizable backing remains charged at a host boundary") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "globalThis.kept=new ArrayBuffer(16*1024*1024,{maxByteLength:64*1024*1024});");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  KJ_ASSERT(!script->Run(context).IsEmpty());
+  execution.finish();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(limits.memory->external.load() == 0);
+  KJ_EXPECT(isolate->GetExternalMemory() == (16ll << 20));
+  KJ_EXPECT(reservation->otherExternal == (16ull << 20), reservation->otherExternal);
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
