@@ -4517,7 +4517,9 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   // Check before finish(): neither the host boundary nor the near-heap reserve
   // (about 1 GiB) can supply this result or hide an excessive live peak.
   KJ_EXPECT(collections > 0);
-  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory(),
+      limits.memory->observationInterruptPending, limits.memory->refusedSize.load(),
+      limits.memory->settlingObservation, limits.memory->heap.load());
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
