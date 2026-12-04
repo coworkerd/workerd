@@ -4585,8 +4585,8 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
       kj::str("settle-frequency: settles=", limits.memory->epilogueSettles,
           " eligible=", limits.memory->eligibleEpilogues, " collections=", collections.all, " young=", collections.young));
   KJ_EXPECT(limits.memory->epilogueSettles > 0, collections.all);
-  // Full collections initiated by settling must not inflate this denominator.
-  KJ_EXPECT(limits.memory->epilogueSettles * 3 < collections.young,
+  // This fixed churn workload must average fewer than one optional settle per six young GCs.
+  KJ_EXPECT(limits.memory->epilogueSettles * 6 < collections.young,
       limits.memory->epilogueSettles, collections.young, collections.all);
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   caught.Reset();
