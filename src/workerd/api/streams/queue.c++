@@ -5,6 +5,7 @@
 #include "queue.h"
 
 #include <workerd/io/features.h>
+#include <workerd/io/io-context.h>
 #include <workerd/jsg/jsg.h>
 
 #include <kj/common.h>
@@ -155,6 +156,7 @@ kj::Maybe<kj::Array<kj::byte>> valueToBytes(jsg::Lock& js, jsg::JsRef<jsg::JsVal
 }  // namespace
 
 jsg::Promise<DrainingReadResult> ValueQueue::Consumer::drainingRead(jsg::Lock& js, size_t maxRead) {
+  streamDiagnostic317("drain-start", js.v8Isolate, IoContext::hasCurrent() ? &IoContext::current() : nullptr, this, 0, 0, size());
   // If there are pending regular reads, reject - mutual exclusion.
   if (hasReadRequests()) {
     return js.rejectedPromise<DrainingReadResult>(
@@ -202,6 +204,8 @@ jsg::Promise<DrainingReadResult> ValueQueue::Consumer::drainingRead(jsg::Lock& j
             chunks.add(kj::mv(bytes));
             ready.queueTotalSize -= entry.entry->getSize();
             ready.buffer.pop_front();
+            streamDiagnostic317("drain-collected", js.v8Isolate, IoContext::hasCurrent() ? &IoContext::current() : nullptr, &impl,
+                chunks.size(), totalRead, ready.queueTotalSize);
           } else {
             auto error = js.typeError(
                 "Draining read encountered a value that cannot be converted to bytes"_kj);

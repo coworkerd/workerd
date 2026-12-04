@@ -1113,12 +1113,26 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     } else
       pendingPressure.store(true);
   }
+  std::atomic<uint64_t> diagnosticRejects{0}, diagnosticGc{0};
+  void diagnostic317(const char* phase, size_t requested = 0, v8::HeapStatistics* stats = nullptr) {
+    static const bool enabled = access("/diagnostics/memory317", F_OK) == 0;
+    if (!enabled) return;
+    timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    fprintf(stderr, "[memory317] ns=%llu isolate=%p phase=%s requested=%zu maximum=%llu cachedHeap=%llu owned=%llu rejects=%llu gc=%llu heapUsed=%zu heapTotal=%zu v8External=%zu cause=%u\n",
+        (unsigned long long)t.tv_sec * 1000000000 + t.tv_nsec, (void*)isolate, phase, requested,
+        (unsigned long long)maximum, (unsigned long long)heap.load(), (unsigned long long)external.load(),
+        (unsigned long long)diagnosticRejects.load(), (unsigned long long)diagnosticGc.load(),
+        stats ? stats->used_heap_size() : 0, stats ? stats->total_heap_size() : 0,
+        stats ? stats->external_memory() : 0, unsigned(cause->load()));
+  }
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     for (;;) {
       auto base = heap.load();
       if (size > maximum || base > maximum - size || used > maximum - size - base) {
+        diagnosticRejects.fetch_add(1);
+        diagnostic317("allocator-refused", size);
         cause->store(LimitCause::MEMORY);
         if (isolate) isolate->TerminateExecution();
         return false;
@@ -1137,6 +1151,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         }
       }
     }
+    if (diagnosticRejects.load() != 0) diagnostic317("allocator-reserved-after-refusal", size);
     return true;
   }
   void *Allocate(size_t size) override {
@@ -1168,6 +1183,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto owned = external.load();
     auto other = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
     auto bytes = stats.used_heap_size() + other + owned;
+    if (afterGc || bytes >= maximum || diagnosticRejects.load() != 0)
+      diagnostic317(afterGc ? "observe-after-gc" : "observe", 0, &stats);
     auto peak = peakUsedBytes.load();
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
     // The allocator compares against live bytes observed after collection;
@@ -1199,8 +1216,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // Soft tenant checks run after collection. The fixed hard reserve covers
     // one maximum-sized V8 object.
     value->SetOOMErrorHandler(&nativeOom);
-    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *opaque) {
-      static_cast<MemoryBudget *>(opaque)->observe(true);
+    value->AddGCPrologueCallback([](v8::Isolate* isolate, v8::GCType type, v8::GCCallbackFlags, void* opaque) {
+      auto& budget = *static_cast<MemoryBudget*>(opaque);
+      v8::HeapStatistics stats; isolate->GetHeapStatistics(&stats);
+      budget.diagnostic317("gc-start", static_cast<size_t>(type), &stats);
+    }, this);
+    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType type, v8::GCCallbackFlags, void *opaque) {
+      auto& budget = *static_cast<MemoryBudget*>(opaque);
+      budget.diagnosticGc.fetch_add(1);
+      budget.diagnostic317("gc-end-type", static_cast<size_t>(type));
+      budget.observe(true);
     }, this);
     // V8 takes the first object of the young large-object space without a
     // collection, so no tenant check sees it until the next one, and the next

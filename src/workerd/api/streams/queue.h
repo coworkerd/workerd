@@ -12,7 +12,21 @@
 #include <workerd/util/small-weak-vector.h>
 #include <workerd/util/state-machine.h>
 
+#include <cstdio>
+#include <ctime>
+#include <unistd.h>
+
 namespace workerd::api {
+inline void streamDiagnostic317(const char* phase, void* isolate, void* context, void* object,
+    size_t chunks, size_t bytes, size_t queued) {
+  static const bool enabled = access("/diagnostics/memory317", F_OK) == 0;
+  if (!enabled) return;
+  timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  fprintf(stderr, "[stream317] ns=%llu isolate=%p context=%p object=%p phase=%s chunks=%zu bytes=%zu queued=%zu\n",
+      (unsigned long long)t.tv_sec * 1000000000 + t.tv_nsec, isolate, context, object,
+      phase, chunks, bytes, queued);
+}
+
 
 // ============================================================================
 // Queues

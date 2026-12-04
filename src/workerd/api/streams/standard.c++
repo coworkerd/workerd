@@ -3769,6 +3769,11 @@ kj::Promise<void> pumpToImpl(IoContext& ioContext,
       DrainingReadResult result = co_await prp.promise.exclusiveJoin(
           rejectWhenWriteDisconnected<DrainingReadResult>(*sink));
 
+      size_t diagnosticBytes = 0;
+      for (auto& chunk: result.chunks) diagnosticBytes += chunk.size();
+      streamDiagnostic317("write-start", nullptr, &ioContext, reader.get(), result.chunks.size(), diagnosticBytes, 0);
+      KJ_DEFER(streamDiagnostic317("write-end", nullptr, &ioContext, reader.get(), 0, 0, 0));
+
       // Write all the chunks we received using vectored write for efficiency.
       // Fast path: hand chunks to the sink synchronously via tryWriteSync() when it can
       // accept data immediately, avoiding a round-trip through the KJ event loop.
