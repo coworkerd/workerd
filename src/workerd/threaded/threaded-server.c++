@@ -1235,8 +1235,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto independent = total > backing ? total - backing : 0;
     auto nonOwnedBacking = backing > owned ? backing - owned : 0;
     auto upper = stats.used_heap_size() + kj::max(total, owned);
-    if (!settled && (nonOwnedBacking != settledNonOwnedBacking ||
-        (maximum != 0 && upper >= maximum))) {
+    if (!settled && maximum != 0 && upper >= maximum) {
       settleObservation();
       return;
     }
