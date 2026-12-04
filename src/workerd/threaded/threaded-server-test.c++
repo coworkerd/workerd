@@ -4577,8 +4577,8 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   KJ_EXPECT(collections > 8, collections);
   KJ_EXPECT(limits.memory->epilogueSettles > 0, collections);
-  KJ_EXPECT(limits.memory->epilogueSettles * 2 < collections,
-      limits.memory->epilogueSettles, collections);
+  KJ_EXPECT(limits.memory->epilogueSettles * 2 < limits.memory->eligibleEpilogues,
+      limits.memory->epilogueSettles, limits.memory->eligibleEpilogues, collections);
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   caught.Reset();
   execution.finish();

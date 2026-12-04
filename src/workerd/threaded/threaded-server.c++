@@ -1123,6 +1123,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   bool settlingObservation = false;
   uint64_t nextEpilogueSettleAt = 0;
   uint64_t epilogueSettles = 0;
+  uint64_t eligibleEpilogues = 0;
   uint64_t allocationRefusals = 0;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1267,6 +1268,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // added to it until the sweep is known to have settled.
     updateReservation(stats, independent);
     if (processPressure() || settlingObservation || cause->load() == LimitCause::MEMORY) return;
+    ++eligibleEpilogues;
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
