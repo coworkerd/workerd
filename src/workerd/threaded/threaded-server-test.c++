@@ -4570,6 +4570,7 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
       "globalThis.completed=0; function step() { globalThis.churn=new Array(128*1024).fill(7); completed++; }"
       "for(let i=0;i<2048;i++) step(); completed;");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  limits.memory->settleRecordsForTest = kj::Vector<MemoryBudget::SettleRecordForTest>();
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   v8::TryCatch caught(isolate);
@@ -4585,9 +4586,15 @@ KJ_TEST("near-limit short-lived garbage does not settle at every collection") {
       kj::str("settle-frequency: settles=", limits.memory->epilogueSettles,
           " eligible=", limits.memory->eligibleEpilogues, " collections=", collections.all, " young=", collections.young));
   KJ_EXPECT(limits.memory->epilogueSettles > 0, collections.all);
-  // This fixed churn workload must average fewer than one optional settle per six young GCs.
-  KJ_EXPECT(limits.memory->epilogueSettles * 6 < collections.young,
-      limits.memory->epilogueSettles, collections.young, collections.all);
+  auto& records = KJ_ASSERT_NONNULL(limits.memory->settleRecordsForTest);
+  KJ_EXPECT(records.size() > 1);
+  constexpr uint64_t maximum = 32ull << 20;
+  for (auto& record: records) {
+    auto required = record.hasPrevious
+        ? kj::max(maximum, record.previousLive + kj::max(uint64_t(1), maximum / 8))
+        : maximum;
+    KJ_EXPECT(record.trigger >= required, record.trigger, record.previousLive, required);
+  }
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   caught.Reset();
   execution.finish();
