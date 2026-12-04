@@ -4247,7 +4247,7 @@ void allocationComponent(kj::StringPtr code) {
   auto result = script->Run(context);
   v8::HeapStatistics diagnostic;
   isolate->GetHeapStatistics(&diagnostic);
-  fprintf(stdout, "ALLOCATION_COUNTERS heap=%zu statsExternal=%zu totalExternal=%lld owned=%llu empty=%d\n",
+  fprintf(stderr, "ALLOCATION_COUNTERS heap=%zu statsExternal=%zu totalExternal=%lld owned=%llu empty=%d\n",
       diagnostic.used_heap_size(), diagnostic.external_memory(),
       static_cast<long long>(isolate->GetExternalMemory()),
       static_cast<unsigned long long>(limits.memory->external.load()), result.IsEmpty());
