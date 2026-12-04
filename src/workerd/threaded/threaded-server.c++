@@ -1531,7 +1531,7 @@ struct CpuExecution {
     // remove() synchronizes with the watchdog before a new invocation can take
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
-      memory->clearRefusal();
+      // Mutation control: omit the finish-boundary refusal clear.
       if (cause.load() == LimitCause::PROCESS_MEMORY) {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();
