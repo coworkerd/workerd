@@ -655,11 +655,12 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     KJ_ASSERT(preparing > 0);
     --preparing;
   }
-  bool observe(v8::HeapStatistics &stats, uint64_t owned) {
+  bool observe(v8::HeapStatistics &stats) {
     std::lock_guard lock(mutex);
     heap = stats.total_heap_size();
     heapPhysical = stats.total_physical_size();
-    otherExternal = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
+    // ArrayBuffer stores are charged solely by allocateExternal()/freeExternal().
+    otherExternal = 0;
     return resize(false, true);
   }
   bool retainSource(uint64_t length, const char** refusal = nullptr) {
@@ -1116,18 +1117,27 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     } else
       pendingPressure.store(true);
   }
+  // A refusal requests collection first. The GC epilogue decides whether the
+  // live heap and stores leave room for this request; no guessed retry count.
+  std::atomic<uint64_t> refusedSize{0};
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     for (;;) {
       auto base = heap.load();
-      if (size > maximum || base > maximum - size || used > maximum - size - base) {
+      if (size > maximum) {
+        // No collection can make a single store larger than the limit fit.
         cause->store(LimitCause::MEMORY);
         if (isolate) isolate->TerminateExecution();
         return false;
       }
+      if (base > maximum - size || used > maximum - size - base) {
+        refusedSize.store(size);
+        return false;
+      }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
+    refusedSize.store(0);
     if (reservation) {
       while (!reservation->allocateExternal(size)) {
         // The reservation lock has been released before waiting. Only the
@@ -1169,14 +1179,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto owned = external.load();
-    auto other = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
-    auto bytes = stats.used_heap_size() + other + owned;
+    // The V8 external ledger can lag allocator frees. Do not derive a second
+    // buffer charge by subtracting the allocator's newer count from that ledger.
+    auto bytes = stats.used_heap_size() + owned;
     auto peak = peakUsedBytes.load();
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
     // The allocator compares against live bytes observed after collection;
     // unreclaimed garbage from an ordinary turn is not an isolate violation.
-    if (afterGc) heap.store(stats.used_heap_size() + other);
-    if (reservation && !reservation->observe(stats, owned)) {
+    if (afterGc) heap.store(stats.used_heap_size());
+    if (reservation && !reservation->observe(stats)) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
           pressure();
@@ -1187,7 +1198,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (pendingPressure.load() ||
         (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY))
       return;
-    if (maximum != 0 && stats.used_heap_size() + other + owned >= maximum) {
+    auto pending = afterGc ? refusedSize.load() : 0;
+    if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
       if (!afterGc) {
         isolate->LowMemoryNotification();
         observe(true);
@@ -1195,6 +1207,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       }
       cause->store(LimitCause::MEMORY);
       isolate->TerminateExecution();
+    } else if (afterGc) {
+      refusedSize.store(0);
     }
   }
   void install(v8::Isolate *value) {
