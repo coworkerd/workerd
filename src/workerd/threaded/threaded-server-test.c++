@@ -4302,6 +4302,11 @@ void collectibleBufferComponent(kj::StringPtr code) {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
+  auto gcName = v8::String::NewFromUtf8Literal(isolate, "collectForTest");
+  auto gc = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& args) {
+    args.GetIsolate()->LowMemoryNotification();
+  }).ToLocalChecked();
+  KJ_ASSERT(context->Global()->Set(context, gcName, gc).FromJust());
   auto source =
       v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
           .ToLocalChecked();
@@ -4357,6 +4362,81 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
   KJ_EXPECT(!budget.reserve(256ull << 20));
   KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
   KJ_EXPECT(budget.external.load() == 0);
+}
+
+KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
+  collectibleBufferComponent(
+      "globalThis.completed=0; const ring=new Array(256);"
+      "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
+      "if(i%256===255) collectForTest(); completed++; }");
+}
+
+KJ_TEST("resizable ArrayBuffer growth is charged to the tenant memory limit") {
+  allocationComponent(
+      "globalThis.kept=new ArrayBuffer(65536,{maxByteLength:64*1024*1024});"
+      "kept.resize(64*1024*1024);");
+}
+
+KJ_TEST("WebAssembly memory growth is charged to the tenant memory limit") {
+  allocationComponent(
+      "globalThis.kept=new WebAssembly.Memory({initial:1,maximum:1024}); kept.grow(1023);");
+}
+
+KJ_TEST("an oversized store is refused without allocating backing memory") {
+  initializeV8();
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(32, state, nullptr, newGroup());
+  auto* store = budget.Allocate(64ull << 20);
+  KJ_EXPECT(store == nullptr && budget.external.load() == 0);
+  KJ_EXPECT(state->load() == LimitCause::MEMORY);
+  if (store != nullptr) budget.Free(store, 64ull << 20);
+}
+
+KJ_TEST("post-collection limit includes the refused store and clears a successful retry") {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/refused-size\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+  KJ_ASSERT(kept->ByteLength() == (24ull << 20));
+  // Refuse outside V8's retry loop: its last-resort near-heap callback must not
+  // supply the MEMORY result and hide a missing refused-size comparison.
+  auto* refused = limits.memory->Allocate(12ull << 20);
+  KJ_ASSERT(refused == nullptr);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  isolate->LowMemoryNotification();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+  isolate->CancelTerminateExecution();
+  limits.memoryState->store(LimitCause::NONE);
+  auto* small = limits.memory->Allocate(65536);
+  KJ_ASSERT(small != nullptr);
+  KJ_EXPECT(limits.memory->refusedSize.load() == 0);
+  limits.memory->Free(small, 65536);
+}
+
+KJ_TEST("embedder external adjustments count toward tenant and process memory") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  v8::ExternalMemoryAccounter account;
+  account.Increase(isolate, 64ull << 20);
+  limits.memory->observe();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+  KJ_EXPECT(reservation->otherExternal >= (64ull << 20));
+  account.Decrease(isolate, 64ull << 20);
+  isolate->CancelTerminateExecution();
 }
 
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {

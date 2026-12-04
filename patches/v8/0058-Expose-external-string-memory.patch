@@ -1,0 +1,44 @@
+From: Team cow-b
+Subject: Expose external string bytes separately from the memory accounter
+
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -1150,6 +1150,9 @@
+    */
+   int64_t GetExternalMemory();
+ 
++  // External strings, separate from the external-memory accounter.
++  size_t GetExternalStringMemory();
++
+   /**
+    * Gets the current total size of the heap (internal memory).
+    */
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -680,6 +680,9 @@
+   V8_EXPORT_PRIVATE uint64_t UpdateExternalMemory(int64_t delta);
+ 
+   uint64_t backing_store_bytes() const;
++  uint64_t external_string_bytes() const {
++    return external_string_table_.GetBytes();
++  }
+ 
+   void CompactWeakArrayLists();
+ 
+diff --git a/src/api/api.cc b/src/api/api.cc
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -10709,6 +10709,11 @@
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ }
+ 
++size_t Isolate::GetExternalStringMemory() {
++  return base::saturated_cast<size_t>(
++      reinterpret_cast<i::Isolate*>(this)->heap()->external_string_bytes());
++}
++
+ int64_t Isolate::GetExternalMemory() {
+   return reinterpret_cast<i::Isolate*>(this)->heap()->external_memory();
+ }

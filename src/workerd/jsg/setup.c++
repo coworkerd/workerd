@@ -251,6 +251,12 @@ void V8System::init(kj::Own<v8::Platform> platformParam,
   v8::V8::SetFlagsFromString("--no-extensible-ro-snapshot");
 #endif
 
+  // The threaded tenant/process accounting samples allocator and V8 external
+  // ledgers in the GC epilogue. Finish buffer frees and their V8 adjustments in
+  // the pause so that these ledgers describe the same collection. Other GC
+  // concurrency stays enabled. This is a scheduling change, not a JS API change.
+  v8::V8::SetFlagsFromString("--no-concurrent-array-buffer-sweeping");
+
 #ifdef __APPLE__
   // On macOS arm64, we find that V8 can be collecting pages that contain compiled code when
   // handling requests in short succession. There are some specific differences for macOS arm64

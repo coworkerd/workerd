@@ -655,12 +655,11 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     KJ_ASSERT(preparing > 0);
     --preparing;
   }
-  bool observe(v8::HeapStatistics &stats) {
+  bool observe(v8::HeapStatistics &stats, uint64_t other) {
     std::lock_guard lock(mutex);
     heap = stats.total_heap_size();
     heapPhysical = stats.total_physical_size();
-    // ArrayBuffer stores are charged solely by allocateExternal()/freeExternal().
-    otherExternal = 0;
+    otherExternal = other;
     return resize(false, true);
   }
   bool retainSource(uint64_t length, const char** refusal = nullptr) {
@@ -1179,15 +1178,20 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto owned = external.load();
-    // The V8 external ledger can lag allocator frees. Do not derive a second
-    // buffer charge by subtracting the allocator's newer count from that ledger.
-    auto bytes = stats.used_heap_size() + owned;
+    // ArrayBuffer sweeping is synchronous (jsg/setup.c++), so frees and V8's
+    // corresponding counter updates have completed before this GC epilogue.
+    // The accounter covers buffers (including resizable/Wasm) and embedder
+    // adjustments. Default external strings use a separate V8 table.
+    auto tracked = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory())) +
+        isolate->GetExternalStringMemory();
+    auto other = tracked > owned ? tracked - owned : 0;
+    auto bytes = stats.used_heap_size() + other + owned;
     auto peak = peakUsedBytes.load();
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
     // The allocator compares against live bytes observed after collection;
     // unreclaimed garbage from an ordinary turn is not an isolate violation.
-    if (afterGc) heap.store(stats.used_heap_size());
-    if (reservation && !reservation->observe(stats)) {
+    if (afterGc) heap.store(stats.used_heap_size() + other);
+    if (reservation && !reservation->observe(stats, other)) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
           pressure();
