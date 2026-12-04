@@ -4666,7 +4666,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   KJ_ASSERT(context->Global()->Set(context,
       v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check).FromJust());
   auto source = v8::String::NewFromUtf8Literal(isolate,
-      "kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest();");
+      "function checkpoint() { return 1; } kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest(); checkpoint();");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   v8::TryCatch caught(isolate);
   KJ_EXPECT(script->Run(context).IsEmpty());
