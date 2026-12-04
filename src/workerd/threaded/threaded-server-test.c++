@@ -4365,16 +4365,14 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
 }
 
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
-  collectibleBufferComponent(
-      "globalThis.completed=0; const ring=new Array(256);"
-      "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
-      "if(i%256===255) collectForTest(); completed++; }");
+  collectibleBufferComponent("globalThis.completed=0; const ring=new Array(256);"
+                             "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
+                             "if(i%256===255) collectForTest(); completed++; }");
 }
 
 KJ_TEST("resizable ArrayBuffer growth is charged to the tenant memory limit") {
-  allocationComponent(
-      "globalThis.kept=new ArrayBuffer(65536,{maxByteLength:64*1024*1024});"
-      "kept.resize(64*1024*1024);");
+  allocationComponent("globalThis.kept=new ArrayBuffer(65536,{maxByteLength:64*1024*1024});"
+                      "kept.resize(64*1024*1024);");
 }
 
 KJ_TEST("WebAssembly memory growth is charged to the tenant memory limit") {
@@ -4423,7 +4421,8 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
