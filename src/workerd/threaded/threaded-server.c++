@@ -1116,9 +1116,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     } else
       pendingPressure.store(true);
   }
-  // A refusal requests collection first. The GC epilogue decides whether the
-  // live heap and stores leave room for this request; no guessed retry count.
+  // Preserve an episode across failed allocator retries. A successful retry
+  // clears it; incremental and young collections cannot settle a full sweep.
   std::atomic<uint64_t> refusedSize{0};
+  std::atomic<uint32_t> refusedFullCollections{0};
+  bool settlingObservation = false;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
@@ -1131,12 +1133,13 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         return false;
       }
       if (base > maximum - size || used > maximum - size - base) {
-        refusedSize.store(size);
+        if (refusedSize.exchange(size) == 0) refusedFullCollections.store(0);
         return false;
       }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
     refusedSize.store(0);
+    refusedFullCollections.store(0);
     if (reservation) {
       while (!reservation->allocateExternal(size)) {
         // The reservation lock has been released before waiting. Only the
@@ -1178,8 +1181,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto owned = external.load();
-    // ArrayBuffer sweeping is synchronous (jsg/setup.c++), so frees and V8's
-    // corresponding counter updates have completed before this GC epilogue.
+    // A settled observation is either after LowMemoryNotification returns
+    // (it finishes buffer sweeping), or at the second full collection of a
+    // refused allocation's V8 retry episode. No JS ran between those collections;
+    // the second full collection completed the preceding sweep before marking.
     // The total accounter covers ordinary/resizable buffers, Wasm managed
     // stores, and embedder adjustments. Module-source external strings remain
     // charged by the process source reservation, outside this tenant limit.
@@ -1191,6 +1196,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // The allocator compares against live bytes observed after collection;
     // unreclaimed garbage from an ordinary turn is not an isolate violation.
     if (afterGc) heap.store(stats.used_heap_size() + other);
+    if (!afterGc && maximum != 0 && bytes >= maximum) {
+      // Do not decide inside this collection's epilogues: the outer call gives
+      // an explicit completion boundary even when background sweeping is enabled.
+      settlingObservation = true;
+      isolate->LowMemoryNotification();
+      settlingObservation = false;
+      observe(true);
+      return;
+    }
     if (reservation && !reservation->observe(stats, other)) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
@@ -1204,24 +1218,27 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       return;
     auto pending = afterGc ? refusedSize.load() : 0;
     if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
-      if (!afterGc) {
-        isolate->LowMemoryNotification();
-        observe(true);
-        return;
-      }
       cause->store(LimitCause::MEMORY);
       isolate->TerminateExecution();
     } else if (afterGc) {
       refusedSize.store(0);
+      refusedFullCollections.store(0);
     }
+  }
+  void afterCollection(v8::GCType type) {
+    if (settlingObservation || type != v8::kGCTypeMarkSweepCompact) return;
+    if (refusedSize.load() == 0) return;
+    // The first epilogue may precede asynchronous frees. V8's next full GC
+    // settles that sweep before marking, with no intervening JS in the retry.
+    if (refusedFullCollections.fetch_add(1) + 1 >= 2) observe(true);
   }
   void install(v8::Isolate *value) {
     isolate = value;
     // Soft tenant checks run after collection. The fixed hard reserve covers
     // one maximum-sized V8 object.
     value->SetOOMErrorHandler(&nativeOom);
-    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType, v8::GCCallbackFlags, void *opaque) {
-      static_cast<MemoryBudget *>(opaque)->observe(true);
+    value->AddGCEpilogueCallback([](v8::Isolate *, v8::GCType type, v8::GCCallbackFlags, void *opaque) {
+      static_cast<MemoryBudget *>(opaque)->afterCollection(type);
     }, this);
     // V8 takes the first object of the young large-object space without a
     // collection, so no tenant check sees it until the next one, and the next
