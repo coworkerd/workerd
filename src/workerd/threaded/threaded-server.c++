@@ -1122,14 +1122,18 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
   uint64_t nextEpilogueSettleAt = 0;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
   uint64_t epilogueSettles = 0;
   uint64_t eligibleEpilogues = 0;
-#ifdef COWORKERD_ORDINARY_TEST_BUILD
-  struct SettleRecordForTest { uint64_t trigger; uint64_t previousLive; bool hasPrevious; };
+  uint64_t allocationRefusals = 0;
+  struct SettleRecordForTest {
+    uint64_t trigger;
+    uint64_t previousLive;
+    bool hasPrevious;
+  };
   kj::Maybe<kj::Vector<SettleRecordForTest>> settleRecordsForTest;
   kj::Maybe<uint64_t> lastSettledLiveForTest;
 #endif
-  uint64_t allocationRefusals = 0;
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
@@ -1142,7 +1146,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         return false;
       }
       if (base > maximum - size || used > maximum - size - base) {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
         ++allocationRefusals;
+#endif
         if (refusedSize.exchange(size) == 0) refusedFullCollections.store(0);
         return false;
       }
@@ -1195,7 +1201,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     return pendingPressure.load() ||
         (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY);
   }
-  void updateReservation(v8::HeapStatistics& stats, uint64_t other) {
+  void updateReservation(v8::HeapStatistics &stats, uint64_t other) {
     if (reservation && !reservation->observe(stats, other)) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
@@ -1262,7 +1268,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   }
   void afterCollection(v8::GCType type) {
     if (type != v8::kGCTypeMarkSweepCompact && type != v8::kGCTypeScavenge &&
-        type != v8::kGCTypeMinorMarkSweep) return;
+        type != v8::kGCTypeMinorMarkSweep)
+      return;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
@@ -1276,7 +1283,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // added to it until the sweep is known to have settled.
     updateReservation(stats, independent);
     if (processPressure() || settlingObservation) return;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
     ++eligibleEpilogues;
+#endif
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
@@ -1287,8 +1296,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       return;
     }
     if (refusedSize.load() != 0) {
-      if (type == v8::kGCTypeMarkSweepCompact &&
-          refusedFullCollections.fetch_add(1) + 1 >= 2) observe(true);
+      if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
+        observe(true);
       return;
     }
     if (maximum != 0 && stats.used_heap_size() + total >= kj::max(maximum, nextEpilogueSettleAt)) {
@@ -1297,10 +1306,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
       KJ_IF_SOME(records, settleRecordsForTest) {
         records.add(SettleRecordForTest{stats.used_heap_size() + total,
-            lastSettledLiveForTest.orDefault(0), lastSettledLiveForTest != kj::none});
+          lastSettledLiveForTest.orDefault(0), lastSettledLiveForTest != kj::none});
       }
-#endif
       ++epilogueSettles;
+#endif
       settleObservation();
     }
   }
