@@ -4418,7 +4418,7 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
 KJ_TEST("resizable growth is bounded and process charged inside one synchronous turn") {
   synchronousGrowthComponent(
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
-      "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);", true);
+      "for(let i=1;i<=256;i++) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }", true);
 }
 
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
