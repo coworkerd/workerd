@@ -1241,7 +1241,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       return;
     }
     if (settled) settledNonOwnedBacking = nonOwnedBacking;
-    auto other = independent + settledNonOwnedBacking;
+    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
+    auto other = independent + carried;
     heap.store(stats.used_heap_size() + other);
     recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
     updateReservation(stats, other);
@@ -1263,13 +1264,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
     auto backing = stats.external_memory();
     auto independent = total > backing ? total - backing : 0;
+    auto owned = external.load();
+    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
+    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
     auto floor = stats.used_heap_size() + independent;
-    heap.store(floor + settledNonOwnedBacking);
-    recordPeak(floor + settledNonOwnedBacking + external.load());
+    heap.store(floor + carried);
+    recordPeak(floor + carried + owned);
     // Every real collection updates process figures. The separately maintained
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
-    updateReservation(stats, independent + settledNonOwnedBacking,
+    updateReservation(stats, independent + carried,
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     if (processPressure() || settlingObservation) return;
     // Young collections must retain the heap-only limit even during a refusal.

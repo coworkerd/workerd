@@ -4594,6 +4594,74 @@ KJ_TEST("settled resizable backing remains charged through the next epilogue") {
   KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
 }
 
+KJ_TEST("released settled backing lowers the carry without another settle") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto run = [&](const char* code) {
+    v8::HandleScope temporary(isolate);
+    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  };
+  run("globalThis.kept=new ArrayBuffer(20*1024*1024,{maxByteLength:32*1024*1024});");
+  limits.memory->settleObservation();
+  KJ_ASSERT(reservation->otherExternal == (20ull << 20));
+  run("kept=null;");
+  isolate->LowMemoryNotification();
+  // Sweeping has completed, but no settled observation refreshes the carry.
+  KJ_ASSERT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+  limits.memory->afterCollection(v8::kGCTypeScavenge);
+  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
+  run("globalThis.heapKept=new Array(4*1024*1024).fill(7);");
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  KJ_ASSERT(stats.used_heap_size() > (13ull << 20));
+  KJ_ASSERT(stats.used_heap_size() < (32ull << 20));
+  limits.memory->observe();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
+  KJ_EXPECT(limits.memory->heap.load() < (32ull << 20));
+  KJ_EXPECT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+}
+
+KJ_TEST("each collection refreshes process heap during a turn") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/heap-refresh\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  limits.memory->observe();
+  auto before = reservation->heap;
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "globalThis.kept=new Array(4*1024*1024).fill(7);");
+  KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  isolate->LowMemoryNotification();
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  KJ_ASSERT(stats.total_heap_size() > before + (8ull << 20));
+  KJ_EXPECT(reservation->heap == stats.total_heap_size(), reservation->heap, stats.total_heap_size());
+  KJ_EXPECT(reservation->heap > before + (8ull << 20), before, reservation->heap);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+}
+
 enum class RefusalBoundaryForTest { OBSERVE, FINISH_COLLECTION };
 void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   initializeV8();
