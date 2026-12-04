@@ -4366,6 +4366,13 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
   KJ_EXPECT(budget.external.load() == 0);
 }
 
+
+KJ_TEST("resizable ArrayBuffer growth is charged to the tenant memory limit") {
+  allocationComponent(
+      "globalThis.kept = new ArrayBuffer(65536, {maxByteLength: 64*1024*1024});"
+      "kept.resize(64*1024*1024);");
+}
+
 KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") {
   // compile() throws capacityError() when tryNewIsolateGroup() refuses (no room in the address
   // space for another V8 sandbox). Kept in the slot, every request for that Worker answered 503
