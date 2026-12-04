@@ -4490,7 +4490,7 @@ KJ_TEST("a direct refused allocation does not survive a host boundary") {
 
 void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   initializeV8();
-  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
   IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
@@ -4511,9 +4511,9 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   // Check before finish(): neither the host boundary nor the near-heap reserve
   // (about 1 GiB) can supply this result or hide an excessive live peak.
   KJ_EXPECT(result.IsEmpty());
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
-  KJ_EXPECT(reservation->heap > 0);
+  KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
   if (externalGrowth) KJ_EXPECT(reservation->otherExternal >= (32ull << 20));
   caught.Reset();
   execution.finish();
