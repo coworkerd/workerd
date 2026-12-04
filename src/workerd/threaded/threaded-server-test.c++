@@ -4410,7 +4410,13 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()), unsigned(cause.load()), isolate->GetExternalMemory());
   KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
   KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
-  if (externalGrowth) KJ_EXPECT(reservation->otherExternal >= (32ull << 20));
+  if (externalGrowth) {
+    // This fixture only retains a resizable backing store. The tenant ceiling
+    // includes heap bytes, so its external component can be below 32 MiB.
+    KJ_EXPECT(reservation->otherExternal > 0);
+    KJ_EXPECT(reservation->otherExternal == uint64_t(isolate->GetExternalMemory()),
+        reservation->otherExternal, isolate->GetExternalMemory());
+  }
   caught.Reset();
   execution.finish();
 }
