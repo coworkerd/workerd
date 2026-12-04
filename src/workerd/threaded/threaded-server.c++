@@ -1267,11 +1267,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
     updateReservation(stats, independent);
-    if (processPressure() || settlingObservation || cause->load() == LimitCause::MEMORY) return;
+    if (processPressure() || settlingObservation) return;
     ++eligibleEpilogues;
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
+      return;
+    }
+    if (cause->load() == LimitCause::MEMORY) {
+      isolate->TerminateExecution();
       return;
     }
     if (refusedSize.load() != 0) {
