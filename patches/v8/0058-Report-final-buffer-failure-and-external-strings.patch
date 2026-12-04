@@ -1,0 +1,89 @@
+From: Team cow-b
+Subject: Separate buffer accounting and report final allocation failure
+
+diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
+--- a/include/v8-array-buffer.h
++++ b/include/v8-array-buffer.h
+@@ -275,6 +275,13 @@
+     virtual void* AllocateUninitialized(size_t length) = 0;
+ 
+     /**
++     * Called only after backing-store allocation and all GC retries fail.
++     * Return true to terminate execution instead of exposing an allocation
++     * exception. Must not call V8. The default preserves normal V8 behavior.
++     */
++    virtual bool TerminateOnAllocationFailure() { return false; }
++
++    /**
+      * Free the memory block of size |length|, pointed to by |data|.
+      * That memory is guaranteed to be previously allocated by |Allocate|.
+      */
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -253,6 +253,11 @@
+         allocate_buffer, byte_length);
+ 
+     if (buffer_start == nullptr) {
++      // The embedder can distinguish a retryable refusal from final failure.
++      // Do not expose a catchable allocation error for a tenant limit.
++      if (allocator->TerminateOnAllocationFailure()) {
++        isolate->TerminateExecution();
++      }
+       // Allocation failed.
+       counters->array_buffer_new_size_failures()->AddSample(mb_length);
+       return {};
+diff --git a/src/builtins/builtins-arraybuffer.cc b/src/builtins/builtins-arraybuffer.cc
+--- a/src/builtins/builtins-arraybuffer.cc
++++ b/src/builtins/builtins-arraybuffer.cc
+@@ -112,6 +112,9 @@
+   // BackingStore allocation may GC which is not observable itself.
+   auto [backing_store, range_error] = TryAllocateBackingStore(
+       isolate, shared, resizable, length, max_length, initialized);
++  if (isolate->is_execution_terminating()) {
++    return ReadOnlyRoots(isolate).exception();
++  }
+   DirectHandle<JSObject> result;
+   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
+       isolate, result,
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -1150,6 +1150,9 @@
+    */
+   int64_t GetExternalMemory();
+ 
++  // External strings only; excludes ArrayBuffers accounted by the allocator.
++  size_t GetExternalStringMemory();
++
+   /**
+    * Gets the current total size of the heap (internal memory).
+    */
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -680,6 +680,9 @@
+   V8_EXPORT_PRIVATE uint64_t UpdateExternalMemory(int64_t delta);
+ 
+   uint64_t backing_store_bytes() const;
++  uint64_t external_string_bytes() const {
++    return external_string_table_.GetBytes();
++  }
+ 
+   void CompactWeakArrayLists();
+ 
+diff --git a/src/api/api.cc b/src/api/api.cc
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -10709,6 +10709,11 @@
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ }
+ 
++size_t Isolate::GetExternalStringMemory() {
++  return base::saturated_cast<size_t>(
++      reinterpret_cast<i::Isolate*>(this)->heap()->external_string_bytes());
++}
++
+ int64_t Isolate::GetExternalMemory() {
+   return reinterpret_cast<i::Isolate*>(this)->heap()->external_memory();
+ }

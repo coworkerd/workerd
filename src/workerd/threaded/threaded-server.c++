@@ -655,11 +655,11 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     KJ_ASSERT(preparing > 0);
     --preparing;
   }
-  bool observe(v8::HeapStatistics &stats, uint64_t owned) {
+  bool observe(v8::HeapStatistics &stats, uint64_t externalStrings) {
     std::lock_guard lock(mutex);
     heap = stats.total_heap_size();
     heapPhysical = stats.total_physical_size();
-    otherExternal = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
+    otherExternal = externalStrings;
     return resize(false, true);
   }
   bool retainSource(uint64_t length, const char** refusal = nullptr) {
@@ -1116,14 +1116,23 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     } else
       pendingPressure.store(true);
   }
+  // Only the final failed allocation may turn a tenant refusal into termination.
+  // Tenant refusal and its final-failure hook do not call back into V8.
+  std::atomic<bool> tenantAllocationRefused{false};
+  bool TerminateOnAllocationFailure() override {
+    if (!tenantAllocationRefused.exchange(false)) return false;
+    if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
+    cause->store(LimitCause::MEMORY);
+    return true;
+  }
   bool reserve(size_t size) {
+    tenantAllocationRefused.store(false);
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     for (;;) {
       auto base = heap.load();
       if (size > maximum || base > maximum - size || used > maximum - size - base) {
-        cause->store(LimitCause::MEMORY);
-        if (isolate) isolate->TerminateExecution();
+        tenantAllocationRefused.store(true);
         return false;
       }
       if (external.compare_exchange_weak(used, used + size)) break;
@@ -1169,14 +1178,17 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto owned = external.load();
-    auto other = stats.external_memory() > owned ? stats.external_memory() - owned : 0;
+    // V8's aggregate includes its asynchronously updated ArrayBuffer ledger.
+    // Never subtract our allocator ledger from it: those samples need not agree.
+    // Count buffers once, plus V8's independently tracked external strings.
+    auto other = isolate->GetExternalStringMemory();
     auto bytes = stats.used_heap_size() + other + owned;
     auto peak = peakUsedBytes.load();
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
     // The allocator compares against live bytes observed after collection;
     // unreclaimed garbage from an ordinary turn is not an isolate violation.
     if (afterGc) heap.store(stats.used_heap_size() + other);
-    if (reservation && !reservation->observe(stats, owned)) {
+    if (reservation && !reservation->observe(stats, other)) {
       while (!reservation->budget->withinMaximum()) {
         if (!reservation->budget->reclaim() && !reservation->budget->withinMaximum()) {
           pressure();
