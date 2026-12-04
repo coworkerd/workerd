@@ -1273,8 +1273,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // Every real collection updates process figures. The separately maintained
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
-    updateReservation(stats, independent + carried,
-        settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
+    // Deletion control: omit the epilogue process refresh.
     if (processPressure() || settlingObservation) return;
     // Young collections must retain the heap-only limit even during a refusal.
     if (maximum != 0 && floor >= maximum) {
