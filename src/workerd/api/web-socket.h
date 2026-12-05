@@ -403,10 +403,10 @@ class WebSocket: public EventTarget {
       JSG_READONLY_INSTANCE_PROPERTY(extensions, getExtensions);
       JSG_INSTANCE_PROPERTY(binaryType, getBinaryType, setBinaryType);
     }
-    JSG_PROTOTYPE_PROPERTY(onopen, getOnOpen, setOnOpen);
-    JSG_PROTOTYPE_PROPERTY(onmessage, getOnMessage, setOnMessage);
-    JSG_PROTOTYPE_PROPERTY(onclose, getOnClose, setOnClose);
-    JSG_PROTOTYPE_PROPERTY(onerror, getOnError, setOnError);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onopen, getOnOpen, setOnOpen);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onmessage, getOnMessage, setOnMessage);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onclose, getOnClose, setOnClose);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onerror, getOnError, setOnError);
 
     JSG_TS_DEFINE(type WebSocketEventMap = {
       close: CloseEvent;

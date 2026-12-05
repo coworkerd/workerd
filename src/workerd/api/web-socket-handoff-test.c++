@@ -185,6 +185,17 @@ KJ_TEST("node socket handoff follows an untouched actor stub WebSocket through R
   KJ_EXPECT(observed.forwardedMarker == OFFER);
 }
 
+KJ_TEST("node socket handoff recognizes the original prototype after constructor.prototype changes") {
+  auto observed = checkUpgrade({.edit = R"JS(
+    const original = Object.getPrototypeOf(socket);
+    if (!Reflect.set(WebSocket, 'prototype', {}) || WebSocket.prototype === original) {
+      throw new Error('expected to replace the public constructor prototype');
+    }
+  )JS"_kj});
+  KJ_EXPECT(observed.eligibleOffer == TOKEN);
+  KJ_EXPECT(observed.forwardedMarker == OFFER);
+}
+
 KJ_TEST("node socket handoff declines a WebSocket with an own event handler") {
   expectOrdinaryUpgrade({.edit = R"JS(
     Object.defineProperty(socket, 'onmessage', { value: () => {} });

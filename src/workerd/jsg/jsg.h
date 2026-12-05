@@ -381,6 +381,15 @@ namespace workerd::jsg {
         decltype(&Self::setter), &Self::setter>();                                                 \
   } while (false)
 
+// Opt in when C++ needs to recognize the original accessor after JavaScript may have replaced
+// the public descriptor. The native prototype receives private references to both functions.
+#define JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(name, getter, setter)                          \
+  do {                                                                                             \
+    static const char NAME[] = #name;                                                              \
+    registry.template registerPrototypeProperty<NAME, decltype(&Self::getter), &Self::getter,      \
+        decltype(&Self::setter), &Self::setter, true>();                                           \
+  } while (false)
+
 // Like JSG_INSTANCE_PROPERTY but creates a property that will throw an exception if
 // JavaScript tries to assign to it.
 #define JSG_READONLY_INSTANCE_PROPERTY(name, getter)                                               \

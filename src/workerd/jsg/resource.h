@@ -40,6 +40,16 @@ inline auto KJ_HASHCODE(const std::type_index& idx) {
 
 namespace workerd::jsg {
 
+enum class PrototypeAccessor { GETTER, SETTER };
+
+inline v8::Local<v8::Private> prototypeAccessorIdentityKey(
+    v8::Isolate* isolate, kj::StringPtr name, PrototypeAccessor accessor) {
+  const auto prefix = accessor == PrototypeAccessor::GETTER
+      ? "workerd.nativePrototypeGetter."_kj
+      : "workerd.nativePrototypeSetter."_kj;
+  return v8::Private::ForApi(isolate, v8StrIntern(isolate, kj::str(prefix, name)));
+}
+
 const auto kIllegalInvocation =
     "Illegal invocation: function called with incorrect `this` reference. "
     "See https://developers.cloudflare.com/workers/observability/errors/#illegal-invocation-errors for details."_kj;
@@ -1435,7 +1445,8 @@ struct ResourceTypeBuilder {
     registerExternalReference(&Scb::callback);
   }
 
-  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter>
+  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter,
+      bool preserveNativeIdentity = false>
   inline void registerPrototypeProperty() {
     auto v8Name = v8StrIntern(isolate, name);
     v8::Local<v8::FunctionTemplate> getterFn;
@@ -1496,6 +1507,12 @@ struct ResourceTypeBuilder {
 
     prototype->SetAccessorProperty(v8Name, getterFn, setterFn,
         Gcb::enumerable ? v8::PropertyAttribute::None : v8::PropertyAttribute::DontEnum);
+    if constexpr (preserveNativeIdentity) {
+      prototype->SetPrivate(prototypeAccessorIdentityKey(isolate, name, PrototypeAccessor::GETTER),
+          getterFn, v8::PropertyAttribute::ReadOnly);
+      prototype->SetPrivate(prototypeAccessorIdentityKey(isolate, name, PrototypeAccessor::SETTER),
+          setterFn, v8::PropertyAttribute::ReadOnly);
+    }
     registerExternalReference(&Gcb::callback);
     registerExternalReference(&Scb::callback);
   }

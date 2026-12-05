@@ -649,7 +649,7 @@ struct MemberCounter {
     ++members;
   }
 
-  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter>
+  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter, bool = false>
   inline void registerPrototypeProperty() {
     ++members;
   }
@@ -778,7 +778,7 @@ struct MembersBuilder {
     BuildRtti<Configuration, typename GetterTraits::ReturnType>::build(prop.initType(), rtti);
   }
 
-  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter>
+  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter, bool = false>
   inline void registerPrototypeProperty() {
     auto prop = members[memberIndex++].initProperty();
     prop.setName(name);

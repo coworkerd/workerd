@@ -279,60 +279,46 @@ kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
     v8::Isolate::DisallowJavascriptExecutionScope noScript(
         js.v8Isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
     const auto context = js.v8Context();
-    const auto socketTemplate = js.getTemplateFor<WebSocket>();
-    const v8::Local<v8::String> prototypeName = js.strIntern("prototype"_kj);
-    v8::Local<v8::Function> constructor;
-    v8::Local<v8::Value> socketPrototype;
-    if (!socketTemplate->GetFunction(context).ToLocal(&constructor) ||
-        !constructor->GetRealNamedProperty(context, prototypeName).ToLocal(&socketPrototype)) {
-      return {};
-    }
-    v8::Local<v8::Object> registeredAccessors;
     const v8::Local<v8::String> get = js.strIntern("get"_kj);
     const v8::Local<v8::String> set = js.strIntern("set"_kj);
-    auto hasUnchangedAccessor = [&](v8::Local<v8::Object> object, v8::Local<v8::String> name) {
-      // Instantiate the original bindings from the template. The public prototype's descriptors
-      // can be replaced before any socket is created. Reading the descriptors never calls their
-      // getters or setters.
-      if (registeredAccessors.IsEmpty() &&
-          !socketTemplate->PrototypeTemplate()->NewInstance(context).ToLocal(&registeredAccessors)) {
+    auto hasUnchangedAccessor = [&](v8::Local<v8::Object> object, kj::StringPtr name,
+                                    v8::Local<v8::String> key) {
+      // Only the native prototype gets these own private references when it is initialized.
+      // Compare the public descriptor against them without consulting the public constructor.
+      auto getIdentity = jsg::prototypeAccessorIdentityKey(
+          js.v8Isolate, name, jsg::PrototypeAccessor::GETTER);
+      auto setIdentity = jsg::prototypeAccessorIdentityKey(
+          js.v8Isolate, name, jsg::PrototypeAccessor::SETTER);
+      v8::Local<v8::Value> expectedGet;
+      v8::Local<v8::Value> expectedSet;
+      if (!object->GetPrivate(context, getIdentity).ToLocal(&expectedGet) ||
+          !object->GetPrivate(context, setIdentity).ToLocal(&expectedSet) ||
+          !expectedGet->IsFunction() || !expectedSet->IsFunction()) {
         return false;
       }
-      v8::Local<v8::Value> actualDescriptor;
-      v8::Local<v8::Value> registeredDescriptor;
-      if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&actualDescriptor) ||
-          !registeredAccessors->GetOwnPropertyDescriptor(context, name)
-               .ToLocal(&registeredDescriptor) ||
-          !actualDescriptor->IsObject() || !registeredDescriptor->IsObject()) {
+      v8::Local<v8::Value> descriptor;
+      if (!object->GetOwnPropertyDescriptor(context, key).ToLocal(&descriptor) ||
+          !descriptor->IsObject()) {
         return false;
       }
-      auto actual = actualDescriptor.As<v8::Object>();
-      auto registered = registeredDescriptor.As<v8::Object>();
-      for (auto key: {get, set}) {
-        v8::Local<v8::Value> actualFunction;
-        v8::Local<v8::Value> registeredFunction;
-        if (!actual->HasRealNamedProperty(context, key).FromMaybe(false) ||
-            !registered->HasRealNamedProperty(context, key).FromMaybe(false) ||
-            !actual->GetRealNamedProperty(context, key).ToLocal(&actualFunction) ||
-            !registered->GetRealNamedProperty(context, key).ToLocal(&registeredFunction) ||
-            !registeredFunction->IsFunction() || !actualFunction->StrictEquals(registeredFunction)) {
-          return false;
-        }
-      }
-      return true;
+      auto actual = descriptor.As<v8::Object>();
+      v8::Local<v8::Value> actualGet;
+      v8::Local<v8::Value> actualSet;
+      return actual->HasRealNamedProperty(context, get).FromMaybe(false) &&
+          actual->HasRealNamedProperty(context, set).FromMaybe(false) &&
+          actual->GetRealNamedProperty(context, get).ToLocal(&actualGet) &&
+          actual->GetRealNamedProperty(context, set).ToLocal(&actualSet) &&
+          actualGet->StrictEquals(expectedGet) && actualSet->StrictEquals(expectedSet);
     };
-    const v8::Local<v8::String> names[] = {js.strIntern("onopen"_kj), js.strIntern("onmessage"_kj),
-      js.strIntern("onclose"_kj), js.strIntern("onerror"_kj)};
     // Inspect only own properties. Looking through the prototype chain in
     // one V8 call could reach a Proxy, whose property trap can run user code.
     for (v8::Local<v8::Value> current = socket; !current->IsNull();) {
       if (!current->IsObject() || current->IsProxy()) return {};
       auto object = current.As<v8::Object>();
-      for (auto name: names) {
-        const auto present = object->HasRealNamedProperty(context, name);
-        if (present.IsNothing() ||
-            (present.FromJust() &&
-                (!current->StrictEquals(socketPrototype) || !hasUnchangedAccessor(object, name)))) {
+      for (auto name: {"onopen"_kj, "onmessage"_kj, "onclose"_kj, "onerror"_kj}) {
+        const v8::Local<v8::String> key = js.strIntern(name);
+        const auto present = object->HasRealNamedProperty(context, key);
+        if (present.IsNothing() || (present.FromJust() && !hasUnchangedAccessor(object, name, key))) {
           return {};
         }
       }
