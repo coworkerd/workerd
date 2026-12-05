@@ -4741,7 +4741,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   auto check = v8::Function::New(context,
       [](const v8::FunctionCallbackInfo<v8::Value>& args) {
     auto& pending = *static_cast<MemoryBudget*>(
-        args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+        args.DataV2().As<v8::Value>().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
     v8::HeapStatistics stats;
     args.GetIsolate()->GetHeapStatistics(&stats);
     KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
