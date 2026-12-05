@@ -273,12 +273,54 @@ bool WebSocket::isAwaitingCoupling() {
 }
 
 kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
-  if (nodeHandoffOffer.size() == 0) return {};
+  if (nodeHandoffOffer.size() == 0 || handoffSocketListened || !isAwaitingCoupling()) return {};
   KJ_IF_SOME(socket, JSG_THIS.tryGetHandle(js)) {
     v8::TryCatch catchException(js.v8Isolate);
     v8::Isolate::DisallowJavascriptExecutionScope noScript(
         js.v8Isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
     const auto context = js.v8Context();
+    const auto socketTemplate = js.getTemplateFor<WebSocket>();
+    v8::Local<v8::Function> constructor;
+    v8::Local<v8::Value> socketPrototype;
+    if (!socketTemplate->GetFunction(context).ToLocal(&constructor) ||
+        !constructor->GetRealNamedProperty(context, js.strIntern("prototype"_kj))
+             .ToLocal(&socketPrototype)) {
+      return {};
+    }
+    v8::Local<v8::Object> registeredAccessors;
+    const auto get = js.strIntern("get"_kj);
+    const auto set = js.strIntern("set"_kj);
+    auto hasUnchangedAccessor = [&](v8::Local<v8::Object> object, v8::Local<v8::String> name) {
+      // Instantiate the original bindings from the template. The public prototype's descriptors
+      // can be replaced before any socket is created. Reading the descriptors never calls their
+      // getters or setters.
+      if (registeredAccessors.IsEmpty() &&
+          !socketTemplate->PrototypeTemplate()->NewInstance(context).ToLocal(&registeredAccessors)) {
+        return false;
+      }
+      v8::Local<v8::Value> actualDescriptor;
+      v8::Local<v8::Value> registeredDescriptor;
+      if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&actualDescriptor) ||
+          !registeredAccessors->GetOwnPropertyDescriptor(context, name)
+               .ToLocal(&registeredDescriptor) ||
+          !actualDescriptor->IsObject() || !registeredDescriptor->IsObject()) {
+        return false;
+      }
+      auto actual = actualDescriptor.As<v8::Object>();
+      auto registered = registeredDescriptor.As<v8::Object>();
+      for (auto key: {get, set}) {
+        v8::Local<v8::Value> actualFunction;
+        v8::Local<v8::Value> registeredFunction;
+        if (!actual->HasRealNamedProperty(context, key).FromMaybe(false) ||
+            !registered->HasRealNamedProperty(context, key).FromMaybe(false) ||
+            !actual->GetRealNamedProperty(context, key).ToLocal(&actualFunction) ||
+            !registered->GetRealNamedProperty(context, key).ToLocal(&registeredFunction) ||
+            !registeredFunction->IsFunction() || !actualFunction->StrictEquals(registeredFunction)) {
+          return false;
+        }
+      }
+      return true;
+    };
     const v8::Local<v8::String> names[] = {js.strIntern("onopen"_kj), js.strIntern("onmessage"_kj),
       js.strIntern("onclose"_kj), js.strIntern("onerror"_kj)};
     // Inspect only own properties. Looking through the prototype chain in
@@ -287,7 +329,12 @@ kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
       if (!current->IsObject() || current->IsProxy()) return {};
       auto object = current.As<v8::Object>();
       for (auto name: names) {
-        if (object->HasRealNamedProperty(context, name).FromMaybe(true)) return {};
+        const auto present = object->HasRealNamedProperty(context, name);
+        if (present.IsNothing() ||
+            (present.FromJust() &&
+                (!current->StrictEquals(socketPrototype) || !hasUnchangedAccessor(object, name)))) {
+          return {};
+        }
       }
       current = object->GetPrototype();
     }
