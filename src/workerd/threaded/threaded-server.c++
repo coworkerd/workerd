@@ -44,7 +44,6 @@
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/sqlite-metering.h>
-#include <workerd/util/stream-utils.h>
 
 #include <capnp/serialize.h>
 
@@ -6817,8 +6816,9 @@ struct ThreadedServer {
     OomReportScope oom(
         limits->identity, limits->memoryMiB, limits->memory ? &limits->memory->heap : nullptr);
     isolateCreationAttempts.fetch_add(1);
-    const api::pyodide::PythonConfig python{
-      .packageDiskCacheRoot = kj::none, .createSnapshot = false, .createBaselineSnapshot = false};
+    // WorkerdApi retains the configuration for the isolate's lifetime.
+    static const api::pyodide::PythonConfig python{
+      .createSnapshot = false, .createBaselineSnapshot = false};
     kj::Own<JsgIsolateObserver> jsgObserver;
     KJ_IF_SOME(busy, slot.busy) {
       jsgObserver = kj::atomicAddRef(*busy);
@@ -7328,7 +7328,7 @@ struct DurableSocketStart {
 
 struct StagedDurableUpgrade {
   uint facet;
-  kj::Own<LegacyHibernationManagerImpl> manager;
+  kj::Rc<LegacyHibernationManagerImpl> manager;
 };
 void beginDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation);
 void finishDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation);
@@ -7670,8 +7670,8 @@ class DurableSocketHttp final: public kj::HttpService {
         params.emplace(event.closeCode, kj::mv(text), event.wasClean, kj::String());
       }
     }
-    auto& manager = kj::downcast<LegacyHibernationManagerImpl>(
-        KJ_REQUIRE_NONNULL(event.actor->getHibernationManager()));
+    auto managerRef = KJ_REQUIRE_NONNULL(event.actor->getHibernationManager());
+    auto& manager = kj::downcast<LegacyHibernationManagerImpl>(*managerRef);
     if (execution) execution->begin();
     co_await manager.dispatchNodeSocket(*entry, kj::mv(event.socketId), event.position,
         event.lastAutoResponse, kj::mv(KJ_ASSERT_NONNULL(params)));
@@ -8643,7 +8643,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       KJ_IF_SOME(context, IoContext::tryCurrent()) {
         auto* active = dynamic_cast<Channels*>(&context.getIoChannelFactory());
         if (active != nullptr && active->state.durableHome != 0 && active->slot == owner->slot) {
-          current = kj::addRef(*active);
+          current = active->addRefToThis();
         }
       }
       KJ_IF_SOME(id, object) {
@@ -8667,7 +8667,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       uint channel, kj::Maybe<Frankenvalue> props, kj::Maybe<VersionRequest>, Persistent) override {
     auto base = IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT + count(services()) + count(objects());
     KJ_REQUIRE(props == kj::none || channel >= base, "props require a loopback channel");
-    return kj::rc<Bound>(kj::addRef(*this), channel, kj::none, kj::mv(props));
+    return kj::rc<Bound>(addRefToThis(), channel, kj::none, kj::mv(props));
   }
   kj::Rc<ActorClassChannel> getActorClassResolved(
       uint channel, kj::Maybe<Frankenvalue> props, Persistent) override {
@@ -8704,7 +8704,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto route = objectRoute(channel);
     JSG_REQUIRE(
         object.space == route.space, TypeError, "ID is not for this Durable Object namespace.");
-    return kj::rc<Bound>(kj::addRef(*this), channel, id.toString());
+    return kj::rc<Bound>(addRefToThis(), channel, id.toString());
   }
   kj::Rc<ActorChannel> getColoLocalActor(uint, kj::StringPtr, SpanParent) override {
     unsupported("local actor");
@@ -9135,7 +9135,13 @@ kj::Maybe<StagedDurableUpgrade> findDurableUpgrade(
     DurableTreeContext &tree, kj::StringPtr token, kj::StringPtr invocation) {
   for (const auto &[facet, socket]: tree.socketManagers) {
     if (socket.manager->hasStagedNodeSocket(token, invocation)) {
-      return StagedDurableUpgrade{facet, kj::addRef(*socket.manager)};
+      auto manager = KJ_ASSERT_NONNULL(socket.actor->getHibernationManager());
+      KJ_ASSERT(manager.get() == socket.manager);
+      return StagedDurableUpgrade{facet,
+        kj::mv(manager).project([](Worker::Actor::HibernationManager& value)
+                -> LegacyHibernationManagerImpl& {
+          return kj::downcast<LegacyHibernationManagerImpl>(value);
+        })};
     }
   }
   return kj::none;
@@ -9168,7 +9174,7 @@ LegacyHibernationManagerImpl::SocketSnapshot readSocketSnapshot(
 
 void DurableTreeContext::installSocketManager(Worker::Actor &actor, uint facet) {
   if (!nodeSockets) return;
-  auto manager = kj::refcounted<LegacyHibernationManagerImpl>(actor.getLoopback(), 8,
+  auto manager = kj::rc<LegacyHibernationManagerImpl>(actor.getLoopback(), 8,
       LegacyHibernationManagerImpl::SocketFactory(
           [sockets = nodeSockets] { return kj::heap<DurableNodeWebSocket>(sockets); }));
   // The manager's loopback owns this tree even when a request releases its actor.
@@ -9767,8 +9773,8 @@ bool LocalFacet::hasOrdinaryWebSocket() {
   KJ_IF_SOME(opened, actor) {
     KJ_IF_SOME(manager, opened.value->getHibernationManager()) {
       if (tree->nodeSockets) {
-        if (kj::downcast<LegacyHibernationManagerImpl>(manager).hasLocalSockets()) return true;
-      } else if (manager.getWebSocketCount() != 0) {
+        if (kj::downcast<LegacyHibernationManagerImpl>(*manager).hasLocalSockets()) return true;
+      } else if (manager->getWebSocketCount() != 0) {
         return true;
       }
     }

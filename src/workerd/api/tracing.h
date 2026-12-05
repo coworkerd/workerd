@@ -25,8 +25,13 @@ namespace workerd::api::user_tracing {
 // purpose.
 constexpr size_t MAX_USER_OPERATION_NAME_BYTES = 64;
 
-// The types allowed for tag and log values from JavaScript.
+// The scalar attribute value types accepted from JavaScript. JSG unwraps these with Web IDL
+// coercion. Array values are validated by hand (see toAttributeValue() in tracing.c++) because
+// OpenTelemetry requires homogeneous primitive arrays, which coercion cannot express.
 using TagValue = kj::OneOf<bool, double, kj::String>;
+
+// The native representation of a recorded attribute: a scalar or a homogeneous primitive array.
+using AttributeValue = tracing::Attribute::Value;
 
 struct ExceptionData {
   // JSG dictionaries cannot express "at least one field is required". recordException()
@@ -63,6 +68,25 @@ struct TracingSpanContext {
   JSG_STRUCT(traceId, spanId, traceFlags);
 };
 
+// The input form of a link's TracingSpanContext. Its fields are optional during conversion so
+// malformed links can be ignored individually. The public type requires them; toSpanLink()
+// validates them.
+struct TracingSpanLinkContext {
+  jsg::Optional<jsg::Value> traceId;
+  jsg::Optional<jsg::Value> spanId;
+  jsg::Optional<jsg::Value> traceFlags;
+
+  JSG_STRUCT(traceId, spanId, traceFlags);
+};
+
+struct TracingSpanLink {
+  jsg::Optional<jsg::Value> context;
+  jsg::Optional<jsg::Value> attributes;
+
+  // droppedAttributesCount is computed from sanitization, not read from the input.
+  JSG_STRUCT(context, attributes);
+};
+
 // Polymorphic state behind the JS Span wrapper. Concrete states represent recording user spans and
 // no-op spans, while sharing JS-side attribute byte-limit enforcement.
 class SpanState: public kj::Refcounted {
@@ -88,17 +112,20 @@ class SpanState: public kj::Refcounted {
   virtual void setStatus(tracing::SpanStatus status) = 0;
 
   // Sets a single attribute on the span. If value is kj::none, the attribute is not set.
-  void setAttribute(kj::String key, kj::Maybe<TagValue> maybeValue);
+  void setAttribute(kj::String key, kj::Maybe<AttributeValue> maybeValue);
 
   void recordException(kj::Maybe<tracing::Exception::Code> code,
       kj::String name,
       kj::String message,
       kj::Maybe<kj::String> stack);
 
+  void addLinks(tracing::SpanLinks links);
+
  protected:
   SpanState() = default;
   virtual bool canRecordAttributes() = 0;
-  virtual void recordAttribute(kj::String key, TagValue value) = 0;
+  virtual void recordLinks(tracing::SpanLinks links) = 0;
+  virtual void recordAttribute(kj::String key, AttributeValue value) = 0;
   virtual void recordExceptionImpl(kj::Maybe<tracing::Exception::Code> code,
       kj::String name,
       kj::String message,
@@ -131,14 +158,37 @@ class Span: public jsg::Object {
   // Returns an OpenTelemetry-compatible serializable identity for this span.
   TracingSpanContext spanContext();
 
-  // Sets a single attribute. If `value` is undefined, the attribute is not set.
-  jsg::Ref<Span> setAttribute(jsg::Lock& js, kj::String key, jsg::Optional<TagValue> value);
+  // Sets a single attribute. Accepts strings, numbers, booleans, and homogeneous arrays of one of
+  // those types, following OpenTelemetry attribute semantics:
+  //   - If `value` is undefined, the attribute is not set.
+  //   - A one-element array is recorded as an array, not as its element.
+  //   - An empty array is recorded as an empty array.
+  //   - null and undefined array elements preserve their position as empty values. Downstream
+  //     JavaScript receives both as null, matching their representation as empty OTLP AnyValues.
+  //   - Arrays mixing primitive types or containing objects/nested arrays are ignored (with a
+  //     warning logged), matching the OpenTelemetry SDK's sanitizeAttributes() behavior.
+  jsg::Ref<Span> setAttribute(jsg::Lock& js,
+      kj::String key,
+      jsg::Optional<jsg::Value> value,
+      const jsg::TypeHandler<TagValue>& scalarHandler);
 
   // Sets each attribute in `attributes` as if by calling setAttribute().
-  jsg::Ref<Span> setAttributes(jsg::Lock& js, jsg::Dict<jsg::Optional<TagValue>> attributes);
+  jsg::Ref<Span> setAttributes(
+      jsg::Lock& js, jsg::Value attributes, const jsg::TypeHandler<TagValue>& scalarHandler);
 
   void recordException(
       jsg::Lock& js, jsg::Value exception, const jsg::TypeHandler<ExceptionData>& exceptionHandler);
+
+  jsg::Ref<Span> addLink(jsg::Lock& js,
+      jsg::Value link,
+      const jsg::TypeHandler<TracingSpanLink>& linkHandler,
+      const jsg::TypeHandler<TracingSpanLinkContext>& contextHandler,
+      const jsg::TypeHandler<TagValue>& attributeHandler);
+  jsg::Ref<Span> addLinks(jsg::Lock& js,
+      jsg::Value links,
+      const jsg::TypeHandler<TracingSpanLink>& linkHandler,
+      const jsg::TypeHandler<TracingSpanLinkContext>& contextHandler,
+      const jsg::TypeHandler<TagValue>& attributeHandler);
 
   // Changes the span name. Calls after the span has ended are ignored.
   jsg::Ref<Span> updateName(jsg::Lock& js, kj::String operationName);
@@ -149,6 +199,11 @@ class Span: public jsg::Object {
 
   // Ends the span and submits its content to the tracing system. Idempotent.
   void end();
+
+  // A span created outside an IoContext (at the top level, say) records nothing: its state is a
+  // no-op one the Span owns, and the clone gets a fresh no-op state. A span of a request holds its
+  // state through an IoOwn and stays unclonable.
+  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override;
 
   JSG_RESOURCE_TYPE(Span) {
     JSG_READONLY_PROTOTYPE_PROPERTY(isTraced, getIsTraced);
@@ -161,10 +216,30 @@ class Span: public jsg::Object {
     JSG_METHOD(setStatus);
     JSG_METHOD(end);
 
+    JSG_METHOD(addLink);
+    JSG_METHOD(addLinks);
+    JSG_TS_DEFINE(
+      interface TracingSpanLink {
+        context: TracingSpanContext;
+        attributes?: Record<string, boolean | number | string | undefined>;
+        droppedAttributesCount?: number;
+      }
+    );
+    // Keep in sync with SpanValue in src/cloudflare/internal/tracing.d.ts and the OpenTelemetry
+    // AttributeValue type.
     JSG_TS_OVERRIDE({
-      setAttribute(key: string, value: boolean | number | string): this;
+      addLink(link: TracingSpanLink): this;
+      addLinks(links: readonly TracingSpanLink[]): this;
+      setAttribute(key: string, value: boolean | number | string
+        | Array<boolean | null | undefined>
+        | Array<number | null | undefined>
+        | Array<string | null | undefined>): this;
       setAttributes(
-        attributes: Record<string, boolean | number | string | undefined>
+        attributes: Record<string, boolean | number | string
+          | Array<boolean | null | undefined>
+          | Array<number | null | undefined>
+          | Array<string | null | undefined>
+          | undefined>
       ): this;
       recordException(exception: string
         | { code: string | number; name?: string; message?: string; stack?: string }
@@ -178,6 +253,7 @@ class Span: public jsg::Object {
  private:
   kj::OneOf<kj::Own<SpanState>, IoOwn<SpanState>> state;
 
+  void setAttributeImpl(kj::String key, kj::Maybe<AttributeValue> value);
   workerd::SpanParent makeSpanParent();
 
   friend class ::workerd::api::Tracing;
@@ -236,8 +312,7 @@ class Tracing final: public jsg::Object {
   jsg::Ref<user_tracing::Span> startSpan(jsg::Lock& js, kj::String operationName);
 
   // Returns the span associated with the current async context, or the invocation span when no
-  // user-created span is active. Returns undefined outside an invocation or when execution is
-  // detached into the root async context.
+  // user-created span is active. Returns undefined outside an invocation.
   jsg::Optional<jsg::Ref<user_tracing::Span>> getActiveSpan(
       jsg::Lock& js, const jsg::TypeHandler<jsg::Ref<user_tracing::Span>>& spanHandler);
 
@@ -314,4 +389,5 @@ kj::Own<jsg::modules::ModuleBundle> getInternalTracingModuleBundle(auto featureF
 
 #define EW_TRACING_ISOLATE_TYPES                                                                   \
   api::Tracing, api::user_tracing::Span, api::user_tracing::ExceptionData,                         \
-      api::user_tracing::TracingSpanStatus, api::user_tracing::TracingSpanContext
+      api::user_tracing::TracingSpanStatus, api::user_tracing::TracingSpanContext,                 \
+      api::user_tracing::TracingSpanLinkContext, api::user_tracing::TracingSpanLink

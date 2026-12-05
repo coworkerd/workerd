@@ -13,13 +13,13 @@
 #include <workerd/jsg/fast-api.h>
 #include <workerd/jsg/memory.h>
 #include <workerd/jsg/meta.h>
-#include <workerd/jsg/modules.capnp.h>
 // JSG has very entrenched include cycles
 // NOLINTNEXTLINE(misc-header-include-cycle)
 #include <workerd/jsg/ser.h>
 #include <workerd/jsg/unwrap-args.h>
 #include <workerd/jsg/util.h>
 #include <workerd/jsg/wrappable.h>
+#include <workerd/util/autogate.h>
 
 #include <v8-template.h>
 
@@ -1678,7 +1678,9 @@ struct ResourceTypeBuilder {
     prototype->Set(isolate, name, tmpl);
 
     if constexpr (isContext) {
-      if (getSpecCompliantPropertyAttributes(isolate)) {
+      // V8 installs its own DOMException on every global object, and rejects a global template
+      // property of the same name, so hideV8DomExceptionGlobals() installs this one instead.
+      if (getSpecCompliantPropertyAttributes(isolate) && kj::StringPtr(name) != "DOMException"_kj) {
         // Per Web IDL, [Exposed] interface objects must be own properties of the global
         // object with { writable: true, enumerable: false, configurable: true }.  When
         // building the global scope (isContext == true), also install on the instance
@@ -1703,8 +1705,6 @@ struct ResourceTypeBuilder {
   template <const char* tsDefine>
   inline void registerTypeScriptDefine() { /* only needed for RTTI */ }
 
-  inline void registerJsBundle(Bundle::Reader bundle) { /* handled at the second stage */ }
-
  private:
   TypeWrapper& typeWrapper;
   v8::Isolate* isolate;
@@ -1713,86 +1713,6 @@ struct ResourceTypeBuilder {
   v8::Local<v8::ObjectTemplate> prototype;
   v8::Local<v8::ObjectTemplate> inspectProperties;
   v8::Local<v8::Signature> signature;
-};
-
-// initializes javascript parts of a context
-template <typename TypeWrapper, typename Self>
-struct JsSetup {
-  KJ_DISALLOW_COPY_AND_MOVE(JsSetup);
-
-  JsSetup(jsg::Lock& js, v8::Local<v8::Context> context): js(js), context(context) {}
-
-  inline void registerJsBundle(Bundle::Reader bundle) {
-    ModuleRegistryImpl<TypeWrapper>::from(js)->addBuiltinBundle(bundle);
-  }
-
-  // the rest of the callbacks are empty
-
-  template <typename Type>
-  inline void registerInherit() {}
-
-  template <const char* name>
-  inline void registerInheritIntrinsic(v8::Intrinsic intrinsic) {}
-
-  template <typename Method, Method method>
-  inline void registerCallable() {}
-
-  template <const char* name, auto method>
-  inline void registerMethod() {}
-
-  template <const char* name, typename Method, Method method>
-  inline void registerStaticMethod() {}
-
-  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter>
-  inline void registerInstanceProperty() {}
-
-  template <const char* name, typename Getter, Getter getter, typename Setter, Setter setter>
-  inline void registerPrototypeProperty() {}
-
-  template <const char* name, typename Getter, Getter getter>
-  inline void registerReadonlyInstanceProperty() {}
-
-  template <typename T>
-  inline void registerReadonlyInstanceProperty(kj::StringPtr name, T value) {}
-
-  template <const char* name>
-  inline void registerPrivateSymbol() {}
-
-  template <const char* name, typename Getter, Getter getter>
-  inline void registerReadonlyPrototypeProperty() {}
-
-  template <const char* name, typename Getter, Getter getter, bool readOnly>
-  inline void registerLazyInstanceProperty() {}
-
-  template <const char* name, typename Getter, Getter getter>
-  inline void registerInspectProperty() {}
-
-  template <const char* name, typename T>
-  inline void registerStaticConstant(T value) {}
-
-  template <const char* name, typename Getter, Getter getter>
-  inline void registerStaticProperty() {}
-
-  template <const char* name, typename Method, Method method>
-  inline void registerIterable() {}
-
-  template <const char* name, typename Method, Method method>
-  inline void registerAsyncIterable() {}
-
-  template <typename Type, const char* name>
-  inline void registerNestedType() {}
-
-  inline void registerTypeScriptRoot() {}
-
-  template <const char* tsOverride>
-  inline void registerTypeScriptOverride() {}
-
-  template <const char* tsDefine>
-  inline void registerTypeScriptDefine() {}
-
- private:
-  jsg::Lock& js;
-  v8::Local<v8::Context> context;
 };
 
 class ModuleRegistryBase {
@@ -1835,6 +1755,11 @@ struct NewContextOptions {
 void deleteWeakRefGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
 
 void deleteTemporalGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
+
+// V8 installs DOMException and QuotaExceededError as own properties of every global object.
+// Without the V8_DOM_EXCEPTION autogate, newContext() removes them, leaving the global's
+// DOMException, if any, the one a JSG_NESTED_TYPE installs.
+void hideV8DomExceptionGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
 
 // Whether TypeWrapper belongs to an isolate type declared with JSG_DECLARE_SPLIT_ISOLATE_TYPE.
 template <typename TypeWrapper>
@@ -1994,6 +1919,12 @@ class ResourceWrapper {
       deleteTemporalGlobals(isolate, context);
     }
 
+    // A context deserialized from a startup snapshot has the globals the zygote's context had.
+    if (!util::Autogate::isEnabled(util::AutogateKey::V8_DOM_EXCEPTION) &&
+        !js.isStartingFromSnapshot()) {
+      hideV8DomExceptionGlobals(isolate, context);
+    }
+
     // We need to set the highest used index in every context we create to be a nullptr
     // This is because we might later on call GetAlignedPointerFromEmbedderData which fails with
     // a fatal error if the array is smaller than the given index.
@@ -2003,25 +1934,21 @@ class ResourceWrapper {
     // Expose the type of the global scope in the global scope itself.
     exposeGlobalScopeType(isolate, context);
 
-    ptr->setModuleRegistryBackingOwner(([&]() -> kj::Own<void> {
-      KJ_IF_SOME(newModuleRegistry, options.newModuleRegistry) {
-        return JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](jsg::Lock& js) {
-          // The context must be current for attachToIsolate to succeed.
-          return newModuleRegistry.attachToIsolate(js, compilationObserver);
-        });
-      } else {
-        return ModuleRegistryImpl<TypeWrapper>::install(isolate, context, compilationObserver);
-      }
-    })());
+    KJ_IF_SOME(newModuleRegistry, options.newModuleRegistry) {
+      ptr->setModuleRegistryBackingOwner(JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](jsg::Lock& js) {
+        // The context must be current for attachToIsolate to succeed.
+        return newModuleRegistry.attachToIsolate(js, compilationObserver);
+      }));
+    } else {
+      ptr->setLegacyModuleRegistry(
+          ModuleRegistryImpl<TypeWrapper>::install(isolate, context, compilationObserver));
+    }
 
     KJ_IF_SOME(loader, options.schemaLoader) {
       ptr->setSchemaLoader(loader);
     }
 
-    return JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](jsg::Lock& js) {
-      setupJavascript(js);
-      return JsContext<T>(context, kj::mv(ptr));
-    });
+    return JsContext<T>(context, kj::mv(ptr));
   }
 
   kj::Maybe<T&> tryUnwrap(Lock& js,
@@ -2209,16 +2136,6 @@ class ResourceWrapper {
   // getTemplate() or ensureMembersRegistered()). False after a snapshot restore repopulates the
   // slots directly.
   bool membersRegistered = false;
-
-  void setupJavascript(jsg::Lock& js) {
-    JsSetup<TypeWrapper, T> setup(js, js.v8Context());
-
-    if constexpr (isDetected<GetConfiguration, T>()) {
-      T::template registerMembers<decltype(setup), T>(setup, configuration);
-    } else {
-      T::template registerMembers<decltype(setup), T>(setup);
-    }
-  }
 
   template <typename, typename, typename, typename>
   friend struct ConstructorCallback;
