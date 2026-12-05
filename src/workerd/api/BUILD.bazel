@@ -83,6 +83,7 @@ filegroup(
         "event-target-bootstrap.h",
         "events.h",
         "export-loopback.h",
+        "exported-handler-ctx.h",
         "filesystem.h",
         "filesystem-bootstrap.h",
         "form-data.h",
@@ -143,6 +144,11 @@ wd_cc_library(
     deps = [
         "//src/workerd/io",
     ],
+)
+
+kj_test(
+    src = "html-rewriter-selector-test.c++",
+    deps = [":html-rewriter-selector"],
 )
 
 wd_cc_library(
@@ -321,6 +327,22 @@ wd_cc_library(
     ],
 )
 
+# MimeType for the TypeScript implementations of MIME types, in the per-isolate bootstrap and
+# node:util.
+wd_cc_library(
+    name = "mimetype-js",
+    srcs = ["mimetype-js.c++"],
+    hdrs = ["mimetype-js.h"],
+    implementation_deps = [
+        "//src/workerd/util:autogate",
+        "//src/workerd/util:mimetype",
+        "//src/workerd/util:mimetype-rs",
+        "//src/workerd/util:mimetype/ffi.rs@cxx",
+    ],
+    visibility = ["//visibility:public"],
+    deps = ["//src/workerd/jsg"],
+)
+
 # Shared compression machinery (allocator, and the common codec core): the common home for
 # the primitives used by the web CompressionStream/DecompressionStream pair, node:zlib, and
 # the TypeScript streams implementation's codec handle.
@@ -449,6 +471,14 @@ wd_cc_library(
 )
 
 wd_cc_library(
+    name = "html-rewriter-selector",
+    srcs = ["html-rewriter-selector.c++"],
+    hdrs = ["html-rewriter-selector.h"],
+    visibility = ["//visibility:private"],
+    deps = ["@capnp-cpp//src/kj"],
+)
+
+wd_cc_library(
     name = "html-rewriter",
     srcs = ["html-rewriter.c++"],
     hdrs = ["html-rewriter.h"],
@@ -457,6 +487,7 @@ wd_cc_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":html-rewriter-selector",
         "//src/workerd/io",
     ],
 )
@@ -546,6 +577,7 @@ wd_cc_library(
         "encoding-shared.h",
     ],
     implementation_deps = [
+        "//src/rust/jsg:ffi",
         "//src/workerd/util:autogate",
         "//src/workerd/util:strings",
         "@simdutf",
@@ -723,6 +755,14 @@ wd_cc_library(
 ]
 
 kj_test(
+    src = "streams/draining-reader-lock-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture-expose-gc",
+    ],
+)
+
+kj_test(
     # Each injection point drains microtasks and forces a full GC, including under ASan.
     size = "large",
     src = "streams/termination-injection-test.c++",
@@ -775,6 +815,14 @@ kj_test(
     src = "per-isolate-compile-cache-test.c++",
     # Downstream users may set their own flags, which breaks this test.
     tags = ["no-downstream"],
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "per-isolate-bootstrap-test.c++",
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -1104,6 +1152,8 @@ wd_test(
 
 wd_test(
     src = "streams/body-read-operation-test.wd-test",
+    # Runs the C++ streams, which the ts-web-streams autogate would replace.
+    all_autogates_variant_excludes = ["ts-web-streams"],
     args = ["--experimental"],
     data = ["streams/body-read-operation-test.js"],
 )

@@ -12,6 +12,7 @@
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/limit-enforcer.h>
+#include <workerd/io/on-hibernate-event.h>
 #include <workerd/io/trace-stream.h>
 #include <workerd/io/tracer.h>
 #include <workerd/io/tracked-wasm-instance.h>
@@ -29,6 +30,8 @@
 
 #include <capnp/compat/json.h>
 #include <kj/encoding.h>
+
+using namespace kj_rs;
 
 namespace workerd::server {
 
@@ -78,7 +81,7 @@ WorkerFactory::Impl::Impl(WorkerFactory& factory,
       fs(fs),
       options(kj::mv(options)),
       configMessage(kj::mv(config)),
-      configReader(asWords(kj::from<Rust>(configMessage)), CONFIG_READER_OPTIONS),
+      configReader(asWords(configMessage.as<Kj>()), CONFIG_READER_OPTIONS),
       config(configReader.getRoot<config::Config>()),
       httpOverCapnpFactory(
           byteStreamFactory, headerTableBuilder, capnp::HttpOverCapnpFactory::LEVEL_2),
@@ -196,7 +199,7 @@ kj::Rc<IoChannelFactory::ActorChannel> WorkerFactory::resolveActor(kj::StringPtr
 }
 
 ::rust::Slice<const uint8_t> factory_config(const WorkerFactory& factory) {
-  return kj::from<Rust>(factory.getImpl().configMessage).asBytes().as<Rust>();
+  return factory.getImpl().configMessage.as<Kj>().asBytes().as<Rust>();
 }
 const kj::HttpHeaderTable& factory_header_table(const WorkerFactory& factory) {
   return *factory.getImpl().headerTable;
@@ -348,8 +351,10 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
     }
   }
 
-  void reportOnHibernateOutcome(EventOutcome hookOutcome) override {
-    if (outcome == EventOutcome::OK) outcome = hookOutcome;
+  void reportCanceled() override {
+    if (outcome == EventOutcome::OK) {
+      outcome = EventOutcome::CANCELED;
+    }
   }
 
   kj::Promise<void> request(kj::HttpMethod method,
@@ -491,7 +496,19 @@ class SequentialSpanSubmitter final: public SpanSubmitter {
 // The server's channels as KJ channels
 
 SubrequestChannelHandle::SubrequestChannelHandle(::rust::Box<server::SubrequestChannel> channel)
-    : channel(kj::mv(channel)) {}
+    : channel(kj::mv(channel)) {
+  // A C++ channel goes back to the runtime as itself (`subrequest_channel_into_kj()`),
+  // never in a handle.
+  KJ_DASSERT(this->channel->cxx_channel() == kj::none);
+}
+
+kj::Maybe<::rust::Box<server::SubrequestChannel>> SubrequestChannelHandle::tryUnwrap(
+    IoChannelFactory::SubrequestChannel& channel) {
+  KJ_IF_SOME(handle, kj::tryDowncast<SubrequestChannelHandle>(channel)) {
+    return handle.channel->subrequest_channel_clone();
+  }
+  return kj::none;
+}
 
 kj::Own<WorkerInterface> SubrequestChannelHandle::startRequest(
     IoChannelFactory::SubrequestMetadata metadata) {
@@ -509,7 +526,11 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> SubrequestChannelHandle
 }
 
 ActorClassChannelHandle::ActorClassChannelHandle(::rust::Box<server::ActorClassChannel> channel)
-    : channel(kj::mv(channel)) {}
+    : channel(kj::mv(channel)) {
+  // A C++ channel goes back to the runtime as itself (`actor_class_channel_into_kj()`),
+  // never in a handle.
+  KJ_DASSERT(this->channel->cxx_channel() == kj::none);
+}
 
 kj::Maybe<::rust::Box<server::ActorClassChannel>> ActorClassChannelHandle::tryUnwrap(
     IoChannelFactory::ActorClassChannel& channel) {
@@ -527,11 +548,16 @@ kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>> ActorClassChannelHandle
   return kj::mv(*channel->token(usage));
 }
 
-kj::Rc<SubrequestChannelHandle> subrequest_channel_into_kj(::rust::Box<SubrequestChannel> channel) {
+kj::Rc<IoChannelFactory::SubrequestChannel> subrequest_channel_into_kj(
+    ::rust::Box<SubrequestChannel> channel) {
+  auto cxx = channel->cxx_channel();
+  KJ_IF_SOME(c, cxx) return kj::mv(c);
   return kj::rc<SubrequestChannelHandle>(kj::mv(channel));
 }
-kj::Rc<ActorClassChannelHandle> actor_class_channel_into_kj(
+kj::Rc<IoChannelFactory::ActorClassChannel> actor_class_channel_into_kj(
     ::rust::Box<ActorClassChannel> channel) {
+  auto cxx = channel->cxx_channel();
+  KJ_IF_SOME(c, cxx) return kj::mv(c);
   return kj::rc<ActorClassChannelHandle>(kj::mv(channel));
 }
 
@@ -675,12 +701,17 @@ kj::Own<AccessInfo> parseAccessBlob(
 }
 
 // The `IoChannelFactory` of one request: the worker's Rust channel table, plus what stays in
-// C++ (a dynamic worker's env tables, channel tokens, the debug port).
+// C++ (channel tokens, the debug port).
 class RustIoChannelFactory final: public IoChannelFactory {
  public:
-  RustIoChannelFactory(kj::Own<CompiledWorker::Impl> worker, ::rust::Box<ChannelFactory> channels)
+  // `accessInfo` is that of the request these channels belong to, which the access binding is
+  // given as its identity.
+  RustIoChannelFactory(kj::Own<CompiledWorker::Impl> worker,
+      ::rust::Box<ChannelFactory> channels,
+      kj::Maybe<kj::Own<AccessInfo>> accessInfo = kj::none)
       : worker(kj::mv(worker)),
-        channels(kj::mv(channels)) {}
+        channels(kj::mv(channels)),
+        accessInfo(kj::mv(accessInfo)) {}
 
   ~RustIoChannelFactory() noexcept(false) {
     // A request's drain task runs in the worker's own task set and may hold the worker's last
@@ -691,19 +722,21 @@ class RustIoChannelFactory final: public IoChannelFactory {
   }
 
   kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) override {
-    KJ_IF_SOME(env, envSubrequestChannel(channel)) return env.startRequest(kj::mv(metadata));
-    // The access binding gets the request's identity as props, as the production embedder does
-    // through channel tokens.
+    // The access binding gets this factory's request's identity as props, as the production
+    // embedder does through channel tokens. Not the IoContext's current request's: in an actor,
+    // that may be another one.
     kj::Maybe<kj::Own<Frankenvalue>> props;
     KJ_IF_SOME(accessChannel, channels->access_binding_channel()) {
       if (channel == accessChannel) {
-        KJ_IF_SOME(info, IoContext::current().getAccessInfo()) {
-          props = toOwn(Frankenvalue::fromJson(kj::downcast<BlobAccessInfo>(info).getPropsJson()));
+        KJ_IF_SOME(info, accessInfo) {
+          props = toOwn(Frankenvalue::fromJson(kj::downcast<BlobAccessInfo>(*info).getPropsJson()));
         }
       }
     }
-    return channels->subrequest_channel(channel, kj::mv(props), false)
-        ->start_request(kj::heap<RequestMetadata>(kj::mv(metadata)));
+    auto target = channels->subrequest_channel(channel, kj::mv(props), false);
+    auto cxx = target->cxx_channel();
+    KJ_IF_SOME(c, cxx) return c->startRequest(kj::mv(metadata));
+    return target->start_request(kj::heap<RequestMetadata>(kj::mv(metadata)));
   }
 
   capnp::Capability::Client getCapability(uint channel) override {
@@ -748,11 +781,6 @@ class RustIoChannelFactory final: public IoChannelFactory {
       kj::Maybe<Frankenvalue> props,
       kj::Maybe<VersionRequest> versionRequest,
       Persistent persistent) override {
-    KJ_IF_SOME(env, envSubrequestChannel(channel)) {
-      // Only a `ctx.exports` template takes props; an env channel is a concrete one.
-      KJ_REQUIRE(props == kj::none, "can't override props for this service");
-      return env.addRef();
-    }
     return subrequest_channel_into_kj(
         channels->subrequest_channel(channel, toOwn(kj::mv(props)), persistent.toBool()));
   }
@@ -786,17 +814,12 @@ class RustIoChannelFactory final: public IoChannelFactory {
 
   kj::Rc<ActorClassChannel> getActorClassResolved(
       uint channel, kj::Maybe<Frankenvalue> props, Persistent persistent) override {
-    if (channel < worker->actorClassChannels.size()) {
-      KJ_REQUIRE(props == kj::none, "can't override props for this actor class");
-      return worker->actorClassChannels[channel]->addRef();
-    }
     return actor_class_channel_into_kj(
         channels->actor_class(channel, toOwn(kj::mv(props)), persistent.toBool()));
   }
 
   kj::Rc<RpcChannel> getRpcChannel(uint channel) override {
-    KJ_REQUIRE(channel < worker->rpcChannels.size(), "invalid RPC channel number");
-    return worker->rpcChannels[channel]->addRef();
+    return channels->rpc_channel(channel);
   }
 
   void abortAllActors(kj::Maybe<kj::Exception&> reason) override {
@@ -862,14 +885,10 @@ class RustIoChannelFactory final: public IoChannelFactory {
  private:
   kj::Own<CompiledWorker::Impl> worker;
   ::rust::Box<ChannelFactory> channels;
+  kj::Maybe<kj::Own<AccessInfo>> accessInfo;
 
   ChannelTokenHandler& tokens() {
     return worker->factory.getImpl().channelTokenHandler;
-  }
-  // A dynamic worker's env channel behind `channel`; none when the Rust table serves it.
-  kj::Maybe<SubrequestChannel&> envSubrequestChannel(uint channel) {
-    if (channel < worker->subrequestChannels.size()) return *worker->subrequestChannels[channel];
-    return kj::none;
   }
   void requireDebugPort() {
     KJ_REQUIRE(
@@ -1041,23 +1060,37 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
       .entrypoint = entrypointName,
       .durableObjectId = durableObjectId,
     };
+    if (worker.otlpInstanceId != nullptr) service.instanceId = worker.otlpInstanceId.asPtr();
     tracer->setStartInvocationSpanFunc(
         [&entropySource = threadContext.getEntropySource(), exporter = kj::mv(exporter),
             serviceName = kj::str(service.serviceName), resource = makeOtlpResource(service),
-            identityTags = makeOtlpIdentityTags(service)](
-            tracing::InvocationSpanContext& invocation) mutable {
-      // Standalone export samples traces without an upstream decision. Set the invocation's
-      // context so user spans and subrequests inherit the same flags.
-      invocation.setDefaultTraceFlags(tracing::TraceFlags(0x01));
+            identityTags = makeOtlpIdentityTags(service), exportsLogs = worker.otlpExportsLogs,
+            ratio = worker.otlpSampleRatio](
+            tracing::InvocationSpanContext& invocation) mutable -> StartedInvocationSpan {
+      // Standalone export samples traces without an upstream decision, by trace ID. Set the
+      // invocation's context so user spans and subrequests inherit the same flags.
+      bool sampled =
+          ratio >= 1 || invocation.getTraceId().getLow() < static_cast<uint64_t>(ratio * 0x1p64);
+      invocation.setDefaultTraceFlags(tracing::TraceFlags(sampled ? 0x01 : 0x00));
+      sampled =
+          invocation.getTraceFlags().map([](auto f) { return f.isSampled(); }).orDefault(true);
+      if (!sampled && !exportsLogs) return SpanBuilder(nullptr);
       auto parent = invocation.getParent().map(
           [](const tracing::InvocationSpanContext& p) { return p.getSpanId(); });
-      return startExportedUserSpan(entropySource, exporter.addRef(),
-          tracing::SpanContext(invocation.getTraceId(), parent, invocation.getTraceFlags()),
-          OtlpSpanSubmitter::Options{
-            .serviceName = serviceName,
-            .resource = resource,
-            .defaultTags = identityTags,
-          },
+      auto context =
+          tracing::SpanContext(invocation.getTraceId(), parent, invocation.getTraceFlags());
+      OtlpSpanSubmitter::Options options{
+        .serviceName = serviceName,
+        .resource = resource,
+        .defaultTags = identityTags,
+        .exportLogs = ExportLogs(exportsLogs),
+        .exportSpans = ExportSpans(sampled),
+      };
+      if (exportsLogs) {
+        return startExportedInvocationSpan(
+            entropySource, exporter.addRef(), context, options, invocation.getSpanId());
+      }
+      return startExportedUserSpan(entropySource, exporter.addRef(), context, options,
           "invocation"_kjc, invocation.getSpanId());
     });
   }
@@ -1074,9 +1107,9 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo) {
   auto& threadContext = worker.factory.getImpl().threadContext;
 
-  // The test event is not traced.
+  // The test event is not traced. An actor can still be named "test".
   kj::Maybe<kj::Rc<WorkerTracer>> workerTracer;
-  if (entrypointName.orDefault("") != "test"_kj) {
+  if (actor != kj::none || entrypointName.orDefault("") != "test"_kj) {
     workerTracer =
         makeWorkerTracer(worker, entrypointName, actor, kj::mv(tails), worker.otlpExporter.clone());
   }
@@ -1092,7 +1125,8 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
     }
   }
 
-  auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels));
+  auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels),
+      accessInfo.map([](kj::Own<AccessInfo>& info) { return kj::addRef(*info); }));
   return newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
       entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::refcounted<NullLimitEnforcer>(), {},
       kj::mv(ioChannelFactory), kj::mv(observer), worker.waitUntilTasks, true, kj::mv(workerTracer),
@@ -1147,27 +1181,33 @@ kj::Promise<void> worker_run_actor_on_hibernate(const CompiledWorker& worker,
     ::rust::Box<ChannelFactory> channels,
     ::rust::Box<WorkerInterfaceList> tails,
     kj::Own<RequestMetadata> metadata) {
-  auto& impl = worker.getImpl();
   auto& actorRef = actor.getActor();
+  if (!actorRef.hasOnHibernateHandler()) {
+    kj::throwFatalException(
+        KJ_EXCEPTION(DISCONNECTED, "actor was shut down before its onHibernate handler could run"));
+  }
   auto entrypointName = kj::str(className);
-  // The handler's user spans are not exported over OTLP.
-  auto tracer = makeWorkerTracer(impl, entrypointName.asPtr(), actorRef, kj::mv(tails), kj::none);
-  auto observer = kj::refcounted<RequestObserverWithTracer>(tracer.clone());
-  auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(impl), kj::mv(channels));
-  return actorRef.runOnHibernate(Worker::Actor::HibernationReason::INACTIVE,
-      kj::mv(ioChannelFactory), kj::mv(observer), kj::mv(tracer), kj::none /* triggerContext */,
-      kj::mv(metadata->restoredSelfTokenFactory));
+  {
+    // kj::addRef() rather than ActorHandle::addRef(), whose request tracking would cancel the
+    // retirement that runs the hook. Dropping it reports the event's outcome, which mustn't wait
+    // for the flush.
+    auto entrypoint = createEntrypoint(worker.getImpl(), kj::mv(*metadata), entrypointName.asPtr(),
+        {}, kj::addRef(actorRef), kj::mv(channels), kj::mv(tails), kj::none);
+    co_await entrypoint->customEvent(
+        kj::heap<OnHibernateCustomEvent>(Worker::Actor::HibernationReason::INACTIVE));
+  }
+  co_await actorRef.flushAfterOnHibernate();
 }
 
 kj::Promise<::rust::Vec<uint64_t>> worker_bench(
     kj::Own<WorkerInterface> worker, ::rust::Slice<const uint64_t> params) {
-  capnp::FlatArrayMessageReader paramsMessage(asWords(kj::from<Rust>(params)));
+  capnp::FlatArrayMessageReader paramsMessage(asWords(params.as<Kj>()));
   capnp::MallocMessageBuilder groupMessage;
   co_await worker->bench(paramsMessage.getRoot<bench::BenchParams>(),
       groupMessage.initRoot<bench::BenchReport::Group>());
   auto words = capnp::messageToFlatArray(groupMessage);
   co_return kj::arrayPtr(reinterpret_cast<const uint64_t*>(words.begin()), words.size())
-      .as<kj_rs::RustCopy>();
+      .as<RustCopy>();
 }
 
 // =======================================================================================
@@ -1280,7 +1320,7 @@ void exception_throw(const kj::Exception& exception) {
 }
 
 ::rust::String exception_text(kj::Exception error) {
-  return kj::str(error).as<kj_rs::RustCopyUncheckedUtf8>();
+  return kj::str(error).as<RustCopyUncheckedUtf8>();
 }
 
 kj::Own<Frankenvalue> frankenvalue_from_json(::rust::Str json) {
@@ -1467,30 +1507,39 @@ class NullGlobalOutboundChannel final: public IoChannelFactory::SubrequestChanne
   }
 };
 
-// Fills a dynamic worker's channel tables from its fetched source: the global outbound slots,
-// then the capabilities in `env`, each rewritten into the channel number it was given.
-void indexDynamicChannels(CompiledWorker::Impl& impl, DynamicWorkerSource& source) {
+// `channel` as the server stores it: the Rust object of a channel the server made, unwrapped, or
+// else the C++ channel itself, which `subrequest_channel_into_kj()` hands back unchanged.
+::rust::Box<SubrequestChannel> subrequestChannelFromKj(
+    kj::Rc<IoChannelFactory::SubrequestChannel> channel) {
+  KJ_IF_SOME(rust, SubrequestChannelHandle::tryUnwrap(*channel)) return kj::mv(rust);
+  return subrequest_channel_from_cxx(kj::mv(channel));
+}
+::rust::Box<ActorClassChannel> actorClassChannelFromKj(
+    kj::Rc<IoChannelFactory::ActorClassChannel> channel) {
+  KJ_IF_SOME(rust, ActorClassChannelHandle::tryUnwrap(*channel)) return kj::mv(rust);
+  return actor_class_channel_from_cxx(kj::mv(channel));
+}
+
+// Hands a dynamic worker's channels from its fetched source to the server's table for it: the
+// global outbound (a null one when the source gave none), then the capabilities in `env`, each
+// rewritten into the channel number the server gave it.
+void indexDynamicChannels(DynamicWorkerSource& source, DynamicChannels& channels) {
   kj::Rc<IoChannelFactory::SubrequestChannel> globalOutbound =
       kj::mv(source.globalOutbound).orDefault([]() -> kj::Rc<IoChannelFactory::SubrequestChannel> {
     return kj::rc<NullGlobalOutboundChannel>();
   });
-  for (uint i = 1; i < IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT; i++) {
-    impl.subrequestChannels.add(globalOutbound.addRef());
-  }
-  impl.subrequestChannels.add(kj::mv(globalOutbound));
+  source.globalOutbound = kj::none;
+  channels.set_global_outbound(subrequestChannelFromKj(kj::mv(globalOutbound)));
 
   source.env.rewriteCaps([&](kj::Own<Frankenvalue::CapTableEntry> entry) {
     KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::SubrequestChannel>(*entry)) {
-      uint number = impl.subrequestChannels.size();
-      impl.subrequestChannels.add(channel.addRef());
+      uint number = channels.add_subrequest(subrequestChannelFromKj(channel.addRef()));
       return kj::heap<IoChannelCapTableEntry>(IoChannelCapTableEntry::SUBREQUEST, number);
     } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::ActorClassChannel>(*entry)) {
-      uint number = impl.actorClassChannels.size();
-      impl.actorClassChannels.add(channel.addRef());
+      uint number = channels.add_actor_class(actorClassChannelFromKj(channel.addRef()));
       return kj::heap<IoChannelCapTableEntry>(IoChannelCapTableEntry::ACTOR_CLASS, number);
     } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::RpcChannel>(*entry)) {
-      uint number = impl.rpcChannels.size();
-      impl.rpcChannels.add(channel.addRef());
+      uint number = channels.add_rpc(channel.addRef());
       return kj::heap<IoChannelCapTableEntry>(IoChannelCapTableEntry::RPC, number);
     } else {
       JSG_FAIL_REQUIRE(DOMDataCloneError,
@@ -1514,7 +1563,7 @@ kj::Promise<void> preloadPython(WorkerFactory::Impl& factory, CompatibilityFlags
     // Empty when there is no bundle to be had. Another worker may have loaded the bundle while
     // this one waited.
     if (bytes.empty() || manager.getPyodideBundle(version) != kj::none) co_return;
-    manager.setPyodideBundleData(kj::mv(version), kj::heapArray<kj::byte>(kj::from<Rust>(bytes)));
+    manager.setPyodideBundleData(kj::mv(version), bytes.as<KjCopy>());
   }
 }
 
@@ -1563,11 +1612,12 @@ bool supportsStartupSnapshot(kj::StringPtr name,
 
 // `factory_new_worker()`, which records the timing of each phase in the worker's
 // `startupTiming`. The isolate gets an inspector, and is registered with it, only if `registrar` is
-// given.
+// given. A dynamic worker's channels go into `dynamicChannels`, which a dynamic worker must have.
 kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFactory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
+    kj::Maybe<DynamicChannels&> dynamicChannels,
     kj::Maybe<InspectorServiceIsolateRegistrar&> registrar) {
   auto& factory = constFactory.getImpl();
   auto name = kj::str(spec.name);
@@ -1591,7 +1641,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
     source = WorkerdApi::extractSource(impl->name, conf, featureFlags, errorReporter);
     if (conf.hasModuleFallback()) moduleFallback = conf.getModuleFallback();
-    compileBindings = [globals = kj::heapArray(kj::from<Rust>(spec.globals))](
+    compileBindings = [globals = spec.globals.as<KjCopy>()](
                           jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target) {
       compileGlobals(lock, api, globals, target);
     };
@@ -1603,7 +1653,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
       dynamic.tails = nullptr;
       dynamic.streamingTails = nullptr;
     }
-    indexDynamicChannels(*impl, dynamic);
+    indexDynamicChannels(dynamic, KJ_ASSERT_NONNULL(dynamicChannels));
     featureFlags = dynamic.compatibilityFlags;
     source = kj::mv(dynamic.source);
     compileBindings = [&env = dynamic.env](
@@ -1695,7 +1745,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   bool inspectorConfigured = inspectorPolicy != Worker::Isolate::InspectorPolicy::DISALLOW ||
       featureFlags.getEnableNodeJsInspectorLocalDev();
   kj::Maybe<kj::ArrayPtr<const uint64_t>> envGlobals;
-  if (!impl->isDynamic) envGlobals = kj::from<Rust>(spec.globals);
+  if (!impl->isDynamic) envGlobals = spec.globals.as<Kj>();
   kj::Maybe<jsg::SnapshotConfig> snapshotConfig;
   // Not with a module fallback service either: the zygote has none, so a top level that tolerates
   // a failed import (`try { await import(x) } catch {}`) would bake the failure in.
@@ -1830,11 +1880,6 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     .errors = ErrorReporter::toRust(errorReporter.errors),
     .warnings = ErrorReporter::toRust(errorReporter.warnings),
     .persistent_self_tokens = featureFlags.getAllowIrrevocableStubStorage(),
-    .env_subrequest_channels = impl->isDynamic
-        ? static_cast<uint32_t>(
-              impl->subrequestChannels.size() - IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT)
-        : 0,
-    .env_actor_classes = static_cast<uint32_t>(impl->actorClassChannels.size()),
   };
   impl->worker = kj::mv(worker);
   co_return kj::heap<CompiledWorker>(kj::mv(impl));
@@ -1845,12 +1890,14 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
-    kj::Maybe<kj::Own<DynamicSource>> dynamicSource) {
+    kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
+    DynamicChannels& dynamicChannels) {
   auto registrar = factory.getImpl().inspectorRegistrar.map(
       [](kj::Own<InspectorServiceIsolateRegistrar>& r) -> InspectorServiceIsolateRegistrar& {
     return *r;
   });
-  return compileWorker(factory, spec, configService, kj::mv(dynamicSource), registrar);
+  return compileWorker(
+      factory, spec, configService, kj::mv(dynamicSource), dynamicChannels, registrar);
 }
 
 // The copy has no inspector, even when the inspector is enabled. It couldn't be registered: it
@@ -1858,7 +1905,8 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
 // nothing can connect to would only add to the time measured.
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService) {
-  auto compiled = co_await compileWorker(factory, spec, configService, kj::none, kj::none);
+  auto compiled =
+      co_await compileWorker(factory, spec, configService, kj::none, kj::none, kj::none);
   auto& impl = compiled->getImpl();
   // `worker_set_ctx_exports()` would drop the handle under the lock; nothing calls it for a copy.
   impl.getWorker().runInLockScope(Worker::Lock::TakeSynchronously(kj::none),
@@ -1903,8 +1951,8 @@ void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const ui
       Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
     KJ_IF_SOME(handle, impl.ctxExportsHandle) {
       JSG_WITHIN_CONTEXT_SCOPE(lock, lock.getContext(), [&](jsg::Lock& js) {
-        compileGlobals(lock, impl.getWorker().getIsolate().getApi(), kj::from<Rust>(globals),
-            handle.getHandle(js));
+        compileGlobals(
+            lock, impl.getWorker().getIsolate().getApi(), globals.as<Kj>(), handle.getHandle(js));
       });
     }
     // The handle is dropped now, under the lock.
@@ -1916,14 +1964,16 @@ void worker_set_otlp_exporter(
     const CompiledWorker& worker, kj::Maybe<const OtlpExporter&> exporter) {
   worker.getImpl().otlpExporter =
       exporter.map([](const OtlpExporter& e) { return otlp_exporter_add_ref(e); });
+  KJ_IF_SOME(e, exporter) {
+    worker.getImpl().otlpExportsLogs = e.exportsLogs;
+    worker.getImpl().otlpSampleRatio = e.sampleRatio;
+    worker.getImpl().otlpInstanceId = kj::str(e.instanceId);
+  }
 }
 
 void worker_unlink(const CompiledWorker& worker) {
   auto& impl = worker.getImpl();
   impl.waitUntilTasks.clear();
-  impl.subrequestChannels.clear();
-  impl.actorClassChannels.clear();
-  impl.rpcChannels.clear();
   KJ_IF_SOME(dynamic, impl.dynamicSource) {
     dynamic.tails = nullptr;
     dynamic.streamingTails = nullptr;

@@ -161,17 +161,62 @@ fn a_project_directory_names_its_config() {
 
 #[test]
 fn a_file_names_a_wrangler_config_by_its_extension() {
-    let dir = project(&[("app.jsonc", "{}"), ("config.capnp", "")]);
+    let dir = project(&[
+        ("app.jsonc", "{}"),
+        ("config.capnp", ""),
+        ("toml/wrangler.toml", ""),
+    ]);
     let app = dir.join("app.jsonc");
     assert_eq!(named_config(app.to_str().unwrap()), Ok(Some(app.clone())));
     let capnp = dir.join("config.capnp");
     assert_eq!(named_config(capnp.to_str().unwrap()), Ok(None));
+    let toml = dir.join("toml/wrangler.toml");
+    let toml = toml.to_str().unwrap();
+    assert_eq!(
+        named_config(toml),
+        Err(format!(
+            "{toml}: wrangler.toml is not supported. Convert it to wrangler.jsonc."
+        ))
+    );
     let missing = dir.join("missing.json");
     let missing = missing.to_str().unwrap();
     assert_eq!(
         named_config(missing),
         Err(format!("{missing}: No such file."))
     );
+}
+
+#[test]
+fn deploy_only_fields_are_ignored_and_other_fields_are_errors() {
+    const MAIN: (&str, &str) = (
+        "index.js",
+        "export default { fetch() { return new Response('hi') } }",
+    );
+    let config = r#"{ "main": "index.js", "compatibility_date": "2026-01-01", "no_bundle": true,
+        "observability": { "enabled": true }, "account_id": "a", "workers_dev": false,
+        "preview_urls": false, "routes": [{ "pattern": "example.com", "custom_domain": true }],
+        "route": "example.com/*", "upload_source_maps": true, "logpush": true }"#;
+    load_project(&[("wrangler.jsonc", config), MAIN]).unwrap();
+    let wrangler: Wrangler = serde_json::from_str(config).unwrap();
+    assert_eq!(
+        deploy_only(&wrangler),
+        [
+            "observability",
+            "account_id",
+            "workers_dev",
+            "preview_urls",
+            "routes",
+            "route",
+            "upload_source_maps",
+            "logpush"
+        ]
+    );
+    let containers = r#"{ "main": "index.js", "compatibility_date": "2026-01-01",
+        "no_bundle": true, "containers": [] }"#;
+    let Err(error) = load_project(&[("wrangler.jsonc", containers), MAIN]) else {
+        panic!("containers loaded");
+    };
+    assert!(error.contains("unknown field `containers`"), "{error}");
 }
 
 #[test]
@@ -579,56 +624,59 @@ fn a_data_dir_holds_the_state_of_every_bundled_service() {
 }
 
 #[test]
-fn a_project_in_a_cluster_cannot_have_kv_namespaces_or_queues_but_can_have_crons() {
-    let process = Process::new(None, None, Vec::new());
-    for (field, json) in [
-        ("kv_namespaces", r#""kv_namespaces": [{ "binding": "KV" }]"#),
-        (
-            "queues",
-            r#""queues": { "producers": [{ "binding": "Q", "queue": "jobs" }] }"#,
-        ),
-    ] {
-        let dir = project(&[
-            (
-                "wrangler.jsonc",
-                format!(
-                    r#"{{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
-                         "no_bundle": true, {json} }}"#
-                )
-                .as_str(),
-            ),
-            ("index.js", "export default {}"),
-        ]);
-        let path = dir.join("wrangler.jsonc");
-        let Err(error) = load(path.to_str().unwrap(), &process, &joining(), None, true) else {
-            panic!("expected an error")
-        };
-        assert_eq!(
-            error,
-            format!("A config that joins a cluster with --cluster-addr cannot have {field} yet.")
-        );
-    }
-    let cron = project(&[
+fn a_project_in_a_cluster_keeps_kv_blobs_in_the_bucket() {
+    let dir = project(&[
         (
             "wrangler.jsonc",
             r#"{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
-                 "no_bundle": true, "triggers": { "crons": ["0 * * * *"] } }"#,
+                 "no_bundle": true, "kv_namespaces": [{ "binding": "KV" }],
+                 "queues": { "producers": [{ "binding": "Q", "queue": "jobs" }] },
+                 "triggers": { "crons": ["0 * * * *"] } }"#,
         ),
         ("index.js", "export default {}"),
     ]);
-    let path = cron.join("wrangler.jsonc");
+    let path = dir.join("wrangler.jsonc");
+    let process = Process::new(None, None, Vec::new());
     let data = data_dir();
-    let config = load(
-        path.to_str().unwrap(),
-        &process,
-        &joining(),
-        Some(&data),
-        true,
-    )
-    .unwrap();
-    let names: Vec<String> = disks_of(config).into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, [CLUSTER_STORAGE, "app-cron-storage"]);
-    assert!(!cron.join(".wrangler").exists());
+    let load = |options: &RunOptions| {
+        load(path.to_str().unwrap(), &process, options, Some(&data), true).unwrap()
+    };
+    let disks = disks_of(load(&joining()));
+    let names: Vec<_> = disks.iter().map(|d| &d.0).collect();
+    assert_eq!(
+        names,
+        [
+            CLUSTER_STORAGE,
+            "app-kv-storage",
+            "app-kv-blob-cache",
+            "app-cron-storage",
+            "app-queues-storage"
+        ]
+    );
+    let message = read(load(&joining()));
+    let conf = message.get_root::<config::Reader>().unwrap();
+    let services = conf.get_services().unwrap();
+    let service::Which::Bucket(bucket) = services.get(5).which().unwrap() else {
+        panic!("app-kv-blobs is not a bucket");
+    };
+    assert_eq!(bucket.unwrap().get_path().unwrap(), "kv");
+    // The bundled Workers that know they are in a cluster. Outside one, KV's
+    // row cache would hide `wrangler kv key put --local` writes.
+    let clustered = |options: &RunOptions| {
+        let message = read(load(options));
+        let conf = message.get_root::<config::Reader>().unwrap();
+        (conf.get_services().unwrap().iter())
+            .filter(|s| match s.which().unwrap() {
+                service::Which::Worker(w) => (w.unwrap().get_bindings().unwrap().iter())
+                    .any(|b| b.get_name().unwrap() == "CLUSTERED"),
+                _ => false,
+            })
+            .map(|s| s.get_name().unwrap().to_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clustered(&joining()), ["app-kv", "app-queues"]);
+    assert!(clustered(&RunOptions::default()).is_empty());
+    assert!(!dir.join(".wrangler").exists());
 }
 
 #[test]

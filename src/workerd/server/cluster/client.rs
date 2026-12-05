@@ -64,8 +64,14 @@ pub trait Dialect {
     /// they carry, if `refused` is to hear of it.
     fn authorize(&self, request: &mut Request<'_>) -> impl Future<Output = Result<Option<String>>>;
 
-    /// Drops `credential`, which the bucket refused (401). Answers whether
-    /// to send the request again, with another.
+    /// Whether `response` refuses the credential that authorized its
+    /// request, rather than the request: by default, a 401.
+    fn refuses_credential(response: &HttpResponse) -> bool {
+        response.status == 401
+    }
+
+    /// Drops `credential`, which the bucket refused (`refuses_credential`).
+    /// Answers whether to send the request again, with another.
     fn refused(&self, _credential: &str) -> bool {
         false
     }
@@ -468,7 +474,7 @@ impl<D: Dialect> Client<D> {
     ///
     /// A request the bucket refused under load is sent again after a pause:
     /// R2 answers 429 to more than about one write a second to one key, and
-    /// an owner record is written twice in a row when an object reclaims:
+    /// a leader record is written twice in a row when an object reclaims:
     /// under a 10,000-object kill, four reclaims failed that way and dropped
     /// their objects. So is one whose connection failed before it answered
     /// (`http::Failure::Lost`, `http::Failure::Unsent`), which hyper does
@@ -547,7 +553,7 @@ impl<D: Dialect> Client<D> {
             };
             // A refused credential is dropped even when the request is not
             // sent again, so that no later request carries it.
-            if response.status == 401
+            if D::refuses_credential(&response)
                 && credential.is_some_and(|c| self.dialect.refused(&c))
                 && !reauthorized
             {
@@ -681,7 +687,7 @@ fn refused(call: &str, key: &str, response: &HttpResponse) -> Error {
 }
 
 /// The error answer's `Code`, at most `MAX_CODE` of it.
-fn code(response: &HttpResponse) -> String {
+pub fn code(response: &HttpResponse) -> String {
     let body = String::from_utf8_lossy(&response.body);
     let code = elements(&body, "Code").next().unwrap_or("");
     code.chars().take(MAX_CODE).collect()
@@ -890,8 +896,9 @@ fn unquote(etag: &str) -> String {
     etag.trim_matches('"').to_owned()
 }
 
-/// A listing's time, `2026-10-12T23:10:55.123Z`, in ms since the epoch.
-fn iso_ms(time: &str) -> Option<u64> {
+/// A UTC time such as a listing's, `2026-10-12T23:10:55.123Z`, in ms since
+/// the epoch.
+pub fn iso_ms(time: &str) -> Option<u64> {
     let (date, time) = time.strip_suffix('Z')?.split_once('T')?;
     let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
     let numbers = |text: &str, separator| {

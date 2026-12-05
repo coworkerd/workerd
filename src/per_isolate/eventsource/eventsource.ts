@@ -40,6 +40,7 @@
 // and a JavaScript stream's chunks are enqueued under it already.
 
 import type { EventTargetInternals } from '../events/event-target-internals';
+import type { MimeTypeModule } from '../mime/mime-type';
 import type { RuntimeClassHelpers } from '../runtime-class';
 import type {
   EventSource as PublishedEventSource,
@@ -64,6 +65,12 @@ const {
   ObjectFreeze,
   ObjectGetOwnPropertyDescriptor,
   PromisePrototypeThen,
+  ResponseBodyGet,
+  ResponseHeadersGet,
+  ResponseOkGet,
+  ResponseRedirectedGet,
+  ResponseStatusGet,
+  ResponseUrlGet,
   StringPrototypeCharCodeAt,
   StringPrototypeIndexOf,
   StringPrototypeSlice,
@@ -78,7 +85,6 @@ const {
   TypedArrayPrototypeGetByteLength,
   TypedArrayPrototypeGetByteOffset,
   Uint8Array,
-  captureJsgGetter,
   uncurryThis,
 } = primordials;
 
@@ -89,7 +95,6 @@ const {
   isDataView,
   isFetcher,
   markPromiseHandled,
-  mimeTypeEssence,
   parseUrl,
   readableStreamState,
 } = utils;
@@ -104,12 +109,14 @@ const {
   getEventHandlerAttribute,
   setEventHandlerAttribute,
 } = require('events/event-target-internals') as EventTargetInternals;
-const { markAsRuntimeClass, setNameAndLength } =
+const { kIllegalInvocation, markAsRuntimeClass, setNameAndLength } =
   require('runtime-class') as RuntimeClassHelpers;
 
-// Whichever streams implementation main.ts installed before loading this
-// module; a Response body and anything EventSource.from() accepts are its
-// streams.
+const { MimeType } = require('mime/mime-type') as MimeTypeModule;
+
+// Whichever streams implementation the bootstrap installed before
+// main-post.ts loads this module, before any user code runs; a Response body
+// and anything EventSource.from() accepts are its streams.
 type Reader = ReadableStreamDefaultReader<unknown>;
 const ReadableStreamGetReader = uncurryThis(
   globalThis.ReadableStream.prototype.getReader
@@ -121,40 +128,11 @@ const ReaderCancel = uncurryThis(
   globalThis.ReadableStreamDefaultReader.prototype.cancel
 ) as (reader: Reader, reason?: unknown) => Promise<void>;
 
-const ResponseProto = globalThis.Response.prototype;
-const ResponseOkGet = captureJsgGetter<(response: Response) => boolean>(
-  ResponseProto,
-  'ok'
-);
-const ResponseStatusGet = captureJsgGetter<(response: Response) => number>(
-  ResponseProto,
-  'status'
-);
-const ResponseHeadersGet = captureJsgGetter<(response: Response) => Headers>(
-  ResponseProto,
-  'headers'
-);
-const ResponseRedirectedGet = captureJsgGetter<(response: Response) => boolean>(
-  ResponseProto,
-  'redirected'
-);
-const ResponseUrlGet = captureJsgGetter<(response: Response) => string>(
-  ResponseProto,
-  'url'
-);
-const ResponseBodyGet = captureJsgGetter<
-  (response: Response) => ReadableStream | null
->(ResponseProto, 'body');
 const HeadersGet = uncurryThis(globalThis.Headers.prototype.get) as (
   headers: Headers,
   name: string
 ) => string | null;
 
-// JSG's messages, so that misuse reads as it does for a JSG class.
-const kIllegalInvocation =
-  'Illegal invocation: function called with incorrect `this` reference. ' +
-  'See https://developers.cloudflare.com/workers/observability/errors/' +
-  '#illegal-invocation-errors for details.';
 const kNoRequest =
   'An EventSource can only be created within the context of a worker request.';
 
@@ -180,7 +158,8 @@ const kEventStreamMimeType = 'text/event-stream';
 // What a draining read of each streams implementation throws for a chunk
 // that is not bytes; a non-byte chunk fails the EventSource with it.
 const kNotBytes =
-  compatFlags['typescript_implemented_streams'] === true
+  autogates['ts-web-streams'] === true ||
+  utils.getCompatFlags()['typescript_implemented_streams'] === true
     ? 'This ReadableStream did not return bytes.'
     : 'Draining read encountered a value that cannot be converted to bytes';
 
@@ -597,7 +576,7 @@ class EventSource extends EventTarget {
       fail('No content type header was present in the response.');
       return;
     }
-    if (mimeTypeEssence(contentType) !== kEventStreamMimeType) {
+    if (MimeType.tryParse(contentType)?.essence !== kEventStreamMimeType) {
       fail(`The content type '${contentType}' is invalid.`);
       return;
     }
@@ -819,7 +798,7 @@ class EventSource extends EventTarget {
 // The rest makes the class look as JSG's does.
 
 const kSpecCompliantPropertyAttributes =
-  compatFlags['spec_compliant_property_attributes'] === true;
+  utils.getCompatFlags()['spec_compliant_property_attributes'] === true;
 
 const proto = EventSource.prototype;
 

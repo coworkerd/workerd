@@ -110,6 +110,17 @@ class UserTraceAsyncContext final {
   kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
 };
 
+// The Cloudflare Access information of one incoming request, with the request's own channels,
+// through which `ctx.access.getIdentity()` reaches the identity service, so the embedder can tell
+// which request is asking. An event's `ctx` takes it from the event's request when the event
+// starts, not from the IoContext when the `ctx` is created: the handler may run in a waitUntil
+// task after its request is gone, and an actor's IoContext serves interleaved requests, so its
+// current request may be another one.
+struct IncomingRequestAccess {
+  kj::Own<AccessInfo> info;
+  kj::Own<IoChannelFactory> channels;
+};
+
 // Represents one incoming request being handled by a IoContext. In non-actor scenarios,
 // there is only ever one IncomingRequest per IoContext, but with actors there could be many.
 //
@@ -248,10 +259,16 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
     return rootUserTraceSpan.addRef();
   }
 
-  // The Cloudflare Access auth info for this request, if any was provided by the embedder. Used
-  // to populate `ctx.access` in JavaScript.
-  kj::Maybe<AccessInfo&> getAccessInfo() {
-    return accessInfo.map([](kj::Own<AccessInfo>& p) -> AccessInfo& { return *p; });
+  // The Cloudflare Access information of this request, if the embedder provided any, which
+  // populates the `ctx.access` of the events it delivers. There is deliberately no IoContext-wide
+  // equivalent; see IncomingRequestAccess.
+  kj::Maybe<IncomingRequestAccess> getAccess() {
+    return accessInfo.map([this](kj::Own<AccessInfo>& info) {
+      return IncomingRequestAccess{
+        .info = kj::addRef(*info),
+        .channels = kj::addRef(*ioChannelFactory),
+      };
+    });
   }
 
   // The invocation span context is a unique identifier for a specific
@@ -409,13 +426,6 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   SpanParent getRootUserTraceSpan() {
     if (incomingRequests.empty()) return SpanParent(nullptr);
     return getCurrentIncomingRequest().getRootUserTraceSpan();
-  }
-
-  // The Cloudflare Access auth info for the current incoming request, if any was provided by
-  // the embedder. Used to populate `ctx.access` in JavaScript.
-  kj::Maybe<AccessInfo&> getAccessInfo() {
-    if (incomingRequests.empty()) return kj::none;
-    return getCurrentIncomingRequest().getAccessInfo();
   }
 
   LimitEnforcer& getLimitEnforcer() {
@@ -841,6 +851,16 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
 
   template <typename T, typename Func>
   jsg::PromiseForResult<Func, T, true> awaitIoWithInputLock(
+      jsg::Lock& js, kj::Promise<T> promise, Func&& func);
+
+  // Like awaitIo(), but holds no pending event while waiting. Streams read and write this way: the
+  // other end of a stream may be JavaScript in this same isolate (an IdentityTransformStream's
+  // writer, or HTMLRewriter's handlers), so waiting on a stream is not necessarily waiting on
+  // external I/O, and a pending event would hide a deadlock with that JavaScript from the hang
+  // detection that fails a request nothing can advance any more. Streams backed by external I/O
+  // hold their own pending events while their I/O is in flight (see system-streams.c++).
+  template <typename T, typename Func>
+  jsg::PromiseForResult<Func, T, true> awaitIoWithoutPendingEvent(
       jsg::Lock& js, kj::Promise<T> promise, Func&& func);
 
   // DEPRECATED: Like awaitIo() but:
@@ -1476,7 +1496,6 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   kj::Maybe<InputGate::Lock> currentInputLock;
 
   DeleteQueuePtr deleteQueue;
-  kj::Arc<ReverseIoOwnValidity> reverseIoOwnValidity;
 
   kj::Maybe<kj::Exception> abortException;
   kj::StickyFlag abortFlag;
@@ -1846,6 +1865,12 @@ jsg::PromiseForResult<Func, T, true> IoContext::awaitIoWithInputLock(
 template <typename T>
 jsg::Promise<T> IoContext::awaitIoWithInputLock(jsg::Lock& js, kj::Promise<T> promise) {
   return awaitIoImpl(js, promise.attach(registerPendingEvent()), getInputLock(), IdentityFunc<T>());
+}
+
+template <typename T, typename Func>
+jsg::PromiseForResult<Func, T, true> IoContext::awaitIoWithoutPendingEvent(
+    jsg::Lock& js, kj::Promise<T> promise, Func&& func) {
+  return awaitIoImpl(js, kj::mv(promise), getCriticalSection(), kj::fwd<Func>(func));
 }
 
 template <typename T>
@@ -2320,7 +2345,8 @@ constexpr bool functorTakesIoContext(R (C::*)(First, Second, Rest...) const) {
   return kj::isSameType<Second, IoContext&>();
 }
 
-constexpr bool functorTakesIoContext(...) {
+template <typename T>
+constexpr bool functorTakesIoContext(T) {
   return false;
 }
 
@@ -2364,8 +2390,7 @@ template <typename T>
 inline ReverseIoOwn<T> IoContext::addObjectReverse(kj::Own<T> obj) {
   // We intentionally don't requireCurrent() -- the only requirement is that the caller is in the
   // same thread.
-  return deleteQueue.queue->addObjectReverse(
-      reverseIoOwnValidity.addRef(), kj::mv(obj), ownedObjects);
+  return deleteQueue.queue->addObjectReverse(kj::mv(obj), ownedObjects);
 }
 
 template <typename Func>

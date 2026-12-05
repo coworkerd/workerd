@@ -7,7 +7,8 @@
 // parser the urlpattern_standard flag selects, which utils compiles with
 // (api/urlpattern-bootstrap.h). Everything else, matching included, is
 // here, and follows the URLPattern standard and WebIDL for both parsers,
-// honoring set_tostring_tag. Where that departs from the C++ is listed in
+// honoring set_tostring_tag, whose tag main-post.ts removes without it.
+// Where that departs from the C++ is listed in
 // src/tests/urlpattern/AGENTS.md, whose suite runs against both
 // implementations.
 //
@@ -25,7 +26,6 @@ const {
   RegExpPrototypeExec,
   StringPrototypeSlice,
   StringPrototypeToWellFormed,
-  SymbolToStringTag,
   TypeError,
 } = primordials;
 
@@ -34,11 +34,11 @@ const { PROTOCOL, USERNAME, PASSWORD, HOSTNAME, PORT, PATHNAME, SEARCH, HASH } =
 // String inputs are parsed as URLs with ada, whichever parser compiled the
 // pattern, as both C++ implementations do.
 const adaUrl = require('url/ada-backend') as UrlBackend<unknown>;
-const { markAsRuntimeClass, setNameAndLength } =
+const { kIllegalInvocation, markAsRuntimeClass, setNameAndLength } =
   require('runtime-class') as RuntimeClassHelpers;
 const { markUncloneable } = require('serialization') as SerializationHelpers;
 
-const kStandard = compatFlags['urlpattern_standard'] === true;
+const kStandard = utils.getCompatFlags()['urlpattern_standard'] === true;
 
 // The parser's members of utils: they compile a pattern, and process an
 // init input into the components matching compares.
@@ -51,10 +51,6 @@ const processInit = kStandard
   ? utils.urlPatternProcessInit
   : utils.legacyUrlPatternProcessInit;
 
-const kIllegalInvocation =
-  'Illegal invocation: function called with incorrect `this` reference. ' +
-  'See https://developers.cloudflare.com/workers/observability/errors/' +
-  '#illegal-invocation-errors for details.';
 const kExecInitWithBase = kStandard
   ? 'Failed to exec URLPattern'
   : 'A baseURL is not allowed when input is an object.';
@@ -652,13 +648,6 @@ setNameAndLength(proto.test, 'test', 0);
 setNameAndLength(proto.exec, 'exec', 0);
 
 markAsRuntimeClass(proto, 'URLPattern');
-// WebIDL makes the tag non-writable; JSG's is writable.
-if (compatFlags['set_tostring_tag'] === true) {
-  ObjectDefineProperty(proto, SymbolToStringTag, {
-    __proto__: null,
-    writable: false,
-  } as PropertyDescriptor);
-}
 
 export type {
   URLPattern,

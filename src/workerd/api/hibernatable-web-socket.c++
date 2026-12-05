@@ -67,7 +67,9 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
     co_await context.run(
         [entrypointName = entrypointName, eventParameters = kj::mv(eventParameters),
             versionInfo = kj::mv(versionInfo), props = kj::mv(props),
-            isDynamicDispatch, &request = *incomingRequest](Worker::Lock& lock, IoContext& context) mutable {
+            access = incomingRequest->getAccess(),
+            isDynamicDispatch, &request = *incomingRequest](
+                Worker::Lock& lock, IoContext& context) mutable {
       auto limitScope = request.enterActorEvent(lock);
       KJ_SWITCH_ONEOF(eventParameters.eventType) {
         KJ_CASE_ONEOF(text, HibernatableSocketParams::Text) {
@@ -76,7 +78,7 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
               kj::mv(text.message), eventParameters.eventTimeoutMs,
               kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(data, HibernatableSocketParams::Data) {
           markHibernatableWebSocketReceive(context);
@@ -84,19 +86,19 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
               kj::mv(data.message), eventParameters.eventTimeoutMs,
               kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(close, HibernatableSocketParams::Close) {
           return lock.getGlobalScope().sendHibernatableWebSocketClose(context, kj::mv(close),
               eventParameters.eventTimeoutMs, kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(e, HibernatableSocketParams::Error) {
           return lock.getGlobalScope().sendHibernatableWebSocketError(context, kj::mv(e.error),
               eventParameters.eventTimeoutMs, kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_UNREACHABLE;
       }

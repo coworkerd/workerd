@@ -211,11 +211,13 @@ requirements:
   `.bin` file in that directory tree becomes a module.
 - Use only the Wrangler fields that workerd supports in a cluster: `$schema`, `name`, `main`,
   `compatibility_date`, `compatibility_flags`, `vars`, `durable_objects`, `exports`, `migrations`,
-  `r2_buckets`, `d1_databases`, `workflows`, `triggers` (`crons`), `secrets_store_secrets`,
-  `ratelimits`, `assets`, and `no_bundle`. Some of these fields require the `--experimental` flag,
-  which the manifest passes. Any other field, including `kv_namespaces` and `queues`, is an error.
-  The objects of an R2 bucket are stored in the cluster's bucket. Each pod counts `ratelimits`
-  separately.
+  `kv_namespaces`, `r2_buckets`, `d1_databases`, `queues`, `workflows`, `triggers` (`crons`),
+  `secrets_store_secrets`, `ratelimits`, `assets`, and `no_bundle`. Some of these fields require
+  the `--experimental` flag, which the manifest passes. Any other field is an error. The objects
+  of an R2 bucket are stored in the cluster's bucket. KV stores values over 64 KiB in the cluster's
+  bucket and caches them on each pod. After a KV write on one pod, a pod that read the key before
+  can return the old value for up to that read's `cacheTtl`, 60 seconds by default. Each pod
+  counts `ratelimits` separately.
 - Convert a `wrangler.toml` file to `wrangler.jsonc`. The image doesn't read `wrangler.toml`.
 - Keep the `.wrangler` directory out of the image, as `app/.dockerignore` does.
 
@@ -231,7 +233,7 @@ project.
 The sample uses the following parts of workerd and Kubernetes:
 
 - **Image.** The app image is the workerd image with the project in `/app`. The workerd image
-  serves the project on port 8080, runs as a non-root user, and has no shell.
+  serves the project on port 8787, runs as a non-root user, and has no shell.
 - **Joining.** The `--cluster-addr=$(POD_IP):7000` flag makes each pod a member of the cluster. The
   pods listen for each other on port 7000 of their pod IP addresses, and they advertise that
   address to each other. The other cluster settings use their defaults, except the stop timeout,
@@ -295,6 +297,14 @@ To store the cluster's state in a replicated bucket instead of RustFS, do the fo
      contains `AWS_ACCESS_KEY_ID=`, `AWS_SECRET_ACCESS_KEY=`, and, optionally,
      `AWS_SESSION_TOKEN=` lines. It doesn't use the `[default]` format of the AWS CLI. The pods
      reread the file when it changes.
+
+     On Amazon EKS, you can use EKS Pod Identity instead of keys. Install the EKS Pod Identity
+     Agent add-on, which EKS Auto Mode includes. Associate an IAM role that can use the bucket with
+     the pods' service account: the sample's pods use the namespace's `default` service account
+     unless you set `serviceAccountName`. Then remove the `AWS_ACCESS_KEY_ID`,
+     `AWS_SECRET_ACCESS_KEY`, and `AWS_CREDENTIALS_FILE` variables, which take precedence. The pods
+     get the role's temporary keys from EKS and replace them before they expire, or sooner if S3
+     reports them as expired or invalid.
 
    - For Cloud Storage, set `WORKERD_CLUSTER_BUCKET` to
      <code>gs://<var>BUCKET</var>/<var>PREFIX</var></code>, and remove the `AWS_*` variables. The

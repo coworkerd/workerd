@@ -84,12 +84,17 @@ static v8::MaybeLocal<v8::String> newUtf8String(
 
 // Copies a V8 string into a Rust one. Lone surrogates become U+FFFD (rust::String::lossy), since
 // a rust::String must be valid UTF-8. Throws a KJ exception if the allocation fails.
+//
+// The view's characters are in the V8 sandbox, where another thread can rewrite them while
+// rust::String measures them and then converts them into a buffer of the measured size. So the
+// two-byte path copies them out first. rust::String::latin1 copies its own input.
 static ::rust::String toRustString(v8::Isolate* isolate, v8::Local<v8::String> str) {
   v8::String::ValueView view(isolate, str);
   if (view.is_one_byte()) {
     return ::rust::String::latin1(reinterpret_cast<const char*>(view.data8()), view.length());
   }
-  return ::rust::String::lossy(reinterpret_cast<const char16_t*>(view.data16()), view.length());
+  auto utf16 = kj::heapArray(reinterpret_cast<const char16_t*>(view.data16()), view.length());
+  return ::rust::String::lossy(utf16.begin(), utf16.size());
 }
 
 // Creates an interned V8 string from a Rust identifier name (rust::String or rust::Str). An
@@ -120,6 +125,12 @@ kj::Rc<Wrappable> Wrappable::allocate(size_t size, size_t align, uintptr_t& stor
 }
 
 Wrappable::~Wrappable() {
+  // A resource is a JavaScript heap object, so as for a C++ JSG object
+  // (workerd::jsg::Wrappable::maybeDeferDestruction()), a KJ I/O object it holds other than
+  // through an IoOwn aborts the process when the resource is destroyed: by a release under the
+  // lock or queued for it, by GC, or at isolate teardown. An IoOwn's destructor allows it.
+  kj::DisallowAsyncDestructorsScope disallow(
+      "JavaScript heap objects must not contain KJ I/O objects without a IoOwn"_kj);
   wrappable_invoke_drop(*this);
 }
 
@@ -512,6 +523,16 @@ void local_string_write_one_byte_v2(Isolate* isolate,
     uint8_t* buffer,
     int32_t flags) {
   local_as_ref_from_ffi<v8::String>(value)->WriteOneByte(isolate, offset, length, buffer, flags);
+}
+
+void local_string_value_view(Isolate* isolate,
+    const Local& value,
+    size_t data,
+    ::rust::Fn<void(size_t, size_t, uint32_t, bool)> callback) {
+  v8::String::ValueView view(isolate, local_as_ref_from_ffi<v8::String>(value));
+  auto characters = view.is_one_byte() ? reinterpret_cast<size_t>(view.data8())
+                                       : reinterpret_cast<size_t>(view.data16());
+  callback(data, characters, view.length(), view.is_one_byte());
 }
 
 size_t local_string_write_utf8_v2(
@@ -953,6 +974,12 @@ size_t local_array_buffer_get_backing_store(const Local& buffer) {
       local_as_ref_from_ffi<v8::ArrayBuffer>(buffer)->GetBackingStore()));
 }
 
+// Local<SharedArrayBuffer>
+size_t local_shared_array_buffer_get_backing_store(const Local& buffer) {
+  return reinterpret_cast<size_t>(new std::shared_ptr<v8::BackingStore>(
+      local_as_ref_from_ffi<v8::SharedArrayBuffer>(buffer)->GetBackingStore()));
+}
+
 // Local<WasmModuleObject>
 kj::Own<CompiledWasmModule> local_wasm_module_object_get_compiled_module(const Local& module) {
   return kj::heap(local_as_ref_from_ffi<v8::WasmModuleObject>(module)->GetCompiledModule());
@@ -989,7 +1016,7 @@ uintptr_t local_array_buffer_view_data(const Local& view, size_t& byte_length) {
 }
 
 Local local_array_buffer_view_get_buffer(Isolate* isolate, const Local& view) {
-  return to_ffi(local_as_ref_from_ffi<v8::ArrayBufferView>(view)->Buffer());
+  return to_ffi(local_as_ref_from_ffi<v8::ArrayBufferView>(view)->GetBuffer());
 }
 
 size_t local_array_buffer_view_element_size(const Local& view) {
@@ -1191,28 +1218,16 @@ bool unwrap_number(Isolate* isolate, Local value, double& result) {
 }
 
 namespace {
-// For an object already known to be a Rust resource wrapper, from the marker.
-// Anything else is an invariant violation and aborts.
-Wrappable& unwrapRustWrapper(Isolate* isolate, v8::Local<v8::Object> object) {
-  return *static_cast<Wrappable*>(::workerd::jsg::Wrappable::unwrapFromShimInRangeOrAbort(
-      isolate, object, ::workerd::jsg::kRustResourceWrappableTagRange));
-}
-
 // Creates no handles, so fast callbacks can use it without a HandleScope.
 kj::Maybe<Wrappable&> tryUnwrapRustWrappable(Isolate* isolate, v8::Local<v8::Value> v8_val) {
   // Non-object values (numbers, strings, booleans, etc.) are never wrapped resources.
   if (!v8_val->IsObject()) return kj::none;
-  auto v8_obj = v8_val.As<v8::Object>();
-  // Plain JS objects have no internal fields; check before reading to avoid V8 fatal error.
-  if (v8_obj->InternalFieldCount() < ::workerd::jsg::Wrappable::INTERNAL_FIELD_COUNT ||
-      v8_obj->GetAlignedPointerFromInternalField(
-          ::workerd::jsg::Wrappable::WRAPPABLE_TAG_FIELD_INDEX,
-          static_cast<v8::EmbedderDataTypeTag>(
-              ::workerd::jsg::Wrappable::WRAPPABLE_TAG_FIELD_INDEX)) !=
-          const_cast<uint16_t*>(&::workerd::jsg::Wrappable::WORKERD_RUST_WRAPPABLE_TAG)) {
-    return kj::none;
+  KJ_IF_SOME(wrappable,
+      ::workerd::jsg::Wrappable::tryUnwrapFromShimWithTag(
+          isolate, v8_val.As<v8::Object>(), ::workerd::jsg::kRustResourceWrappableTag)) {
+    return static_cast<Wrappable&>(wrappable);
   }
-  return unwrapRustWrapper(isolate, v8_obj);
+  return kj::none;
 }
 }  // namespace
 
@@ -1231,19 +1246,12 @@ const TraitObjectPtr* unwrap_resource_trait_object(Isolate* isolate, Local value
 }
 
 const TraitObjectPtr* unwrap_method_receiver(Isolate* isolate, Local value) {
-  // The receiver of a method registered with the type's Signature is a wrapper made from a Rust
-  // resource template, so this skips the marker check. A method callback registered without one
-  // gets any value, which is not found rather than aborting.
-  auto v8Value = local_from_ffi<v8::Value>(kj::mv(value));
-  if (!v8Value->IsObject()) return nullptr;
-  auto object = v8Value.As<v8::Object>();
-  // Object::Unwrap reads the CppHeap pointer slot of an API wrapper without checking that the
-  // object is one (V8 only DCHECKs it), and other objects keep other fields at that offset.
-  if (!object->IsApiWrapper()) return nullptr;
-  auto* wrappable = ::workerd::jsg::Wrappable::unwrapFromShim(
-      isolate, object, ::workerd::jsg::kRustResourceWrappableTagRange);
-  if (wrappable == nullptr) return nullptr;
-  return &static_cast<Wrappable*>(wrappable)->trait_object;
+  // A method callback registered without the type's Signature gets any value, which is not found
+  // rather than aborting.
+  KJ_IF_SOME(wrappable, tryUnwrapRustWrappable(isolate, local_from_ffi<v8::Value>(kj::mv(value)))) {
+    return &wrappable.trait_object;
+  }
+  return nullptr;
 }
 
 // Uses V8's Array::Iterate(), which is faster than indexed access. Iterate() opens HandleScopes of
@@ -1386,48 +1394,6 @@ void wrappable_init_unreferenced(Wrappable& wrappable, TraitObjectPtr ptr) {
 
 kj::Rc<Wrappable> wrappable_to_rc(Wrappable& wrappable) {
   return wrappable.toRc();
-}
-
-namespace {
-
-static_assert(sizeof(WrappableWeakRc) == sizeof(kj::WeakRc<Wrappable>) &&
-    alignof(WrappableWeakRc) == alignof(kj::WeakRc<Wrappable>));
-
-// A kj::WeakRc holds only its cell and referent pointers, so Rust may move its bytes.
-const kj::WeakRc<Wrappable>& weakRcFromFfi(const WrappableWeakRc& weak) {
-  return *reinterpret_cast<const kj::WeakRc<Wrappable>*>(&weak);
-}
-
-WrappableWeakRc weakRcToFfi(kj::WeakRc<Wrappable> weak) {
-  WrappableWeakRc result;
-  new (&result) kj::WeakRc<Wrappable>(kj::mv(weak));
-  return result;
-}
-
-}  // namespace
-
-WrappableWeakRc wrappable_downgrade(Wrappable& wrappable) {
-  return weakRcToFfi(wrappable.toWeakRc());
-}
-
-WrappableWeakRc wrappable_weak_clone(const WrappableWeakRc& weak) {
-  // clone() only adds a reference to the shared cell.
-  return weakRcToFfi(const_cast<kj::WeakRc<Wrappable>&>(weakRcFromFfi(weak)).clone());
-}
-
-bool wrappable_weak_is_alive(const WrappableWeakRc& weak) {
-  KJ_IF_SOME(wrappable, weakRcFromFfi(weak).tryGet()) {
-    return !wrappable.isCondemned();
-  }
-  return false;
-}
-
-kj::Maybe<kj::Rc<Wrappable>> wrappable_weak_upgrade(const WrappableWeakRc& weak) {
-  return weakRcFromFfi(weak).upgrade();
-}
-
-void wrappable_weak_drop(WrappableWeakRc& weak) {
-  reinterpret_cast<kj::WeakRc<Wrappable>*>(&weak)->~WeakRc();
 }
 
 void wrappable_add_strong_ref(Wrappable& wrappable) {

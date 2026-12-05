@@ -37,7 +37,7 @@ class V8System;
 
 // The bridge names kj's handler as kj-hyper's bridge does (kj-hyper/kj-hyper.h).
 namespace workerd::rust::kj_hyper {
-using WebSocketErrorHandler = kj::WebSocketErrorHandler;
+using kj::WebSocketErrorHandler;
 }
 
 namespace workerd::server {
@@ -48,6 +48,7 @@ struct ChannelFactory;
 struct SubrequestChannel;
 struct SpawnedTask;
 struct ActorClassChannel;
+struct DynamicChannels;
 struct ActorNamespaceHandle;
 struct ActorHooks;
 struct Committer;
@@ -66,8 +67,9 @@ using ActorLock = Worker::AsyncLock;
 // A `Worker::Actor::Id`: a 32-byte durable id, or an ephemeral name.
 using ActorIdHandle = Worker::Actor::Id;
 // The source of a dynamic worker, as `IoChannelFactory::loadIsolate()` receives it: the function
-// that fetches it. `factory_new_worker()` fetches the source and compiles the worker from it; the
-// capabilities in its `env` become the worker's own channel tables (`CompiledWorker::Impl`).
+// that fetches it. `factory_new_worker()` fetches the source and compiles the worker from it; its
+// global outbound and the capabilities in its `env` go into the server's channel table for the
+// worker (`DynamicChannels`).
 using DynamicSource = kj::Function<kj::Promise<DynamicWorkerSource>()>;
 // One request's metadata.
 using RequestMetadata = IoChannelFactory::SubrequestMetadata;
@@ -196,7 +198,7 @@ kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos);
 class OtlpExporter final {
  public:
   class Impl;
-  explicit OtlpExporter(kj::Rc<Impl> impl);
+  OtlpExporter(kj::Rc<Impl> impl, bool exportsLogs, double sampleRatio, kj::String instanceId);
   ~OtlpExporter() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(OtlpExporter);
 
@@ -204,19 +206,32 @@ class OtlpExporter final {
 
   kj::Rc<OtlpSpanExporter> addRef() const;
 
+  // Whether invocations export their logs too, the share of traces without an upstream sampling
+  // decision they export, and their resource's `service.instance.id`, if not empty.
+  const bool exportsLogs;
+  const double sampleRatio;
+  const kj::String instanceId;
+
  private:
   mutable kj::Rc<Impl> impl;
 };
 
-kj::Own<OtlpExporter> factory_new_otlp_exporter(
-    const WorkerFactory& factory, ::rust::Box<SubrequestChannel> collector);
+kj::Own<OtlpExporter> factory_new_otlp_exporter(const WorkerFactory& factory,
+    ::rust::Box<SubrequestChannel> collector,
+    ::rust::Str path,
+    bool exportLogs,
+    bool json,
+    double sampleRatio,
+    uint32_t batchDelayMs,
+    ::rust::Str instanceId);
 kj::Rc<OtlpSpanExporter> otlp_exporter_add_ref(const OtlpExporter& exporter);
 void otlp_exporter_unlink(const OtlpExporter& exporter);
 
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
     kj::Maybe<uint32_t> configService,
-    kj::Maybe<kj::Own<DynamicSource>> dynamicSource);
+    kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
+    DynamicChannels& dynamicChannels);
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService);
 
@@ -395,6 +410,11 @@ class SubrequestChannelHandle final: public IoChannelFactory::SubrequestChannel 
  public:
   explicit SubrequestChannelHandle(::rust::Box<server::SubrequestChannel> channel);
 
+  // The Rust handle of a channel the server made, as a dynamic worker's `env` hands it back to
+  // the server; unwrapping it yields the same Rust object, not a wrapper of a wrapper.
+  static kj::Maybe<::rust::Box<server::SubrequestChannel>> tryUnwrap(
+      IoChannelFactory::SubrequestChannel& channel);
+
   kj::Own<WorkerInterface> startRequest(IoChannelFactory::SubrequestMetadata metadata) override;
   kj::Promise<void> evictForTest(IoChannelFactory::EvictWebSocketMode mode) override;
   void requireAllowsTransfer() override;
@@ -422,8 +442,12 @@ class ActorClassChannelHandle final: public IoChannelFactory::ActorClassChannel 
   ::rust::Box<server::ActorClassChannel> channel;
 };
 
-kj::Rc<SubrequestChannelHandle> subrequest_channel_into_kj(::rust::Box<SubrequestChannel> channel);
-kj::Rc<ActorClassChannelHandle> actor_class_channel_into_kj(::rust::Box<ActorClassChannel> channel);
+// A channel of the server's as the runtime holds it: the C++ channel itself when the server stores
+// a C++ one, or else a handle that wraps the server's own.
+kj::Rc<IoChannelFactory::SubrequestChannel> subrequest_channel_into_kj(
+    ::rust::Box<SubrequestChannel> channel);
+kj::Rc<IoChannelFactory::ActorClassChannel> actor_class_channel_into_kj(
+    ::rust::Box<ActorClassChannel> channel);
 
 // =======================================================================================
 

@@ -211,6 +211,10 @@ pub mod ffi {
     }
 
     extern "Rust" {
+        /// Appends `data` to `vec` with one copy. `rust::Vec::push_back()` calls into Rust for
+        /// every element, which is slow for large byte buffers.
+        fn vec_u8_extend(vec: &mut Vec<u8>, data: &[u8]);
+
         /// Called from C++ Wrappable destructor to drop the Rust object in place.
         unsafe fn wrappable_invoke_drop(wrappable: Pin<&mut Wrappable>);
 
@@ -370,6 +374,7 @@ pub mod ffi {
             isolate: *mut Isolate,
             byte_length: usize,
         ) -> Local;
+        #[nothrow]
         pub unsafe fn array_buffer_new_with_mode(
             isolate: *mut Isolate,
             byte_length: usize,
@@ -385,6 +390,9 @@ pub mod ffi {
         pub unsafe fn local_array_buffer_contents(buffer: &Local, byte_length: &mut usize)
         -> usize;
         pub unsafe fn local_array_buffer_get_backing_store(buffer: &Local) -> usize;
+
+        // Local<SharedArrayBuffer>
+        pub unsafe fn local_shared_array_buffer_get_backing_store(buffer: &Local) -> usize;
 
         // Local<WasmModuleObject>
         pub unsafe fn local_wasm_module_object_get_compiled_module(
@@ -510,14 +518,20 @@ pub mod ffi {
         ) -> bool;
         // Coerce with ToString (`v8::Value::ToString()`), or return an empty handle if the
         // coercion threw, leaving the exception pending; see `call_into_js()`.
+        #[nothrow]
         pub unsafe fn local_value_to_string(isolate: *mut Isolate, value: Local) -> MaybeLocal;
         pub unsafe fn local_to_detail_string(isolate: *mut Isolate, value: &Local) -> MaybeLocal;
 
         // Local<String>
+        #[nothrow]
         pub unsafe fn local_string_length(value: &Local) -> i32;
+        #[nothrow]
         pub unsafe fn local_string_is_one_byte(value: &Local) -> bool;
+        #[nothrow]
         pub unsafe fn local_string_contains_only_one_byte(value: &Local) -> bool;
+        #[nothrow]
         pub unsafe fn local_string_utf8_length(isolate: *mut Isolate, value: &Local) -> usize;
+        #[nothrow]
         pub unsafe fn local_string_write_v2(
             isolate: *mut Isolate,
             value: &Local,
@@ -526,6 +540,7 @@ pub mod ffi {
             buffer: *mut u16,
             flags: i32,
         );
+        #[nothrow]
         pub unsafe fn local_string_write_one_byte_v2(
             isolate: *mut Isolate,
             value: &Local,
@@ -534,6 +549,16 @@ pub mod ffi {
             buffer: *mut u8,
             flags: i32,
         );
+        // Calls `callback(data, characters, length, one_byte)` with the address of the
+        // string's characters, flattening it first, from within a `v8::String::ValueView`. Not
+        // `#[nothrow]`, which can't take a function pointer.
+        pub unsafe fn local_string_value_view(
+            isolate: *mut Isolate,
+            value: &Local,
+            data: usize,
+            callback: fn(usize, usize, u32, bool),
+        );
+        #[nothrow]
         pub unsafe fn local_string_write_utf8_v2(
             isolate: *mut Isolate,
             value: &Local,
@@ -541,8 +566,11 @@ pub mod ffi {
             capacity: usize,
             flags: i32,
         ) -> usize;
+        #[nothrow]
         pub unsafe fn local_string_empty(isolate: *mut Isolate) -> Local;
+        #[nothrow]
         pub unsafe fn local_string_equals(lhs: &Local, rhs: &Local) -> bool;
+        #[nothrow]
         pub unsafe fn local_string_is_flat(value: &Local) -> bool;
         pub unsafe fn local_string_concat(
             isolate: *mut Isolate,
@@ -807,13 +835,8 @@ pub mod ffi {
         );
         pub unsafe fn wrappable_to_rc(wrappable: Pin<&mut Wrappable>) -> KjRc<Wrappable>;
 
-        pub unsafe fn wrappable_downgrade(wrappable: Pin<&mut Wrappable>) -> WrappableWeakRc;
-        pub unsafe fn wrappable_weak_clone(weak: &WrappableWeakRc) -> WrappableWeakRc;
-        pub unsafe fn wrappable_weak_is_alive(weak: &WrappableWeakRc) -> bool;
-        pub unsafe fn wrappable_weak_upgrade(weak: &WrappableWeakRc) -> KjMaybe<KjRc<Wrappable>>;
-        pub unsafe fn wrappable_weak_drop(weak: &mut WrappableWeakRc);
-
         pub unsafe fn wrappable_add_strong_ref(wrappable: Pin<&mut Wrappable>);
+        #[nothrow]
         pub unsafe fn wrappable_is_condemned(wrappable: &Wrappable) -> bool;
         pub unsafe fn wrappable_try_condemn(wrappable: Pin<&mut Wrappable>) -> bool;
         pub unsafe fn wrappable_remove_strong_ref(wrappable: Pin<&mut Wrappable>);
@@ -1147,13 +1170,6 @@ pub mod ffi {
         pub type_id_lo: usize,
         /// `TypeId::of::<R>()` high 64 bits.
         pub type_id_hi: usize,
-    }
-
-    /// A `kj::WeakRc<Wrappable>`, with its layout: the pointers to its weak cell and to the
-    /// Wrappable. Owned by a [`WrappableWeak`](super::WrappableWeak).
-    pub struct WrappableWeakRc {
-        cell: usize,
-        ptr: usize,
     }
 
     pub struct ConstructorDescriptor {
@@ -1691,6 +1707,27 @@ impl String {
     }
 }
 
+/// A string's characters, as [`Local::<String>::with_value_view`] reads them in place: Latin-1
+/// for a one-byte string, UTF-16 otherwise.
+#[derive(Clone, Copy, Debug)]
+pub enum StringView<'a> {
+    OneByte(&'a [u8]),
+    TwoByte(&'a [u16]),
+}
+
+/// A slice of the `length` elements at `data`, which may be null or dangling if `length` is 0.
+///
+/// # Safety
+/// If `length` is not 0, `data` must be aligned and valid for reads of `length` elements for
+/// `'a`.
+unsafe fn slice_or_empty<'a, T>(data: *const T, length: usize) -> &'a [T] {
+    if length == 0 {
+        return &[];
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { std::slice::from_raw_parts(data, length) }
+}
+
 #[derive(Debug)]
 pub struct Object;
 pub struct Function;
@@ -1711,6 +1748,7 @@ pub struct BigUint64Array;
 pub struct Uint8ClampedArray;
 pub struct ArrayBuffer;
 pub struct ArrayBufferView;
+pub struct SharedArrayBuffer;
 /// Marker for `v8::WasmModuleObject` handles: a `WebAssembly.Module`.
 pub struct WasmModuleObject;
 
@@ -2759,6 +2797,7 @@ impl_local_cast!(Promise: Object, Value; is_promise);
 impl_local_cast!(Array: Object, Value; is_array);
 impl_local_cast!(ArrayBuffer: Object, Value; is_array_buffer);
 impl_local_cast!(ArrayBufferView: Object, Value; is_array_buffer_view);
+impl_local_cast!(SharedArrayBuffer: Object, Value; is_shared_array_buffer);
 impl_local_cast!(WasmModuleObject: Object, Value; is_wasm_module_object);
 impl_local_cast!(TypedArray: ArrayBufferView, Object, Value; is_typed_array);
 impl_local_cast!(Uint8Array: TypedArray, ArrayBufferView, Object, Value; is_uint8_array);
@@ -3023,6 +3062,18 @@ impl ArrayBuffer {
         // JavaScript. The slice does not outlive `fill`.
         let result = fill(unsafe { buffer.as_mut_slice(lock) });
         Some((buffer, result))
+    }
+}
+
+impl Local<'_, SharedArrayBuffer> {
+    /// Returns the `BackingStore` of this `SharedArrayBuffer`, which keeps its memory alive
+    /// independently of this handle. Its bytes are shared: see [`BackingStore::as_slice`].
+    pub fn backing_store(&self) -> BackingStore {
+        // SAFETY: handle is valid within the current HandleScope; the returned pointer
+        // is a freshly heap-allocated shared_ptr that we uniquely own.
+        let ptr = unsafe { ffi::local_shared_array_buffer_get_backing_store(self.raw()) };
+        // SAFETY: the FFI guarantees a non-null pointer on success.
+        unsafe { BackingStore::from_raw(ptr) }
     }
 }
 
@@ -3967,6 +4018,79 @@ impl<'s> Local<'s, String> {
                 buffer.as_mut_ptr(),
                 flags.bits(),
             );
+        }
+    }
+
+    /// Calls `f` with the string's characters in place, as `v8::String::ValueView` reads them,
+    /// flattening the string first if it is not flat.
+    ///
+    /// `f` is not passed the `Lock` and cannot capture it, since `lock` is mutably borrowed for
+    /// this call, so it can neither run JavaScript nor allocate on the V8 heap, which could
+    /// collect garbage and move the characters.
+    pub fn with_value_view<F: FnOnce(StringView<'_>) -> R, R>(
+        &self,
+        lock: &mut Lock<'s>,
+        f: F,
+    ) -> R {
+        struct Call<F, R> {
+            f: Option<F>,
+            result: Option<std::thread::Result<R>>,
+        }
+
+        /// Runs the closure on the characters. Only `with_value_view` passes it, with the
+        /// address of its `Call`, to C++, so it is not an `unsafe fn` (which the bridge does not
+        /// accept for callbacks).
+        fn trampoline<F: FnOnce(StringView<'_>) -> R, R>(
+            data: usize,
+            characters: usize,
+            length: u32,
+            one_byte: bool,
+        ) {
+            // SAFETY: `data` was cast from `&raw mut Call` in `with_value_view`, which outlives
+            // the call.
+            let call = unsafe { &mut *(data as *mut Call<F, R>) };
+            let Some(f) = call.f.take() else {
+                unreachable!()
+            };
+            // A panic must not unwind into C++; it is resumed once the view is gone.
+            call.result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || {
+                    let length = length as usize;
+                    let view = if one_byte {
+                        let characters = characters as *const u8;
+                        // SAFETY: V8 keeps the `length` characters of the flat string alive and in
+                        // place for the duration of the view, during which nothing can allocate on
+                        // the V8 heap (see `with_value_view`).
+                        StringView::OneByte(unsafe { slice_or_empty(characters, length) })
+                    } else {
+                        let characters = characters as *const u16;
+                        assert!(characters.is_aligned(), "two-byte characters are aligned");
+                        // SAFETY: as above.
+                        StringView::TwoByte(unsafe { slice_or_empty(characters, length) })
+                    };
+                    f(view)
+                },
+            )));
+        }
+
+        let mut call = Call {
+            f: Some(f),
+            result: None,
+        };
+        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is open, which holds
+        // the flattened string; `call` outlives the call; `trampoline` matches its type.
+        unsafe {
+            ffi::local_string_value_view(
+                lock.isolate().as_ffi(),
+                self.raw(),
+                &raw mut call as usize,
+                trampoline::<F, R>,
+            );
+        }
+        match call.result {
+            Some(Ok(result)) => result,
+            Some(Err(payload)) => std::panic::resume_unwind(payload),
+            None => unreachable!(),
         }
     }
 
@@ -5383,6 +5507,10 @@ impl ffi::TraitObjectPtr {
     }
 }
 
+fn vec_u8_extend(vec: &mut Vec<u8>, data: &[u8]) {
+    vec.extend_from_slice(data);
+}
+
 unsafe fn wrappable_invoke_drop(wrappable: Pin<&mut ffi::Wrappable>) {
     // SAFETY: wrappable is valid and exclusively accessed (Pin<&mut>).
     // Clear data slots before drop to prevent re-entrant trace during destruction,
@@ -5979,9 +6107,7 @@ impl WrappableRc {
     /// The caller must hold the Wrappable's isolate lock, which guards the reference's count.
     pub(crate) fn downgrade(&self) -> WrappableWeak {
         WrappableWeak {
-            // SAFETY: the Wrappable is valid (guaranteed by KjRc lifetime).
-            handle: unsafe { ffi::wrappable_downgrade(self.as_pin_mut()) },
-            _not_send: PhantomData,
+            handle: self.handle.downgrade(),
         }
     }
 
@@ -6222,46 +6348,30 @@ impl WrappableRc {
     }
 }
 
-/// An owned `kj::WeakRc<Wrappable>`, made by [`WrappableRc::downgrade`].
+/// A weak reference to a Wrappable, made by [`WrappableRc::downgrade`].
 ///
 /// Its count is not atomic, so every operation, dropping included, needs the Wrappable's isolate
 /// lock, or must be the one thread that releases references once the isolate is disposed (see
 /// [`IsolateState`]).
+#[derive(Clone)]
 pub(crate) struct WrappableWeak {
-    handle: ffi::WrappableWeakRc,
-    _not_send: PhantomData<*const ()>,
+    handle: kj_rs::KjWeakRc<ffi::Wrappable>,
 }
 
 impl WrappableWeak {
-    /// Whether the Wrappable is alive.
+    /// Whether the Wrappable is alive and not condemned (see `wrappable_is_condemned`).
     pub(crate) fn is_alive(&self) -> bool {
-        // SAFETY: `handle` is a valid `kj::WeakRc`.
-        unsafe { ffi::wrappable_weak_is_alive(&self.handle) }
+        self.handle.try_get().is_some_and(|wrappable| {
+            // SAFETY: the Wrappable has not expired, and the caller holds its isolate lock, so
+            // nothing destroys it during the call.
+            !unsafe { ffi::wrappable_is_condemned(wrappable.as_ref()) }
+        })
     }
 
     /// Returns a strong reference to the Wrappable if it is alive.
     pub(crate) fn upgrade(&self) -> Option<WrappableRc> {
-        // SAFETY: `handle` is a valid `kj::WeakRc`.
-        let handle: Option<kj_rs::KjRc<ffi::Wrappable>> =
-            unsafe { ffi::wrappable_weak_upgrade(&self.handle) }.into();
-        handle.map(|handle| WrappableRc { handle })
-    }
-}
-
-impl Clone for WrappableWeak {
-    fn clone(&self) -> Self {
-        Self {
-            // SAFETY: `handle` is a valid `kj::WeakRc`.
-            handle: unsafe { ffi::wrappable_weak_clone(&self.handle) },
-            _not_send: PhantomData,
-        }
-    }
-}
-
-impl Drop for WrappableWeak {
-    fn drop(&mut self) {
-        // SAFETY: `handle` is a valid `kj::WeakRc`, not used after this.
-        unsafe { ffi::wrappable_weak_drop(&mut self.handle) };
+        // SAFETY: nothing calls `KjRc::get_mut` on a Wrappable (see `WrappableRc::as_pin_mut`).
+        unsafe { self.handle.upgrade() }.map(|handle| WrappableRc { handle })
     }
 }
 

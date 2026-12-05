@@ -3419,8 +3419,9 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
   TargetInfo getTargetInfo(Worker::Lock& lock, IoContext& ioCtx) override {
     jsg::Lock& js = lock;
 
-    auto handler = KJ_REQUIRE_NONNULL(lock.getExportedHandler(entrypointName, kj::mv(versionInfo),
-                                          kj::mv(props), ioCtx.getActor(), isDynamicDispatch),
+    auto handler = KJ_REQUIRE_NONNULL(
+        lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
+            ioCtx.getActor(), incomingRequest.getAccess(), isDynamicDispatch),
         "Failed to get handler to worker.");
 
     if (handler->missingSuperclass && wrapperModule == kj::none) {
@@ -3462,10 +3463,10 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
     // clang-format off
     TargetInfo targetInfo{
       .target = target,
-      .envCtx = handler->ctx.map([&](jsg::Ref<ExecutionContext>& execCtx) -> EnvCtx {
+      .envCtx = handler->ctx.map([&](exportedhandler::ExecutionContext& execCtx) -> EnvCtx {
         return {
           .env = handler->env.getHandle(js),
-          .ctx = lock.getWorker().getIsolate().getApi().wrapExecutionContext(js, execCtx.addRef()),
+          .ctx = execCtx.getHandle(js),
         };
       })
     };

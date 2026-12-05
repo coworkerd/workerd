@@ -475,11 +475,18 @@ class Socket: public jsg::Object {
 
   kj::Promise<kj::Own<kj::AsyncIoStream>> processConnection();
   jsg::Promise<void> maybeCloseWriteSide(jsg::Lock& js);
+  // Cancels the disconnect watcher once `closed` has been settled. The connection stays open, so
+  // writes still queued on the writable reach the peer.
+  void cancelDisconnectWatcher();
   jsg::Promise<void> closeImplOld(jsg::Lock& js);
   jsg::Promise<void> closeImplNew(jsg::Lock& js);
 
   // Helper method for handleProxyStatus implementations.
   void handleProxyError(jsg::Lock& js, kj::Exception e);
+
+  // Neutralizes the socket's streams when its connection is handed to another owner (startTls(),
+  // takeConnectionStream()), releasing their hold on the connection.
+  void detachStreams(jsg::Lock& js);
 
   void resolveFulfiller(jsg::Lock& js, kj::Maybe<kj::Exception> maybeErr) {
     KJ_IF_SOME(err, maybeErr) {

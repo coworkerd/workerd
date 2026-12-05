@@ -368,9 +368,9 @@ A value that isn't `Send` races in one of these ways:
   `thread_local!` or a task on its event loop. The next thread to take the lock clones, drops or
   writes through the field while the first uses its clone. `Arc<RefCell<_>>` races the same way,
   through the `RefCell`.
-- It is bound to a thread. A `KjOwn<io_context::SpanBuilder>` holds a `kj::Rc` shared with other
-  objects on its `IoContext`'s thread. Another thread that drops it, holding the isolate lock,
-  changes that count while the `IoContext`'s thread may too.
+- It is bound to a thread or an event loop. A bare `KjOwn` of a C++ `SpanBuilder` holds a
+  `kj::Rc` shared with other objects on its `IoContext`'s event loop. Another thread that drops
+  it, holding the isolate lock, changes that count while the loop's thread may too.
 - It reaches the guarded state without the lock. If a `jsg::Rc` could be dereferenced or cloned
   without one, a thread that holds the `Rc` but not the lock could read the resource or change
   its counts while the lock's holder does.
@@ -411,6 +411,10 @@ How the code keeps the rule:
 - A C++ object that a resource holds is `Send` only by an `unsafe impl` that says why the object
   belongs to no thread, as for `ffi::InspectorSession` (`src/rust/api/inspector.rs`) and
   `IoOwnedObject` (`src/workerd/io/io-context/ffi.rs`).
+- A KJ I/O object belongs to its event loop, so a resource holds one only through an `IoOwned`
+  (`src/workerd/io/io-context/lib.rs`). As for a C++ JSG object, destroying a resource that holds
+  one otherwise aborts the process, whichever thread destroys it: the C++ `Wrappable` that owns
+  a resource drops it under `kj::DisallowAsyncDestructorsScope` (`ffi.c++`).
 
 `Traced` is a safe trait: a hand-written `impl Traced` can't cause a data race, since the type
 must be `Send`. Its other duties, visiting every GC reference, following rule 2 and changing
@@ -1225,8 +1229,9 @@ and the rest, for which `ExceptionType::is_dom_exception()` is true) are shortha
 `DOMException`, as in `jsg_require!(..., AbortError, ...)`; `Error::new_dom_exception` takes any
 name, including `SyntaxError` and names that are no `ExceptionType`, such as `QuotaExceededError`.
 A C++ error that reaches Rust as a `kj::Exception` keeps its DOMException name, whatever it is, and
-`FromJS` for `Error` reads a JavaScript error as its class, even one whose `name` is a DOMException
-name. An `ErrorName` compares equal to the `ExceptionType` that is thrown the same way, so
+`FromJS` for `Error` reads a `DOMException` as one, with the name and message it was created with,
+and any other JavaScript error as its class, even one whose `name` is a DOMException name. An
+`ErrorName` compares equal to the `ExceptionType` that is thrown the same way, so
 `err.name == ExceptionType::TypeError` works. `Lock::dom_exception` creates a `DOMException` with
 any name, as C++ `jsg::Lock::domException()` does. Both create it through `jsg::newDOMException()`
 (Safety rules, rule 3), which needs the current context: while an exception or a termination is

@@ -2210,17 +2210,9 @@ class JsContext {
   Ref<T> object;
 };
 
-constexpr bool hasPublicVisitForGc_(...) {
-  return false;
-}
-template <typename T, typename = decltype(&T::visitForGc)>
-constexpr bool hasPublicVisitForGc_(T*) {
-  return true;
-}
-
 template <typename T>
 consteval bool hasPublicVisitForGc() {
-  return hasPublicVisitForGc_(static_cast<T*>(nullptr));
+  return requires { &T::visitForGc; };
 }
 
 // Opt-out for a type with no public `visitForGc()`, required by templates that would otherwise skip
@@ -2500,17 +2492,9 @@ class TracedOwn {
   v8::Isolate* visitedIn = nullptr;
 };
 
-constexpr bool isGcVisitable_(...) {
-  return false;
-}
-template <typename T, typename = decltype(kj::instance<GcVisitor>().visit(kj::instance<T&>()))>
-constexpr bool isGcVisitable_(T*) {
-  return true;
-}
-
 template <typename T>
 consteval bool isGcVisitable() {
-  return isGcVisitable_(static_cast<T*>(nullptr));
+  return requires { kj::instance<GcVisitor>().visit(kj::instance<T&>()); };
 }
 
 // TypeHandler translates between V8 values and local values for a particular type T.
@@ -3494,6 +3478,12 @@ class Lock {
   JS_V8_SYMBOLS(V)
 #undef V
 
+  // Runs a microtask checkpoint, then the extra checkpoints requested by
+  // requestExtraMicrotaskCheckpoint() until none is requested or execution terminates.
+  //
+  // V8 drops the queue when a microtask terminates execution. When an unhandledrejection listener
+  // does, the microtasks queued since the last checkpoint stay queued: the caller cancels them
+  // with terminateNextExecution() and another call, as IoContext does.
   JSG_MAY_RUN_JS void runMicrotasks();
 
   // Request an extra microtask checkpoint after the current one completes.

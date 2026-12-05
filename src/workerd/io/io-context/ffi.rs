@@ -6,10 +6,9 @@
 
 #![allow(
     unsafe_code,
-    reason = "the cxx bridge expands to unsafe FFI glue, io_callback_run() and reentry_fn_run() open \
-              a scope C++ has set up, the inspector call takes V8 handles, the trace span calls \
-              take literals that C++ does not copy, and IsolateWeakRef and AsyncResource \
-              are declared Send"
+    reason = "the cxx bridge expands to unsafe FFI glue, io_callback_run(), reentry_fn_run() and \
+              run_in_context_start() open a scope C++ has set up, the inspector call takes V8 \
+              handles, the trace span calls take literals that C++ does not copy, and IsolateWeakRef and AsyncResource are declared Send"
 )]
 
 use std::any::Any;
@@ -95,6 +94,12 @@ pub mod bridge {
         fn io_context_require_current(id: u64) -> Result<()>;
         fn io_context_now(id: u64) -> Result<i64>;
         fn io_context_write_logfwdr(id: u64, channel: u32, message: &[u8]) -> Result<()>;
+        fn io_context_write_logfwdr_with(
+            id: u64,
+            channel: u32,
+            message: Box<LogfwdrMessage>,
+        ) -> Result<()>;
+        fn io_context_new_analytics_engine_request(id: u64) -> Result<()>;
         fn io_context_await_io_and_run(
             id: u64,
             future: Box<IoFuture>,
@@ -190,7 +195,92 @@ pub mod bridge {
         ) -> Result<bool>;
     }
 
-    /// How `io_callback_run()` ended.
+    #[namespace = "workerd::rust::worker"]
+    unsafe extern "C++" {
+        include!("workerd/rust/worker/ffi.rs.h");
+
+        type ScheduledResult = worker::ffi::bridge::ScheduledResult;
+    }
+
+    #[namespace = "kj::rust"]
+    unsafe extern "C++" {
+        include!("workerd/rust/kj/ffi.h");
+
+        type TaskSet = kj::io::ffi::TaskSet;
+    }
+
+    // `IoContext::IncomingRequest` (`io/io-context.h`), and the calls on it that Rust makes, as
+    // C++ has them. The code that delivers an event holds the request and makes the calls.
+    unsafe extern "C++" {
+        include!("workerd/io/io-context/ffi.h");
+
+        type IncomingRequest;
+
+        /// `IncomingRequest::delivered(eventType, NO, location)`, for the location in `file`,
+        /// `function`, `line` and `column`. C++ copies `event_type`.
+        ///
+        /// # Safety
+        /// `file` and `function` are static NUL-terminated strings with their NUL, which C++
+        /// keeps as the request's `kj::SourceLocation`.
+        unsafe fn incoming_request_delivered(
+            request: Pin<&mut IncomingRequest>,
+            event_type: &[u8],
+            file: &[u8],
+            function: &[u8],
+            line: u32,
+            column: u32,
+        ) -> Result<()>;
+        /// Tells the request's tracer, if it has one, that the event is a scheduled event for
+        /// `scheduled_time` and the cron pattern `cron`.
+        fn incoming_request_set_scheduled_event_info(
+            request: Pin<&mut IncomingRequest>,
+            scheduled_time: KjDate,
+            cron: &[u8],
+        ) -> Result<()>;
+        /// Tells the request's tracer, if it has one, that the event is a custom event.
+        fn incoming_request_set_custom_event_info(request: Pin<&mut IncomingRequest>)
+        -> Result<()>;
+        /// The C++ work that a run does before it calls Rust.
+        type RunPrelude;
+
+        /// `context.addWaitUntil(context.run(...))` on the request's `IoContext`, running
+        /// `prelude`, then `run` with the handles `prelude` returns, under the Perfetto span that
+        /// `prelude` names, in the request's trace scope.
+        fn incoming_request_run_in_wait_until(
+            request: Pin<&mut IncomingRequest>,
+            prelude: KjOwn<RunPrelude>,
+            run: Box<RunInContext>,
+        ) -> Result<()>;
+        /// The promise of a run that `incoming_request_run()` started.
+        type RunPromise;
+
+        /// `context.run(...)` on the request's `IoContext`, running `prelude` and `run` as
+        /// `incoming_request_run_in_wait_until()` does. Returns the run's promise, which fails as
+        /// that task does. Fails with what `run()` throws when it is called.
+        fn incoming_request_run(
+            request: Pin<&mut IncomingRequest>,
+            prelude: KjOwn<RunPrelude>,
+            run: Box<RunInContext>,
+        ) -> Result<KjOwn<RunPromise>>;
+        /// Waits for the run of `promise`.
+        async fn run_promise_wait(promise: KjOwn<RunPromise>) -> Result<()>;
+        /// `IncomingRequest::drain(waitUntilTasks, self)`.
+        fn incoming_request_drain(
+            request: KjOwn<IncomingRequest>,
+            wait_until_tasks: Pin<&mut TaskSet>,
+        ) -> Result<()>;
+        /// `IncomingRequest::finishScheduled(self)`. An exception that it throws fails the future.
+        async fn incoming_request_finish_scheduled(
+            request: KjOwn<IncomingRequest>,
+        ) -> Result<ScheduledResult>;
+    }
+
+    // Dropping a `KjOwn` of them is generated here, where they are declared.
+    impl KjOwn<IncomingRequest> {}
+    impl KjOwn<RunPrelude> {}
+    impl KjOwn<RunPromise> {}
+
+    /// How `io_callback_run()` or `run_in_context_start()` ended.
     enum IoCallbackOutcome {
         Succeeded,
         /// The callback failed, leaving an exception pending, or a termination.
@@ -228,6 +318,22 @@ pub mod bridge {
     }
 
     extern "Rust" {
+        /// The function that `incoming_request_run_in_wait_until()` or `incoming_request_run()`
+        /// runs, then the future it returned.
+        type RunInContext;
+
+        /// # Safety
+        /// C++ calls this once, from `IoContext::run()`, with the isolate locked, a context
+        /// entered and a `HandleScope` open, which outlive the call and hold `handles`.
+        unsafe fn run_in_context_start(
+            isolate: usize,
+            run: &mut RunInContext,
+            handles: &[Local],
+        ) -> Result<IoCallbackOutcome>;
+        async fn run_in_context_wait(run: Box<RunInContext>) -> Result<()>;
+    }
+
+    extern "Rust" {
         type IoFuture;
         type IoOutput;
         type IoCallback;
@@ -239,6 +345,10 @@ pub mod bridge {
         fn aborted(self: &AbortCallback, exception: KjException);
 
         type WaitUntilFuture;
+
+        /// Builds a message for `io_context_write_logfwdr_with()`.
+        type LogfwdrMessage;
+        fn logfwdr_message_build(message: Box<LogfwdrMessage>) -> Result<Vec<u8>>;
 
         async fn io_future_wait(future: Box<IoFuture>) -> Box<IoOutput>;
         async fn wait_until_future_wait(future: Box<WaitUntilFuture>) -> Result<()>;
@@ -261,11 +371,11 @@ unsafe impl Send for bridge::IsolateWeakRef {}
 
 // SAFETY: an `AsyncResource` holds only a `kj::Arc<AsyncTracker>` and an id. `AsyncTracker`'s
 // methods, which `settle()` and the destructor call, are `const` and may be called on any thread:
-// on a thread other than the tracker's own, they do nothing but count the call
-// (`AsyncTracker::onOwnerThread()`). `kj::Arc` is atomically refcounted, so the reference may be
-// released on any thread. Releasing the last one there destroys only a closed tracker, whose
-// sinks are gone: the IoContext holds a reference until `OwnedAsyncTracker` closes the tracker
-// on its own thread.
+// off the tracker's event loop, they do nothing but count the call (`AsyncTracker::onOwnerLoop()`).
+// `kj::Arc` is atomically refcounted, so the reference may be released on any thread. Releasing
+// the last one there never runs or destroys sinks off-loop: `OwnedAsyncTracker` closes the
+// tracker on its event loop, and `~AsyncTracker()` leaks the Rust tracker if it was ever closed
+// or destroyed unclosed off-loop.
 unsafe impl Send for bridge::AsyncResource {}
 
 /// The exception `watcher`'s request was aborted with, if it was aborted after the watcher
@@ -354,7 +464,7 @@ pub struct IoOutput(Box<dyn Any + Send>);
 
 /// What [`IoCallback`] calls.
 pub type IoCallbackFn =
-    Box<dyn for<'s> FnOnce(&mut jsg::Lock<'s>, Box<dyn Any + Send>) -> jsg::Result<()>>;
+    Box<dyn for<'s> FnOnce(&mut jsg::Lock<'s>, Box<dyn Any + Send>) -> jsg::Result<()> + Send>;
 
 /// The callback that `IoContext::await_io_and_run()` runs with the output of its future.
 pub struct IoCallback(pub IoCallbackFn);
@@ -385,15 +495,19 @@ async fn wait_until_future_wait(future: Box<WaitUntilFuture>) -> Result<(), cxx:
 }
 
 /// The future that the function of a `ReentryCallback` returns, with its output type erased. KJ
-/// polls it on the thread of the `IoContext`, so it need not be `Send`.
-pub type ReentryFuture = Pin<Box<dyn Future<Output = Result<Box<dyn Any>, cxx::KjException>>>>;
+/// polls it on the event loop of the `IoContext`, which may move between OS threads, so it and its
+/// output are `Send`.
+pub type ReentryFuture =
+    Pin<Box<dyn Future<Output = Result<Box<dyn Any + Send>, cxx::KjException>> + Send>>;
 
 /// The function of a `ReentryCallback`, with its output type erased. It finds the `IoContext`
 /// itself, which `IoContext::run()` has made current.
-pub type ReentryFnBox = Box<dyn for<'s> FnMut(&mut jsg::Lock<'s>) -> jsg::Result<ReentryFuture>>;
+pub type ReentryFnBox =
+    Box<dyn for<'s> FnMut(&mut jsg::Lock<'s>) -> jsg::Result<ReentryFuture> + Send>;
 
 /// See `bridge::ReentryFn`. C++ holds it in the `IoContext`, as a `ReverseIoOwn`, and runs and drops
-/// it only on the thread of the `IoContext`, so it need not be `Send`.
+/// it only on the event loop of the `IoContext`, which may move between OS threads, so it is
+/// `Send`.
 pub struct ReentryFn(pub ReentryFnBox);
 
 /// See `bridge::ReentryCall`.
@@ -401,8 +515,8 @@ pub struct ReentryCall {
     /// The future of the function, once `reentry_fn_run()` has started it.
     pub future: Option<ReentryFuture>,
     /// Where `reentry_call_wait()` puts the future's output, for the `ReentryCallFuture` of the
-    /// call. Both run on the thread of the `IoContext`.
-    pub output: Rc<Cell<Option<Box<dyn Any>>>>,
+    /// call. Both run on the event loop of the `IoContext`.
+    pub output: Rc<Cell<Option<Box<dyn Any + Send>>>>,
 }
 
 /// Runs `function` for `call`, from a `ReentryCallback` in `IoContext::run()`, with the isolate
@@ -440,6 +554,27 @@ async fn reentry_call_wait(call: Box<ReentryCall>) -> Result<(), cxx::KjExceptio
     Ok(())
 }
 
+/// What `IoContext::write_logfwdr_with()` builds its message with. C++ drops it, unbuilt, if the
+/// `IoContext` is destroyed before the output gate opens.
+pub struct LogfwdrMessage(pub Box<dyn FnOnce() -> Vec<u8>>);
+
+/// Builds `message`. A panic fails the write, rather than unwinding into C++.
+#[expect(
+    clippy::boxed_local,
+    reason = "C++ owns a Rust type only through a Box"
+)]
+fn logfwdr_message_build(message: Box<LogfwdrMessage>) -> Result<Vec<u8>, cxx::KjError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(message.0)).map_err(|payload| {
+        cxx::KjError::new(
+            cxx::KjExceptionType::Failed,
+            format!(
+                "building a logfwdr message panicked: {}",
+                panic_message(&*payload)
+            ),
+        )
+    })
+}
+
 /// The message of a panic with `payload`, as `cxx::panic_message()` reads it.
 pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
     cxx::panic_message(payload).unwrap_or("<non-string panic payload>")
@@ -465,4 +600,244 @@ unsafe fn io_callback_run(
         }
     })
     .unwrap_or(bridge::IoCallbackOutcome::Panicked)
+}
+
+/// Where Rust code delivered a request.
+///
+/// It is the `kj::SourceLocation` that `IoContext::IncomingRequest::delivered()` records, which
+/// the "no current `IncomingRequest`" warnings report. Made by
+/// [`delivered_location!`](crate::delivered_location).
+pub struct DeliveredLocation {
+    pub file: &'static std::ffi::CStr,
+    pub function: &'static std::ffi::CStr,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// The [`DeliveredLocation`] of the macro's caller, as a `&'static DeliveredLocation`.
+///
+/// Its function is the caller's module path, since Rust has no name for the enclosing function.
+#[macro_export]
+macro_rules! delivered_location {
+    () => {
+        const {
+            &$crate::DeliveredLocation {
+                file: match ::std::ffi::CStr::from_bytes_with_nul(concat!(file!(), "\0").as_bytes())
+                {
+                    Ok(file) => file,
+                    Err(_) => panic!("a file name contains a NUL"),
+                },
+                function: match ::std::ffi::CStr::from_bytes_with_nul(
+                    concat!(module_path!(), "\0").as_bytes(),
+                ) {
+                    Ok(function) => function,
+                    Err(_) => panic!("a module path contains a NUL"),
+                },
+                line: line!(),
+                column: column!(),
+            }
+        }
+    };
+}
+
+/// `IoContext::IncomingRequest::delivered(eventType)`, for `event_type`, such as `"scheduled"`.
+///
+/// The event type names the request's async trace resource, and `location` is recorded as where
+/// the request was delivered.
+///
+/// # Errors
+/// Fails with the exception that `delivered()` throws.
+pub fn incoming_request_delivered(
+    request: Pin<&mut bridge::IncomingRequest>,
+    event_type: &str,
+    location: &'static DeliveredLocation,
+) -> Result<(), cxx::KjException> {
+    // SAFETY: a `DeliveredLocation`'s strings are static `CStr`s, passed with their NUL.
+    unsafe {
+        bridge::incoming_request_delivered(
+            request,
+            event_type.as_bytes(),
+            location.file.to_bytes_with_nul(),
+            location.function.to_bytes_with_nul(),
+            location.line,
+            location.column,
+        )
+    }
+}
+
+/// How the function that [`incoming_request_run_in_wait_until`] runs fails.
+#[derive(Debug)]
+pub enum RunError {
+    /// A JavaScript error, which the run throws, unless it stands for an exception that is
+    /// pending (see [`jsg::Error::is_pending`]). `IoContext::run()` then fails with the exception,
+    /// which it logs as uncaught.
+    Js(jsg::Error),
+    /// A KJ exception, as a C++ call fails with, which `IoContext::run()` fails with unchanged,
+    /// unless a JavaScript exception or a termination is pending. That one must keep propagating
+    /// (see AGENTS.md), so the run fails with it, as for [`RunError::Js`], and the KJ exception
+    /// is dropped.
+    Kj(cxx::KjException),
+}
+
+impl From<jsg::Error> for RunError {
+    fn from(err: jsg::Error) -> Self {
+        Self::Js(err)
+    }
+}
+
+impl From<cxx::KjException> for RunError {
+    fn from(err: cxx::KjException) -> Self {
+        Self::Kj(err)
+    }
+}
+
+/// The future that the function of a [`RunInContext`] returns. KJ polls it on the thread of the
+/// `IoContext`, so it need not be `Send`.
+type RunInContextFuture = Pin<Box<dyn Future<Output = Result<(), cxx::KjException>>>>;
+
+/// The function of a [`RunInContext`], which receives the handles of its prelude.
+type RunInContextFn = Box<
+    dyn for<'s> FnOnce(
+        &mut jsg::Lock<'s>,
+        &[v8::Local<'s, v8::Value>],
+    ) -> Result<RunInContextFuture, RunError>,
+>;
+
+/// See `bridge::RunInContext`. C++ runs and drops it only on the thread of the `IoContext`, so it
+/// need not be `Send`.
+pub struct RunInContext {
+    /// The function, until `run_in_context_start()` runs it.
+    function: Option<RunInContextFn>,
+    /// The future of the function, once `run_in_context_start()` has started it.
+    future: Option<RunInContextFuture>,
+}
+
+/// `context.addWaitUntil(context.run(...))` on the `IoContext` of `request`, as C++ starts an
+/// event's handler.
+///
+/// In a waitUntil task of the request, in `IoContext::run()`, with the isolate locked, under the
+/// Perfetto span that `prelude` names (`RunPrelude::spanName()`) and in the request's trace scope
+/// (`IoContext::makeRequestTraceScope()`), runs the C++ `prelude`, then `f` with the handles that
+/// `prelude` returns, then waits for the future that `f` returns, outside the lock. `prelude` is
+/// the C++ work that a C++ event's lambda does before the call that `f` stands for, such as
+/// finding the exported handler. It runs before Rust holds the lock, and an exception that it
+/// throws fails the run as one that C++ code throws.
+///
+/// The task fails with the error that `f` fails with, as [`RunError`] describes, or with the
+/// future's. If `f` panics, the panic terminates execution (`jsg::catch_panic()`) and the task
+/// fails with a KJ exception.
+///
+/// # Errors
+/// Fails with the exception that keeps the task from being added.
+pub fn incoming_request_run_in_wait_until<F>(
+    request: Pin<&mut bridge::IncomingRequest>,
+    prelude: kj_rs::KjOwn<bridge::RunPrelude>,
+    f: impl for<'s> FnOnce(&mut jsg::Lock<'s>, &[v8::Local<'s, v8::Value>]) -> Result<F, RunError>
+    + 'static,
+) -> Result<(), cxx::KjException>
+where
+    F: Future<Output = Result<(), cxx::KjException>> + 'static,
+{
+    bridge::incoming_request_run_in_wait_until(request, prelude, Box::new(RunInContext::new(f)))
+}
+
+/// `context.run(...)` on the `IoContext` of `request`, as C++ runs an event's handler whose
+/// result it waits for.
+///
+/// Starts the run when called: runs `prelude` and `f` as
+/// [`incoming_request_run_in_wait_until`] does, once `IoContext::run()` has the isolate lock.
+/// Returns the future for the run, which waits for the future that `f` returns, outside the lock,
+/// and doesn't borrow `request`. Dropping it cancels the run.
+///
+/// The future fails with the error that `f` fails with, as [`RunError`] describes, or with the
+/// future's, or with the exception that `prelude` throws. If `f` panics, the panic terminates
+/// execution (`jsg::catch_panic()`) and the run fails with a KJ exception.
+///
+/// # Errors
+/// Fails with the exception that `run()` throws when it is called, as when `request` is not the
+/// current request of its `IoContext`.
+pub fn incoming_request_run<F>(
+    request: Pin<&mut bridge::IncomingRequest>,
+    prelude: kj_rs::KjOwn<bridge::RunPrelude>,
+    f: impl for<'s> FnOnce(&mut jsg::Lock<'s>, &[v8::Local<'s, v8::Value>]) -> Result<F, RunError>
+    + 'static,
+) -> Result<impl Future<Output = Result<(), cxx::KjException>> + 'static, cxx::KjException>
+where
+    F: Future<Output = Result<(), cxx::KjException>> + 'static,
+{
+    let promise = bridge::incoming_request_run(request, prelude, Box::new(RunInContext::new(f)))?;
+    Ok(bridge::run_promise_wait(promise))
+}
+
+impl RunInContext {
+    fn new<F, G>(f: G) -> Self
+    where
+        F: Future<Output = Result<(), cxx::KjException>> + 'static,
+        G: for<'s> FnOnce(&mut jsg::Lock<'s>, &[v8::Local<'s, v8::Value>]) -> Result<F, RunError>
+            + 'static,
+    {
+        let function: RunInContextFn = Box::new(move |lock: &mut jsg::Lock<'_>, handles| {
+            let future: RunInContextFuture = Box::pin(f(lock, handles)?);
+            Ok(future)
+        });
+        Self {
+            function: Some(function),
+            future: None,
+        }
+    }
+}
+
+/// Runs the function of `run` on `handles`, from `incoming_request_run_in_wait_until()` or
+/// `incoming_request_run()` in `IoContext::run()`, after its prelude, and keeps the future it
+/// returns for `run_in_context_wait()`. An error is thrown, so that C++ fails the run with
+/// `Failed`, unless it is a KJ exception, which C++ throws on as if it had not passed through Rust.
+/// A KJ exception while a JavaScript exception or a termination is pending fails the run with
+/// `Failed` too, so that the pending one keeps propagating.
+unsafe fn run_in_context_start(
+    isolate: usize,
+    run: &mut RunInContext,
+    handles: &[bridge::Local],
+) -> Result<bridge::IoCallbackOutcome, cxx::KjException> {
+    let Some(function) = run.function.take() else {
+        unreachable!("C++ runs the function once")
+    };
+    let scope = std::pin::pin!(
+        // SAFETY: C++ calls this with the isolate locked, a context entered and a HandleScope
+        // open, which outlive the scope.
+        unsafe { jsg::CallbackScope::new(isolate as *mut v8::ffi::Isolate) }
+    );
+    jsg::catch_panic(scope, |lock| {
+        // SAFETY: C++ passes handles in the HandleScope that the scope is in.
+        let handles: Vec<v8::Local<'_, v8::Value>> = handles
+            .iter()
+            .map(|&handle| unsafe { v8::Local::from_ffi(handle) })
+            .collect();
+        match function(lock, &handles) {
+            Ok(future) => {
+                run.future = Some(future);
+                Ok(bridge::IoCallbackOutcome::Succeeded)
+            }
+            Err(RunError::Js(err)) => {
+                lock.throw_exception(&err);
+                Ok(bridge::IoCallbackOutcome::Failed)
+            }
+            Err(RunError::Kj(exception)) => {
+                if lock.is_execution_terminating() || lock.has_pending_exception() {
+                    Ok(bridge::IoCallbackOutcome::Failed)
+                } else {
+                    Err(exception)
+                }
+            }
+        }
+    })
+    .unwrap_or(Ok(bridge::IoCallbackOutcome::Panicked))
+}
+
+/// Waits for the future that `run_in_context_start()` kept. A panic is handled as in
+/// `io_future_wait()`.
+async fn run_in_context_wait(run: Box<RunInContext>) -> Result<(), cxx::KjException> {
+    let Some(future) = run.future else {
+        unreachable!("C++ waits only once run_in_context_start() succeeded")
+    };
+    future.await
 }

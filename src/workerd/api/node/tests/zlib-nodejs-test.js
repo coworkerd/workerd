@@ -439,6 +439,37 @@ export const constantsTest = {
   },
 };
 
+export const constantsShapeTest = {
+  test() {
+    const { constants } = zlib;
+    assert.strictEqual(Object.getPrototypeOf(constants), Object.prototype);
+    assert.ok(Object.isExtensible(constants));
+    const keys = Object.keys(constants);
+    assert.strictEqual(keys.length, 172);
+    assert.deepStrictEqual(keys.slice(0, 3), [
+      'Z_NO_FLUSH',
+      'Z_PARTIAL_FLUSH',
+      'Z_SYNC_FLUSH',
+    ]);
+    assert.deepStrictEqual(keys.slice(-2), [
+      'ZSTD_error_noForwardProgress_destFull',
+      'ZSTD_error_noForwardProgress_inputEmpty',
+    ]);
+    for (const key of keys) {
+      const desc = Object.getOwnPropertyDescriptor(constants, key);
+      assert.strictEqual(typeof desc.value, 'number', key);
+      assert.strictEqual(desc.writable, false, key);
+      assert.strictEqual(desc.enumerable, true, key);
+      assert.strictEqual(desc.configurable, false, key);
+    }
+    assert.strictEqual(constants.ZLIB_VERNUM > 0, true);
+    assert.strictEqual(constants.DEFLATE, 1);
+    assert.strictEqual(constants.ZSTD_DECOMPRESS, constants.ZSTD_DECODE);
+    assert.strictEqual(zlib.Z_MAX_CHUNK, 128 * 1024 * 1024);
+    assert.strictEqual(zlib.BROTLI_DECODER_ERROR_UNREACHABLE, -31);
+  },
+};
+
 // This test makes sure constants can be accessed from the zlib module directly
 // This is supported by NodeJS, but is deprecated.
 export const constantsDirectlyUnderZlibTest = {
@@ -1875,10 +1906,11 @@ export const zipBombTest = {
     const zlib_bomb_1 = zlib.inflateSync(zlib_bomb_2);
 
     // Would be 1 GB, if we let it
-    assert.throws(
-      () => zlib.inflateSync(zlib_bomb_1),
-      new RangeError('Memory limit exceeded')
-    );
+    assert.throws(() => zlib.inflateSync(zlib_bomb_1), {
+      name: 'RangeError',
+      code: 'ERR_BUFFER_TOO_LARGE',
+      message: 'Cannot create a Buffer larger than 134217728 bytes',
+    });
   },
 };
 
@@ -2240,7 +2272,10 @@ export const maxOutputLength = {
       zlib.brotliDecompress(encoded, { maxOutputLength: 64 }, (err) => {
         assert.strictEqual(err.name, 'RangeError');
         assert.strictEqual(err.code, 'ERR_BUFFER_TOO_LARGE');
-        assert.match(err.message, /Memory limit exceeded/);
+        assert.match(
+          err.message,
+          /^Cannot create a Buffer larger than 64 bytes$/
+        );
         resolve();
       });
       await promise;
@@ -3073,5 +3108,51 @@ export const oneShotErrorCodes = {
       name: 'RangeError',
       code: 'ERR_OUT_OF_RANGE',
     });
+  },
+};
+
+// The sync functions write into a buffer that grows 40 KiB at a time up to maxOutputLength. A
+// maxOutputLength the output fits in, but that leaves less than that much room after a full
+// buffer, used to fail with "Memory limit exceeded". adm-zip passes an entry's exact size.
+export const maxOutputLengthAfterBufferGrowth = {
+  test() {
+    for (const size of [40961, 50000, 100000, 200000]) {
+      const original = Buffer.alloc(size);
+      for (let i = 0; i < size; i++) original[i] = (i * 7 + (i >> 9)) & 0xff;
+      for (const [compress, decompress, options] of [
+        [zlib.deflateRawSync, zlib.inflateRawSync, { level: 1 }],
+        [zlib.deflateSync, zlib.inflateSync, { level: 1 }],
+        [zlib.gzipSync, zlib.gunzipSync, { level: 1 }],
+        [
+          zlib.brotliCompressSync,
+          zlib.brotliDecompressSync,
+          { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 1 } },
+        ],
+      ]) {
+        const compressed = compress(original, options);
+        for (const maxOutputLength of [size, size + 1, size + 20000]) {
+          // equals() rather than deepStrictEqual(), which takes about a second per buffer of
+          // this size under TSan.
+          assert(
+            decompress(compressed, { maxOutputLength }).equals(original),
+            `${decompress.name}, ${size} bytes, maxOutputLength ${maxOutputLength}`
+          );
+        }
+        assert.throws(
+          () => decompress(compressed, { maxOutputLength: size - 1 }),
+          { name: 'RangeError', code: 'ERR_BUFFER_TOO_LARGE' },
+          `${decompress.name}, ${size} bytes, maxOutputLength ${size - 1}`
+        );
+      }
+      // Compression output is bounded the same way.
+      const compressed = zlib.deflateSync(original, { level: 0 });
+      assert.strictEqual(
+        zlib.deflateSync(original, {
+          level: 0,
+          maxOutputLength: compressed.length,
+        }).length,
+        compressed.length
+      );
+    }
   },
 };

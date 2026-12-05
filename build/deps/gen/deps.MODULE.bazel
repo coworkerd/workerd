@@ -5,7 +5,17 @@ http = use_extension("@//:build/exts/http.bzl", "http")
 git_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
 
 # ada-url
-bazel_dep(name = "ada-url", version = "4.0.0.bcr.1")
+bazel_dep(name = "ada-url")
+archive_override(
+    module_name = "ada-url",
+    build_file = "//:build/BUILD.ada-url",
+    remote_file_integrity = {"MODULE.bazel": "sha256-dYHxb5k8VTA9klzm7pSKfP0nWPsK72HUfbOzS4gD0rc="},
+    remote_file_urls = {"MODULE.bazel": ["https://raw.githubusercontent.com/bazelbuild/bazel-central-registry/refs/heads/main/modules/ada-url/4.1.0/MODULE.bazel"]},
+    sha256 = "d87de673260243306f2a20d3a761de7cca8119b9491ac6b4ccdb3c88d731ef5c",
+    strip_prefix = "",
+    type = "zip",
+    url = "https://github.com/ada-url/ada/releases/download/v4.1.1/singleheader.zip",
+)
 
 # boringssl
 bazel_dep(name = "boringssl", repo_name = "ssl")
@@ -27,10 +37,10 @@ bazel_dep(name = "brotli", version = "1.2.1")
 # capnp-cpp
 http.archive(
     name = "capnp-cpp",
-    sha256 = "a3e0399efb7661a08629d086a46f50d19cef9df0df6f4312bc3cd06b30da4424",
-    strip_prefix = "capnproto-capnproto-bd9bff3/c++",
+    sha256 = "70fba593549e696c1f9c1b2dc298d693cdd1610fb97f1e7b45415c778e5cec51",
+    strip_prefix = "capnproto-capnproto-976ea9c/c++",
     type = "tgz",
-    url = "https://github.com/capnproto/capnproto/tarball/bd9bff30ef39c0d990698be2efc1fdd56f03c8e7",
+    url = "https://github.com/capnproto/capnproto/tarball/976ea9c5b7bd2f8bbac822bdfb82d1141cc49275",
 )
 use_repo(http, "capnp-cpp")
 
@@ -38,7 +48,7 @@ use_repo(http, "capnp-cpp")
 git_repository(
     name = "com_googlesource_chromium_icu",
     build_file = "@v8//:bazel/BUILD.icu",
-    commit = "2a51536dfb3b448bdf3dae70c782ea2879c90904",
+    commit = "b09986242cfb165b9111ade98be6b042ef973b86",
     patch_cmds = [
         "find source -name BUILD.bazel | xargs rm",
     ],

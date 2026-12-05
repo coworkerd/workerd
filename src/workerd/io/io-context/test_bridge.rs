@@ -37,7 +37,7 @@ use io_context::SpanBuilder;
 use jsg::FromJS;
 use jsg::ToJS;
 use jsg::v8;
-use kj_rs::KjRc;
+use kj_rs::LoopChecked;
 
 /// C++ receives an error as an exception whose description is the `jsg::Error`'s name and
 /// message.
@@ -90,6 +90,28 @@ mod ffi {
         Ran,
         /// It was dropped without running.
         Dropped,
+    }
+
+    /// How the function that the last `run_in_wait_until()` runs ends.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RunEnding {
+        /// The function returns a future that succeeds.
+        Succeed,
+        /// The function fails with a JavaScript error.
+        Throw,
+        /// The function fails with a KJ exception.
+        FailWithKj,
+        /// The function throws a JavaScript exception, which stays pending, and then fails with a
+        /// KJ exception.
+        FailWithKjWhilePending,
+        /// The function panics.
+        PanicInFunction,
+        /// The future that the function returns panics.
+        PanicInFuture,
+        /// The prelude throws a JavaScript exception, so the function never runs.
+        PreludeThrows,
+        /// The future that the function returns never completes.
+        Pend,
     }
 
     /// How the callback of the last `await_promise()` ends once its future has a value.
@@ -176,10 +198,18 @@ mod ffi {
         Panic,
     }
 
-    #[namespace = "workerd::api::channel_interop"]
+    #[namespace = "workerd::io_context"]
     unsafe extern "C++" {
-        include!("workerd/api/channel-interop/ffi.h");
-        type SubrequestChannel = channel_interop::SubrequestChannel;
+        include!("workerd/io/io-context/ffi.h");
+
+        type IncomingRequest = io_context::IncomingRequest;
+        type RunPrelude = io_context::RunPrelude;
+    }
+
+    #[namespace = "workerd::io_channels"]
+    unsafe extern "C++" {
+        include!("workerd/io/io-channels/ffi.h");
+        type SubrequestChannel = io_channels::ffi::SubrequestChannel;
     }
 
     unsafe extern "C++" {
@@ -189,15 +219,29 @@ mod ffi {
         fn record_await_context();
         fn record_drop_context();
         fn keep_channel(channel: KjRc<SubrequestChannel>);
+        fn new_run_prelude(throws: bool) -> KjOwn<RunPrelude>;
     }
 
     extern "Rust" {
+        fn deliver_from_rust(request: Pin<&mut IncomingRequest>) -> Result<String>;
         unsafe fn await_and_record_async_context(isolate: usize) -> Result<()>;
         fn register_probe_module(registry: Pin<&mut ModuleRegistry>);
         fn register_failing_module(registry: Pin<&mut ModuleRegistry>);
         fn register_terminating_module(registry: Pin<&mut ModuleRegistry>);
         fn take_probe_observation() -> ProbeObservation;
         unsafe fn await_released(isolate: usize, ending: AwaitEnding) -> Result<()>;
+        fn run_in_wait_until(request: Pin<&mut IncomingRequest>, ending: RunEnding) -> Result<()>;
+        /// A run that `incoming_request_run()` started.
+        type StartedRun;
+        fn start_run_in_context(
+            request: Pin<&mut IncomingRequest>,
+            ending: RunEnding,
+        ) -> Result<Box<StartedRun>>;
+        async fn wait_started_run(run: Box<StartedRun>) -> Result<()>;
+        fn run_observation() -> AwaitObservation;
+        fn run_future_done() -> bool;
+        fn run_future_dropped() -> bool;
+        fn run_handle() -> f64;
         fn release_await(value: i32);
         fn release_await_from_thread(value: i32);
         fn await_observation() -> AwaitObservation;
@@ -254,6 +298,14 @@ mod ffi {
         unsafe fn now_nanos(isolate: usize) -> Result<i64>;
         fn now_in_current_request_nanos() -> Result<i64>;
         unsafe fn write_logfwdr(isolate: usize, channel: u32, message: &[u8]) -> Result<()>;
+        unsafe fn write_logfwdr_with(
+            isolate: usize,
+            channel: u32,
+            message: &[u8],
+            panic: bool,
+        ) -> Result<()>;
+        fn logfwdr_build_times() -> Vec<i64>;
+        unsafe fn new_analytics_engine_request(isolate: usize) -> Result<()>;
 
         /// A `ReentryCallback`, as a crate that hands one to C++ wraps it.
         type HeldReentryCallback;
@@ -286,6 +338,21 @@ mod ffi {
         fn channel_conversion_context() -> u64;
 
     }
+}
+
+/// Delivers `request` from Rust, as an event's code does, and returns the location it records as
+/// where the request was delivered, as `kj::SourceLocation` prints it.
+fn deliver_from_rust(request: Pin<&mut ffi::IncomingRequest>) -> Result<String> {
+    let location = io_context::delivered_location!();
+    io_context::incoming_request_delivered(request, "test-event", location)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    Ok(format!(
+        "{}:{}:{} in {}",
+        location.file.to_string_lossy(),
+        location.line,
+        location.column,
+        location.function.to_string_lossy()
+    ))
 }
 
 /// In a request, terminates execution, then calls `IoContext::add_wait_until()` and
@@ -359,6 +426,54 @@ unsafe fn write_logfwdr(isolate: usize, channel: u32, message: &[u8]) -> Result<
     jsg::callback_scope!(unsafe let lock, isolate as *mut v8::ffi::Isolate);
     IoContext::current(lock)
         .and_then(|context| context.write_logfwdr(channel, message))
+        .map_err(|err| to_io(&err))
+}
+
+thread_local! {
+    /// For each message that `write_logfwdr_with()` built, the request's clock as the build read
+    /// it, in nanoseconds since the Unix epoch, or -1 if there was no current request.
+    static LOGFWDR_BUILD_TIMES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `IoContext::current()?.write_logfwdr_with(channel, ...)`, building a copy of `message`, or
+/// panicking if `panic` is set. Each build is recorded for `logfwdr_build_times()`.
+unsafe fn write_logfwdr_with(
+    isolate: usize,
+    channel: u32,
+    message: &[u8],
+    panic: bool,
+) -> Result<()> {
+    // SAFETY: see the module documentation.
+    jsg::callback_scope!(unsafe let lock, isolate as *mut v8::ffi::Isolate);
+    let message = message.to_vec();
+    let build = move || {
+        let nanos = IoContext::now_in_current_request().map_or(-1, |now| {
+            let nanos = now
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            i64::try_from(nanos).unwrap_or(i64::MAX)
+        });
+        LOGFWDR_BUILD_TIMES.with_borrow_mut(|times| times.push(nanos));
+        assert!(!panic, "the build was told to panic");
+        message
+    };
+    IoContext::current(lock)
+        .and_then(|context| context.write_logfwdr_with(channel, build))
+        .map_err(|err| to_io(&err))
+}
+
+/// Takes what `write_logfwdr_with()` has recorded since this was last called.
+fn logfwdr_build_times() -> Vec<i64> {
+    LOGFWDR_BUILD_TIMES.take()
+}
+
+/// `IoContext::current()?.new_analytics_engine_request()`.
+unsafe fn new_analytics_engine_request(isolate: usize) -> Result<()> {
+    // SAFETY: see the module documentation.
+    jsg::callback_scope!(unsafe let lock, isolate as *mut v8::ffi::Isolate);
+    IoContext::current(lock)
+        .and_then(|context| context.new_analytics_engine_request())
         .map_err(|err| to_io(&err))
 }
 
@@ -495,6 +610,157 @@ unsafe fn await_released(isolate: usize, ending: ffi::AwaitEnding) -> Result<()>
             })
         })
         .map_err(|err| to_io(&err))
+}
+
+/// What the function of the last `run_in_wait_until()` did, as an `AwaitObservation`.
+static RUN_OBSERVATION: AtomicU8 = AtomicU8::new(ffi::AwaitObservation::Pending.repr);
+/// Whether the future of the last `run_in_wait_until()` has completed.
+static RUN_FUTURE_DONE: AtomicBool = AtomicBool::new(false);
+/// Whether the future of the last run was dropped before it completed.
+static RUN_FUTURE_DROPPED: AtomicBool = AtomicBool::new(false);
+/// The number that the function of the last `run_in_wait_until()` received from its prelude.
+static RUN_HANDLE: Mutex<f64> = Mutex::new(0.0);
+
+/// Sets the run observation to `Dropped` when dropped while it is still `Pending`, that is, if the
+/// function holding it never ran.
+struct RunDropObserver;
+
+impl Drop for RunDropObserver {
+    fn drop(&mut self) {
+        let _ = RUN_OBSERVATION.compare_exchange(
+            ffi::AwaitObservation::Pending.repr,
+            ffi::AwaitObservation::Dropped.repr,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+/// Outside the lock, runs a function in a waitUntil task of `request` with
+/// `io_context::incoming_request_run_in_wait_until()`, after a C++ prelude that returns the number
+/// 42, or throws if `ending` says so. The function records that it ran, the number and the
+/// `IoContext` it runs in, then ends as `ending` says.
+fn run_in_wait_until(
+    request: Pin<&mut io_context::IncomingRequest>,
+    ending: ffi::RunEnding,
+) -> Result<()> {
+    let prelude = start_run(ending);
+    io_context::incoming_request_run_in_wait_until(request, prelude, run_function(ending))
+        .map_err(|exception| std::io::Error::other(exception.to_string()))
+}
+
+/// The future of a run that `incoming_request_run()` started.
+struct StartedRun(RunFuture);
+
+/// As `run_in_wait_until()`, with `io_context::incoming_request_run()`, which starts the run before
+/// this returns. Fails as `incoming_request_run()` does when it is called.
+fn start_run_in_context(
+    request: Pin<&mut io_context::IncomingRequest>,
+    ending: ffi::RunEnding,
+) -> Result<Box<StartedRun>> {
+    let prelude = start_run(ending);
+    let run = io_context::incoming_request_run(request, prelude, run_function(ending))
+        .map_err(|exception| std::io::Error::other(exception.to_string()))?;
+    Ok(Box::new(StartedRun(Box::pin(run))))
+}
+
+/// Completes once the function's future of `run` has, and fails as the run does.
+async fn wait_started_run(run: Box<StartedRun>) -> Result<()> {
+    run.0
+        .await
+        .map_err(|exception| std::io::Error::other(exception.to_string()))
+}
+
+/// Resets what the run records, and returns its prelude.
+fn start_run(ending: ffi::RunEnding) -> kj_rs::KjOwn<ffi::RunPrelude> {
+    RUN_OBSERVATION.store(ffi::AwaitObservation::Pending.repr, Ordering::SeqCst);
+    RUN_FUTURE_DONE.store(false, Ordering::SeqCst);
+    RUN_FUTURE_DROPPED.store(false, Ordering::SeqCst);
+    *RUN_HANDLE.lock().unwrap_or_else(PoisonError::into_inner) = 0.0;
+    ffi::new_run_prelude(ending == ffi::RunEnding::PreludeThrows)
+}
+
+/// The future that the function of a run returns.
+type RunFuture = Pin<Box<dyn Future<Output = std::result::Result<(), cxx::KjException>>>>;
+
+/// The function of a run: see `run_in_wait_until()`.
+fn run_function(
+    ending: ffi::RunEnding,
+) -> impl for<'s> FnOnce(
+    &mut jsg::Lock<'s>,
+    &[v8::Local<'s, v8::Value>],
+) -> std::result::Result<RunFuture, io_context::RunError>
++ 'static {
+    let observer = RunDropObserver;
+    move |lock, handles| {
+        let _observer = observer;
+        ffi::record_await_context();
+        RUN_OBSERVATION.store(ffi::AwaitObservation::Ran.repr, Ordering::SeqCst);
+        let [handle] = handles else {
+            panic!("the prelude returned {} handles", handles.len())
+        };
+        *RUN_HANDLE.lock().unwrap_or_else(PoisonError::into_inner) = f64::from_js(lock, *handle)?;
+        match ending {
+            ffi::RunEnding::Throw => {
+                return Err(jsg::Error::new_type_error("the function threw").into());
+            }
+            ffi::RunEnding::FailWithKj => {
+                return Err(io_context::RunError::Kj(
+                    kj::failed!("jsg.Error: the function failed").into(),
+                ));
+            }
+            ffi::RunEnding::FailWithKjWhilePending => {
+                lock.throw_exception(&jsg::Error::new_type_error("the pending exception"));
+                return Err(io_context::RunError::Kj(
+                    kj::failed!("jsg.Error: the dropped failure").into(),
+                ));
+            }
+            ffi::RunEnding::PanicInFunction => panic!("the function panicked"),
+            _ => {}
+        }
+        let future: RunFuture = Box::pin(async move {
+            let dropped = RunFutureDropObserver;
+            if ending == ffi::RunEnding::Pend {
+                std::future::pending::<()>().await;
+            }
+            std::mem::forget(dropped);
+            assert!(
+                ending != ffi::RunEnding::PanicInFuture,
+                "the future panicked"
+            );
+            RUN_FUTURE_DONE.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        Ok(future)
+    }
+}
+
+fn run_handle() -> f64 {
+    *RUN_HANDLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run_observation() -> ffi::AwaitObservation {
+    ffi::AwaitObservation {
+        repr: RUN_OBSERVATION.load(Ordering::SeqCst),
+    }
+}
+
+fn run_future_done() -> bool {
+    RUN_FUTURE_DONE.load(Ordering::SeqCst)
+}
+
+fn run_future_dropped() -> bool {
+    RUN_FUTURE_DROPPED.load(Ordering::SeqCst)
+}
+
+/// Sets `RUN_FUTURE_DROPPED` when dropped, that is, if the future of a run holding it is dropped
+/// while it waits; the future forgets it once the wait is over.
+struct RunFutureDropObserver;
+
+impl Drop for RunFutureDropObserver {
+    fn drop(&mut self) {
+        RUN_FUTURE_DROPPED.store(true, Ordering::SeqCst);
+    }
 }
 
 thread_local! {
@@ -1407,7 +1673,7 @@ fn reentry_function_dropped() -> bool {
 /// A `ReentryCallback` whose output is the channel of the `Fetcher` its function resolves, as
 /// `WorkerLoader.get()`'s takes a dynamic Worker's outbound channels from the code it resolves,
 /// held as `HeldReentryCallback` holds its callback.
-struct HeldChannelReentryCallback(ReentryCallback<KjRc<SubrequestChannel>>);
+struct HeldChannelReentryCallback(ReentryCallback<LoopChecked<SubrequestChannel>>);
 
 /// How many times the conversion of a `make_channel_reentry_callback()` callback has run.
 static CHANNEL_CONVERSION_RUNS: AtomicU32 = AtomicU32::new(0);
@@ -1417,7 +1683,7 @@ static CHANNEL_CONVERSION_CONTEXT: AtomicU64 = AtomicU64::new(0);
 
 /// In a request, makes a reentry callback whose function calls `function`, a JavaScript function
 /// in the caller's scope, and converts the value of the promise it returns with
-/// `IoContext::await_js_local()`, from a `Fetcher` into its channel, taken to keep past the
+/// `IoContext::await_js_with_context()`, from a `Fetcher` into its channel, taken to keep past the
 /// request, recording the `IoContext` the conversion runs in.
 unsafe fn make_channel_reentry_callback(
     isolate: usize,
@@ -1434,14 +1700,18 @@ unsafe fn make_channel_reentry_callback(
             context.make_reentry_callback_weak(move |lock, context| {
                 let result = function.as_local(lock).call(lock, None, &[])?;
                 let promise = v8::Promise::resolved(lock, result)?;
-                context.await_js_local(lock, promise, |lock, context, value| {
+                context.await_js_with_context(lock, promise, |lock, context, value| {
                     ffi::record_await_context();
                     CHANNEL_CONVERSION_CONTEXT.store(context.as_ffi(), Ordering::SeqCst);
                     CHANNEL_CONVERSION_RUNS.fetch_add(1, Ordering::SeqCst);
                     let fetcher = jsg_cpp::Ref::<Fetcher>::from_js(lock, value)?;
                     let channel = fetcher.get(lock).subrequest_channel(lock, context)?;
                     // Kept past the request, as Worker Loader keeps a dynamic Worker's outbound.
-                    channel.require_allows_transfer(lock)
+                    let channel = channel.require_allows_transfer(lock)?;
+                    // SAFETY: a `SubrequestChannel` is `kj::Refcounted`, so it and every reference
+                    // to it belong to this IoContext's event loop, and it ties nothing to the OS
+                    // thread.
+                    Ok(unsafe { LoopChecked::new(channel) })
                 })
             })
         })
@@ -1453,7 +1723,10 @@ unsafe fn make_channel_reentry_callback(
 async unsafe fn call_channel_reentry_callback(
     callback: &HeldChannelReentryCallback,
 ) -> std::result::Result<(), cxx::KjException> {
-    ffi::keep_channel(callback.0.call().await?);
+    let Ok(channel) = callback.0.call().await?.into_inner() else {
+        unreachable!("the call completes on its IoContext's event loop")
+    };
+    ffi::keep_channel(channel.into_kj());
     Ok(())
 }
 
@@ -1478,7 +1751,9 @@ mod execution_context {
 
     /// `ctx.waitUntil()`, `ctx.passThroughOnException()` and `ctx.abort()`, implemented as a Rust
     /// `ExecutionContext` would implement them, for `request-ops-test.c++` to compare with the C++
-    /// `ExecutionContext`.
+    /// `ExecutionContext`. The shipped Rust `ExecutionContext` (src/workerd/api/execution-context)
+    /// depends on this crate, so this test can't use it; keep these three methods the same as
+    /// its.
     #[jsg_resource(name = "ExecutionContext")]
     struct RustExecutionContext;
 

@@ -93,6 +93,7 @@ wd_cc_library(
     # TODO(cleanup): Fix this.
     srcs = [
         "async-trace-promises.c++",
+        "entrypoint-invocation.c++",
         "features.c++",
         "hibernation-manager.c++",
         "io-channels.c++",
@@ -109,6 +110,7 @@ wd_cc_library(
     ] + ["//src/workerd/api:srcs"],
     hdrs = [
         "async-trace-promises.h",
+        "entrypoint-invocation.h",
         "hibernation-manager.h",
         "io-channels.h",
         "io-context.h",
@@ -133,6 +135,7 @@ wd_cc_library(
         "//src/workerd/api:crypto-crc-impl",
         "//src/workerd/api:crypto-endianness",
         "//src/workerd/api:data-url",
+        "//src/workerd/api:mimetype-js",
         "//src/workerd/api/node:exceptions",
         "//src/workerd/util:abortable",
         "//src/workerd/util:completion-membrane",
@@ -431,6 +434,7 @@ wd_cc_library(
     deps = [
         "//src/rust/async-trace",
         "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
     ],
 )
 
@@ -521,6 +525,9 @@ wd_cc_library(
     srcs = ["worker-entrypoint.c++"],
     hdrs = ["worker-entrypoint.h"],
     implementation_deps = [
+        "//src/workerd/io/entrypoint",
+        "//src/workerd/io/entrypoint:ffi",
+        "//src/workerd/util:autogate",
         "//src/workerd/util:perfetto",
         "//src/workerd/util:strings",
     ],
@@ -529,6 +536,14 @@ wd_cc_library(
         ":io",
         "//src/workerd/util:strong-bool",
     ],
+)
+
+wd_cc_library(
+    name = "on-hibernate-event",
+    srcs = ["on-hibernate-event.c++"],
+    hdrs = ["on-hibernate-event.h"],
+    visibility = ["//visibility:public"],
+    deps = [":io"],
 )
 
 wd_cc_library(
@@ -634,8 +649,9 @@ wd_cc_embed(
 )
 
 # Maximum compatibility date that can safely be set using code compiled from this repo. Set to
-# 7 days beyond the release date so that users can set their compat date to today even if
-# they're running a workerd release from a few days ago.
+# 14 days beyond the release date so that users can set their compat date to today even if
+# they're running a workerd release from a few days ago: a release reaches npm only once it has
+# rolled out to Cloudflare, some days after its release date.
 #
 # Note that the production Cloudflare Workers upload API always accepts any date up to the current
 # date regardless of this constant, on the assumption that Cloudflare is always running the latest
@@ -705,7 +721,10 @@ kj_test(
 
 kj_test(
     src = "async-trace-test.c++",
-    deps = [":async-trace"],
+    deps = [
+        ":async-trace",
+        "@capnp-cpp//src/kj:kj-async",
+    ],
 )
 
 kj_test(
@@ -801,6 +820,7 @@ kj_test(
     src = "trace-stream-test.c++",
     deps = [
         ":io",
+        "//src/workerd/tests:test-fixture",
     ],
 )
 
@@ -808,6 +828,35 @@ kj_test(
     src = "invocation-span-test.c++",
     deps = [
         ":invocation-span",
+        ":span-test-util",
+        "//src/workerd/util:thread-scopes",
+    ],
+)
+
+wd_cc_library(
+    name = "span-test-util",
+    testonly = True,
+    hdrs = ["span-test-util.h"],
+    deps = [":trace"],
+)
+
+kj_test(
+    src = "otlp-span-submitter-test.c++",
+    deps = [
+        ":invocation-span",
+        ":otlp-span-submitter",
+        ":span-test-util",
+        "//src/opentelemetry:otlp_cc_proto",
+        "//src/workerd/util:thread-scopes",
+        "@protobuf//:differencer",
+    ],
+)
+
+kj_test(
+    src = "invocation-span-time-test.c++",
+    deps = [
+        ":invocation-span",
+        ":span-test-util",
         "//src/workerd/util:thread-scopes",
     ],
 )
@@ -937,13 +986,18 @@ kj_test(
 kj_test(
     src = "worker-entrypoint-test.c++",
     deps = [
+        ":bench_capnp",
         ":worker-entrypoint",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-io",
     ],
 )
 
+# Each of its cases sets up a fresh TestFixture, whose bootstrap installs the TypeScript streams
+# under the @all-autogates variant; in an ASan build the cases take more than 15 s in all, a
+# medium test's whole timeout.
 kj_test(
+    size = "large",
     src = "hibernation-manager-test.c++",
     deps = [
         ":io",
@@ -955,6 +1009,7 @@ kj_test(
     src = "incoming-request-test.c++",
     deps = [
         ":io",
+        ":on-hibernate-event",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -1017,6 +1072,11 @@ kj_test(
         ":io",
         "//src/workerd/tests:test-fixture",
     ],
+)
+
+kj_test(
+    src = "io-timers-test.c++",
+    deps = [":io"],
 )
 
 kj_test(

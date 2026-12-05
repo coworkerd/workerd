@@ -78,14 +78,6 @@ struct TraitObjectPtr {
 };
 #endif
 
-#ifndef CXXBRIDGE1_STRUCT_workerd$rust$jsg$WrappableWeakRc
-#define CXXBRIDGE1_STRUCT_workerd$rust$jsg$WrappableWeakRc
-struct WrappableWeakRc {
-  uintptr_t cell;
-  uintptr_t ptr;
-};
-#endif
-
 // A Wrappable subclass for Rust objects.
 //
 // Lives on the KJ heap (via kj::Refcounted through Wrappable) and integrates
@@ -116,12 +108,6 @@ class Wrappable: public ::workerd::jsg::Wrappable {
   // Returns a new kj::Rc reference to this Wrappable.
   kj::Rc<Wrappable> toRc() {
     return addRefToThis();
-  }
-
-  // Returns a new kj::WeakRc reference to this Wrappable, which expires when the last kj::Rc
-  // reference is dropped, before the Wrappable and its Rust object are destroyed.
-  kj::WeakRc<Wrappable> toWeakRc() {
-    return addWeakToThis();
   }
 
   // Records the object Rust moved into the storage, and adds the first strong reference.
@@ -173,17 +159,11 @@ void wrappable_init(Wrappable& wrappable, TraitObjectPtr ptr);
 void wrappable_init_unreferenced(Wrappable& wrappable, TraitObjectPtr ptr);
 kj::Rc<Wrappable> wrappable_to_rc(Wrappable& wrappable);
 
-// A jsg::Weak holds a kj::WeakRc<Wrappable> as a WrappableWeakRc, which has its layout. Like the
-// kj::Rc of a jsg::Rc, its count is not atomic, and Rust's IsolateState serializes its release.
-WrappableWeakRc wrappable_downgrade(Wrappable& wrappable);
-WrappableWeakRc wrappable_weak_clone(const WrappableWeakRc& weak);
-bool wrappable_weak_is_alive(const WrappableWeakRc& weak);
-kj::Maybe<kj::Rc<Wrappable>> wrappable_weak_upgrade(const WrappableWeakRc& weak);
-void wrappable_weak_drop(WrappableWeakRc& weak);
 void wrappable_add_strong_ref(Wrappable& wrappable);
 // Whether a collection found the Wrappable unreachable and is sweeping it (see
-// jsg::Wrappable::isCondemned()). wrappable_weak_is_alive() and Weak::upgrade refuse such a
-// Wrappable; wrappable_try_condemn also condemns it, as C++ WeakRef::tryAddRef() does.
+// jsg::Wrappable::isCondemned()). A jsg::Weak, which holds a kj::WeakRc<Wrappable>, refuses such a
+// Wrappable in is_alive and upgrade; wrappable_try_condemn also condemns it, as C++
+// WeakRef::tryAddRef() does.
 bool wrappable_is_condemned(const Wrappable& wrappable);
 bool wrappable_try_condemn(Wrappable& wrappable);
 void wrappable_remove_strong_ref(Wrappable& wrappable);
@@ -347,6 +327,12 @@ void local_string_write_v2(Isolate* isolate,
     uint32_t length,
     uint16_t* buffer,
     int32_t flags);
+// Calls `callback(data, characters, length, oneByte)` with the address of the string's
+// characters, from within a v8::String::ValueView, which flattens the string first.
+void local_string_value_view(Isolate* isolate,
+    const Local& value,
+    size_t data,
+    ::rust::Fn<void(size_t, size_t, uint32_t, bool)> callback);
 void local_string_write_one_byte_v2(Isolate* isolate,
     const Local& value,
     uint32_t offset,
@@ -558,6 +544,9 @@ uint8_t* local_array_buffer_data(const Local& buffer);
 // its byte length.
 uintptr_t local_array_buffer_contents(const Local& buffer, size_t& byteLength);
 size_t local_array_buffer_get_backing_store(const Local& buffer);
+
+// Local<SharedArrayBuffer>
+size_t local_shared_array_buffer_get_backing_store(const Local& buffer);
 
 // Local<WasmModuleObject>
 kj::Own<CompiledWasmModule> local_wasm_module_object_get_compiled_module(const Local& module);

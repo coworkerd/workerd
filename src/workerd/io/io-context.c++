@@ -243,7 +243,6 @@ IoContext::IoContext(ThreadContext& thread,
       id(nextId()),
       threadId(getThreadId()),
       deleteQueue(kj::arc<DeleteQueue>()),
-      reverseIoOwnValidity(kj::arc<ReverseIoOwnValidity>()),
       timeoutManager(kj::heap<TimeoutManagerImpl>()),
       waitUntilTasks(*this),
       tasks(*this),
@@ -1033,7 +1032,7 @@ IoContext::~IoContext() noexcept(false) {
   }
 
   // Invalidate ReverseIoOwn instances before destroying their backing OwnedObjects.
-  reverseIoOwnValidity->invalidate();
+  deleteQueue.queue->reverseIoOwnValidity->invalidate();
 
   // Kill the sentinel so that no weak references can refer to this IoContext anymore.
   selfRef->invalidate();
@@ -1909,6 +1908,13 @@ void IoContext::runImpl(Runnable& runnable,
           tryCatch.Reset();
           // Ensure we don't pump the message loop in this case
           gotTermination = true;
+
+          // V8 drops the queue when a microtask terminates, but not when an unhandledrejection
+          // listener does: listeners run once the queue is empty, and may have queued microtasks
+          // since. Cancel those as above, or they would run in whatever enters the isolate next.
+          js.terminateNextExecution();
+          js.runMicrotasks();
+          tryCatch.Reset();
         }
       }
 

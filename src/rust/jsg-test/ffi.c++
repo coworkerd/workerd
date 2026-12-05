@@ -25,6 +25,7 @@
 
 #include <capnp/message.h>
 #include <kj/common.h>
+#include <kj/exception.h>
 #include <kj/map.h>
 
 using namespace kj_rs;
@@ -458,6 +459,14 @@ int64_t external_memory(Isolate* isolate) {
   return ::rust::String(serialized.begin(), serialized.size());
 }
 
+kj::Own<TestAsyncObject> new_test_async_object() {
+  return kj::heap<TestAsyncObject>();
+}
+
+void print_stack_trace_on_crash() {
+  kj::printStackTraceOnCrash();
+}
+
 size_t rust_wrappable_size() {
   return sizeof(::workerd::rust::jsg::Wrappable);
 }
@@ -467,7 +476,7 @@ size_t rust_wrappable_size() {
   tmpl->SetInternalFieldCount(::workerd::jsg::Wrappable::INTERNAL_FIELD_COUNT);
   auto obj = ::workerd::jsg::check(tmpl->NewInstance(isolate->GetCurrentContext()));
 
-  // Set the C++ wrappable tag (NOT the Rust tag) to simulate a C++ JSG object
+  // Set C++ JSG's internal-field marker without wrapping the object.
   auto tagAddress = const_cast<uint16_t*>(&::workerd::jsg::Wrappable::WORKERD_WRAPPABLE_TAG);
   obj->SetAlignedPointerInInternalField(::workerd::jsg::Wrappable::WRAPPABLE_TAG_FIELD_INDEX,
       tagAddress,

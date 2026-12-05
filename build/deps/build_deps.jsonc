@@ -148,7 +148,7 @@
       "repo": "workerd-tools",
       "file_regex": "llvm-.*-linux-amd64-clang-tidy$",
       "file_type": "executable",
-      "freeze_version": "clang-tidy-23.1.4"
+      "freeze_version": "clang-tidy-23.1.6"
     },
     {
       "name": "clang_tidy_linux_arm64",
@@ -157,7 +157,7 @@
       "repo": "workerd-tools",
       "file_regex": "llvm-.*-linux-arm64-clang-tidy$",
       "file_type": "executable",
-      "freeze_version": "clang-tidy-23.1.4"
+      "freeze_version": "clang-tidy-23.1.6"
     },
     {
       "name": "clang_tidy_darwin_arm64",
@@ -166,7 +166,7 @@
       "repo": "workerd-tools",
       "file_regex": "llvm-.*-darwin-arm64-clang-tidy$",
       "file_type": "executable",
-      "freeze_version": "clang-tidy-23.1.4"
+      "freeze_version": "clang-tidy-23.1.6"
     },
     {
       // Clang/LLVM headers needed to build the workerd-lint clang-tidy
@@ -180,7 +180,7 @@
       "repo": "workerd-tools",
       "file_regex": "llvm-.*-linux-amd64-clang-tidy-dev\\.tar\\.xz$",
       "build_file": "@workerd//tools/clang-tidy:BUILD.headers",
-      "freeze_version": "clang-tidy-23.1.4"
+      "freeze_version": "clang-tidy-23.1.6"
     },
     {
       "name": "llvm_runtimes",
@@ -188,6 +188,9 @@
       "url": "https://github.com/llvm/llvm-project.git",
       "tag": "llvmorg-23.1.2",
       "build_file": "@workerd//:build/BUILD.llvm-runtimes",
+      "patches": [
+        "//:patches/llvm_runtimes/0001-libunwind-Trust-the-eh_frame_hdr-table-on-a-miss.patch"
+      ],
       "sparse_checkout_patterns": [
         "cmake",
         "libc/hdr",

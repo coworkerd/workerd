@@ -22,11 +22,14 @@ pub use crate::channels::ActorClassChannel;
 pub use crate::channels::ActorHooks;
 pub use crate::channels::ActorNamespaceHandle;
 pub use crate::channels::ChannelFactory;
+pub use crate::channels::DynamicChannels;
 pub use crate::channels::KeepAlive;
 pub use crate::channels::ServerHandle;
 pub use crate::channels::SubrequestChannel;
 pub use crate::channels::WorkerInterfaceList;
 pub use crate::channels::WorkerStub;
+pub use crate::channels::actor_class_channel_from_cxx;
+pub use crate::channels::subrequest_channel_from_cxx;
 pub use crate::cluster::Committer;
 pub use crate::cluster::PeerSession;
 pub use crate::cluster::ResultTask;
@@ -62,6 +65,19 @@ pub mod ffi {
     unsafe extern "C++" {
         include!("workerd/io/frankenvalue/ffi.h");
         type Frankenvalue = frankenvalue::Frankenvalue;
+    }
+
+    // The runtime's channels, as the io_channels crate's bridge declares them. They have a `Cxx`
+    // prefix here, where the server's own channel types have the plain names.
+    #[namespace = "workerd::io_channels"]
+    unsafe extern "C++" {
+        include!("workerd/io/io-channels/ffi.h");
+        #[cxx_name = "SubrequestChannel"]
+        type CxxSubrequestChannel = io_channels::ffi::SubrequestChannel;
+        #[cxx_name = "ActorClassChannel"]
+        type CxxActorClassChannel = io_channels::ffi::ActorClassChannel;
+        #[cxx_name = "RpcChannel"]
+        type CxxRpcChannel = io_channels::ffi::RpcChannel;
     }
 
     #[namespace = "kj::rust"]
@@ -117,11 +133,6 @@ pub mod ffi {
         /// The `allow_irrevocable_stub_storage` compatibility flag: whether channel tokens the
         /// worker hands out may outlive the process.
         persistent_self_tokens: bool,
-        /// A dynamic worker's env channel counts, which `ctx.exports` is numbered after: the
-        /// subrequest channels its `env` held (not counting the global-outbound slots) and its
-        /// actor classes. The factory serves these numbers itself. Zero for a config worker.
-        env_subrequest_channels: u32,
-        env_actor_classes: u32,
     }
 
     struct WorkerSpec {
@@ -223,16 +234,38 @@ pub mod ffi {
     }
 
     // =====================================================================================
-    // The command line (bootstrap.h): the options the C++ driver applies, and the driver itself.
+    // The command line (bootstrap.h): the process, the factory, the process's logging and exit.
 
-    /// The options of `serve`, `test` and `bench` the C++ driver applies: to the process
-    /// (perfetto, the async trace file), or to the worker factory (async tracing, experimental,
-    /// Python).
+    /// A text of the config, as its bytes. Cap'n Proto does not check that a text is UTF-8, and
+    /// the process takes the config's autogates and V8 flags as they are.
     #[namespace = "workerd::server::cli"]
-    struct ServeOrTestOptions {
+    struct ConfigText {
+        bytes: Vec<u8>,
+    }
+
+    /// What the process sets up once (`process_start`, factory/per-process.h), in that order: the
+    /// perfetto session, the async trace file, tcmalloc, the autogates, the modes, V8.
+    #[namespace = "workerd::server::cli"]
+    struct ProcessOptions {
         perfetto_trace_path: KjMaybe<String>,
         perfetto_trace_categories: KjMaybe<String>,
         async_trace_path: KjMaybe<String>,
+        /// The gates to enable, each `workerd-autogate-<name>`; others are ignored.
+        autogates: Vec<ConfigText>,
+        v8_flags: Vec<ConfigText>,
+        /// Every gate, over `autogates`.
+        all_autogates: bool,
+        /// Info logging, so that uncaught exceptions are displayed.
+        info_logging: bool,
+        predictable: bool,
+        gc_stress: bool,
+        /// Bench mode, on before any worker compiles.
+        bench_mode: bool,
+    }
+
+    /// What one worker factory is built with (`factory_new`).
+    #[namespace = "workerd::server::cli"]
+    struct FactoryOptions {
         async_trace_stacks: KjMaybe<u32>,
         async_trace_promises: bool,
         experimental: bool,
@@ -241,30 +274,14 @@ pub mod ffi {
         python_save_baseline_snapshot: bool,
         python_load_snapshot: KjMaybe<String>,
         python_snapshot_dir: KjMaybe<String>,
-    }
-
-    /// The options of `test` the C++ driver applies: logging, V8 modes, autogates, the
-    /// compatibility date every worker gets.
-    #[namespace = "workerd::server::cli"]
-    struct TestOptions {
-        no_verbose: bool,
-        predictable: bool,
-        gc_stress: bool,
-        all_autogates: bool,
-        compat_date: KjMaybe<String>,
-    }
-
-    /// The options of `bench` the C++ driver applies: bench mode, which they turn on, logging,
-    /// autogates, the compatibility dates workers get, whether requests get tail workers.
-    #[namespace = "workerd::server::cli"]
-    struct BenchOptions {
-        no_verbose: bool,
-        all_autogates: bool,
-        /// Every worker's date; none may specify its own.
-        compat_date: KjMaybe<String>,
-        /// The date of workers that don't specify one.
+        /// Every worker's compatibility date; none may specify its own.
+        compat_date_override: KjMaybe<String>,
+        /// The compatibility date of workers that don't specify one.
         default_compat_date: KjMaybe<String>,
-        trace: bool,
+        /// Whether Durable Object storage is written synchronously.
+        sync_storage: bool,
+        /// Whether requests get tail workers.
+        tail_workers: bool,
     }
 
     /// What the binary was built from, as `workerd bench`'s report records it.
@@ -296,37 +313,61 @@ pub mod ffi {
         type TokioAsyncIoContext = kj_rs_tokio::TokioAsyncIoContext;
     }
 
+    #[namespace = "workerd::server"]
+    unsafe extern "C++" {
+        include!("workerd/server/factory/per-process.h");
+
+        /// What the process sets up once and every factory shares (factory/per-process.h).
+        type ProcessState;
+    }
+
+    #[namespace = "workerd::server"]
+    unsafe extern "C++" {
+        include!("workerd/server/factory/loop-io.h");
+
+        /// The I/O the factories on one loop share (factory/loop-io.h): the loop's timer and
+        /// clock, a tokio-backed `kj::Network` over the loop, the disk and entropy. Every factory
+        /// built over it holds a reference.
+        type LoopIo;
+    }
+
     #[namespace = "workerd::server::cli"]
     unsafe extern "C++" {
         include!("workerd/server/factory/bootstrap.h");
 
         /// Runs `command` (`run_pending_command`) with the process's logging set up on the C++
         /// stack around it: the crash handler, info logging if `verbose`, and the JSON logger if
-        /// `config` asks for structured logging (KJ requires a `kj::ExceptionCallback` to live
-        /// on the stack of the thread that installs it). The command gets `config` and whether
-        /// logging is structured. The command's result is the result.
+        /// `structured` (KJ requires a `kj::ExceptionCallback` to live on the stack of the
+        /// thread that installs it). The command's result is the result.
         fn with_process_context(
             verbose: bool,
-            config: Vec<u64>,
+            structured: bool,
             command: Box<PendingCommand>,
         ) -> Result<i32>;
 
-        /// Sets up what the process needs around the Rust server -- perfetto, autogates, V8
-        /// (platform and `jsg::V8System`), a tokio-backed `kj::Network` on the loop's timer --
-        /// and returns the worker factory over the config, which owns it all: dropping the
-        /// factory tears the rest down after it, in reverse, flushing the perfetto trace.
-        /// `config` is an encoded message (segment table, then segments) in 8-byte words.
-        /// `test` and `bench` are the options of those commands, at most one of them given. An
-        /// error means the process failed to start.
+        /// Sets up the process (`ProcessState::start`, factory/per-process.h): perfetto, the async
+        /// trace file, tcmalloc, autogates, the test and bench modes and V8. Once per process:
+        /// an error once V8 has started. Other errors mean the process failed to start.
         ///
-        /// The factory dies before the Runtime (the timer and the loop must outlive everything
-        /// on them).
-        fn bootstrap(
-            event_loop: Pin<&mut TokioAsyncIoContext>,
+        /// Every factory built on it holds a reference, so it is torn down -- V8 disposed, the
+        /// async trace file ended, the perfetto trace flushed -- once the last factory and this
+        /// handle are dropped.
+        fn process_start(options: &ProcessOptions) -> Result<KjArc<ProcessState>>;
+
+        /// The I/O of the factories on `event_loop`, which must be this thread's. It dies before
+        /// the Runtime (the timer and the loop must outlive everything on them), and so does every
+        /// factory built over it, since each holds a reference.
+        fn loop_io_new(event_loop: Pin<&mut TokioAsyncIoContext>) -> Result<KjRc<LoopIo>>;
+
+        /// The worker factory over `config` on `process` and `io`, holding a reference to both,
+        /// which it drops after itself, the process's first. `config` is an encoded message
+        /// (segment table, then segments) in 8-byte words. An error means the factory could not
+        /// be built.
+        fn factory_new(
+            process: &ProcessState,
+            io: KjRc<LoopIo>,
             config: Vec<u64>,
-            options: &ServeOrTestOptions,
-            test: KjMaybe<&TestOptions>,
-            bench: KjMaybe<&BenchOptions>,
+            options: &FactoryOptions,
         ) -> Result<KjOwn<WorkerFactory>>;
 
         fn build_info() -> Result<BuildInfo>;
@@ -371,7 +412,7 @@ pub mod ffi {
 
         /// Everything shared by the workers of one server: the V8 system, the HTTP header
         /// table, the capnp factories, the channel token handler, the inspector. Created by the
-        /// C++ bootstrap (bootstrap.c++) for the lifetime of a run.
+        /// command line (`factory_new`) for the lifetime of a run.
         type WorkerFactory;
 
         /// The config, as the bytes of an encoded `Config` message the factory and the server
@@ -403,9 +444,20 @@ pub mod ffi {
         /// The server's owner of its shared OTLP exporter. Dropping it cancels outstanding
         /// exports and releases the collector, even if spans still hold exporter references.
         type OtlpExporter;
+        /// Spans go to `collector` at `<path>/v1/traces`; with `export_logs`, invocations' logs
+        /// to `<path>/v1/logs`. With `json`, as OTLP/JSON rather than protobuf. Traces without an
+        /// upstream sampling decision are exported at `sample_ratio`. A request waits up to
+        /// `batch_delay_ms` to be batched. A non-empty `instance_id` is each span's
+        /// `service.instance.id`.
         fn factory_new_otlp_exporter(
             factory: &WorkerFactory,
             collector: Box<SubrequestChannel>,
+            path: &str,
+            export_logs: bool,
+            json: bool,
+            sample_ratio: f64,
+            batch_delay_ms: u32,
+            instance_id: &str,
         ) -> Result<KjOwn<OtlpExporter>>;
         /// Disables export before the server starts tearing down its workers.
         fn otlp_exporter_unlink(exporter: &OtlpExporter);
@@ -415,13 +467,15 @@ pub mod ffi {
         /// server can keep reporting the config's other errors.
         ///
         /// The code comes from the config's `services[config_service]` (a `worker` service) or,
-        /// for a dynamic worker, from `dynamic_source`, which is fetched here; the capabilities
-        /// in its `env` stay with the factory as the worker's own channel tables.
+        /// for a dynamic worker, from `dynamic_source`, which is fetched here; its global
+        /// outbound and the capabilities in its `env` go into `dynamic_channels`, which numbers
+        /// them for the `env`. A config worker leaves `dynamic_channels` empty.
         async fn factory_new_worker(
             factory: &WorkerFactory,
             spec: &WorkerSpec,
             config_service: KjMaybe<u32>,
             dynamic_source: KjMaybe<KjOwn<DynamicSource>>,
+            dynamic_channels: &mut DynamicChannels,
         ) -> Result<KjOwn<CompiledWorker>>;
         /// Compiles a throwaway copy of the config's worker `services[config_service]`, which
         /// `spec` compiled, in a new isolate, destroys it, and returns how long the phases of
@@ -453,9 +507,9 @@ pub mod ffi {
         fn worker_set_otlp_exporter(worker: &CompiledWorker, exporter: KjMaybe<&OtlpExporter>);
         /// Cancels the worker's requests still in flight (background work past the response: a
         /// `waitUntil()`, a tail worker's event), each of which holds the worker and its I/O
-        /// channels; and drops a dynamic worker's env channel tables and tails, which may refer
-        /// back to the worker that loaded it. Releases the worker's OTLP exporter reference too.
-        /// Called when the server unlinks the worker.
+        /// channels; and drops a dynamic worker's tails, which may refer back to the worker that
+        /// loaded it. Releases the worker's OTLP exporter reference too. Called when the server
+        /// unlinks the worker.
         fn worker_unlink(worker: &CompiledWorker);
         /// Starts a request on the worker. `channels` is the worker's I/O channel table for this
         /// request; `tails` receive the request's trace once it completes (the server passes none
@@ -901,11 +955,7 @@ pub mod ffi {
 
         /// The Rust half of a command, run by `with_process_context` (entry.rs).
         type PendingCommand;
-        fn run_pending_command(
-            command: Box<PendingCommand>,
-            config: Vec<u64>,
-            structured_logging: bool,
-        ) -> Result<i32>;
+        fn run_pending_command(command: Box<PendingCommand>) -> Result<i32>;
 
         /// The server run inside another program's event loop (in_process.rs), on a factory
         /// that program built: a test, or `workerd repl`. After `mock_internet`, connections to
@@ -1080,6 +1130,8 @@ pub mod ffi {
             props: KjMaybe<KjOwn<Frankenvalue>>,
             persistent: bool,
         ) -> Result<Box<ActorClassChannel>>;
+        /// The RPC channel a dynamic worker's `env` refers to by `channel`.
+        fn rpc_channel(self: &ChannelFactory, channel: u32) -> Result<KjRc<CxxRpcChannel>>;
         /// The channel of the worker's cache API outbound, if configured.
         fn cache_channel(self: &ChannelFactory) -> Result<Box<SubrequestChannel>>;
         /// The channel of the worker's Cloudflare Access identity binding, whose props come from
@@ -1118,8 +1170,17 @@ pub mod ffi {
         ) -> Box<ActorClassChannel>;
 
         /// Something that can start a request: a worker entrypoint, an actor, an external
-        /// server, the network, a directory.
+        /// server, the network, a directory. The methods that start a request and take the
+        /// channel's token are those of a channel of the server's own, which C++ wraps; a C++
+        /// channel stored here comes back to C++ as itself, through `cxx_channel`.
         type SubrequestChannel;
+        fn subrequest_channel_clone(self: &SubrequestChannel) -> Box<SubrequestChannel>;
+        /// The C++ channel this is, if it is one.
+        fn cxx_channel(self: &SubrequestChannel) -> KjMaybe<KjRc<CxxSubrequestChannel>>;
+        /// A C++ channel, to store.
+        fn subrequest_channel_from_cxx(
+            channel: KjRc<CxxSubrequestChannel>,
+        ) -> Box<SubrequestChannel>;
         fn start_request(
             self: &SubrequestChannel,
             metadata: KjOwn<RequestMetadata>,
@@ -1136,8 +1197,20 @@ pub mod ffi {
         /// A Durable Object class, from which actors are made.
         type ActorClassChannel;
         fn actor_class_channel_clone(self: &ActorClassChannel) -> Box<ActorClassChannel>;
+        fn cxx_channel(self: &ActorClassChannel) -> KjMaybe<KjRc<CxxActorClassChannel>>;
+        fn actor_class_channel_from_cxx(
+            channel: KjRc<CxxActorClassChannel>,
+        ) -> Box<ActorClassChannel>;
         fn require_allows_transfer(self: &ActorClassChannel) -> Result<()>;
         fn token(self: &ActorClassChannel, usage: TokenUsage) -> Result<KjOwn<PendingToken>>;
+
+        /// A dynamic worker's channels from its source, which the factory adds as it rewrites
+        /// them into the `env`'s channel numbers. Each `add_*` returns the channel's number.
+        type DynamicChannels;
+        fn set_global_outbound(self: &mut DynamicChannels, channel: Box<SubrequestChannel>);
+        fn add_subrequest(self: &mut DynamicChannels, channel: Box<SubrequestChannel>) -> u32;
+        fn add_actor_class(self: &mut DynamicChannels, channel: Box<ActorClassChannel>) -> u32;
+        fn add_rpc(self: &mut DynamicChannels, channel: KjRc<CxxRpcChannel>) -> u32;
 
         /// A Durable Object namespace, for its alarm scheduler.
         type ActorNamespaceHandle;

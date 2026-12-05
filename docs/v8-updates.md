@@ -82,9 +82,6 @@ from the V8 directory.
 
 9. Update the `VERSION` for V8 in `build/deps/v8.MODULE.bazel`.
 
-    The list of patches should be refreshed if new patches are being added or existing
-    patches are being removed. It lists them in name order (`LC_ALL=C ls patches/v8`).
-
     `INTEGRITY` needs to be updated to the new value. You can get the new value in
     bazel's preferred format just by looking into the mismatch error while trying to compile
     workerd using the newer V8 version or by running
@@ -101,6 +98,9 @@ from the V8 directory.
     Note that V8 depends on `perfetto` and `simdutf` via chromium so you can't trivially
     figure out what version of the github code V8 depends on. Instead, it should be safe
     to just bump these dependencies to the latest version on github.
+
+    `llvm-libc` is pinned in `build/deps/v8.MODULE.bazel` instead. Set its commit to the
+    `third_party/llvm-libc/src` revision in V8's `DEPS`; the update helper does not.
 
     If the new `com_googlesource_chromium_icu` commit changes `U_ICU_VERSION_MAJOR_NUM`
     (in `source/common/unicode/uvernum.h`), update `RUST_ICU_MAJOR_VERSION_NUMBER` in
@@ -151,7 +151,7 @@ python3 ci/v8_update.py update <new_version>
 The helper creates a shallow V8 checkout at `/tmp/workerd-v8/v8`, applies and
 rebases the patches, regenerates `patches/v8/*.patch`, and updates:
 
-- V8's `VERSION`, `INTEGRITY`, patch list, and ICU commit in
+- V8's `VERSION`, `INTEGRITY`, and ICU commit in
   `build/deps/v8.MODULE.bazel`;
 - the `dragonbox`, `fast_float`, `fp16`, and `highway` commits in
   `build/deps/deps.jsonc`.

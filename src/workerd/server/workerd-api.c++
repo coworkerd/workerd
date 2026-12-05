@@ -6,8 +6,10 @@
 
 #include "workerd-api-isolate.h"
 
+#include <workerd/api/analytics-engine-api/ffi.rs.h>
 #include <workerd/api/bench-api/ffi.rs.h>
 #include <workerd/api/crypto/impl.h>
+#include <workerd/api/execution-context/execution-context.h>
 #include <workerd/api/memory-cache-api/ffi.rs.h>
 #include <workerd/api/streams/standard.h>
 #include <workerd/io/features.h>
@@ -28,6 +30,7 @@
 #include <workerd/server/r2/r2_js.embed.h>
 #include <workerd/server/ratelimit/ratelimit_js.embed.h>
 #include <workerd/server/secrets-store/secrets_store_js.embed.h>
+#include <workerd/server/telemetry/telemetry_js.embed.h>
 #include <workerd/server/workflows/workflows_js.embed.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/strong-bool.h>
@@ -67,6 +70,7 @@ kj::Maybe<kj::StringPtr> findBundled(kj::StringPtr name) {
     map.insert("/workerd/d1.js"_kj, D1_JS);
     map.insert("/workerd/ratelimit.js"_kj, RATELIMIT_JS);
     map.insert("/workerd/secrets-store.js"_kj, SECRETS_STORE_JS);
+    map.insert("/workerd/telemetry.js"_kj, TELEMETRY_JS);
     return map;
   }();
   return bundled.find(name);
@@ -294,10 +298,19 @@ kj::Maybe<const jsg::TypeHandler<Worker::Api::EventListenerCallback>&> WorkerdAp
   return kj::downcast<JsgWorkerdIsolate::Lock>(lock).getTypeHandler<EventListenerCallback>();
 }
 
-jsg::JsObject WorkerdApi::wrapExecutionContext(
-    jsg::Lock& lock, jsg::Ref<api::ExecutionContext> ref) const {
-  return jsg::JsObject(
-      kj::downcast<JsgWorkerdIsolate::Lock>(lock).wrap(lock.v8Context(), kj::mv(ref)));
+api::exportedhandler::ExecutionContext WorkerdApi::newExecutionContext(jsg::Lock& js,
+    jsg::JsValue exports,
+    jsg::JsValue props,
+    kj::Maybe<Worker::VersionInfo> versionInfo,
+    kj::Maybe<IncomingRequestAccess> access) const {
+  if (api::rustExecutionContextEnabled()) {
+    return api::newRustExecutionContext(js, exports, props, kj::mv(versionInfo), kj::mv(access));
+  }
+  return Worker::Api::newExecutionContext(js, exports, props, kj::mv(versionInfo), kj::mv(access));
+}
+
+bool WorkerdApi::isRustExecutionContext(jsg::Lock& js, v8::Local<v8::Value> value) const {
+  return api::isRustExecutionContext(js, value);
 }
 
 jsg::JsObject WorkerdApi::wrapReplControl(jsg::Lock& lock, jsg::Ref<ReplControl> ref) const {
@@ -421,7 +434,7 @@ Worker::Script::Module WorkerdApi::readModuleConf(config::Worker::Module::Reader
 
           if (output.success) {
             return Worker::Script::EsModule{
-              .body = ::kj::from<Rust>(output.code), .ownBody = kj::mv(output.code)};
+              .body = output.code.as<Kj>(), .ownBody = kj::mv(output.code)};
           }
 
           auto description = kj::str("Error transpiling ", conf.getName(), " : ", output.error);
@@ -663,13 +676,8 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
         .maxValueSize = cache.getMaxValueSize(),
         .maxTotalValueSize = cache.getMaxTotalValueSize(),
       };
-      if (util::Autogate::isEnabled(util::AutogateKey::RUST_MEMORY_CACHE)) {
-        return jsg::check(
-            ::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(api::memory_cache_new(
-                lock.v8Isolate, memoryCacheProvider.bindForRust(cacheId, limits))));
-      }
-      return lock.wrap(
-          context, lock.alloc<api::MemoryCache>(memoryCacheProvider.getUse(cacheId, limits)));
+      return jsg::check(::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(
+          api::memory_cache_new(lock.v8Isolate, memoryCacheProvider.bindForRust(cacheId, limits))));
     }
 
     case Global::EPHEMERAL_ACTOR_NAMESPACE:
@@ -701,6 +709,13 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     case Global::ANALYTICS_ENGINE: {
       auto ae = global.getAnalyticsEngine();
       // Use subrequestChannel as logfwdrChannel
+      if (util::Autogate::isEnabled(util::AutogateKey::RUST_ANALYTICS_ENGINE)) {
+        auto dataset = ae.getDataset();
+        return jsg::check(::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(
+            api::analytics_engine_new(lock.v8Isolate, ae.getChannel(),
+                ::rust::Str(dataset.begin(), dataset.size()), /*schema_version=*/0,
+                /*account_id=*/1)));
+      }
       return lock.wrap(context,
           lock.alloc<api::AnalyticsEngine>(
               ae.getChannel(), kj::str(ae.getDataset()), /*version=*/0, /*ownerId=*/1));

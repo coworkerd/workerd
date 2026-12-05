@@ -28,6 +28,7 @@ use kj_rs::KjOwn;
 use workerd_capnp::config;
 use workerd_capnp::service;
 use workerd_capnp::service_designator;
+use workerd_capnp::tracing_options;
 use workerd_capnp::worker;
 use workerd_capnp::workflows_engine;
 
@@ -63,6 +64,7 @@ use crate::loader::WorkerLoaderNamespace;
 use crate::services::DiskDirectoryService;
 use crate::services::assets::Assets;
 use crate::services::bucket::Home;
+use crate::worker::FirstWithProps;
 use crate::worker::LinkedChannels;
 use crate::worker::WorkerService;
 
@@ -139,9 +141,33 @@ impl Factory {
 }
 
 /// A malformed config message; the CLI checked the message, so this is a bug.
+// Callers pass this directly to `map_err`, which hands over the error by value.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "pass by value to support map_err"
+)]
 pub fn capnp_error(error: capnp::Error) -> crate::Error {
-    let capnp::Error { extra, .. } = error;
+    let extra = error.extra();
     kj::failed!("{extra}")
+}
+
+/// `message`, encoded (segment table, then segments) in words.
+pub fn to_words<A: capnp::message::Allocator>(message: &capnp::message::Builder<A>) -> Vec<u64> {
+    capnp::serialize::write_message_to_words(message)
+        .chunks_exact(8)
+        .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap_or_default()))
+        .collect()
+}
+
+/// An encoded message (segment table, then segments) in words, read. The messages are the
+/// config and the factory's, which can legitimately be very large and are not malicious: the
+/// traversal limit is off.
+pub fn read_words(
+    words: &[u64],
+) -> capnp::Result<capnp::message::Reader<capnp::serialize::OwnedSegments>> {
+    let bytes = bench_core::words_to_bytes(words);
+    let options = *ReaderOptions::new().traversal_limit_in_words(None);
+    capnp::serialize::read_message(bytes.as_slice(), options)
 }
 
 /// A text field of the config, owned.
@@ -570,10 +596,12 @@ struct OtlpTracing {
 }
 
 impl OtlpTracing {
+    /// `node`, in a cluster, is each span's `service.instance.id`.
     fn from_config(
         factory: &Factory,
         config: config::Reader<'_>,
         services: &Services,
+        node: Option<&Rc<ClusterNode>>,
         report: &Reporter,
     ) -> Result<Option<Self>> {
         let tracing = config.get_tracing().map_err(capnp_error)?;
@@ -596,6 +624,15 @@ impl OtlpTracing {
             exporter: ffi::factory_new_otlp_exporter(
                 factory.raw(),
                 SubrequestChannel::new(collector),
+                text(tracing.get_otlp_path())?.trim_end_matches('/'),
+                tracing.get_export_logs(),
+                matches!(
+                    tracing.get_protocol(),
+                    Ok(tracing_options::Protocol::HttpJson)
+                ),
+                tracing.get_sample_ratio(),
+                tracing.get_batch_delay(),
+                node.map_or("", |n| n.cluster.node()),
             )?,
         }))
     }
@@ -1559,7 +1596,7 @@ impl Server {
         let node = cluster.as_ref();
         cluster_services(config, &mut services, node, overrides, &factory, &report)?;
 
-        let otlp = OtlpTracing::from_config(&factory, config, &services, &report)?;
+        let otlp = OtlpTracing::from_config(&factory, config, &services, node, &report)?;
 
         let server = Rc::new(Self {
             report,
@@ -1668,11 +1705,17 @@ impl Server {
 
         worker.link(
             LinkedChannels {
-                first_subrequest: 0,
-                first_actor_class: 0,
-                subrequest,
+                subrequest: subrequest
+                    .into_iter()
+                    .map(SubrequestChannel::Rust)
+                    .collect(),
                 actor,
-                actor_class,
+                actor_class: actor_class
+                    .into_iter()
+                    .map(ActorClassChannel::Rust)
+                    .collect(),
+                rpc: Vec::new(),
+                first_with_props: FirstWithProps::default(),
                 cache,
                 tails,
                 streaming_tails,

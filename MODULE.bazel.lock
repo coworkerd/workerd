@@ -22,8 +22,6 @@
     "https://bcr.bazel.build/modules/abseil-cpp/20260817.0/source.json": "d25e9948901242071dd567462d04fa13c40bfe27ad8b9a4bbc9cc243e84202cb",
     "https://bcr.bazel.build/modules/abseil-py/2.1.0/MODULE.bazel": "5ebe5bf853769c65707e5c28f216798f7a4b1042015e6a36e6d03094d94bec8a",
     "https://bcr.bazel.build/modules/abseil-py/2.1.0/source.json": "0e8fc4f088ce07099c1cd6594c20c7ddbb48b4b3c0849b7d94ba94be88ff042b",
-    "https://bcr.bazel.build/modules/ada-url/4.0.0.bcr.1/MODULE.bazel": "7ad87fb6f216665584cd51444e365a9902a81dbf79456a08cd6f2514f6336956",
-    "https://bcr.bazel.build/modules/ada-url/4.0.0.bcr.1/source.json": "572b0045846865b0f783ae660b0efabe0777669a5d20c61ba8e617aa41aa2980",
     "https://bcr.bazel.build/modules/apple_support/1.11.1/MODULE.bazel": "1843d7cd8a58369a444fc6000e7304425fba600ff641592161d9f15b179fb896",
     "https://bcr.bazel.build/modules/apple_support/1.15.1/MODULE.bazel": "a0556fefca0b1bb2de8567b8827518f94db6a6e7e7d632b4c48dc5f865bc7c85",
     "https://bcr.bazel.build/modules/apple_support/1.21.0/MODULE.bazel": "ac1824ed5edf17dee2fdd4927ada30c9f8c3b520be1b5fd02a5da15bc10bff3e",
@@ -405,7 +403,7 @@
     "//:build/exts/http.bzl%http": {
       "general": {
         "bzlTransitiveDigest": "lksDakQ95oEFORvJNz9h3HIeEU0Yq5LQHwzwcBqToDg=",
-        "usagesDigest": "aUnZ+AoWpFdaQMtN8R52Un7rBdqIBV2u1b5A5AQ1SFs=",
+        "usagesDigest": "aQt/bJw0l6I71YHRRlqS0gaUDT2XlMeRwTAg6HgI+ac=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
           "REPO_MAPPING:,workerd "
@@ -433,10 +431,10 @@
               "remote_module_file_urls": [],
               "remote_patch_strip": 0,
               "remote_patches": {},
-              "sha256": "a3e0399efb7661a08629d086a46f50d19cef9df0df6f4312bc3cd06b30da4424",
-              "strip_prefix": "capnproto-capnproto-bd9bff3/c++",
+              "sha256": "70fba593549e696c1f9c1b2dc298d693cdd1610fb97f1e7b45415c778e5cec51",
+              "strip_prefix": "capnproto-capnproto-976ea9c/c++",
               "type": "tgz",
-              "url": "https://github.com/capnproto/capnproto/tarball/bd9bff30ef39c0d990698be2efc1fdd56f03c8e7",
+              "url": "https://github.com/capnproto/capnproto/tarball/976ea9c5b7bd2f8bbac822bdfb82d1141cc49275",
               "urls": [],
               "workspace_file_content": ""
             }
@@ -586,10 +584,10 @@
               "remote_module_file_urls": [],
               "remote_patch_strip": 0,
               "remote_patches": {},
-              "sha256": "d8842c90e36861e7396d183b32c02ce00bdff5fa89c683489f722b5b95d5826b",
-              "strip_prefix": "llvm-23.1.4-linux-amd64-clang-tidy-dev",
+              "sha256": "431addcddb98d97ba10bab60242bf27c8e74eebbedf1b7e8fec8521c49ea0ad6",
+              "strip_prefix": "llvm-23.1.6-linux-amd64-clang-tidy-dev",
               "type": "tar.xz",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-amd64-clang-tidy-dev.tar.xz",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-amd64-clang-tidy-dev.tar.xz",
               "urls": [],
               "workspace_file_content": ""
             }
@@ -946,8 +944,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "7fa8f337b64caa833fcfe7fd8a09b847e018ec48a21d2bf185abda5fa59fa64e",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-darwin-arm64-clang-tidy",
+              "sha256": "48c91e8776cb30c0b6fda151da8e9e8cdafb7249f2b37f906b65ba97b671b909",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-darwin-arm64-clang-tidy",
               "urls": []
             }
           },
@@ -960,8 +958,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "15cbe1cafff30d01dc9410a53ba80c0dc078463857b016e9b70b8dae6ee5ac8f",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-amd64-clang-tidy",
+              "sha256": "3a906fa8da357ada71192a3e3801f1be6481559b37f1c6f1d94313f642a668fe",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-amd64-clang-tidy",
               "urls": []
             }
           },
@@ -974,8 +972,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "26bbdbdf581ef49d5844c590e6dee372a8660f6ec3421a342938c232b0302a5a",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-arm64-clang-tidy",
+              "sha256": "fc248c7efecb35e01b77c939d7642c9b7cf8f1e086bb288234ca532c6da7c6e6",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-arm64-clang-tidy",
               "urls": []
             }
           },
@@ -1599,7 +1597,7 @@
     },
     "@@aspect_rules_esbuild+//esbuild:extensions.bzl%esbuild": {
       "general": {
-        "bzlTransitiveDigest": "OhEA7evujMGMX8gXUo7RHcA3g7GhBNmPIIqnNQowJlw=",
+        "bzlTransitiveDigest": "w/8BpGHTamNqmdY8cUKScJ97DuROozLGMnAmKqFNlkM=",
         "usagesDigest": "ZqBbSnzAi8ZyBL3PXnAGtDMIdC2pcuieJWMY3/94lvA=",
         "recordedInputs": [
           "REPO_MAPPING:aspect_rules_esbuild+,aspect_rules_js aspect_rules_js+",
@@ -1819,7 +1817,7 @@
     },
     "@@rules_rust+//crate_universe/private:internal_extensions.bzl%cu_nr": {
       "general": {
-        "bzlTransitiveDigest": "FspHcH64e01QGYf+un6pOx1pyVm69kIJs0HJKHQYbKQ=",
+        "bzlTransitiveDigest": "xnYrSm1ss6/E2NUdJ9UB64V6GF/70ZF9sZhUC2EMjRs=",
         "usagesDigest": "/bGmDj4Nr856OGWTjcSOPnxG0gSTFtYse380wG1a98A=",
         "recordedInputs": [
           "REPO_MAPPING:apple_support+,bazel_skylib bazel_skylib+",

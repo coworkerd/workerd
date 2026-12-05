@@ -24,10 +24,12 @@ pub mod in_process;
 pub mod listen;
 pub mod loader;
 pub mod log;
+pub mod process;
 pub mod pyodide;
 pub mod run;
 pub mod services;
 pub mod tasks;
+pub mod telemetry;
 pub mod worker;
 
 pub type Error = cxx::KjError;

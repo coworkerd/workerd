@@ -28,17 +28,12 @@ declare const module: { exports: any };
 declare const exports: any;
 
 /**
- * Compatibility flags for the current worker configuration.
- * Scripts use these to conditionally install globals.
- */
-declare const compatFlags: {
-  readonly [key: string]: boolean;
-};
-
-/**
- * Autogate flags for the current process. Unlike compatFlags (per-worker),
+ * Autogate flags for the current process. Unlike compatibility flags
+ * (per-worker, from utils.getCompatFlags()),
  * autogates are process-wide and used for gradual rollout of risky changes.
  * Gate names use kebab-case (e.g., "v8-fast-api", "rust-backed-node-dns").
+ * As for the compatibility flags, a gate that is off is absent and the
+ * object has no prototype.
  */
 declare const autogates: {
   readonly [key: string]: boolean;
@@ -90,6 +85,14 @@ declare const primordials: {
   // property is an own data property of each instance instead, which the
   // result then reads.
   readonly captureJsgGetter: <T>(proto: object, name: string) => T;
+
+  // Response's readonly properties, as captureJsgGetter() captures them.
+  readonly ResponseOkGet: (response: Response) => boolean;
+  readonly ResponseStatusGet: (response: Response) => number;
+  readonly ResponseHeadersGet: (response: Response) => Headers;
+  readonly ResponseRedirectedGet: (response: Response) => boolean;
+  readonly ResponseUrlGet: (response: Response) => string;
+  readonly ResponseBodyGet: (response: Response) => ReadableStream | null;
 
   // Promise.resolve and Promise.reject, bound to the captured constructor.
   readonly PromiseResolve: {
@@ -255,19 +258,43 @@ declare const utils: {
     ignoreCase: boolean
   ): unknown[];
   legacyUrlPatternProcessInit(init: UrlPatternInitList): string[];
-  // The lowercased `type/subtype`, or undefined if not a MIME type.
-  mimeTypeEssence(input: string): string | undefined;
+  // `[type, subtype, name0, value0, ...]`, lowercased but for the values, or
+  // undefined if not a MIME type (api/mimetype-js.h). Use mime/mime-type.
+  mimeTypeParse(input: string): string[] | undefined;
+  // A MIME type serialized; `params` lists names and values as mimeTypeParse()
+  // does after the subtype.
+  mimeTypeSerialize(type: string, subtype: string, params: string[]): string;
   // Undefined for anything but a ReadableStream of either implementation.
   readableStreamState(
     value: unknown
   ): 'locked' | 'disturbed' | 'readable' | undefined;
   encodeUtf8(str: string): Uint8Array;
+  // The Rust TextEncoderUtil (src/rust/encoding/text_encoder.rs), whose static
+  // methods are TextEncoder's encode() and encodeInto() without the argument
+  // conversions. encodeInto() writes the code units read and bytes written to
+  // `counts`. Undefined unless the TS_TEXT_ENCODER autogate is on.
+  TextEncoderUtil:
+    | {
+        encode(input: string): Uint8Array;
+        encodeInto(input: string, dest: Uint8Array, counts: Uint32Array): void;
+      }
+    | undefined;
   // The structured clone of `value` (jsg::structuredClone), transferring the
   // objects in `transfer`, a dense array the caller built. The native
   // serializer's rules apply: an ArrayBuffer or a view's buffer is transferred,
   // any other object throws a TypeError, and an uncloneable value a
   // DataCloneError. Consumed by structured-clone.
   structuredClone(value: unknown, transfer: object[] | undefined): unknown;
+  // The global atob() (`decode` true) or btoa() (`decode` false) for an
+  // argument already converted to a string (api/bootstrap-utils.h): the
+  // result, or undefined where the global throws an InvalidCharacterError.
+  // Throws a TypeError for a non-string.
+  base64(data: string, decode: boolean): string | undefined;
+  // The compatibility flags enabled for the context, each set to true. A flag
+  // that is off is absent, and the object has no prototype, so it reads as
+  // undefined. Throws in the main phase (main.ts and what it loads as it runs),
+  // which must not depend on them; works from main-post.ts onwards.
+  getCompatFlags(): { readonly [key: string]: boolean };
 };
 
 // The I/O of a bootstrap API, bound to the request that created it

@@ -7,11 +7,11 @@ Subdirectory `AGENTS.md` files provide component-specific context (key classes, 
 ## Instructions for AI Code Assistants
 
 - Suggest updates to AGENTS.md when you find new high-level information
-- You should always determine if the current repository was checked out standalone or as a submodule
-  of the larger workers project.
-- If checked out as a submodule, be aware that there is additional documentation and context in the
-  root of that repository that is not present here. Look for the `../../README.md`, `../../AGENTS.md`,
-  and other markdown files in the root of the parent repository.
+- You should always determine if workerd was checked out standalone or is a directory of the larger
+  workers project.
+- If it is a directory of the larger project, be aware that there is additional documentation and
+  context in the root of that repository that is not present here. Look for the `../../README.md`,
+  `../../AGENTS.md`, and other markdown files in the root of the parent repository.
 - Custom tools (`next-capnp-ordinal`, `compat-date-at`) are defined in `.opencode/lib/`. opencode
   loads them natively; Claude Code reaches them through the `workerd` MCP server registered in
   `.mcp.json`, which needs Node 22.18 or later on `PATH` (for TypeScript type stripping). With an
@@ -63,7 +63,7 @@ Subdirectory `AGENTS.md` files provide component-specific context (key classes, 
 - **Rust unit tests**: `<module>-test.rs` beside the module under test, never inline; run by the crate's test target (`<name>_test` for a crate defined with a `wd_rust_*` macro; otherwise see the package's `BUILD.bazel`). See `src/rust/AGENTS.md` §UNIT TEST FILES.
 - **Node.js compatibility tests**: `just node-test <test_name>`
 - **Web Platform Tests**: `just wpt-test <test_name>`
-- **Benchmarks**: `just bench <path>` (e.g., `just bench mimetype`) for C++ (`wd_cc_benchmark()`); `wd_bench()` for JavaScript via `workerd bench`, whose `@smoke` tests run in CI. See `docs/benchmarking.md`.
+- **Benchmarks**: `just bench <path>` (e.g., `just bench mimetype`) for C++ (`wd_cc_benchmark()`); `wd_bench()` for JavaScript via `workerd bench`, whose `@smoke` tests are `off-by-default`, so CI doesn't run them. See `docs/benchmarking.md`.
 
 ### Running a Single Test
 
@@ -181,6 +181,13 @@ Be aware that workerd uses tcmalloc for memory allocation in the typical case. W
 - **`src/rust/`** - Rust crates without a C++ home of their own and the in-tree cxx fork; see `src/rust/AGENTS.md` for the full macro reference and GC tracing guide (component crates such as the server live beside their C++)
 - **`src/opentelemetry/`** - OTLP schemas vendored from opentelemetry-proto, for tests that decode the spans and logs workerd exports; see `src/opentelemetry/AGENTS.md` for how they are updated
 
+### The Rust seam
+
+The runtime reaches its embedders (the workerd server and others) through a set of interfaces
+called the Rust seam. Each is a Rust trait with a C++ adapter on either side, so that the runtime
+side can move to Rust while embedders stay C++. See
+[docs/reference/rust-seam.md](docs/reference/rust-seam.md) for the ground rules.
+
 ### Configuration System
 
 - Uses **Cap'n Proto** for configuration files (`.capnp` format); a `wrangler.json(c)` is also
@@ -201,6 +208,7 @@ Be aware that workerd uses tcmalloc for memory allocation in the typical case. W
 | Add autogate           | `src/workerd/util/autogate.h`                                 | Add key to WORKERD_AUTOGATES macro; kebab-case name auto-derived; see header comment                         |
 | Config schema          | `src/workerd/server/workerd.capnp`                            | Cap'n Proto; capability-based security                                                                       |
 | Server / binary        | `src/workerd/server/`                                         | Rust `workerd-server` crate (`server/`) drives the C++ `worker-factory`; see `server/AGENTS.md`              |
+| Rust seam              | `docs/reference/rust-seam.md`, `src/rust/worker/`             | Runtime/embedder boundary: trait + `Rust*`/`Cxx*` adapters per interface; requests in via `worker::Interface` |
 | Worker lifecycle       | `src/workerd/io/worker.{h,c++}`                               | Isolate, Script, Worker, Actor classes                                                                       |
 | Request lifecycle      | `src/workerd/io/io-context.{h,c++}`                           | IoContext: the per-request god object                                                                        |
 | Coroutine cancellation | `docs/reference/detail/async-patterns.md`                     | `CURRENT_INVOCATION` with `KJ_DEFER`; `KJ_ON_SCOPE_FAILURE` is exception-only                                |
