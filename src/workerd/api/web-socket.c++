@@ -280,16 +280,16 @@ kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
         js.v8Isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
     const auto context = js.v8Context();
     const auto socketTemplate = js.getTemplateFor<WebSocket>();
+    const v8::Local<v8::String> prototypeName = js.strIntern("prototype"_kj);
     v8::Local<v8::Function> constructor;
     v8::Local<v8::Value> socketPrototype;
     if (!socketTemplate->GetFunction(context).ToLocal(&constructor) ||
-        !constructor->GetRealNamedProperty(context, js.strIntern("prototype"_kj))
-             .ToLocal(&socketPrototype)) {
+        !constructor->GetRealNamedProperty(context, prototypeName).ToLocal(&socketPrototype)) {
       return {};
     }
     v8::Local<v8::Object> registeredAccessors;
-    const auto get = js.strIntern("get"_kj);
-    const auto set = js.strIntern("set"_kj);
+    const v8::Local<v8::String> get = js.strIntern("get"_kj);
+    const v8::Local<v8::String> set = js.strIntern("set"_kj);
     auto hasUnchangedAccessor = [&](v8::Local<v8::Object> object, v8::Local<v8::String> name) {
       // Instantiate the original bindings from the template. The public prototype's descriptors
       // can be replaced before any socket is created. Reading the descriptors never calls their
