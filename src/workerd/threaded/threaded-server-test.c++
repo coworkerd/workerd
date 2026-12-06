@@ -4741,7 +4741,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   auto check = v8::Function::New(context,
       [](const v8::FunctionCallbackInfo<v8::Value>& args) {
     auto& pending = *static_cast<MemoryBudget*>(
-        args.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+        args.DataV2().As<v8::Value>().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
     v8::HeapStatistics stats;
     args.GetIsolate()->GetHeapStatistics(&stats);
     KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
@@ -4939,7 +4939,8 @@ constexpr kj::StringPtr CPU_JSON_REVIVER =
     "globalThis.parseStarted = true; globalThis.retained = JSON.parse(jsonText, (k, v) => v); retained.length"_kj;
 // An array-like object's length alone: a work array of that length ended the
 // process at once; now the loop over its indices takes interrupts.
-constexpr kj::StringPtr CPU_SORT_LENGTH = "Array.prototype.sort.call({length: 2**30}); 1"_kj;
+constexpr kj::StringPtr SORT_LENGTH_RANGE = "Array.prototype.sort.call({length: 2**30}); 1"_kj;
+constexpr kj::StringPtr CPU_SORT_LENGTH = "Array.prototype.sort.call({length: 2**28}); 1"_kj;
 constexpr kj::StringPtr CPU_TO_SORTED_LENGTH =
     "Array.prototype.toSorted.call({length: 2**28}).length"_kj;
 // (split's check every 1,024 parts is in the loop that creates them, after
@@ -5202,6 +5203,7 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     {"sort-string-90m"_kj, SORT_STRING_90M, -1, Outcome::ANY, {.memoryMiB = 1024, .cpuMs = 60000}},
     {"to-sorted-string-90m"_kj, TO_SORTED_STRING_90M, -1, Outcome::ANY, {.memoryMiB = 1024, .cpuMs = 60000}},
     {"sort-string-past-largest"_kj, SORT_STRING_PAST_LARGEST, -1, Outcome::RANGE, {.memoryMiB = 2048, .cpuMs = 60000}},
+    {"sort-length-range"_kj, SORT_LENGTH_RANGE, -1, Outcome::RANGE},
     {"cpu-sort-length"_kj, CPU_SORT_LENGTH, -1, Outcome::CPU, cpu},
     {"cpu-to-sorted-length"_kj, CPU_TO_SORTED_LENGTH, -1, Outcome::CPU, cpu},
   };
@@ -5543,6 +5545,7 @@ KJ_TEST("sort of an array-like object or a string, global replace with a functio
   expectChildSurvives("1:sort-string-90m");
   expectChildSurvives("1:to-sorted-string-90m");
   expectChildSurvives("1:sort-string-past-largest");
+  expectChildSurvives("1:sort-length-range");
   expectChildSurvives("1:cpu-sort-length");
   expectChildSurvives("1:cpu-to-sorted-length");
 }

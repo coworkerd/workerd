@@ -67,7 +67,9 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
     co_await context.run(
         [entrypointName = entrypointName, eventParameters = kj::mv(eventParameters),
             versionInfo = kj::mv(versionInfo), props = kj::mv(props),
-            isDynamicDispatch, &request = *incomingRequest](Worker::Lock& lock, IoContext& context) mutable {
+            access = incomingRequest->getAccess(),
+            isDynamicDispatch, &request = *incomingRequest](
+                Worker::Lock& lock, IoContext& context) mutable {
       auto limitScope = request.enterActorEvent(lock);
       KJ_SWITCH_ONEOF(eventParameters.eventType) {
         KJ_CASE_ONEOF(text, HibernatableSocketParams::Text) {
@@ -76,7 +78,7 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
               kj::mv(text.message), eventParameters.eventTimeoutMs,
               kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(data, HibernatableSocketParams::Data) {
           markHibernatableWebSocketReceive(context);
@@ -84,19 +86,19 @@ kj::Promise<WorkerInterface::CustomEvent::Result> HibernatableWebSocketCustomEve
               kj::mv(data.message), eventParameters.eventTimeoutMs,
               kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(close, HibernatableSocketParams::Close) {
           return lock.getGlobalScope().sendHibernatableWebSocketClose(context, kj::mv(close),
               eventParameters.eventTimeoutMs, kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_CASE_ONEOF(e, HibernatableSocketParams::Error) {
           return lock.getGlobalScope().sendHibernatableWebSocketError(context, kj::mv(e.error),
               eventParameters.eventTimeoutMs, kj::mv(eventParameters.websocketId), lock,
               lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-                  context.getActor(), isDynamicDispatch));
+                  context.getActor(), kj::mv(access), isDynamicDispatch));
         }
         KJ_UNREACHABLE;
       }
@@ -121,17 +123,17 @@ void HibernatableWebSocketCustomEvent::ensureHibernationManagerForEvent(
     Worker::Actor& actor, kj::StringPtr websocketId) {
   // Resolved before any JS runs, so an event that cannot be routed fails here rather than from
   // inside a handler that has already observed it.
-  auto& manager = KJ_REQUIRE_NONNULL(LegacyHibernationManagerImpl::findManagerForEvent(websocketId),
+  auto manager = KJ_REQUIRE_NONNULL(LegacyHibernationManagerImpl::findManagerForEvent(websocketId),
       "hibernatable WebSocket event manager was not found for this event ID");
 
   // The adopt branch below has no manager of its own to compare against, so these checks are what
   // stop an actor adopting a manager another actor is still using. Both are needed, for the reasons
   // given on LegacyHibernationManagerImpl::takeWebSocketForEvent().
-  KJ_IF_SOME(ownerId, manager.getOwningActorId()) {
+  KJ_IF_SOME(ownerId, manager->getOwningActorId()) {
     KJ_REQUIRE(Worker::Actor::idsEqual(ownerId, actor.getId()),
         "hibernatable WebSocket event names a hibernation manager owned by a different actor");
   }
-  KJ_IF_SOME(owner, manager.getOwningActor()) {
+  KJ_IF_SOME(owner, manager->getOwningActor()) {
     KJ_REQUIRE(&owner == &actor,
         "hibernatable WebSocket event names a hibernation manager owned by a different live actor");
   }
@@ -140,7 +142,7 @@ void HibernatableWebSocketCustomEvent::ensureHibernationManagerForEvent(
     // The event ID is resolved in a registry shared by every manager on the event loop, so it can
     // name a manager this actor does not use. That means the event was misrouted, and delivering it
     // would strand the socket in a manager this actor's own getWebSockets() cannot see.
-    KJ_REQUIRE(&existing == &manager,
+    KJ_REQUIRE(existing.get() == manager.get(),
         "hibernatable WebSocket event ID names a different hibernation manager than the receiving "
         "actor's");
   } else {
@@ -151,9 +153,9 @@ void HibernatableWebSocketCustomEvent::ensureHibernationManagerForEvent(
     // say that this actor is a later generation of the holder the sockets belong to rather than a
     // sibling facet. Adopting stamps the manager with this actor, erasing who it belonged to, so
     // this is the last point at which the distinction can be made.
-    KJ_REQUIRE(actor.ownsHibernatedSockets(manager),
+    KJ_REQUIRE(actor.ownsHibernatedSockets(*manager),
         "hibernatable WebSocket event names a hibernation manager owned by a different holder");
-    actor.setHibernationManager(manager.addRef());
+    actor.setHibernationManager(kj::mv(manager));
   }
 }
 

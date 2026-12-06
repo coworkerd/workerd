@@ -21,6 +21,7 @@ use syntax::ExternFn;
 use syntax::ExternType;
 use syntax::Impl;
 use syntax::Lifetimes;
+use syntax::NamedType;
 use syntax::Pair;
 use syntax::Signature;
 use syntax::Struct;
@@ -525,9 +526,14 @@ fn expand_cxx_function_decl(efn: &ExternFn, types: &Types) -> TokenStream {
         }
     });
     let all_args = receiver.chain(args);
-    // C++ functions always return a Result: an exception must never escape through the
-    // extern "C" boundary, so the C++ shim catches it and reports it here instead.
-    let ret = quote!(-> ::cxx::private::Result);
+    // A C++ function returns a Result: an exception must never escape through the extern "C"
+    // boundary, so the C++ shim catches it and reports it here instead. A #[nothrow] function's
+    // shim catches nothing; it is declared extern "C-unwind" instead.
+    let ret = if efn.nothrow {
+        quote!()
+    } else {
+        quote!(-> ::cxx::private::Result)
+    };
     let outparam = if indirect_return(efn)
         && let Some(ret) = &efn.ret
     {
@@ -569,6 +575,13 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
             None => quote!(()),
         };
         quote!(-> ::cxx::core::result::Result<#ok, ::cxx::KjException>)
+    } else if let Some(Type::Future(fut)) = &efn.ret {
+        let output = &fut.output;
+        let holds = kj_future_holds(efn, types);
+        quote_spanned!(output.span()=> -> impl ::kj_rs::KjFuture<
+            Output = ::std::result::Result<#output, ::cxx::KjException>,
+            Holds = #holds,
+        >)
     } else {
         expand_return_type(&efn.ret)
     };
@@ -639,6 +652,9 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
                 true => quote_spanned!(span=> ::cxx::private::RustSlice::from_mut(#var)),
             },
             Type::KjDate(_) => quote_spanned!(span=> #var.into()),
+            Type::KjException(_) => {
+                quote_spanned!(span=> ::cxx::private::kj_exception_into_raw(#var))
+            }
             ty if types.needs_indirect_abi(ty) => quote_spanned!(span=> #var.as_mut_ptr()),
             _ => quote!(#var),
         }
@@ -681,6 +697,10 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
             quote_spanned! {span=>
                 #local_name(#(#vars,)* __return.as_mut_ptr()).into_result()?;
             }
+        } else if efn.nothrow {
+            quote_spanned! {span=>
+                #local_name(#(#vars,)* __return.as_mut_ptr());
+            }
         } else {
             // An infallible signature cannot report the exception to its caller, so
             // turn it into a panic rather than letting the process abort.
@@ -692,6 +712,10 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     } else if efn.throws {
         quote_spanned! {span=>
             #local_name(#(#vars),*).into_result()
+        }
+    } else if efn.nothrow {
+        quote_spanned! {span=>
+            #local_name(#(#vars),*)
         }
     } else {
         quote_spanned! {span=>
@@ -775,9 +799,13 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
                     __temp
                 }},
                 Type::Future(_) => {
-                    quote_spanned!(span=> ::kj_rs::new_callbacks_promise_future(&#call))
+                    let holds = kj_future_holds(efn, types);
+                    quote_spanned!(span=> ::kj_rs::new_callbacks_promise_future::<_, #holds>(&#call))
                 }
                 Type::KjDate(_) => quote_spanned!(span=> #call.into()),
+                Type::KjException(_) => {
+                    quote_spanned!(span=> ::cxx::private::kj_exception_from_raw(#call))
+                }
                 _ => call,
             },
         };
@@ -796,8 +824,16 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
         _ => quote!(),
     };
     let arg_list = quote_spanned!(efn.sig.paren_token.span=> (#(#all_args,)*));
+    // An exception that escapes a #[nothrow] function unwinds into Rust, which aborts the
+    // process at the next frame that can't unwind or at `catch_unwind`, as Rust can't catch a
+    // foreign exception.
+    let abi = if efn.nothrow {
+        quote!("C-unwind")
+    } else {
+        quote!("C")
+    };
     let fn_body = quote_spanned!(span=> {
-        #UnsafeExtern extern "C" {
+        #UnsafeExtern extern #abi {
             #decl
         }
         #trampolines
@@ -1112,6 +1148,10 @@ fn expand_rust_function_shim_impl(
                 }
             }
             Type::KjDate(_) => quote!(#var.into()),
+            Type::KjException(_) => {
+                requires_unsafe = true;
+                quote_spanned!(span=> ::cxx::private::kj_exception_from_raw(#var))
+            }
             ty if types.needs_indirect_abi(ty) => {
                 requires_unsafe = true;
                 quote_spanned!(span=> ::cxx::core::ptr::read(#var))
@@ -1156,6 +1196,7 @@ fn expand_rust_function_shim_impl(
             }
         }
         Type::UniquePtr(_) => Some(quote_spanned!(span=> ::cxx::UniquePtr::into_raw)),
+        Type::KjException(_) => Some(quote_spanned!(span=> ::cxx::private::kj_exception_into_raw)),
         Type::Ref(ty) => match &ty.inner {
             Type::Ident(ident) if ident.rust == RustString => match ty.mutable {
                 false => Some(quote_spanned!(span=> ::cxx::private::RustString::from_ref)),
@@ -2069,6 +2110,93 @@ fn expand_cxx_vector(
     }
 }
 
+/// The `kj_rs::KjFuture::Holds` of an `extern "C++"` `async fn`: a tuple of the Rust types that
+/// its promise holds, its receiver included, with their lifetimes made `'static`.
+fn kj_future_holds(efn: &ExternFn, types: &Types) -> TokenStream {
+    let receiver = efn.receiver.as_ref().and_then(|receiver| {
+        (!is_opaque_cxx_type(&receiver.ty.rust, types))
+            .then(|| static_borrow(static_named_type(&receiver.ty), receiver.mutable))
+    });
+    let args = efn.args.iter().map(|arg| &arg.ty);
+    let output = match &efn.ret {
+        Some(Type::Future(fut)) => Some(&fut.output),
+        _ => None,
+    };
+    let held = receiver.into_iter().chain(
+        args.chain(output)
+            .filter_map(|ty| held_rust_type(ty, types)),
+    );
+    quote!((#(#held,)*))
+}
+
+/// What the promise holds of a value of type `ty`, an argument or its result, for
+/// `kj_rs::KjFuture::Holds`: none for a C++ object, which belongs to the event loop as the promise
+/// does, and a `'static` reference for a borrow of a Rust value, which is `Send` only if a borrow
+/// of that value may be used on another thread. Anything else goes in, so a type this does not
+/// recognise keeps `into_send()` from compiling rather than letting a value that is not `Send`
+/// change threads.
+fn held_rust_type(ty: &Type, types: &Types) -> Option<TokenStream> {
+    match ty {
+        Type::Ref(ty) => borrowed_rust_type(&ty.inner, ty.mutable, types),
+        Type::SliceRef(ty) => borrowed_rust_type(&ty.inner, ty.mutable, types),
+        Type::Str(_) | Type::Void(_) => None,
+        Type::UniquePtr(_)
+        | Type::KjOwn(_)
+        | Type::KjRc(_)
+        | Type::KjArc(_)
+        | Type::SharedPtr(_)
+        | Type::WeakPtr(_)
+        | Type::CxxVector(_) => None,
+        Type::KjMaybe(inner) => held_rust_type(&inner.inner, types),
+        Type::RustBox(inner) | Type::RustVec(inner) => Some(static_rust_type(&inner.inner)),
+        Type::Array(array) => held_rust_type(&array.inner, types),
+        _ => Some(static_rust_type(ty)),
+    }
+}
+
+/// What the promise holds of a borrow of a value of type `inner`, for `held_rust_type()`. An
+/// opaque C++ type belongs to the event loop; an alias may name a Rust type, so it goes in.
+fn borrowed_rust_type(inner: &Type, mutable: bool, types: &Types) -> Option<TokenStream> {
+    if let Type::Ident(ident) = inner
+        && is_opaque_cxx_type(&ident.rust, types)
+    {
+        return None;
+    }
+    Some(static_borrow(held_rust_type(inner, types)?, mutable))
+}
+
+fn is_opaque_cxx_type(ident: &Ident, types: &Types) -> bool {
+    types.cxx.contains(ident) && !types.aliases.contains_key(ident)
+}
+
+fn static_borrow(held: TokenStream, mutable: bool) -> TokenStream {
+    if mutable {
+        quote!(&'static mut #held)
+    } else {
+        quote!(&'static #held)
+    }
+}
+
+/// `ty` with its lifetimes made `'static`, which does not change whether it is `Send`. A type
+/// other than a named one becomes a raw pointer, which is not `Send`.
+fn static_rust_type(ty: &Type) -> TokenStream {
+    match ty {
+        Type::Ident(named) => static_named_type(named),
+        Type::KjDate(_) => quote!(::kj_rs::KjDate),
+        _ => quote!(*mut ()),
+    }
+}
+
+fn static_named_type(named: &NamedType) -> TokenStream {
+    let rust = &named.rust;
+    if named.generics.lifetimes.is_empty() {
+        quote!(#rust)
+    } else {
+        let lifetimes = named.generics.lifetimes.iter().map(|_| quote!('static));
+        quote!(#rust<#(#lifetimes),*>)
+    }
+}
+
 fn expand_return_type(ret: &Option<Type>) -> TokenStream {
     match ret {
         Some(ret) => quote!(-> #ret),
@@ -2169,6 +2297,9 @@ fn expand_extern_type(ty: &Type, types: &Types, style: ExternTypeStyle) -> Token
         }
         Type::KjDate(span) => {
             quote_spanned!(*span=> i64)
+        }
+        Type::KjException(span) => {
+            quote_spanned!(*span=> *mut ::cxx::private::KjExceptionRepr)
         }
         _ => quote!(#ty),
     }

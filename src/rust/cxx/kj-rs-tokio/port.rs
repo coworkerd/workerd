@@ -5,6 +5,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -42,6 +43,10 @@ thread_local! {
     /// calls while the KJ event loop and timer are still alive (spawned tasks may own KJ
     /// promises), with `TokioPort::drop` as the fallback.
     static LOOP_LOCAL_SET: RefCell<Option<Rc<LocalSet>>> = const { RefCell::new(None) };
+
+    /// The count the port's progress probe advances (`crate::Progress`), registered by
+    /// `TokioPort::new` and cleared on drop.
+    static LOOP_PROGRESS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
 /// Returns a handle to this thread's KJ-loop tokio runtime, if a `TokioEventPort` exists on this
@@ -52,8 +57,13 @@ pub fn current_handle() -> Option<Handle> {
 }
 
 /// Returns this thread's KJ-loop `LocalSet`, if a `TokioEventPort` exists on this thread.
-fn current_local_set() -> Option<Rc<LocalSet>> {
+pub fn current_local_set() -> Option<Rc<LocalSet>> {
     LOOP_LOCAL_SET.with(|l| l.borrow().clone())
+}
+
+/// Returns this thread's port's progress count, if a `TokioEventPort` exists on this thread.
+pub fn current_progress() -> Option<Arc<AtomicU64>> {
+    LOOP_PROGRESS.with(|p| p.borrow().clone())
 }
 
 /// Spawns a future onto this thread's KJ-loop tokio runtime.
@@ -123,6 +133,9 @@ struct SharedState {
 pub struct TokioPort {
     runtime: EnteredRuntime,
     state: Arc<SharedState>,
+    /// What the C++ port's progress probe counts (`count_progress`), shared with every
+    /// `crate::Progress`.
+    progress: Arc<AtomicU64>,
     owner_thread: std::thread::ThreadId,
 }
 
@@ -189,9 +202,12 @@ impl TokioPort {
         LOOP_LOCAL_SET.with(|l| {
             *l.borrow_mut() = Some(Rc::new(LocalSet::new()));
         });
+        let progress = Arc::new(AtomicU64::new(0));
+        LOOP_PROGRESS.with(|p| *p.borrow_mut() = Some(Arc::clone(&progress)));
         Self {
             runtime,
             state,
+            progress,
             owner_thread: std::thread::current().id(),
         }
     }
@@ -215,10 +231,10 @@ impl TokioPort {
     /// operation: repeated calls find nothing to do, but later spawn, wait, or poll operations are
     /// invalid. A call from another thread is a no-op and never touches that caller's `LocalSet`.
     ///
-    /// Tasks spawned with plain `tokio::spawn` onto the runtime are unaffected (they are
-    /// cancelled when the runtime drops); being `Send`, they cannot hold KJ objects
-    /// (`OwnPromiseNode` and friends are `!Send`), so their order relative to the loop does
-    /// not matter.
+    /// Tasks spawned with plain `tokio::spawn` onto the runtime are unaffected: they are
+    /// cancelled when the runtime drops, after the loop. Being `Send`, they can hold KJ objects
+    /// only in a `kj_rs::LoopChecked` or a `kj_rs::SendKjFuture`, which abort the process when
+    /// dropped then, so a task that holds one must be spawned with [`spawn`].
     pub fn cancel_spawned_tasks(&self) {
         if self.owner_thread != std::thread::current().id() {
             return;
@@ -240,6 +256,12 @@ impl TokioPort {
     }
 
     pub(crate) fn wait_timeout_ns(&self, timeout_ns: u64) -> bool {
+        if timeout_ns == 0 {
+            // A KJ timer is already due. Tokio rounds every sleep deadline up to the end of its
+            // 1 ms timer-wheel tick, so even a zero-length sleep would last until the next tick.
+            // Pump ready work without parking instead.
+            return self.poll();
+        }
         self.wait_impl(Some(Duration::from_nanos(timeout_ns)))
     }
 
@@ -294,6 +316,11 @@ impl TokioPort {
         self.take_wake_latch()
     }
 
+    /// See the bridge doc (ffi.rs): the C++ port's progress probe fired.
+    pub(crate) fn count_progress(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn wake(&self) {
         self.state.woken.store(true, Ordering::SeqCst);
         self.state.notify.notify_one();
@@ -331,12 +358,16 @@ impl Drop for TokioPort {
         let _ = LOOP_RUNTIME_HANDLE.try_with(|h| {
             *h.borrow_mut() = None;
         });
+        let _ = LOOP_PROGRESS.try_with(|p| {
+            *p.borrow_mut() = None;
+        });
         // Fallback cancellation of spawned tasks (normally already done, while the KJ loop was
         // still alive, by the C++ `TokioEventPort` destructor -- see `cancel_spawned_tasks`). A
         // bare `TokioPort` (Rust unit tests) reaches here with its tasks still pending.
         self.cancel_spawned_tasks();
         // Dropping `self.runtime` cancels any tasks spawned via `tokio::spawn` (as opposed to the
-        // LocalSet); those are `Send` and so cannot hold KJ objects.
+        // LocalSet). Being `Send`, they hold KJ objects only in a `kj_rs::LoopChecked` or a
+        // `kj_rs::SendKjFuture`, which abort here; see `cancel_spawned_tasks`.
     }
 }
 

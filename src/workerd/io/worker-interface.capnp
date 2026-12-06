@@ -334,6 +334,16 @@ struct Trace @0x8e8d911203762d34 {
     }
   }
 
+  struct SpanLink {
+    context @0 :SpanContext;
+    attributes @1 :List(Attribute);
+    droppedAttributesCount @2 :UInt32;
+  }
+
+  struct SpanLinks {
+    links @0 :List(SpanLink);
+  }
+
   struct Onset {
     # The Onset and Outcome event types are special forms of SpanOpen and
     # SpanClose that explicitly mark the start and end of the root span.
@@ -402,6 +412,7 @@ struct Trace @0x8e8d911203762d34 {
       log @12 :Log;
       streamDiagnostics @13 :StreamDiagnosticsEvent;
       spanUpdate @14 :SpanUpdate;
+      spanLinks @15 :SpanLinks;
     }
   }
 }
@@ -584,9 +595,16 @@ enum SerializationTag {
 
   jsSerializable @23;
   # An instance of a class implemented in JavaScript by the runtime: its "module:Export"
-  # deserializeInfo, flags and, for an error, stack, with its data following the top-level value.
+  # deserializeInfo, with its data following the top-level value.
   # Keep in sync with jsg::SERIALIZATION_TAG_JS_SERIALIZABLE in /src/workerd/jsg/ser.h, which
   # describes the format.
+
+  domExceptionV3 @24;
+  quotaExceededError @25;
+  # V8's DOMException and QuotaExceededError: their name, message, stack, a QuotaExceededError's
+  # amounts, and, with enhanced error serialization, their other own properties. Keep in sync with
+  # jsg::SERIALIZATION_TAG_DOM_EXCEPTION_V3 and jsg::SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR in
+  # /src/workerd/jsg/ser.h, which describes the format.
 }
 
 enum StreamEncoding {
@@ -619,6 +637,10 @@ struct JsValue {
 
   struct External {
     struct DurableObjectSnapshot {
+      capability @0 :Capability;
+    }
+
+    struct EmailFwdr {
       capability @0 :Capability;
     }
 
@@ -731,6 +753,10 @@ struct JsValue {
       durableObjectSnapshot @22 :DurableObjectSnapshot;
       # Opaque capability for a Durable Object storage snapshot.
 
+      emailFwdr @25 :EmailFwdr;
+      # The capability an inbound email event carries for forward() and reply(). Defined in
+      # edgeworker, so the capability is opaque here.
+
       # TODO(soon): WebSocket, Request, Response
     }
   }
@@ -787,8 +813,14 @@ struct JsValue {
     # resolves the earlier promise to the result.
 
     interface DelayedChannelToken {
-      # No methods. This can be unwrapped by the recipient to obtain the channel token passed to
+      # The recipient normally unwraps this to obtain the channel token passed to
       # `pushDelayedChannelToken()`.
+
+      getToken @0 () -> (token :Data);
+      # Returns the token. The recipient calls this when the capability does not unwrap to an
+      # object of its own, which happens when the capability reaches it by a path that does not
+      # lead back to the object it pushed. The token is no more trusted than one sent inline in
+      # `subrequestChannelToken`, since the recipient validates it the same way.
     }
 
     # TODO(soon):
@@ -1079,6 +1111,12 @@ interface EventDispatcher @0xf20697475ec1752d {
   # Opens a UDP flow. `up` carries datagrams received from the peer toward the Worker, while `down`
   # carries datagrams sent by the Worker back toward the peer. The call remains pending until the
   # Worker's connect() handler completes.
+
+  onHibernate @15 (reason :Trace.OnHibernateEventInfo.Reason) -> (result :EventOutcome)
+      $Cxx.allowCancellation;
+  # Runs a Durable Object's onHibernate handler, and returns its outcome. Only the actor's own
+  # runtime sends this, for an instance that is retiring. In C++, we use
+  # `WorkerInterface::customEvent()` with an OnHibernateCustomEvent to dispatch this event.
 
   # Other methods might be added to handle other kinds of events, e.g. TCP connections, or maybe
   # even native Cap'n Proto RPC eventually.

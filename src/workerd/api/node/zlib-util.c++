@@ -7,6 +7,10 @@
 
 #include "util.h"
 
+#include <brotli/decode.h>
+#include <brotli/encode.h>
+#include <zstd_errors.h>
+
 // The following implementation is adapted from Node.js
 // and therefore follows Node.js style as opposed to kj style.
 // Latest implementation of Node.js zlib can be found at:
@@ -29,12 +33,247 @@ kj::ArrayPtr<const kj::byte> getInputFromSource(const ZlibUtil::InputSource& dat
   KJ_UNREACHABLE;
 }
 
+namespace {
+struct ZlibConstant {
+  kj::StringPtr name;
+  double value;
+};
+
+#define ZLIB_CONSTANT(name) {#name##_kj, name}
+
+// The keys and order of zlib.constants.
+constexpr ZlibConstant ZLIB_CONSTANTS[] = {
+  ZLIB_CONSTANT(Z_NO_FLUSH),
+  ZLIB_CONSTANT(Z_PARTIAL_FLUSH),
+  ZLIB_CONSTANT(Z_SYNC_FLUSH),
+  ZLIB_CONSTANT(Z_FULL_FLUSH),
+  ZLIB_CONSTANT(Z_FINISH),
+  ZLIB_CONSTANT(Z_BLOCK),
+  ZLIB_CONSTANT(Z_OK),
+  ZLIB_CONSTANT(Z_STREAM_END),
+  ZLIB_CONSTANT(Z_NEED_DICT),
+  ZLIB_CONSTANT(Z_ERRNO),
+  ZLIB_CONSTANT(Z_STREAM_ERROR),
+  ZLIB_CONSTANT(Z_DATA_ERROR),
+  ZLIB_CONSTANT(Z_MEM_ERROR),
+  ZLIB_CONSTANT(Z_BUF_ERROR),
+  ZLIB_CONSTANT(Z_VERSION_ERROR),
+  ZLIB_CONSTANT(Z_NO_COMPRESSION),
+  ZLIB_CONSTANT(Z_BEST_SPEED),
+  ZLIB_CONSTANT(Z_BEST_COMPRESSION),
+  ZLIB_CONSTANT(Z_DEFAULT_COMPRESSION),
+  ZLIB_CONSTANT(Z_FILTERED),
+  ZLIB_CONSTANT(Z_HUFFMAN_ONLY),
+  ZLIB_CONSTANT(Z_RLE),
+  ZLIB_CONSTANT(Z_FIXED),
+  ZLIB_CONSTANT(Z_DEFAULT_STRATEGY),
+  ZLIB_CONSTANT(ZLIB_VERNUM),
+  {"DEFLATE"_kj, static_cast<ZlibModeValue>(ZlibMode::DEFLATE)},
+  {"INFLATE"_kj, static_cast<ZlibModeValue>(ZlibMode::INFLATE)},
+  {"GZIP"_kj, static_cast<ZlibModeValue>(ZlibMode::GZIP)},
+  {"GUNZIP"_kj, static_cast<ZlibModeValue>(ZlibMode::GUNZIP)},
+  {"DEFLATERAW"_kj, static_cast<ZlibModeValue>(ZlibMode::DEFLATERAW)},
+  {"INFLATERAW"_kj, static_cast<ZlibModeValue>(ZlibMode::INFLATERAW)},
+  {"UNZIP"_kj, static_cast<ZlibModeValue>(ZlibMode::UNZIP)},
+  {"BROTLI_DECODE"_kj, static_cast<ZlibModeValue>(ZlibMode::BROTLI_DECODE)},
+  {"BROTLI_ENCODE"_kj, static_cast<ZlibModeValue>(ZlibMode::BROTLI_ENCODE)},
+  ZLIB_CONSTANT(Z_MIN_WINDOWBITS),
+  ZLIB_CONSTANT(Z_MAX_WINDOWBITS),
+  ZLIB_CONSTANT(Z_DEFAULT_WINDOWBITS),
+  ZLIB_CONSTANT(Z_MIN_CHUNK),
+  ZLIB_CONSTANT(Z_MAX_CHUNK),
+  ZLIB_CONSTANT(Z_DEFAULT_CHUNK),
+  ZLIB_CONSTANT(Z_MIN_MEMLEVEL),
+  ZLIB_CONSTANT(Z_MAX_MEMLEVEL),
+  ZLIB_CONSTANT(Z_DEFAULT_MEMLEVEL),
+  ZLIB_CONSTANT(Z_MIN_LEVEL),
+  ZLIB_CONSTANT(Z_MAX_LEVEL),
+  ZLIB_CONSTANT(Z_DEFAULT_LEVEL),
+  ZLIB_CONSTANT(BROTLI_OPERATION_PROCESS),
+  ZLIB_CONSTANT(BROTLI_OPERATION_FLUSH),
+  ZLIB_CONSTANT(BROTLI_OPERATION_FINISH),
+  ZLIB_CONSTANT(BROTLI_OPERATION_EMIT_METADATA),
+  ZLIB_CONSTANT(BROTLI_PARAM_MODE),
+  ZLIB_CONSTANT(BROTLI_MODE_GENERIC),
+  ZLIB_CONSTANT(BROTLI_MODE_TEXT),
+  ZLIB_CONSTANT(BROTLI_MODE_FONT),
+  ZLIB_CONSTANT(BROTLI_DEFAULT_MODE),
+  ZLIB_CONSTANT(BROTLI_PARAM_QUALITY),
+  ZLIB_CONSTANT(BROTLI_MIN_QUALITY),
+  ZLIB_CONSTANT(BROTLI_MAX_QUALITY),
+  ZLIB_CONSTANT(BROTLI_DEFAULT_QUALITY),
+  ZLIB_CONSTANT(BROTLI_PARAM_LGWIN),
+  ZLIB_CONSTANT(BROTLI_MIN_WINDOW_BITS),
+  ZLIB_CONSTANT(BROTLI_MAX_WINDOW_BITS),
+  ZLIB_CONSTANT(BROTLI_LARGE_MAX_WINDOW_BITS),
+  ZLIB_CONSTANT(BROTLI_DEFAULT_WINDOW),
+  ZLIB_CONSTANT(BROTLI_PARAM_LGBLOCK),
+  ZLIB_CONSTANT(BROTLI_MIN_INPUT_BLOCK_BITS),
+  ZLIB_CONSTANT(BROTLI_MAX_INPUT_BLOCK_BITS),
+  ZLIB_CONSTANT(BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING),
+  ZLIB_CONSTANT(BROTLI_PARAM_SIZE_HINT),
+  ZLIB_CONSTANT(BROTLI_PARAM_LARGE_WINDOW),
+  ZLIB_CONSTANT(BROTLI_PARAM_NPOSTFIX),
+  ZLIB_CONSTANT(BROTLI_PARAM_NDIRECT),
+  ZLIB_CONSTANT(BROTLI_DECODER_RESULT_ERROR),
+  ZLIB_CONSTANT(BROTLI_DECODER_RESULT_SUCCESS),
+  ZLIB_CONSTANT(BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT),
+  ZLIB_CONSTANT(BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT),
+  ZLIB_CONSTANT(BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION),
+  ZLIB_CONSTANT(BROTLI_DECODER_PARAM_LARGE_WINDOW),
+  ZLIB_CONSTANT(BROTLI_DECODER_NO_ERROR),
+  ZLIB_CONSTANT(BROTLI_DECODER_SUCCESS),
+  ZLIB_CONSTANT(BROTLI_DECODER_NEEDS_MORE_INPUT),
+  ZLIB_CONSTANT(BROTLI_DECODER_NEEDS_MORE_OUTPUT),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_RESERVED),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_META_NIBBLE),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_ALPHABET),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_SIMPLE_HUFFMAN_SAME),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_CL_SPACE),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_CONTEXT_MAP_REPEAT),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_1),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_BLOCK_LENGTH_2),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_TRANSFORM),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_DICTIONARY),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_PADDING_1),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_PADDING_2),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_FORMAT_DISTANCE),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_INVALID_ARGUMENTS),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_TREE_GROUPS),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MAP),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_1),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_RING_BUFFER_2),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_ALLOC_BLOCK_TYPE_TREES),
+  ZLIB_CONSTANT(BROTLI_DECODER_ERROR_UNREACHABLE),
+  // Zstd mode constants
+  {"ZSTD_ENCODE"_kj, static_cast<ZlibModeValue>(ZlibMode::ZSTD_ENCODE)},
+  {"ZSTD_DECODE"_kj, static_cast<ZlibModeValue>(ZlibMode::ZSTD_DECODE)},
+  // Node.js aliases for mode constants (ZSTD_COMPRESS/ZSTD_DECOMPRESS)
+  {"ZSTD_COMPRESS"_kj, static_cast<ZlibModeValue>(ZlibMode::ZSTD_ENCODE)},
+  {"ZSTD_DECOMPRESS"_kj, static_cast<ZlibModeValue>(ZlibMode::ZSTD_DECODE)},
+  // Zstd flush directives
+  ZLIB_CONSTANT(ZSTD_e_continue),
+  ZLIB_CONSTANT(ZSTD_e_flush),
+  ZLIB_CONSTANT(ZSTD_e_end),
+  // Zstd compression parameters
+  ZLIB_CONSTANT(ZSTD_c_compressionLevel),
+  ZLIB_CONSTANT(ZSTD_c_windowLog),
+  ZLIB_CONSTANT(ZSTD_c_hashLog),
+  ZLIB_CONSTANT(ZSTD_c_chainLog),
+  ZLIB_CONSTANT(ZSTD_c_searchLog),
+  ZLIB_CONSTANT(ZSTD_c_minMatch),
+  ZLIB_CONSTANT(ZSTD_c_targetLength),
+  ZLIB_CONSTANT(ZSTD_c_strategy),
+  ZLIB_CONSTANT(ZSTD_c_enableLongDistanceMatching),
+  ZLIB_CONSTANT(ZSTD_c_ldmHashLog),
+  ZLIB_CONSTANT(ZSTD_c_ldmMinMatch),
+  ZLIB_CONSTANT(ZSTD_c_ldmBucketSizeLog),
+  ZLIB_CONSTANT(ZSTD_c_ldmHashRateLog),
+  ZLIB_CONSTANT(ZSTD_c_contentSizeFlag),
+  ZLIB_CONSTANT(ZSTD_c_checksumFlag),
+  ZLIB_CONSTANT(ZSTD_c_dictIDFlag),
+  ZLIB_CONSTANT(ZSTD_c_nbWorkers),
+  ZLIB_CONSTANT(ZSTD_c_jobSize),
+  ZLIB_CONSTANT(ZSTD_c_overlapLog),
+  // Zstd decompression parameters
+  ZLIB_CONSTANT(ZSTD_d_windowLogMax),
+  // Zstd strategy constants
+  ZLIB_CONSTANT(ZSTD_fast),
+  ZLIB_CONSTANT(ZSTD_dfast),
+  ZLIB_CONSTANT(ZSTD_greedy),
+  ZLIB_CONSTANT(ZSTD_lazy),
+  ZLIB_CONSTANT(ZSTD_lazy2),
+  ZLIB_CONSTANT(ZSTD_btlazy2),
+  ZLIB_CONSTANT(ZSTD_btopt),
+  ZLIB_CONSTANT(ZSTD_btultra),
+  ZLIB_CONSTANT(ZSTD_btultra2),
+  // Zstd default compression level
+  ZLIB_CONSTANT(ZSTD_CLEVEL_DEFAULT),
+  // Zstd error codes
+  ZLIB_CONSTANT(ZSTD_error_no_error),
+  ZLIB_CONSTANT(ZSTD_error_GENERIC),
+  ZLIB_CONSTANT(ZSTD_error_prefix_unknown),
+  ZLIB_CONSTANT(ZSTD_error_version_unsupported),
+  ZLIB_CONSTANT(ZSTD_error_frameParameter_unsupported),
+  ZLIB_CONSTANT(ZSTD_error_frameParameter_windowTooLarge),
+  ZLIB_CONSTANT(ZSTD_error_corruption_detected),
+  ZLIB_CONSTANT(ZSTD_error_checksum_wrong),
+  ZLIB_CONSTANT(ZSTD_error_literals_headerWrong),
+  ZLIB_CONSTANT(ZSTD_error_dictionary_corrupted),
+  ZLIB_CONSTANT(ZSTD_error_dictionary_wrong),
+  ZLIB_CONSTANT(ZSTD_error_dictionaryCreation_failed),
+  ZLIB_CONSTANT(ZSTD_error_parameter_unsupported),
+  ZLIB_CONSTANT(ZSTD_error_parameter_combination_unsupported),
+  ZLIB_CONSTANT(ZSTD_error_parameter_outOfBound),
+  ZLIB_CONSTANT(ZSTD_error_tableLog_tooLarge),
+  ZLIB_CONSTANT(ZSTD_error_maxSymbolValue_tooLarge),
+  ZLIB_CONSTANT(ZSTD_error_maxSymbolValue_tooSmall),
+  ZLIB_CONSTANT(ZSTD_error_stabilityCondition_notRespected),
+  ZLIB_CONSTANT(ZSTD_error_stage_wrong),
+  ZLIB_CONSTANT(ZSTD_error_init_missing),
+  ZLIB_CONSTANT(ZSTD_error_memory_allocation),
+  ZLIB_CONSTANT(ZSTD_error_workSpace_tooSmall),
+  ZLIB_CONSTANT(ZSTD_error_dstSize_tooSmall),
+  ZLIB_CONSTANT(ZSTD_error_srcSize_wrong),
+  ZLIB_CONSTANT(ZSTD_error_dstBuffer_null),
+  ZLIB_CONSTANT(ZSTD_error_noForwardProgress_destFull),
+  ZLIB_CONSTANT(ZSTD_error_noForwardProgress_inputEmpty),
+};
+
+#undef ZLIB_CONSTANT
+}  // namespace
+
+jsg::JsObject ZlibUtil::getConstants(jsg::Lock& js) {
+  auto constants = js.obj();
+  for (auto& constant: ZLIB_CONSTANTS) {
+    constants.setReadOnly(js, constant.name, js.num(constant.value));
+  }
+  return constants;
+}
+
 uint32_t ZlibUtil::crc32Sync(InputSource data, uint32_t value) {
   auto dataPtr = getInputFromSource(data);
   return crc32(value, dataPtr.begin(), dataPtr.size());
 }
 
 namespace {
+// Throws `error` with a Node.js-style string `code` property.
+[[noreturn]] void throwWithCode(jsg::Lock& js, jsg::JsObject error, kj::StringPtr code) {
+  error.set(js, "code", js.str(code));
+  js.throwException(error);
+}
+
+[[noreturn]] void throwWithCode(jsg::Lock& js, jsg::JsValue error, kj::StringPtr code) {
+  throwWithCode(js, KJ_ASSERT_NONNULL(error.tryCast<jsg::JsObject>()), code);
+}
+
+// Matches the error Node.js reports for a failed one-shot zlib, brotli or zstd call.
+[[noreturn]] void throwCompressionError(jsg::Lock& js, const CompressionError& error) {
+  auto err = KJ_ASSERT_NONNULL(js.error(error.message).tryCast<jsg::JsObject>());
+  err.set(js, "errno", js.num(error.err));
+  throwWithCode(js, err, error.code);
+}
+
+// Equivalent to Node.js' validateInteger() range check, which throws ERR_OUT_OF_RANGE.
+void checkRange(jsg::Lock& js, kj::StringPtr name, int64_t value, int64_t min, int64_t max) {
+  if (value < min || value > max) {
+    throwWithCode(js,
+        js.rangeError(kj::str("The value of \"", name, "\" is out of range. It must be >= ", min,
+            " and <= ", max, ". Received ", value)),
+        "ERR_OUT_OF_RANGE"_kj);
+  }
+}
+
+void checkChunkOptions(jsg::Lock& js, kj::uint chunkSize, kj::uint maxOutputLength) {
+  checkRange(js, "options.chunkSize"_kj, chunkSize, Z_MIN_CHUNK, Z_MAX_CHUNK);
+  checkRange(js, "options.maxOutputLength"_kj, maxOutputLength, 1, Z_MAX_CHUNK);
+}
+
 class GrowableBuffer final {
   // A copy of kj::Vector with some additional methods for use as a growable buffer with a maximum
   // size
@@ -83,8 +322,10 @@ class GrowableBuffer final {
     builder.resize(size);
   }
 
+  // Makes room for up to another chunk, but never past the maximum capacity: the output that is
+  // still to come may fit in less.
   void addChunk() {
-    reserve(size() + chunkSize);
+    reserve(kj::min(size() + chunkSize, maxCapacity));
   }
 
   void reserve(size_t size) {
@@ -95,6 +336,9 @@ class GrowableBuffer final {
 
   bool atMaxCapacity() const {
     return size() >= maxCapacity;
+  }
+  size_t getMaxCapacity() const {
+    return maxCapacity;
   }
 
  private:
@@ -748,7 +992,7 @@ bool ZlibUtil::BrotliCompressionStream<CompressionContext>::initialize(jsg::Lock
 
 namespace {
 template <typename Context>
-static kj::Array<kj::byte> syncProcessBuffer(Context& ctx, GrowableBuffer& result) {
+static kj::Array<kj::byte> syncProcessBuffer(jsg::Lock& js, Context& ctx, GrowableBuffer& result) {
   do {
     result.addChunk();
     ctx.setOutputBuffer(kj::ArrayPtr(result.end(), result.available()));
@@ -756,7 +1000,7 @@ static kj::Array<kj::byte> syncProcessBuffer(Context& ctx, GrowableBuffer& resul
     ctx.work();
 
     KJ_IF_SOME(error, ctx.getError()) {
-      JSG_FAIL_REQUIRE(Error, error.message);
+      throwCompressionError(js, error);
     }
 
     result.adjustUnused(ctx.getAvailOut());
@@ -765,7 +1009,12 @@ static kj::Array<kj::byte> syncProcessBuffer(Context& ctx, GrowableBuffer& resul
       // The output buffer was completely filled and has reached maxOutputLength.
       // If the stream is done, the output just happened to fit exactly — return it.
       // Otherwise the decompressed data exceeds maxOutputLength.
-      JSG_REQUIRE(ctx.isStreamEnd(), RangeError, "Memory limit exceeded");
+      if (!ctx.isStreamEnd()) {
+        throwWithCode(js,
+            js.rangeError(
+                kj::str("Cannot create a Buffer larger than ", result.getMaxCapacity(), " bytes")),
+            "ERR_BUFFER_TOO_LARGE"_kj);
+      }
       break;
     }
   } while (ctx.getAvailOut() == 0);
@@ -784,13 +1033,7 @@ kj::Array<kj::byte> ZlibUtil::zlibSync(
   auto chunkSize = opts.chunkSize.orDefault(ZLIB_PERFORMANT_CHUNK_SIZE);
   auto maxOutputLength = opts.maxOutputLength.orDefault(Z_MAX_CHUNK);
 
-  // TODO(soon): Extend JSG_REQUIRE so we can pass the full level of info NodeJS provides, like the code field
-  JSG_REQUIRE(Z_MIN_CHUNK <= chunkSize && chunkSize <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.chunkSize\" is out of range. It must be >= ", Z_MIN_CHUNK,
-          " and <= ", Z_MAX_CHUNK, ". Received ", chunkSize));
-  JSG_REQUIRE(maxOutputLength >= 1 && maxOutputLength <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.maxOutputLength\" is out of range. It must be >= 1 and <= ",
-          Z_MAX_CHUNK, ". Received ", maxOutputLength));
+  checkChunkOptions(js, chunkSize, maxOutputLength);
   GrowableBuffer result(ZLIB_PERFORMANT_CHUNK_SIZE, maxOutputLength);
 
   ctx.initialize(opts.level.orDefault(Z_DEFAULT_LEVEL),
@@ -798,18 +1041,14 @@ kj::Array<kj::byte> ZlibUtil::zlibSync(
       opts.strategy.orDefault(Z_DEFAULT_STRATEGY), kj::mv(opts.dictionary));
 
   auto flush = opts.flush.orDefault(Z_NO_FLUSH);
-  JSG_REQUIRE(Z_NO_FLUSH <= flush && flush <= Z_TREES, RangeError,
-      kj::str("The value of \"options.flush\" is out of range. It must be >= ", Z_NO_FLUSH,
-          " and <= ", Z_TREES, ". Received ", flush));
+  checkRange(js, "options.flush"_kj, flush, Z_NO_FLUSH, Z_TREES);
 
   auto finishFlush = opts.finishFlush.orDefault(Z_FINISH);
-  JSG_REQUIRE(Z_NO_FLUSH <= finishFlush && finishFlush <= Z_TREES, RangeError,
-      kj::str("The value of \"options.finishFlush\" is out of range. It must be >= ", Z_NO_FLUSH,
-          " and <= ", Z_TREES, ". Received ", flush));
+  checkRange(js, "options.finishFlush"_kj, finishFlush, Z_NO_FLUSH, Z_TREES);
 
   ctx.setFlush(finishFlush);
   ctx.setInputBuffer(getInputFromSource(data));
-  return syncProcessBuffer(ctx, result);
+  return syncProcessBuffer(js, ctx, result);
 }
 
 void ZlibUtil::zlibWithCallback(jsg::Lock& js,
@@ -839,45 +1078,32 @@ kj::Array<kj::byte> ZlibUtil::brotliSync(
   auto chunkSize = opts.chunkSize.orDefault(ZLIB_PERFORMANT_CHUNK_SIZE);
   auto maxOutputLength = opts.maxOutputLength.orDefault(Z_MAX_CHUNK);
 
-  // TODO(soon): Extend JSG_REQUIRE so we can pass the full level of info NodeJS provides, like the code field
-  JSG_REQUIRE(Z_MIN_CHUNK <= chunkSize && chunkSize <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.chunkSize\" is out of range. It must be >= ", Z_MIN_CHUNK,
-          " and <= ", Z_MAX_CHUNK, ". Received ", chunkSize));
-  JSG_REQUIRE(maxOutputLength >= 1 && maxOutputLength <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.maxOutputLength\" is out of range. It must be >= 1 and <= ",
-          Z_MAX_CHUNK, ". Received ", maxOutputLength));
+  checkChunkOptions(js, chunkSize, maxOutputLength);
   GrowableBuffer result(ZLIB_PERFORMANT_CHUNK_SIZE, maxOutputLength);
 
   KJ_IF_SOME(err, ctx.initialize()) {
-    JSG_FAIL_REQUIRE(Error, err.message);
+    throwCompressionError(js, err);
   }
 
   KJ_IF_SOME(params, opts.params) {
     for (const auto& field: params.fields) {
       KJ_IF_SOME(err, ctx.setParams(field.name.parseAs<int>(), field.value)) {
-        JSG_FAIL_REQUIRE(Error, err.message);
+        throwCompressionError(js, err);
       }
     }
   }
 
   auto flush = opts.flush.orDefault(BROTLI_OPERATION_PROCESS);
-  JSG_REQUIRE(BROTLI_OPERATION_PROCESS <= flush && flush <= BROTLI_OPERATION_EMIT_METADATA,
-      RangeError,
-      kj::str("The value of \"options.flush\" is out of range. It must be >= ",
-          BROTLI_OPERATION_PROCESS, " and <= ", BROTLI_OPERATION_EMIT_METADATA, ". Received ",
-          flush));
+  checkRange(
+      js, "options.flush"_kj, flush, BROTLI_OPERATION_PROCESS, BROTLI_OPERATION_EMIT_METADATA);
 
   auto finishFlush = opts.finishFlush.orDefault(BROTLI_OPERATION_FINISH);
-  JSG_REQUIRE(
-      BROTLI_OPERATION_PROCESS <= finishFlush && finishFlush <= BROTLI_OPERATION_EMIT_METADATA,
-      RangeError,
-      kj::str("The value of \"options.finishFlush\" is out of range. It must be >= ",
-          BROTLI_OPERATION_PROCESS, " and <= ", BROTLI_OPERATION_EMIT_METADATA, ". Received ",
-          finishFlush));
+  checkRange(js, "options.finishFlush"_kj, finishFlush, BROTLI_OPERATION_PROCESS,
+      BROTLI_OPERATION_EMIT_METADATA);
 
   ctx.setFlush(finishFlush);
   ctx.setInputBuffer(getInputFromSource(data));
-  return syncProcessBuffer(ctx, result);
+  return syncProcessBuffer(js, ctx, result);
 }
 
 template <typename Context>
@@ -901,23 +1127,18 @@ kj::Array<kj::byte> ZlibUtil::zstdSync(jsg::Lock& js, InputSource data, ZstdCont
   auto chunkSize = opts.chunkSize.orDefault(ZLIB_PERFORMANT_CHUNK_SIZE);
   auto maxOutputLength = opts.maxOutputLength.orDefault(Z_MAX_CHUNK);
 
-  JSG_REQUIRE(Z_MIN_CHUNK <= chunkSize && chunkSize <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.chunkSize\" is out of range. It must be >= ", Z_MIN_CHUNK,
-          " and <= ", Z_MAX_CHUNK, ". Received ", chunkSize));
-  JSG_REQUIRE(maxOutputLength >= 1 && maxOutputLength <= Z_MAX_CHUNK, RangeError,
-      kj::str("The value of \"options.maxOutputLength\" is out of range. It must be >= 1 and <= ",
-          Z_MAX_CHUNK, ". Received ", maxOutputLength));
+  checkChunkOptions(js, chunkSize, maxOutputLength);
   GrowableBuffer result(ZLIB_PERFORMANT_CHUNK_SIZE, maxOutputLength);
 
   // Initialize the context
   if constexpr (Context::Mode == ZlibMode::ZSTD_ENCODE) {
     uint64_t pledgedSrcSize = opts.pledgedSrcSize.orDefault(ZSTD_CONTENTSIZE_UNKNOWN);
     KJ_IF_SOME(err, ctx.initialize(pledgedSrcSize)) {
-      JSG_FAIL_REQUIRE(Error, err.message);
+      throwCompressionError(js, err);
     }
   } else {
     KJ_IF_SOME(err, ctx.initialize()) {
-      JSG_FAIL_REQUIRE(Error, err.message);
+      throwCompressionError(js, err);
     }
   }
 
@@ -925,24 +1146,20 @@ kj::Array<kj::byte> ZlibUtil::zstdSync(jsg::Lock& js, InputSource data, ZstdCont
   KJ_IF_SOME(params, opts.params) {
     for (const auto& field: params.fields) {
       KJ_IF_SOME(err, ctx.setParams(field.name.parseAs<int>(), field.value)) {
-        JSG_FAIL_REQUIRE(Error, err.message);
+        throwCompressionError(js, err);
       }
     }
   }
 
   auto flush = opts.flush.orDefault(ZSTD_e_continue);
-  JSG_REQUIRE(ZSTD_e_continue <= flush && flush <= ZSTD_e_end, RangeError,
-      kj::str("The value of \"options.flush\" is out of range. It must be >= ", ZSTD_e_continue,
-          " and <= ", ZSTD_e_end, ". Received ", flush));
+  checkRange(js, "options.flush"_kj, flush, ZSTD_e_continue, ZSTD_e_end);
 
   auto finishFlush = opts.finishFlush.orDefault(ZSTD_e_end);
-  JSG_REQUIRE(ZSTD_e_continue <= finishFlush && finishFlush <= ZSTD_e_end, RangeError,
-      kj::str("The value of \"options.finishFlush\" is out of range. It must be >= ",
-          ZSTD_e_continue, " and <= ", ZSTD_e_end, ". Received ", finishFlush));
+  checkRange(js, "options.finishFlush"_kj, finishFlush, ZSTD_e_continue, ZSTD_e_end);
 
   ctx.setFlush(finishFlush);
   ctx.setInputBuffer(getInputFromSource(data));
-  return syncProcessBuffer(ctx, result);
+  return syncProcessBuffer(js, ctx, result);
 }
 
 template <typename Context>

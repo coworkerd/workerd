@@ -2,9 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-//! One instance's view of the cluster: what the server calls. Runs on the
-//! server's loop thread, inside its tokio `current_thread` runtime.
+//! One instance's view of the cluster: what the server calls.
+//!
+//! Runs on the server's loop thread, inside its tokio `current_thread`
+//! runtime, but for the lease, which a thread of its own keeps
+//! (`keeper.rs`).
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -13,9 +17,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use cluster_logic::lease;
-use cluster_logic::lease::Lease;
-use cluster_logic::lease::Step;
+use cluster_logic::Membership;
 use cluster_logic::lease::Timing;
 use tokio::time::timeout;
 
@@ -23,19 +25,27 @@ use crate::Bucket;
 use crate::Claim;
 use crate::Error;
 use crate::Guard;
-use crate::Ownership;
+use crate::Leadership;
 use crate::Registry;
 use crate::Result;
+use crate::Version;
 use crate::alarms::Adopted;
 use crate::alarms::Index;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
 use crate::http::prompt;
+use crate::keeper;
+use crate::keeper::Fence;
+#[cfg(test)]
+use crate::keeper::Keeper;
+use crate::keeper::Lessee;
+use crate::keeper::Progress;
+use crate::keeper::Within;
+use crate::leader::Layout;
+use crate::leader::Leaders;
+use crate::leadership::Led;
 use crate::namespace_hash;
-use crate::owner::Layout;
-use crate::owner::Owners;
-use crate::ownership::Owned;
 use crate::s3::S3;
 
 /// The bucket layout's version, the last element of every key's prefix.
@@ -64,8 +74,8 @@ pub struct Setup {
 
 /// Where a Durable Object runs.
 pub enum Route {
-    /// Here, at this ownership epoch: take it over with `restore_actor`.
-    Owned(u64),
+    /// Here, at this leadership epoch: take it over with `restore_actor`.
+    Led(u64),
     /// On another instance. `stale`: the record names a node that looks
     /// dead, so the caller should `refresh_route` in the background.
     Remote {
@@ -80,23 +90,68 @@ pub enum Route {
 
 pub struct Cluster {
     registry: Rc<Registry>,
-    ownership: Ownership,
-    owners: Owners,
+    leadership: Leadership,
+    leaders: Leaders,
     /// Claims won but not yet taken over, for `restore_actor`.
-    claims: RefCell<HashMap<String, Owned>>,
+    claims: RefCell<HashMap<String, Led>>,
     bucket: Bucket,
     key: Vec<u8>,
-    lease: RefCell<Lease>,
+    lessee: Lessee,
+    timing: Timing,
+    /// When the registration, `join`'s renewal, answered.
+    registered: Cell<Option<u64>>,
     alarms: Index,
 }
 
 impl Cluster {
-    pub fn new(setup: Setup) -> Result<Rc<Self>> {
-        Ok(Self::over(open_bucket(&setup.url, &setup.options)?, setup))
+    /// This instance's part in the cluster `setup` names, its lease kept on
+    /// a thread of its own, which runs `within` the process's setup for its
+    /// threads. `fence` ends the process once the lease cannot be kept, or
+    /// once the loop it watches (`watch`) makes no progress.
+    pub fn new(setup: Setup, fence: Fence, within: Within) -> Result<Rc<Self>> {
+        let bucket = open_bucket(&setup.url, &setup.options)?;
+        // The lease thread's client is its own: a bucket's client belongs
+        // to the thread that made it.
+        let (url, options) = (setup.url.clone(), setup.options.clone());
+        let open = move || open_bucket(&url, &options);
+        Self::threaded(bucket, open, setup, fence, within)
     }
 
-    /// Over `bucket`, not the one `setup` names.
+    /// Over `bucket`, its lease kept on a thread of its own over the bucket
+    /// `open` opens there.
+    fn threaded(
+        bucket: Bucket,
+        open: impl FnOnce() -> Result<Bucket> + Send + 'static,
+        setup: Setup,
+        fence: Fence,
+        within: Within,
+    ) -> Result<Rc<Self>> {
+        let lessee = Lessee::Thread(keeper::Thread::spawn(
+            open,
+            setup.node.clone(),
+            setup.address.clone(),
+            setup.timing,
+            fence,
+            within,
+        )?);
+        Ok(Self::with(bucket, setup, |_| lessee))
+    }
+
+    /// Over `bucket`, not the one `setup` names, its lease kept by whoever
+    /// calls `renew`.
+    #[cfg(test)]
     pub(crate) fn over(bucket: Bucket, setup: Setup) -> Rc<Self> {
+        let timing = setup.timing;
+        Self::with(bucket.clone(), setup, |registry| {
+            Lessee::Here(Keeper::new(bucket, Rc::clone(registry), timing))
+        })
+    }
+
+    fn with(
+        bucket: Bucket,
+        setup: Setup,
+        lessee: impl FnOnce(&Rc<Registry>) -> Lessee,
+    ) -> Rc<Self> {
         let registry = Registry::new(
             bucket.clone(),
             &setup.node,
@@ -111,13 +166,15 @@ impl Cluster {
                 2 * setup.timing.lease_ms,
                 ORPHANS_EVERY_MS,
             ),
-            owners: Owners::new(bucket.clone()),
-            ownership: Ownership::new(bucket.clone(), registry.clone()),
+            leaders: Leaders::new(bucket.clone()),
+            leadership: Leadership::new(bucket.clone(), registry.clone()),
+            lessee: lessee(&registry),
             bucket,
             registry,
             claims: RefCell::new(HashMap::new()),
             key: setup.key,
-            lease: RefCell::new(Lease::new(setup.timing)),
+            timing: setup.timing,
+            registered: Cell::new(None),
         })
     }
 
@@ -132,21 +189,17 @@ impl Cluster {
         self.registry.node()
     }
 
-    pub async fn renew(&self, now_ms: u64) -> Result<u64> {
+    /// Renews this node's record as of `now_ms`, on this thread.
+    #[cfg(test)]
+    pub(crate) async fn renew(&self, now_ms: u64) -> Result<u64> {
         self.registry.renew(now_ms).await
     }
 
-    /// How far this node's wall clock is outside the bucket's, in ms; 0
-    /// before any response.
-    pub fn clock_skew_ms(&self) -> i64 {
-        self.bucket.clock_skew_ms().unwrap_or(0)
-    }
-
     /// Expires this instance's membership: it renews its lease no more,
-    /// and peers take over what it still owns and adopt its alarms.
+    /// and peers take over what it still leads and adopt its alarms.
     pub async fn deregister(&self) -> Result<()> {
-        self.lease.borrow_mut().left = true;
-        self.registry.deregister().await
+        self.registry.leave();
+        self.lessee.deregister().await
     }
 
     /// Live peers' records, as the bucket lists them now.
@@ -154,49 +207,56 @@ impl Cluster {
         self.registry.peers(now_ms).await
     }
 
+    /// Where `node` listens, while the listing has it live.
+    pub fn address(&self, node: &str, now_ms: u64) -> Option<String> {
+        self.registry
+            .listed_live(node, now_ms)
+            .then(|| self.registry.address(node))?
+    }
+
     pub async fn acquire_or_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<Route> {
-        let mut claim = self.ownership.acquire_or_route(ns, actor, now_ms).await?;
+        let mut claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         // Named open here, but not open here. Evicted here with the bucket
-        // holding the epoch: resume it (`take_over`); a stale owner that
+        // holding the epoch: resume it (`take_over`); a stale leader that
         // writes on cannot acknowledge, since every acknowledgement rereads
-        // own.json. Otherwise, dropped after a failure or evicted before its
+        // leader.json. Otherwise, dropped after a failure or evicted before its
         // upload completed: recover it at the next epoch.
-        if let Claim::Owned(owned) = &claim
-            && owned.recover.is_none()
-            && !self.owners.holds(ns, actor)
-            && self.owners.dormant(ns, actor) != Some(owned.epoch)
+        if let Claim::Led(led) = &claim
+            && led.recover.is_none()
+            && !self.leaders.holds(ns, actor)
+            && self.leaders.dormant(ns, actor) != Some(led.epoch)
         {
-            let next = self.ownership.advance(ns, actor, owned.epoch).await?;
+            let next = self.leadership.advance(ns, actor, led.epoch).await?;
             // Changed meanwhile, by another claim here: claim what it left.
             claim = match next {
-                Some(next) => Claim::Owned(next),
-                None => self.ownership.acquire_or_route(ns, actor, now_ms).await?,
+                Some(next) => Claim::Led(next),
+                None => self.leadership.acquire_or_route(ns, actor, now_ms).await?,
             };
         }
         // A new object opens here, where losing the race still routes.
         for _ in 0..FRESH_ATTEMPTS {
-            let Claim::Owned(owned) = &claim else { break };
-            if owned.recover.is_none_or(|from| from != 0)
+            let Claim::Led(led) = &claim else { break };
+            if led.recover.is_none_or(|from| from != 0)
                 || self
-                    .owners
-                    .open_fresh(&self.ownership, ns, actor, owned)
+                    .leaders
+                    .open_fresh(&self.leadership, ns, actor, led)
                     .await?
             {
                 break;
             }
-            claim = self.ownership.acquire_or_route(ns, actor, now_ms).await?;
+            claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         }
-        if matches!(claim, Claim::Owned(_)) && self.is_draining() {
+        if matches!(claim, Claim::Led(_)) && self.is_draining() {
             return Err(crate::Error::NotHere(format!(
                 "{ns}/{actor}: this node is draining"
             )));
         }
         Ok(match claim {
-            Claim::Owned(owned) => {
-                let epoch = owned.epoch;
+            Claim::Led(led) => {
+                let epoch = led.epoch;
                 let key = format!("{ns}/{actor}");
-                self.claims.borrow_mut().insert(key, owned);
-                Route::Owned(epoch)
+                self.claims.borrow_mut().insert(key, led);
+                Route::Led(epoch)
             }
             Claim::Route {
                 node,
@@ -213,35 +273,35 @@ impl Cluster {
 
     /// Hand off an object this draining instance stopped, whose capture
     /// `close_actor` closed: upload what the bucket lacks, then write the
-    /// owner record as unowned (`Ownership::release`). Nothing writes the
+    /// leader record as leaderless (`Leadership::release`). Nothing writes the
     /// object here any more, so no write can follow the release; the next
-    /// owner's epoch fences anything else. Answers whether it was released.
+    /// leader's epoch fences anything else. Answers whether it was released.
     pub async fn hand_off_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        self.owners.retire(ns, actor);
-        self.owners.evict(ns, actor, epoch).await;
+        self.leaders.retire(ns, actor);
+        self.leaders.evict(ns, actor, epoch).await;
         self.release_actor(ns, actor, epoch).await
     }
 
-    /// Hand off an object this draining instance owns but does not serve,
+    /// Hand off an object this draining instance leads but does not serve,
     /// once no capture, eviction or compaction of it is in flight here: the
-    /// next owner reads the files a compaction deletes. The caller bounds
+    /// next leader reads the files a compaction deletes. The caller bounds
     /// the wait.
     pub async fn release_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        while self.owners.busy(ns, actor) {
+        while self.leaders.busy(ns, actor) {
             tokio::time::sleep(BUSY_POLL).await;
         }
-        let released = self.ownership.release(ns, actor, epoch).await?;
+        let released = self.leadership.release(ns, actor, epoch).await?;
         if released {
-            self.owners.forget(ns, actor);
+            self.leaders.forget(ns, actor);
             tracing::info!("cluster: {ns}/{actor} epoch {epoch} handed off");
         }
         Ok(released)
     }
 
     /// Gives up on handing off an object this draining instance failed to
-    /// release (`Ownership::abandon`).
+    /// release (`Leadership::abandon`).
     pub fn abandon_actor(&self, ns: &str, actor: &str) {
-        self.ownership.abandon(ns, actor);
+        self.leadership.abandon(ns, actor);
     }
 
     /// Take a claimed object over: recover what earlier epochs committed
@@ -254,37 +314,37 @@ impl Cluster {
         layout: &dyn Layout,
     ) -> Result<()> {
         let claim = self.claims.borrow_mut().remove(&format!("{ns}/{actor}"));
-        let owned = claim.filter(|owned| owned.epoch == epoch).ok_or_else(|| {
+        let led = claim.filter(|led| led.epoch == epoch).ok_or_else(|| {
             crate::Error::Replica(format!("{ns}/{actor}: no claim at epoch {epoch}"))
         })?;
-        self.owners
-            .take_over(&self.ownership, ns, actor, &owned, layout)
+        self.leaders
+            .take_over(&self.leadership, ns, actor, &led, layout)
             .await
     }
 
     /// Make an object's captured commits durable in the bucket.
     pub async fn sync_actor(&self, ns: &str, actor: &str) -> Result<()> {
-        self.owners.commit(&self.ownership, ns, actor).await
+        self.leaders.commit(&self.leadership, ns, actor).await
     }
 
     /// Stop capturing an object that left this node.
     pub fn close_actor(&self, ns: &str, actor: &str) {
-        self.owners.retire(ns, actor);
+        self.leaders.retire(ns, actor);
     }
 
-    /// Capture the database at `path` of an owned object's facet, lane
+    /// Capture the database at `path` of an object's facet, lane
     /// `lane`, before it opens.
     pub fn open_lane(&self, ns: &str, actor: &str, path: &str, lane: &str) -> Result<()> {
-        self.owners.open_lane(ns, actor, Path::new(path), lane)
+        self.leaders.open_lane(ns, actor, Path::new(path), lane)
     }
 
-    /// An owned object's facet with lane prefix `prefix` and its
+    /// An object's facet with lane prefix `prefix` and its
     /// descendants were deleted.
     pub fn delete_lanes(&self, ns: &str, actor: &str, prefix: &str) -> Result<()> {
-        self.owners.delete_lanes(ns, actor, prefix)
+        self.leaders.delete_lanes(ns, actor, prefix)
     }
 
-    /// An owned object's facet with lane prefix `dst` and its descendants
+    /// An object's facet with lane prefix `dst` and its descendants
     /// were replaced by copies of the facet with prefix `src`'s.
     pub fn clone_lanes(
         &self,
@@ -294,35 +354,35 @@ impl Cluster {
         dst: &str,
         layout: &dyn Layout,
     ) -> Result<()> {
-        self.owners.clone_lanes(ns, actor, src, dst, layout)
+        self.leaders.clone_lanes(ns, actor, src, dst, layout)
     }
 
     /// One of namespace `ns`'s databases was deleted, before anything
     /// writes a new one.
     pub fn database_reset(&self, ns: &str, file: &str) {
         let (actor, file) = object_file(file);
-        self.owners.database_reset(ns, actor, file);
+        self.leaders.database_reset(ns, actor, file);
     }
 
     /// A write SQLite made to a WAL file in namespace `ns`'s storage.
     pub fn wal_write(&self, ns: &str, file: &str, offset: u64, data: &[u8]) {
         if let Some(db) = file.strip_suffix("-wal") {
             let (actor, db) = object_file(db);
-            self.owners.wal_write(ns, actor, db, offset, data);
+            self.leaders.wal_write(ns, actor, db, offset, data);
         }
     }
 
-    /// Compact owned objects' logs in the bucket.
+    /// Compact the logs of objects led here in the bucket.
     pub async fn tier(&self) {
-        self.owners.tier().await;
+        self.leaders.tier().await;
     }
 
     /// Keep an object workerd evicted, uploading what the bucket lacks.
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
-        self.owners.evict(ns, actor, epoch).await;
+        self.leaders.evict(ns, actor, epoch).await;
     }
 
-    /// Index an owned object's alarm, `None` once cleared, so that peers
+    /// Index an object's alarm, `None` once cleared, so that peers
     /// wake the object if this node dies (`alarms::Index::arm`).
     pub async fn arm_alarm(
         &self,
@@ -336,7 +396,7 @@ impl Cluster {
             .await
     }
 
-    /// Index the alarm an owned object came with as it opened here
+    /// Index the alarm an object came with as it opened here
     /// (`alarms::Index::opened`).
     pub async fn opened_alarm(
         &self,
@@ -350,17 +410,17 @@ impl Cluster {
             .await
     }
 
-    /// An indexed alarm fired here for an object `owner` owns:
+    /// An indexed alarm fired here for an object `leader` leads:
     /// whether to fire it again later (`alarms::Index::elsewhere`).
     pub async fn alarm_elsewhere(
         &self,
         ns: &str,
         actor: &str,
-        owner: &str,
+        leader: &str,
         now_ms: u64,
     ) -> Result<bool> {
         self.alarms
-            .elsewhere(&namespace_hash(ns), actor, owner, now_ms)
+            .elsewhere(&namespace_hash(ns), actor, leader, now_ms)
             .await
     }
 
@@ -370,12 +430,12 @@ impl Cluster {
     }
 
     pub async fn refresh_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<()> {
-        self.ownership.refresh_route(ns, actor, now_ms).await
+        self.leadership.refresh_route(ns, actor, now_ms).await
     }
 
-    /// `node` answered that it does not serve the object (`Ownership::forget_route`).
+    /// `node` answered that it does not serve the object (`Leadership::forget_route`).
     pub fn forget_route(&self, ns: &str, actor: &str, node: &str) {
-        self.ownership.forget_route(ns, actor, node);
+        self.leadership.forget_route(ns, actor, node);
     }
 
     /// The MAC a peer call carries. The cluster key is used only through
@@ -387,53 +447,38 @@ impl Cluster {
 }
 
 impl Cluster {
-    /// Keeps this node's lease, until the node must stop
-    /// serving: answers why. Runs for the life of the process.
-    pub async fn maintain(&self) -> String {
-        let timing = self.lease.borrow().timing;
+    /// Starts keeping this node's lease, for the life of the process: the
+    /// lease thread renews it from here on, and ends the process once it
+    /// cannot (`keeper::Fence`).
+    fn keep_lease(&self) {
+        match &self.lessee {
+            Lessee::Thread(thread) => thread.maintain(),
+            #[cfg(test)]
+            Lessee::Here(_) => {}
+        }
+    }
+
+    /// Lists the peers every `Timing::interval_ms` until this instance
+    /// leaves the cluster. When a round fails to reach the bucket or times
+    /// out, cached routes stay valid until a later listing succeeds
+    /// (`Registry::stalled`); failures are logged, never fatal. Never
+    /// returns.
+    pub async fn list_loop(&self) {
+        let timing = self.timing;
         loop {
-            if self.lease.borrow().left {
+            if self.registry.left() {
                 std::future::pending::<()>().await;
             }
-            let observed = lease::Observed {
-                now_ms: now_ms(),
-                skew_ms: self.clock_skew_ms(),
-            };
-            let mut step = self.lease.borrow().before_renew(&observed);
-            if step == Step::Renew {
-                let renew = timeout(ms(timing.renew_timeout_ms), self.renew_round(&timing));
-                let result = match renew.await {
-                    Ok(Ok(until)) => Ok(until),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("renewal timed out".into()),
-                };
-                // The instance left meanwhile, which may have failed this
-                // renewal: what it found no longer matters.
-                if self.lease.borrow().left {
-                    continue;
-                }
-                step = self.lease.borrow_mut().renewed(now_ms(), result);
-            }
-            let delay = match step {
-                Step::Fence(reason) => return reason,
-                Step::Retry(reason) => {
-                    tracing::warn!("renewing the cluster lease failed; retrying: {reason}");
-                    timing.retry_ms
-                }
-                Step::Renew => timing.interval_ms,
-            };
-            // A stale listing only delays routing to a new peer: its
-            // failure is logged, never fatal.
-            match timeout(ms(timing.list_timeout_ms), self.list_round(&timing)).await {
+            match self.list_round(&timing).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::warn!("listing the cluster failed: {e}"),
                 Err(_) => tracing::warn!("listing the cluster timed out"),
             }
-            tokio::time::sleep(ms(delay)).await;
+            tokio::time::sleep(ms(timing.interval_ms)).await;
         }
     }
 
-    /// Compacts owned objects' logs. Never returns.
+    /// Compacts the logs of objects led here. Never returns.
     pub async fn tier_loop(&self) {
         loop {
             tokio::time::sleep(TIER_INTERVAL).await;
@@ -442,72 +487,90 @@ impl Cluster {
     }
 
     /// Stops claiming before the claim reaches the bucket. The lease is
-    /// still renewed, so that the objects this instance owns stay where
+    /// still renewed, so that the objects this instance leads stay where
     /// they are until it hands them off; then `deregister`.
     pub fn start_draining(&self) {
-        self.ownership.may_claim.set(false);
-        self.registry.start_draining();
+        self.leadership.may_claim.set(false);
+        self.lessee.start_draining();
     }
 
     /// Publishes that this instance drains, so that peers choose it for no
     /// object or alarm, and lists the peers, so that it chooses none that
     /// drains too. Peers that list it before learn of it from its answers.
     pub async fn announce_draining(&self) {
-        let timing = self.lease.borrow().timing;
-        let renew = timeout(ms(timing.renew_timeout_ms), self.renew_round(&timing));
-        match renew.await {
-            Ok(Ok(_)) => {}
-            // The node left the cluster first: `deregister`, which runs at
-            // once on a node with nothing to hand off, published its record
-            // expired and draining.
-            Ok(Err(crate::Error::NotHere(_))) if self.registry.left() => {}
-            Ok(Err(e)) => tracing::warn!("cluster: publishing the drain failed: {e}"),
-            Err(_) => tracing::warn!("cluster: publishing the drain timed out"),
-        }
-        let _ = timeout(ms(timing.list_timeout_ms), self.list_round(&timing)).await;
+        self.lessee.announce_draining().await;
+        let timing = self.timing;
+        let _ = self.list_round(&timing).await;
     }
 
-    /// A lease round's renewal. A request of it that stalls is sent once
-    /// more (`http::prompt`), so that one slow answer does not time the
-    /// round out: two rounds timed out in a row fence the node. The
-    /// renewal's guarded writes may be: it rereads on a refusal
-    /// (`Registry::renew`).
-    async fn renew_round(&self, timing: &Timing) -> Result<u64> {
-        let repeat = &[Repeat::Read, Repeat::GuardedWrite];
-        prompt(ms(timing.renew_attempt_ms), repeat, self.renew(now_ms())).await
-    }
-
-    /// A lease round's listing, its stalled requests sent again as the
-    /// renewal's are, after a shorter wait. Its deletions may be: it
-    /// deletes only long-dead node records, whose node ids no process
+    /// A listing of the peers bounded by `Timing::list_timeout_ms`, its
+    /// stalled requests sent again as a lease round's renewal's are
+    /// (`Keeper::renew_round`), after a shorter wait. Its deletions may be:
+    /// it deletes only long-dead node records, whose node ids no process
     /// takes again (`Registry::fetch`).
-    async fn list_round(&self, timing: &Timing) -> Result<Vec<crate::NodeRecord>> {
+    async fn list_round(
+        &self,
+        timing: &Timing,
+    ) -> std::result::Result<Result<Vec<crate::NodeRecord>>, tokio::time::error::Elapsed> {
+        let seq = self.registry.start_list();
         let repeat = &[Repeat::Read, Repeat::Delete];
-        prompt(ms(timing.list_attempt_ms), repeat, self.peers(now_ms())).await
+        let peers = self.registry.peers_seq(now_ms(), seq);
+        let result = timeout(
+            ms(timing.list_timeout_ms),
+            prompt(ms(timing.list_attempt_ms), repeat, peers),
+        )
+        .await;
+        if result.is_err() {
+            self.registry.list_timed_out(seq);
+        }
+        result
     }
 
     /// Whether `start_draining` ran: this node claims nothing more.
     pub fn is_draining(&self) -> bool {
-        !self.ownership.may_claim.get()
+        !self.leadership.may_claim.get()
     }
 
-    /// The first renewal, before the node serves.
+    /// The first renewal, before the node links its services, and the
+    /// start of the rounds that keep the lease (`keep_lease`). Linking opens
+    /// every namespace's storage, which opens only under a lease, and on a
+    /// slow disk takes longer than one: the lease thread renews it
+    /// meanwhile, whatever turns linking takes.
     pub async fn join(&self) -> Result<()> {
         let probe = format!("nodes/{}.probe", self.node());
-        check_conditional_writes(&self.bucket, &probe).await?;
-        let until = self.renew(now_ms()).await?;
-        self.lease.borrow_mut().renewed(now_ms(), Ok(until));
+        check_conditional_writes(&self.bucket, &probe, ms(self.timing.contended_pause_ms)).await?;
+        self.lessee.take_lease().await?;
+        self.registered.set(Some(now_ms()));
+        self.keep_lease();
         Ok(())
+    }
+
+    /// From here on, the lease thread watches the event loop that
+    /// `progress` counts, and fences the node once it makes no progress for
+    /// `Timing::stall_ms`. For once the node serves: linking, after `join`,
+    /// runs in turns as long as itself.
+    pub fn watch(&self, progress: Progress) {
+        self.lessee.watch(progress);
     }
 
     /// Whether this node's lease holds now: an actor database opens only
     /// while it does.
     pub fn lease_holds(&self) -> bool {
-        self.lease.borrow().holds(now_ms())
+        self.lessee.held().holds(now_ms())
+    }
+
+    /// What this node knows of the membership, for what routes by it.
+    pub fn membership(&self) -> Membership {
+        Membership {
+            listing: self.registry.listing(),
+            registered: self.registered.get(),
+            lease_until: self.lessee.held().holds_until(),
+            draining: self.is_draining(),
+        }
     }
 }
 
-/// How often owned objects' logs are checked for compaction.
+/// How often the logs of objects led here are checked for compaction.
 const TIER_INTERVAL: Duration = Duration::from_secs(2);
 /// How often a release checks whether an object's eviction ended.
 const BUSY_POLL: Duration = Duration::from_millis(10);
@@ -559,15 +622,25 @@ pub fn now_ms() -> u64 {
 /// `If-Match` on a PUT. `key` is an object only this check writes. Each
 /// write's body differs, so that no two writes could share an S3 `ETag`,
 /// and so that what the object holds says which write an unknown outcome
-/// was (`Bucket::put_if_settled`).
-pub(crate) async fn check_conditional_writes(bucket: &Bucket, key: &str) -> Result<()> {
-    let put = |body: &[u8], guard| bucket.put_if_settled(key, body.to_vec(), guard);
-    let created = put(b"1", Guard::Absent).await?;
-    let again = put(b"2", Guard::Absent).await?;
+/// was (`Bucket::put_if_settled`, which waits `pause` to write again).
+pub(crate) async fn check_conditional_writes(
+    bucket: &Bucket,
+    key: &str,
+    pause: Duration,
+) -> Result<()> {
+    let put = |body: &[u8], guard| bucket.put_if_settled(key, body.to_vec(), guard, pause);
+    // A write refused each time while its condition held, as far as the
+    // reads after them tell, is refused.
+    let held = |written: Result<Option<Version>>| match written {
+        Err(Error::OutcomeUnknown(_)) => Ok(None),
+        written => written,
+    };
+    let created = held(put(b"1", Guard::Absent).await)?;
+    let again = held(put(b"2", Guard::Absent).await)?;
     let (replaced, stale) = match &created {
         Some(first) => {
-            let replaced = put(b"3", Guard::Match(first.clone())).await?;
-            let stale = put(b"4", Guard::Match(first.clone())).await?;
+            let replaced = held(put(b"3", Guard::Match(first.clone())).await)?;
+            let stale = held(put(b"4", Guard::Match(first.clone())).await)?;
             (replaced, stale)
         }
         None => (None, None),

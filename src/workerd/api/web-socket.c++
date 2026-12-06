@@ -6,13 +6,13 @@
 
 #include "blob.h"
 #include "events.h"
-#include "messagechannel.h"
 #include "util.h"
 
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/worker.h>
 #include <workerd/jsg/jsg.h>
+#include <workerd/jsg/url.h>
 
 // TODO(EW-10817): Re-enable the autogate consultation in WebSocket::acceptAsHibernatable() and
 // in the revival ctor below when the HibernatableWebSocketAdapter path is functional. The
@@ -21,6 +21,7 @@
 // #include "hibernatable-adapter.h"
 #include <workerd/util/autogate.h>
 #include <workerd/util/sentry.h>
+#include <workerd/util/strings.h>
 
 #include <kj/compat/url.h>
 
@@ -183,12 +184,26 @@ void WebSocket::accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> op
   impl->accept(js, kj::mv(options));
 }
 
-void WebSocket::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) {
+void WebSocket::send(
+    jsg::Lock& js, kj::OneOf<kj::Array<byte>, jsg::Ref<Blob>, kj::String> message) {
   // Mark the send here, at the in-scope JS call, rather than in the async output pump where the
   // observer's sentMessage() fires -- the pump runs outside a perf-counter monitor scope, so a
   // mark there would be dropped. "now" at the send() call is the send-initiation time.
   markWebSocketPerfEvent("ws_sent"_kjc);
-  impl->send(js, kj::mv(message));
+  KJ_SWITCH_ONEOF(message) {
+    KJ_CASE_ONEOF(data, kj::Array<byte>) {
+      impl->send(js, kj::mv(data));
+    }
+    KJ_CASE_ONEOF(blob, jsg::Ref<Blob>) {
+      // The spec reads the Blob asynchronously but sends it in order with the other send() calls.
+      // A Blob's bytes are always in memory, so copying them now and queuing them like any other
+      // binary message keeps that order.
+      impl->send(js, kj::heapArray(blob->getData(js)));
+    }
+    KJ_CASE_ONEOF(text, kj::String) {
+      impl->send(js, kj::mv(text));
+    }
+  }
 }
 
 void WebSocket::close(
@@ -206,6 +221,10 @@ kj::Maybe<jsg::JsValue> WebSocket::deserializeAttachment(jsg::Lock& js) {
 
 int WebSocket::getReadyState() {
   return impl->getReadyState();
+}
+
+double WebSocket::getBufferedAmount() {
+  return impl->getBufferedAmount();
 }
 
 kj::Maybe<kj::StringPtr> WebSocket::getUrl() {
@@ -254,21 +273,54 @@ bool WebSocket::isAwaitingCoupling() {
 }
 
 kj::StringPtr WebSocket::getUntouchedNodeHandoffOffer(jsg::Lock& js) {
-  if (nodeHandoffOffer.size() == 0) return {};
+  if (nodeHandoffOffer.size() == 0 || handoffSocketListened || !isAwaitingCoupling()) return {};
   KJ_IF_SOME(socket, JSG_THIS.tryGetHandle(js)) {
     v8::TryCatch catchException(js.v8Isolate);
     v8::Isolate::DisallowJavascriptExecutionScope noScript(
         js.v8Isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
     const auto context = js.v8Context();
-    const v8::Local<v8::String> names[] = {js.strIntern("onopen"_kj), js.strIntern("onmessage"_kj),
-      js.strIntern("onclose"_kj), js.strIntern("onerror"_kj)};
+    const v8::Local<v8::String> get = js.strIntern("get"_kj);
+    const v8::Local<v8::String> set = js.strIntern("set"_kj);
+    auto hasUnchangedAccessor = [&](v8::Local<v8::Object> object, kj::StringPtr name,
+                                    v8::Local<v8::String> key) {
+      // Only the native prototype gets these own private references when it is initialized.
+      // Compare the public descriptor against them without consulting the public constructor.
+      auto getIdentity = jsg::prototypeAccessorIdentityKey(
+          js.v8Isolate, name, jsg::PrototypeAccessor::GETTER);
+      auto setIdentity = jsg::prototypeAccessorIdentityKey(
+          js.v8Isolate, name, jsg::PrototypeAccessor::SETTER);
+      v8::Local<v8::Value> expectedGet;
+      v8::Local<v8::Value> expectedSet;
+      if (!object->GetPrivate(context, getIdentity).ToLocal(&expectedGet) ||
+          !object->GetPrivate(context, setIdentity).ToLocal(&expectedSet) ||
+          !expectedGet->IsFunction() || !expectedSet->IsFunction()) {
+        return false;
+      }
+      v8::Local<v8::Value> descriptor;
+      if (!object->GetOwnPropertyDescriptor(context, key).ToLocal(&descriptor) ||
+          !descriptor->IsObject()) {
+        return false;
+      }
+      auto actual = descriptor.As<v8::Object>();
+      v8::Local<v8::Value> actualGet;
+      v8::Local<v8::Value> actualSet;
+      return actual->HasRealNamedProperty(context, get).FromMaybe(false) &&
+          actual->HasRealNamedProperty(context, set).FromMaybe(false) &&
+          actual->GetRealNamedProperty(context, get).ToLocal(&actualGet) &&
+          actual->GetRealNamedProperty(context, set).ToLocal(&actualSet) &&
+          actualGet->StrictEquals(expectedGet) && actualSet->StrictEquals(expectedSet);
+    };
     // Inspect only own properties. Looking through the prototype chain in
     // one V8 call could reach a Proxy, whose property trap can run user code.
     for (v8::Local<v8::Value> current = socket; !current->IsNull();) {
       if (!current->IsObject() || current->IsProxy()) return {};
       auto object = current.As<v8::Object>();
-      for (auto name: names) {
-        if (object->HasRealNamedProperty(context, name).FromMaybe(true)) return {};
+      for (auto name: {"onopen"_kj, "onmessage"_kj, "onclose"_kj, "onerror"_kj}) {
+        const v8::Local<v8::String> key = js.strIntern(name);
+        const auto present = object->HasRealNamedProperty(context, key);
+        if (present.IsNothing() || (present.FromJust() && !hasUnchangedAccessor(object, name, key))) {
+          return {};
+        }
       }
       current = object->GetPrototype();
     }
@@ -379,7 +431,7 @@ void WebSocket::setPeer(jsg::WeakRef<WebSocket> peer) {
 }
 
 void WebSocket::visitForGc(jsg::GcVisitor& visitor) {
-  impl->visitForGc(visitor);
+  visitor.visit(impl);
 }
 
 void WebSocket::visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
@@ -451,6 +503,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(jsg::Lock& js,
       binaryType_(FeatureFlags::get(js).getWebsocketBinaryTypeDefault() ? BinaryType::BLOB
                                                                         : BinaryType::ARRAYBUFFER),
       serializedAttachment(kj::mv(package.serializedAttachment)),
+      closedOutgoingForHib(package.closedOutgoingConnection),
       allowHalfOpen(package.allowHalfOpen),
       farNative(initNative(ioContext,
           kj::mv(ws),
@@ -458,9 +511,8 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(jsg::Lock& js,
           package.closedOutgoingConnection)),
       outgoingMemory(getOutgoingMemoryTarget(js)),
       outgoingMessages(ioContext.createObject<OutgoingMessagesMap>()),
-      autoResponseStatusOwner(ioContext.createObject<AutoResponse>()),
-      autoResponseStatus(*autoResponseStatusOwner) {
-  autoResponseStatus.isClosed = farNative->closedOutgoing;
+      autoResponseStatus(ioContext.createObject<AutoResponse>()) {
+  autoResponseStatus->isClosed = farNative->closedOutgoing;
 }
 
 // This constructor is used when reinstantiating a websocket that had been hibernating, which is
@@ -477,8 +529,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(
       farNative(nullptr),
       outgoingMemory(getOutgoingMemoryTarget(js)),
       outgoingMessages(IoContext::current().createObject<OutgoingMessagesMap>()),
-      autoResponseStatusOwner(IoContext::current().createObject<AutoResponse>()),
-      autoResponseStatus(*autoResponseStatusOwner) {
+      autoResponseStatus(IoContext::current().createObject<AutoResponse>()) {
   auto nativeObj = kj::heap<Native>();
   nativeObj->state.init<AwaitingAcceptanceOrCoupling>(kj::mv(native));
   farNative = IoContext::current().addObject(kj::mv(nativeObj));
@@ -493,8 +544,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(jsg::Lock& js, WebSocket& shell, 
       farNative(nullptr),
       outgoingMemory(getOutgoingMemoryTarget(js)),
       outgoingMessages(IoContext::current().createObject<OutgoingMessagesMap>()),
-      autoResponseStatusOwner(IoContext::current().createObject<AutoResponse>()),
-      autoResponseStatus(*autoResponseStatusOwner) {
+      autoResponseStatus(IoContext::current().createObject<AutoResponse>()) {
   auto nativeObj = kj::heap<Native>();
   nativeObj->state.init<AwaitingConnection>();
   farNative = IoContext::current().addObject(kj::mv(nativeObj));
@@ -525,19 +575,15 @@ void LegacyWebSocketAdapter::initConnection(jsg::Lock& js, kj::Promise<PackedWeb
     native.state.init<AwaitingAcceptanceOrCoupling>(
         AwaitingAcceptanceOrCoupling{IoContext::current().addObject(kj::mv(packedSocket.ws))});
 
-    // both `protocol` and `extensions` start off as empty strings.
-    // They become null if the connection is established and no protocol/extension was chosen.
-    // https://html.spec.whatwg.org/multipage/web-sockets.html#dom-websocket-protocol
-    KJ_IF_SOME(proto, packedSocket.proto) {
-      protocol = kj::mv(proto);
+    // Both `protocol` and `extensions` start off as empty strings. Per the spec they stay empty if
+    // the server selected no protocol or extension; without the compat flag they become null.
+    // https://websockets.spec.whatwg.org/#dom-websocket-protocol
+    if (FeatureFlags::get(js).getWebsocketStandardUrlAndExtensions()) {
+      protocol = kj::mv(packedSocket.proto).orDefault(kj::String());
+      extensions = kj::mv(packedSocket.extensions).orDefault(kj::String());
     } else {
-      protocol = kj::none;
-    }
-
-    KJ_IF_SOME(ext, packedSocket.extensions) {
-      extensions = kj::mv(ext);
-    } else {
-      extensions = kj::none;
+      protocol = kj::mv(packedSocket.proto);
+      extensions = kj::mv(packedSocket.extensions);
     }
 
     // Fire open event.
@@ -616,6 +662,28 @@ jsg::Ref<WebSocket> WebSocket::constructor(jsg::Lock& js,
   // Check if we have a valid URL
   constexpr auto urlOptions = kj::Url::Options{.percentDecode = false, .allowEmpty = true};
   constexpr auto wsErr = "WebSocket Constructor: "_kj;
+  bool standard = FeatureFlags::get(js).getWebsocketStandardUrlAndExtensions();
+
+  if (standard) {
+    // https://websockets.spec.whatwg.org/#dom-websocket-websocket. A Worker has no base URL, so a
+    // relative URL fails to parse. The serialized URL then takes the same path as without the flag.
+    auto parsed = JSG_REQUIRE_NONNULL(
+        jsg::Url::tryParse(url.asPtr()), DOMSyntaxError, wsErr, "The url is invalid.");
+    switch (parsed.getSchemeType()) {
+      case jsg::Url::SchemeType::HTTP:
+        KJ_ASSERT(parsed.setProtocol("ws"_kj));
+        break;
+      case jsg::Url::SchemeType::HTTPS:
+        KJ_ASSERT(parsed.setProtocol("wss"_kj));
+        break;
+      case jsg::Url::SchemeType::WS:
+      case jsg::Url::SchemeType::WSS:
+        break;
+      default:
+        JSG_FAIL_REQUIRE(DOMSyntaxError, wsErr, "The url scheme must be ws, wss, http or https.");
+    }
+    url = kj::str(parsed.getHref());
+  }
 
   // To be compatible with fetch() implementation:
   // - First parse the URL with REMOTE_HREF which requires hostname.
@@ -653,16 +721,18 @@ jsg::Ref<WebSocket> WebSocket::constructor(jsg::Lock& js,
         // Per the WebSocket spec, an empty protocols array is valid and equivalent to not
         // specifying any protocols - we simply don't set the Sec-WebSocket-Protocol header.
         if (protoArr.size() > 0) {
-          // Search for duplicates by checking for their presence in the set.
+          // Search for duplicates by checking for their presence in the set. The spec compares
+          // protocols case-insensitively.
           kj::HashSet<kj::String> present;
 
           for (const auto& proto: protoArr) {
             JSG_REQUIRE(validProtoToken(proto), DOMSyntaxError, wsErr,
                 "One of the protocol header tokens is invalid.");
-            JSG_REQUIRE(!present.contains(proto), DOMSyntaxError, wsErr,
+            auto key = standard ? toLower(proto) : kj::str(proto);
+            JSG_REQUIRE(!present.contains(key), DOMSyntaxError, wsErr,
                 "The protocols header cannot have repeating values.");
 
-            present.insert(kj::str(proto));
+            present.insert(kj::mv(key));
           }
           constexpr auto delim = ", "_kj;
           maybeProtoString = kj::str(kj::delimited(protoArr, delim));
@@ -1121,7 +1191,7 @@ void LegacyWebSocketAdapter::requireHibernatableMutationAllowed() {
   KJ_IF_SOME(context, IoContext::tryCurrent()) {
     KJ_IF_SOME(actor, context.getActor()) {
       KJ_IF_SOME(manager, actor.getHibernationManager()) {
-        manager.requireSocketMutationAllowed();
+        manager->requireSocketMutationAllowed();
       }
     }
   }
@@ -1132,7 +1202,12 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
   requireHibernatableMutationAllowed();
   auto& native = *farNative;
   JSG_REQUIRE(!native.closedOutgoing, TypeError, "Can't call WebSocket send() after close().");
+  auto payloadBytes = message.is<kj::String>() ? message.get<kj::String>().size()
+                                               : message.get<kj::Array<byte>>().size();
   if (native.outgoingAborted || native.state.is<Released>()) {
+    // The standard counts data that send() discards in bufferedAmount, too.
+    native.bufferedAmount += payloadBytes;
+
     // Per the spec, we should silently ignore send()s that happen after the connection is closed.
     // NOTE: The spec claims send() should also silently ignore messages sent after a close message
     //   has been sent or received cleanly. We ignore this advice:
@@ -1146,16 +1221,22 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
   } else if (awaitingHibernatableError()) {
     // Ready for the hibernatable error event state, after encountering an error, the websocket
     // isn't able to send outbound messages; let's release it.
+    native.bufferedAmount += payloadBytes;
     tryReleaseNative(js);
     return;
   }
 
+  if (native.state.is<AwaitingConnection>() && FeatureFlags::get(js).getPedanticWpt()) {
+    // Per the WHATWG WebSocket spec, send() on a WebSocket that is still CONNECTING throws an
+    // InvalidStateError. See https://websockets.spec.whatwg.org/#dom-websocket-send step 1.
+    JSG_FAIL_REQUIRE(
+        DOMInvalidStateError, "Can't call WebSocket send() before the connection is open.");
+  }
   JSG_REQUIRE(native.state.is<Accepted>(), TypeError,
       "You must call one of accept() or state.acceptWebSocket() on this WebSocket before sending "
       "messages.");
 
-  auto memory = chargeOutgoing(message.is<kj::String>() ? message.get<kj::String>().size()
-                                                        : message.get<kj::Array<byte>>().size());
+  auto memory = chargeOutgoing(payloadBytes);
   auto maybeOutputLock = IoContext::current().waitForOutputLocksIfNecessary();
   auto msg = [&]() -> kj::WebSocket::Message {
     KJ_SWITCH_ONEOF(message) {
@@ -1181,6 +1262,7 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
 
   outgoingMessages->insert(GatedMessage{
     kj::mv(maybeOutputLock), kj::mv(msg), getPendingAutoResponseCount(), kj::mv(memory)});
+  native.bufferedAmount += payloadBytes;
 
   ensurePumping(js);
 }
@@ -1263,7 +1345,7 @@ void LegacyWebSocketAdapter::close(
 
   native.closedOutgoing = true;
   closedOutgoingForHib = true;
-  autoResponseStatus.isClosed = true;
+  autoResponseStatus->isClosed = true;
   ensurePumping(js);
 }
 
@@ -1284,6 +1366,10 @@ int LegacyWebSocketAdapter::getReadyState() {
 
 void LegacyWebSocketAdapter::abandonHibernatableUpgrade() {
   abandonedUpgrade = true;
+}
+
+double LegacyWebSocketAdapter::getBufferedAmount() {
+  return static_cast<double>(farNative->bufferedAmount);
 }
 
 bool LegacyWebSocketAdapter::isAccepted() {
@@ -1337,15 +1423,15 @@ kj::Maybe<kj::String> LegacyWebSocketAdapter::getPreferredExtensions(
 }
 
 kj::Maybe<kj::StringPtr> LegacyWebSocketAdapter::getUrl() {
-  return url.map([](kj::StringPtr value) { return value; });
+  return url;
 }
 
 kj::Maybe<kj::StringPtr> LegacyWebSocketAdapter::getProtocol() {
-  return protocol.map([](kj::StringPtr value) { return value; });
+  return protocol;
 }
 
 kj::Maybe<kj::StringPtr> LegacyWebSocketAdapter::getExtensions() {
-  return extensions.map([](kj::StringPtr value) { return value; });
+  return extensions;
 }
 
 kj::Maybe<jsg::JsValue> LegacyWebSocketAdapter::deserializeAttachment(jsg::Lock& js) {
@@ -1380,13 +1466,10 @@ void LegacyWebSocketAdapter::serializeAttachment(jsg::Lock& js, jsg::JsValue att
 void LegacyWebSocketAdapter::setAutoResponseStatus(
     kj::Maybe<kj::Date> time, kj::Promise<void> autoResponsePromise) {
   autoResponseTimestamp = time;
-  KJ_IF_SOME(context, IoContext::tryCurrent()) {
-    autoResponseStatus.ongoingAutoResponse.emplace(
-        context.addObject(kj::heap(kj::mv(autoResponsePromise))));
-  } else {
-    // Called outside an IoContext (e.g. from the hibernation manager's readLoop).
-    // Use plain kj::Own; the caller manages the promise lifecycle.
-    autoResponseStatus.ongoingAutoResponse.emplace(kj::heap(kj::mv(autoResponsePromise)));
+  // If the IoContext that owned the auto-response state is gone, the pump that would have waited
+  // for `autoResponsePromise` went with it.
+  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
+    status.ongoingAutoResponse = kj::mv(autoResponsePromise);
   }
 }
 
@@ -1407,13 +1490,13 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion;
     if (accepted.isHibernatable()) {
       auto completion = kj::newPromiseAndFulfiller<void>();
-      autoResponseStatus.maybePumpCompletion =
+      autoResponseStatus->maybePumpCompletion =
           completion.promise.catch_([](kj::Exception&&) {}).fork();
       pumpCompletion = kj::mv(completion.fulfiller);
     }
     auto promise = kj::evalNow([&, pumpCompletion = kj::mv(pumpCompletion)]() mutable {
       return accepted.wrapIo([&](kj::Rc<kj::WebSocket> socket) {
-        return pump(context, *outgoingMessages, kj::mv(socket), native, autoResponseStatus,
+        return pump(context, *outgoingMessages, kj::mv(socket), native, *autoResponseStatus,
             observer, kj::mv(pumpCompletion));
       });
     });
@@ -1480,20 +1563,26 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
 
 kj::Promise<void> LegacyWebSocketAdapter::sendAutoResponse(
     kj::String message, kj::WeakRc<kj::WebSocket> ws, kj::Promise<void> writeBarrier) {
-  if (autoResponseStatus.isClosed) {
+  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
+    if (status.isClosed) {
+      return kj::READY_NOW;
+    } else if (status.isPumping) {
+      auto completion = kj::newPromiseAndFulfiller<void>();
+      status.pendingAutoResponseDeque.push(
+          AutoResponse::Pending{kj::mv(message), kj::mv(completion.fulfiller)});
+      return kj::mv(completion.promise);
+    }
+  } else if (closedOutgoingForHib) {
+    // The IoContext that owned the auto-response state is gone, and its pump with it, but
+    // `closedOutgoingForHib` still records whether a close was sent.
     return kj::READY_NOW;
-  } else if (autoResponseStatus.isPumping) {
-    auto completion = kj::newPromiseAndFulfiller<void>();
-    autoResponseStatus.pendingAutoResponseDeque.push(
-        AutoResponse::Pending{kj::mv(message), kj::mv(completion.fulfiller)});
-    return kj::mv(completion.promise);
-  } else {
-    return writeBarrier.then([message = kj::mv(message), ws = kj::mv(ws)]() mutable {
-      return KJ_REQUIRE_NONNULL(ws.tryGet(), "WebSocket destroyed before auto-response")
-          .send(message)
-          .attach(kj::mv(message));
-    });
   }
+
+  return writeBarrier.then([message = kj::mv(message), ws = kj::mv(ws)]() mutable {
+    return KJ_REQUIRE_NONNULL(ws.tryGet(), "WebSocket destroyed before auto-response")
+        .send(message)
+        .attach(kj::mv(message));
+  });
 }
 
 namespace {
@@ -1572,15 +1661,8 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
 
   // If we have a ongoingAutoResponse, we must co_await it here because there's a ws.send()
   // in progress. Otherwise there can occur ws.send() race problems.
-  KJ_IF_SOME(promiseHolder, autoResponse.ongoingAutoResponse) {
-    KJ_SWITCH_ONEOF(promiseHolder) {
-      KJ_CASE_ONEOF(ioOwned, IoOwn<kj::Promise<void>>) {
-        co_await *ioOwned;
-      }
-      KJ_CASE_ONEOF(owned, kj::Own<kj::Promise<void>>) {
-        co_await *owned;
-      }
-    }
+  KJ_IF_SOME(promise, autoResponse.ongoingAutoResponse) {
+    co_await promise;
     autoResponse.ongoingAutoResponse = kj::none;
   }
 
@@ -1611,10 +1693,12 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
       KJ_SWITCH_ONEOF(gatedMessage.message) {
         KJ_CASE_ONEOF(text, kj::String) {
           co_await ws->send(text);
+          native.bufferedAmount -= text.size();
           break;
         }
         KJ_CASE_ONEOF(data, kj::Array<byte>) {
           co_await ws->send(data);
+          native.bufferedAmount -= data.size();
           break;
         }
         KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
@@ -1659,9 +1743,9 @@ kj::Maybe<jsg::ExternalMemoryAdjustment> LegacyWebSocketAdapter::chargeOutgoing(
 }
 
 size_t LegacyWebSocketAdapter::getPendingAutoResponseCount() {
-  auto count =
-      autoResponseStatus.pendingAutoResponseDeque.size() - autoResponseStatus.queuedAutoResponses;
-  autoResponseStatus.queuedAutoResponses = autoResponseStatus.pendingAutoResponseDeque.size();
+  auto& status = *autoResponseStatus;
+  auto count = status.pendingAutoResponseDeque.size() - status.queuedAutoResponses;
+  status.queuedAutoResponses = status.pendingAutoResponseDeque.size();
   return count;
 }
 
@@ -1783,7 +1867,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
 
               native.closedOutgoing = true;
               closedOutgoingForHib = true;
-              autoResponseStatus.isClosed = true;
+              autoResponseStatus->isClosed = true;
               ensurePumping(js);
             }
             dispatchReportOnly(
@@ -1969,6 +2053,12 @@ bool LegacyWebSocketAdapter::peerIsAwaitingCoupling(jsg::Lock& js) {
 WebSocket::HibernationPackage LegacyWebSocketAdapter::buildPackageForHibernation() {
   // TODO(cleanup): It would be great if we could limit this so only the HibernationManager
   // (or a derived class) could call it.
+  // Called without a current IoContext. If the one that owned the auto-response state is gone,
+  // its pump went with it, so there is nothing to wait for.
+  kj::Maybe<kj::ForkedPromise<void>> maybePumpCompletion;
+  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
+    maybePumpCompletion = kj::mv(status.maybePumpCompletion);
+  }
   return WebSocket::HibernationPackage{
     .url = kj::mv(url),
     .protocol = kj::mv(protocol),
@@ -1977,7 +2067,7 @@ WebSocket::HibernationPackage LegacyWebSocketAdapter::buildPackageForHibernation
     .maybeTags = kj::none,
     .closedOutgoingConnection = closedOutgoingForHib,
     .allowHalfOpen = allowHalfOpen,
-    .maybePumpCompletion = kj::mv(autoResponseStatus.maybePumpCompletion),
+    .maybePumpCompletion = kj::mv(maybePumpCompletion),
   };
 }
 
@@ -2094,7 +2184,7 @@ void LegacyWebSocketAdapter::visitForMemoryInfo(jsg::MemoryTracker& tracker) con
   tracker.trackFieldWithSize("IoOwn<Native>", sizeof(IoOwn<Native>));
   tracker.trackField("error", error);
   tracker.trackFieldWithSize("IoOwn<OutgoingMessagesMap>", sizeof(IoOwn<OutgoingMessagesMap>));
-  tracker.trackField("autoResponseStatus", autoResponseStatus);
+  tracker.trackFieldWithSize("IoOwn<AutoResponse>", sizeof(IoOwn<AutoResponse>));
 }
 
 }  // namespace workerd::api

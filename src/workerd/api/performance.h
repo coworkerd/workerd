@@ -82,17 +82,14 @@ class PerformanceEntry: public jsg::Object {
 
 class PerformanceMark: public PerformanceEntry {
  public:
-  friend class Performance;
-
   struct Options {
-    jsg::Optional<jsg::JsRef<jsg::JsObject>> detail;
+    jsg::Optional<jsg::JsRef<jsg::JsValue>> detail;
     jsg::Optional<double> startTime;
 
     JSG_STRUCT(detail, startTime);
   };
 
-  PerformanceMark(
-      kj::String name, jsg::Optional<jsg::JsRef<jsg::JsObject>> detail, double startTime)
+  PerformanceMark(kj::String name, jsg::Optional<jsg::JsRef<jsg::JsValue>> detail, double startTime)
       : PerformanceEntry(kj::mv(name), "mark"_kjc, startTime, 0),
         detail(kj::mv(detail)) {}
 
@@ -119,7 +116,7 @@ class PerformanceMark: public PerformanceEntry {
   }
 
  private:
-  jsg::Optional<jsg::JsRef<jsg::JsObject>> detail;
+  jsg::Optional<jsg::JsRef<jsg::JsValue>> detail;
 
   void visitForGc(jsg::GcVisitor& visitor) {
     visitor.visit(detail);
@@ -208,23 +205,25 @@ class PerformanceNodeTiming: public PerformanceEntry {
 
 class PerformanceMeasure: public PerformanceEntry {
  public:
-  PerformanceMeasure(kj::String name, double startTime, double duration)
-      : PerformanceEntry(kj::mv(name), "measure"_kjc, startTime, duration) {}
-
-  friend class Performance;
+  PerformanceMeasure(kj::String name,
+      jsg::Optional<jsg::JsRef<jsg::JsValue>> detail,
+      double startTime,
+      double duration)
+      : PerformanceEntry(kj::mv(name), "measure"_kjc, startTime, duration),
+        detail(kj::mv(detail)) {}
 
   struct Entry {
     kj::String entryType;
     kj::String name;
     kj::OneOf<kj::Date, double> startTime;
     double duration;
-    jsg::Optional<jsg::JsRef<jsg::JsObject>> detail;
+    jsg::Optional<jsg::JsRef<jsg::JsValue>> detail;
 
     JSG_STRUCT(entryType, name, startTime, duration, detail);
   };
 
   struct Options {
-    jsg::Optional<jsg::JsRef<jsg::JsObject>> detail;
+    jsg::Optional<jsg::JsRef<jsg::JsValue>> detail;
     jsg::Optional<double> start;
     jsg::Optional<double> duration;
     jsg::Optional<double> end;
@@ -252,7 +251,7 @@ class PerformanceMeasure: public PerformanceEntry {
   }
 
  private:
-  jsg::Optional<jsg::JsRef<jsg::JsObject>> detail;
+  jsg::Optional<jsg::JsRef<jsg::JsValue>> detail;
 
   void visitForGc(jsg::GcVisitor& visitor) {
     visitor.visit(detail);
@@ -413,10 +412,11 @@ class PerformanceObserver: public jsg::Object {
   jsg::JsRef<jsg::JsValue> callback;
 
   static constexpr kj::FixedArray<kj::StringPtr, 2> supportedEntryTypes = []() consteval {
-    // We have mark and measure as supported because we implement relevant methods.
+    // We support mark and measure because we implement their methods. The spec requires the
+    // list to be in alphabetical order.
     kj::FixedArray<kj::StringPtr, 2> out;
-    out[0] = "measure"_kj;
-    out[1] = "mark"_kj;
+    out[0] = "mark"_kj;
+    out[1] = "measure"_kj;
     return kj::mv(out);
   }();
 };
@@ -517,6 +517,10 @@ class Performance: public EventTarget {
 
   explicit Performance(const IsolateLimitEnforcer& isolateLimitEnforcer)
       : isolateLimitEnforcer(isolateLimitEnforcer) {}
+
+  // Clonable while no entry has been recorded and no listener registered (both are JavaScript
+  // state); otherwise kj::none.
+  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override;
 
   // We always return a time origin of 0, making performance.now() equivalent to Date.now(). There
   // is no other appropriate time origin to use given that the Worker platform is intended to be
@@ -627,6 +631,12 @@ class Performance: public EventTarget {
  private:
   const IsolateLimitEnforcer& isolateLimitEnforcer;
   kj::Vector<jsg::Ref<PerformanceEntry>> entries;
+
+  // Returns the start time of the first mark named `name`.
+  kj::Maybe<double> findMarkTime(kj::StringPtr name);
+
+  // The spec's "convert a mark to a timestamp" for a mark name.
+  double convertMarkToTimestamp(kj::StringPtr mark);
 
   void visitForGc(jsg::GcVisitor& visitor) {
     visitor.visitAll(entries);

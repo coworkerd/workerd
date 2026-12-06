@@ -12,7 +12,7 @@ pwd := `pwd`
 
 prepare:
   @if [ "{{os()}}" = "macos" ]; then just prepare-macos; elif [ "{{os()}}" = "linux" ]; then just prepare-ubuntu; else echo "Unsupported OS: {{os()}}"; exit 1; fi
-  cargo install gen-compile-commands watchexec-cli
+  cargo install watchexec-cli
   just create-external
   just compile-commands
   just prepare-rust
@@ -28,8 +28,7 @@ prepare-macos:
   brew install --quiet bazelisk python3 lcov fd
 
 compile-commands:
-  rm -f compile_commands.json
-  gen-compile-commands --root {{pwd}} --compile-flags compile_flags.txt --out compile_commands.json --src-dir {{pwd}}/src
+  tools/cross/gen-compile-commands.py --root "{{pwd}}" --src-dir "{{pwd}}/src"
 
 # Downloads the generated headers and Rust sources of the targets (Cap'n Proto, cxx bridges,
 # _virtual_includes) that editors read from bazel-bin and bazelflare builds leave remote; builds
@@ -108,7 +107,8 @@ node-test test_name *args:
 wpt-test test_name:
   just stream-test //src/wpt:{{test_name}}
 
-lldb-wpt-test test_name: build
+lldb-wpt-test test_name:
+  bazel build --build_runfile_links //src/wpt:{{test_name}}
   cd bazel-bin/src/wpt/{{test_name}}.runfiles/workerd/src/wpt; lldb ../workerd/server/workerd  -- test {{test_name}}.wd-test --experimental --directory-path=TEST_TMPDIR=/tmp
 
 asan-wpt-test test_name:
@@ -140,25 +140,30 @@ format *files:
 format-head:
   python3 tools/cross/format.py git --target HEAD~
 
-internal-pr:
-  ./tools/unix/create-internal-pr.sh
-
 # update dependencies with a given prefix (all by default)
 update-deps prefix="":
   ./build/deps/update-deps.py {{prefix}}
+
+# regenerate MODULE.bazel.lock after changing a MODULE.bazel file or a module extension's inputs by
+# hand; the formatters are tagged manual, so `//...` alone leaves their extension out
+update-lockfile *args:
+  bazel build --lockfile_mode=update --nobuild {{args}} //... //build/deps/formatters:rustfmt@rule
 
 # equivalent to `cargo update`; use `workspace` or <package> to limit update scope
 update-rust package="":
   bazel fetch --repo_env=CARGO_BAZEL_REPIN="{{ if package == "" { "all" } else { package } }}" --repo=@crates_vendor
 
+# Rust joins ThinLTO where lld links; see build:cross-lto in .bazelrc.
+benchmark_config := if os() == "linux" { "--config=benchmark --config=cross-lto" } else { "--config=benchmark" }
+
 # example: just bench mimetype
 bench path:
-  bazel run //src/workerd/tests:bench-{{path}} --config=benchmark
+  bazel run //src/workerd/tests:bench-{{path}} {{benchmark_config}}
 
 # example: just wd-bench //src/workerd/api/tests:text-encoder-bench@ '*/encode ascii*'
 # Runs a wd_bench() target in an optimized build; arguments after the target go to `workerd bench`.
 wd-bench target *args:
-  bazel run {{target}} --config=benchmark -- {{args}}
+  bazel run {{target}} {{benchmark_config}} -- {{args}}
 
 # example: just clippy dns
 # example: just clippy //src/workerd/server:workerd-cli
@@ -190,7 +195,7 @@ create-external:
   tools/unix/create-external.sh
 
 bench-all:
-  bazel query 'attr(tags, "[\[ ]google_benchmark[,\]]", //... + @capnp-cpp//...)' --output=label | xargs -I {} bazel run --config=benchmark {}
+  bazel query 'attr(tags, "[\[ ]google_benchmark[,\]]", //... + @capnp-cpp//...)' --output=label | xargs -I {} bazel run {{benchmark_config}} {}
 
 lint: eslint
 
@@ -211,7 +216,7 @@ coverage path="//...":
   open coverage/index.html
 
 profile path:
-  bazel run //src/workerd/tests:bench-{{path}} --config=benchmark --run_under="perf record -F max --call-graph lbr"
+  bazel run //src/workerd/tests:bench-{{path}} {{benchmark_config}} --run_under="perf record -F max --call-graph lbr"
   PERF_FILE=$(fdfind perf.data bazel-bin | grep "{{path}}" | head -1); \
   if [ -n "$PERF_FILE" ] && [ -s "$PERF_FILE" ]; then \
     cp $PERF_FILE perf.data; \

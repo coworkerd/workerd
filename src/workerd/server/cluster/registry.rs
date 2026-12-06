@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use cluster_logic::lease::Timing;
@@ -55,7 +55,19 @@ pub struct Registry {
     /// landed, and this tells that write from another writer's.
     instance: u64,
     /// Live peers' records, as of the last listing.
-    listed: RefCell<HashMap<String, NodeRecord>>,
+    listed: RefCell<BTreeMap<String, NodeRecord>>,
+    /// When the latest listing that succeeded started, and the nodes it
+    /// found live, sorted: unlike `listed`, nothing else changes it.
+    listing: RefCell<Option<(u64, Vec<String>)>>,
+    /// Monotonic sequence assigned when each listing starts, and the
+    /// highest started sequence for which the bucket answered (including
+    /// `Error::Codec` on a corrupt record) or failed to answer (any other
+    /// error, such as `Error::Refused` 500/503, `Error::Http`, or a
+    /// timeout). Ordering by start sequence keeps overlapping listings and
+    /// normal in-flight listings from spuriously marking the bucket stalled.
+    list_seq: Cell<u64>,
+    list_ok_seq: Cell<u64>,
+    list_err_seq: Cell<u64>,
     /// Dead peers whose records remain, as of the last listing.
     dead: RefCell<Vec<String>>,
     /// This instance left the cluster: it renews its record no more.
@@ -85,7 +97,11 @@ impl Registry {
                 &std::collections::hash_map::RandomState::new(),
                 std::time::SystemTime::now(),
             ),
-            listed: RefCell::new(HashMap::new()),
+            listed: RefCell::new(BTreeMap::new()),
+            listing: RefCell::new(None),
+            list_seq: Cell::new(0),
+            list_ok_seq: Cell::new(0),
+            list_err_seq: Cell::new(0),
             dead: RefCell::new(Vec::new()),
             left: Cell::new(false),
             draining: Cell::new(false),
@@ -100,6 +116,12 @@ impl Registry {
     pub const fn contended_pause(mut self, pause: Duration) -> Self {
         self.contended_pause = pause;
         self
+    }
+
+    /// How long a write waits to go again when its guard failed on a
+    /// version that is still current (`Timing::contended_pause_ms`).
+    pub const fn pause_when_contended(&self) -> Duration {
+        self.contended_pause
     }
 
     /// The next `NodeRecord::write`.
@@ -198,7 +220,7 @@ impl Registry {
     /// alarms. The record goes once they have. A renewal of ours that lands
     /// first is expired too; no renewal starts after this.
     pub async fn deregister(&self) -> Result<()> {
-        self.left.set(true);
+        self.leave();
         let Some(mut version) = self.own.take() else {
             return Ok(());
         };
@@ -236,7 +258,14 @@ impl Registry {
         self.draining.set(true);
     }
 
-    /// Whether `deregister` ran.
+    /// Marks this instance as having left the cluster, without writing its
+    /// record: for the registry that reads the peers while another, on the
+    /// lease thread, writes the record (`keeper::Thread`).
+    pub fn leave(&self) {
+        self.left.set(true);
+    }
+
+    /// Whether this instance left: `deregister` or `leave` ran.
     pub fn left(&self) -> bool {
         self.left.get()
     }
@@ -306,8 +335,41 @@ impl Registry {
         Ok(Some(record))
     }
 
+    /// Allocates a start sequence number for a listing attempt.
+    pub(crate) fn start_list(&self) -> u64 {
+        let seq = self.list_seq.get() + 1;
+        self.list_seq.set(seq);
+        seq
+    }
+
+    /// Records that listing `seq` timed out before reaching the bucket.
+    pub(crate) fn list_timed_out(&self, seq: u64) {
+        self.list_err_seq.set(self.list_err_seq.get().max(seq));
+    }
+
     /// Every live instance, this one included when its lease holds.
     pub async fn peers(&self, now_ms: u64) -> Result<Vec<NodeRecord>> {
+        let seq = self.start_list();
+        self.peers_seq(now_ms, seq).await
+    }
+
+    /// Like `peers`, tagged with a pre-allocated start `seq` so callers
+    /// that wrap the call in a timeout can report timeouts with the same
+    /// sequence.
+    pub(crate) async fn peers_seq(&self, now_ms: u64, seq: u64) -> Result<Vec<NodeRecord>> {
+        let result = self.peers_inner(now_ms).await;
+        match &result {
+            Ok(_) | Err(Error::Codec(_)) => {
+                self.list_ok_seq.set(self.list_ok_seq.get().max(seq));
+            }
+            Err(_) => {
+                self.list_err_seq.set(self.list_err_seq.get().max(seq));
+            }
+        }
+        result
+    }
+
+    async fn peers_inner(&self, now_ms: u64) -> Result<Vec<NodeRecord>> {
         // The records are read concurrently: a lease round is bounded, and
         // reading them one after another made it time out on R2's spikes.
         let listed = self.bucket.list("nodes/").await?;
@@ -329,7 +391,30 @@ impl Registry {
             .filter(|n| !self.listed.borrow().contains_key(*n))
             .map(str::to_owned)
             .collect();
+        // Listings overlap (`Leadership::successor` lists too): the latest
+        // started is kept. `now_ms` is when this one started, or earlier.
+        let mut live: Vec<_> = peers.iter().map(|p| p.node.clone()).collect();
+        live.sort();
+        let mut listing = self.listing.borrow_mut();
+        if listing.as_ref().is_none_or(|(at, _)| *at <= now_ms) {
+            *listing = Some((now_ms, live));
+        }
         Ok(peers)
+    }
+
+    /// Whether the most recently started listing whose outcome is known
+    /// failed (any error other than `Error::Codec`, or a `list_round`
+    /// timeout) and no later-started listing has heard back from the bucket
+    /// since. Normal in-flight listings, cancelled calls, and corrupt
+    /// records do not set this.
+    pub fn stalled(&self) -> bool {
+        self.list_err_seq.get() > self.list_ok_seq.get()
+    }
+
+    /// When the latest listing that succeeded started, and the live nodes it
+    /// found, this one included, sorted.
+    pub fn listing(&self) -> Option<(u64, Vec<String>)> {
+        self.listing.borrow().clone()
     }
 
     /// The live nodes, this one included, as of the last listing.

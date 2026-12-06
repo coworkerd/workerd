@@ -5,7 +5,6 @@
 #pragma once
 
 #include "basics.h"
-#include "events.h"
 
 #include <workerd/io/io-gate.h>
 #include <workerd/io/observer.h>
@@ -17,7 +16,6 @@
 #include <kj/refcount.h>
 
 #include <cstdlib>
-#include <list>
 
 namespace workerd {
 class ActorObserver;
@@ -270,7 +268,8 @@ class WebSocket: public EventTarget {
   // so that the websocket can start processing messages once the connection has been established.
   void internalAccept(jsg::Lock& js, kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs);
 
-  void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message);
+  void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, jsg::Ref<Blob>, kj::String> message);
+
   void close(jsg::Lock& js, jsg::Optional<int> code, jsg::Optional<jsg::USVString> reason);
 
   // Used to get/set the attachment for hibernation.
@@ -294,6 +293,13 @@ class WebSocket: public EventTarget {
       kj::String message, kj::WeakRc<kj::WebSocket> ws, kj::Promise<void> writeBarrier);
 
   int getReadyState();
+
+  // Returns the number of bytes of application data (UTF-8 text and binary data) passed to send()
+  // that have not yet been written to the connection, per the WHATWG WebSockets standard. It
+  // doesn't include framing overhead, or data that has been written but is still buffered further
+  // along, such as by the operating system. Applications can poll it to avoid queuing more
+  // outgoing data than the connection can carry.
+  double getBufferedAmount();
 
   bool isAccepted();
   bool isReleased();
@@ -331,6 +337,33 @@ class WebSocket: public EventTarget {
   kj::StringPtr getBinaryType();
   void setBinaryType(kj::String value);
 
+  // The onopen, onmessage, onclose and onerror event handler IDL attributes (see
+  // EventTarget::setEventHandlerAttribute).
+  kj::Maybe<jsg::JsValue> getOnOpen(jsg::Lock& js) {
+    return getEventHandlerAttribute(js, "open"_kj);
+  }
+  void setOnOpen(jsg::Lock& js, EventHandlerValue handler) {
+    setEventHandlerAttribute(js, "open"_kj, kj::mv(handler));
+  }
+  kj::Maybe<jsg::JsValue> getOnMessage(jsg::Lock& js) {
+    return getEventHandlerAttribute(js, "message"_kj);
+  }
+  void setOnMessage(jsg::Lock& js, EventHandlerValue handler) {
+    setEventHandlerAttribute(js, "message"_kj, kj::mv(handler));
+  }
+  kj::Maybe<jsg::JsValue> getOnClose(jsg::Lock& js) {
+    return getEventHandlerAttribute(js, "close"_kj);
+  }
+  void setOnClose(jsg::Lock& js, EventHandlerValue handler) {
+    setEventHandlerAttribute(js, "close"_kj, kj::mv(handler));
+  }
+  kj::Maybe<jsg::JsValue> getOnError(jsg::Lock& js) {
+    return getEventHandlerAttribute(js, "error"_kj);
+  }
+  void setOnError(jsg::Lock& js, EventHandlerValue handler) {
+    setEventHandlerAttribute(js, "error"_kj, kj::mv(handler));
+  }
+
   JSG_RESOURCE_TYPE(WebSocket, CompatibilityFlags::Reader flags) {
     JSG_INHERIT(EventTarget);
     JSG_METHOD(accept);
@@ -357,17 +390,23 @@ class WebSocket: public EventTarget {
     // prototype.
     if (flags.getJsgPropertyOnPrototypeTemplate()) {
       JSG_READONLY_PROTOTYPE_PROPERTY(readyState, getReadyState);
+      JSG_READONLY_PROTOTYPE_PROPERTY(bufferedAmount, getBufferedAmount);
       JSG_READONLY_PROTOTYPE_PROPERTY(url, getUrl);
       JSG_READONLY_PROTOTYPE_PROPERTY(protocol, getProtocol);
       JSG_READONLY_PROTOTYPE_PROPERTY(extensions, getExtensions);
       JSG_PROTOTYPE_PROPERTY(binaryType, getBinaryType, setBinaryType);
     } else {
       JSG_READONLY_INSTANCE_PROPERTY(readyState, getReadyState);
+      JSG_READONLY_INSTANCE_PROPERTY(bufferedAmount, getBufferedAmount);
       JSG_READONLY_INSTANCE_PROPERTY(url, getUrl);
       JSG_READONLY_INSTANCE_PROPERTY(protocol, getProtocol);
       JSG_READONLY_INSTANCE_PROPERTY(extensions, getExtensions);
       JSG_INSTANCE_PROPERTY(binaryType, getBinaryType, setBinaryType);
     }
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onopen, getOnOpen, setOnOpen);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onmessage, getOnMessage, setOnMessage);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onclose, getOnClose, setOnClose);
+    JSG_PROTOTYPE_PROPERTY_WITH_NATIVE_IDENTITY(onerror, getOnError, setOnError);
 
     JSG_TS_DEFINE(type WebSocketEventMap = {
       close: CloseEvent;
@@ -378,6 +417,10 @@ class WebSocket: public EventTarget {
     JSG_TS_OVERRIDE(extends EventTarget<WebSocketEventMap> {
       get binaryType(): "blob" | "arraybuffer";
       set binaryType(value: "blob" | "arraybuffer");
+      onopen: ((ev: Event) => any) | null;
+      onmessage: ((ev: MessageEvent) => any) | null;
+      onclose: ((ev: CloseEvent) => any) | null;
+      onerror: ((ev: ErrorEvent) => any) | null;
     });
   }
 
@@ -398,14 +441,11 @@ class WebSocket: public EventTarget {
   // in each `WebSocket` constructor below); a follow-up commit introduces a
   // `HibernatableWebSocketAdapter` swapped in at `acceptAsHibernatable()` and on revival.
   //
-  // WARNING — DO NOT replace this `kj::Own` after `visitForGc()` has traced through it. V8 marks
-  // the traced children (Refs/V8Refs held by the adapter) weak on the trace pass; moving them via
-  // the kj::Own swap would leave them weak without anyone tracing them again, and GC can then
-  // collect them out from under the new adapter. Today this is moot because the adapter is never
-  // swapped; the hibernatable rewrite that does swap it must either (a) defer the swap until after
-  // migrating any traced state, (b) wait for the upcoming jsg::Own<T> which integrates with
-  // cppgc to handle this correctly, or (c) re-trigger tracing post-swap.
-  kj::Own<WebSocketAdapter> impl;
+  // With the gc-complete-tracing autogate enabled, the adapter's handles become strong when it is
+  // moved out or released, so swapping it is safe after a trace; see `jsg::TracedOwn`. With the
+  // gate disabled, swapping it after a trace leaves the old adapter's handles traced with nothing
+  // visiting them, so don't swap it until the gate is removed.
+  jsg::TracedOwn<WebSocketAdapter> impl;
   bool peerMustUpgrade = false;
   bool handoffSocketListened = false;
   kj::String stagedNodeUpgrade;
@@ -460,6 +500,7 @@ class WebSocketAdapter {
   virtual void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) = 0;
   virtual kj::Maybe<jsg::JsValue> deserializeAttachment(jsg::Lock& js) = 0;
   virtual int getReadyState() = 0;
+  virtual double getBufferedAmount() = 0;
   virtual kj::Maybe<kj::StringPtr> getUrl() = 0;
   virtual kj::Maybe<kj::StringPtr> getProtocol() = 0;
   virtual kj::Maybe<kj::StringPtr> getExtensions() = 0;
@@ -591,6 +632,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) override;
   kj::Maybe<jsg::JsValue> deserializeAttachment(jsg::Lock& js) override;
   int getReadyState() override;
+  double getBufferedAmount() override;
   kj::Maybe<kj::StringPtr> getUrl() override;
   kj::Maybe<kj::StringPtr> getProtocol() override;
   kj::Maybe<kj::StringPtr> getExtensions() override;
@@ -772,6 +814,12 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     // Have we detected that the peer has stopped accepting messages?
     bool outgoingAborted = false;
 
+    // Payload bytes passed to send() and not yet written. See WebSocket::getBufferedAmount(). As
+    // the standard requires, this never goes down for messages that are dropped rather than
+    // written, such as when the connection fails, so it keeps growing if the application keeps
+    // sending to a dead connection.
+    uint64_t bufferedAmount = 0;
+
     // Did dispatching a received message into JavaScript fail? See getDispatchFailed().
     //
     // TODO(someday): Instead of this flag, reject a promise that couple() joins with its pumps,
@@ -795,30 +843,19 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // Tracks hibernatable auto-response status to avoid racing between regular websocket
   // messages and auto-responses.
   struct AutoResponse {
-    using OwnedAutoResponsePromise =
-        kj::OneOf<IoOwn<kj::Promise<void>>, kj::Own<kj::Promise<void>>>;
     struct Pending {
       kj::String message;
       // Queued auto-responses are historically fire-and-forget. Completion means the pump no
       // longer owns this item, not necessarily that the send succeeded.
       kj::Own<kj::PromiseFulfiller<void>> fulfiller;
     };
-    kj::Maybe<OwnedAutoResponsePromise> ongoingAutoResponse;
+    kj::Maybe<kj::Promise<void>> ongoingAutoResponse;
     // Allows a replacement adapter to wait for this adapter's pump without keeping it alive.
     kj::Maybe<kj::ForkedPromise<void>> maybePumpCompletion;
     workerd::util::Queue<Pending> pendingAutoResponseDeque;
     size_t queuedAutoResponses = 0;
     bool isPumping = false;
     bool isClosed = false;
-
-    JSG_MEMORY_INFO(AutoResponse) {
-      tracker.trackFieldWithSize("ongoingAutoResponse", sizeof(kj::Promise<void>));
-      if (maybePumpCompletion != kj::none) {
-        tracker.trackFieldWithSize("maybePumpCompletion", sizeof(kj::ForkedPromise<void>));
-      }
-      pendingAutoResponseDeque.forEach(
-          [&](const Pending& pending) { tracker.trackField(nullptr, pending.message); });
-    }
   };
 
   // Maximum allowed size for WebSocket messages
@@ -944,10 +981,11 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // the map without locking the isolate.
   IoOwn<OutgoingMessagesMap> outgoingMessages;
 
-  // Auto-responses can run without a current IoContext, so they access the state directly while
-  // the IoOwn ensures it is destroyed by the owning IoContext.
-  IoOwn<AutoResponse> autoResponseStatusOwner;
-  AutoResponse& autoResponseStatus;
+  // Auto-responses can run without a current IoContext, in the HibernationManager's read loop.
+  // The owning IoContext can be destroyed while the HibernationManager still holds this WebSocket
+  // (an actor abort, or a reset that skips hibernation, does it), so code that may run outside it
+  // must use `tryGetWithoutCurrentContext()`.
+  IoOwn<AutoResponse> autoResponseStatus;
 
   kj::Maybe<kj::Own<WebSocketObserver>> observer;
 

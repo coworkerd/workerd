@@ -45,9 +45,10 @@ use worker::Interface;
 use worker::PromisedInterface;
 
 use crate::Result;
+use crate::alarm_elsewhere::AlarmElsewhere;
+use crate::alarm_elsewhere::AlarmLedElsewhere;
 use crate::bindings::ActorConfig;
 use crate::bridge::ffi;
-use crate::channels::AbortReason;
 use crate::channels::ActorClass;
 use crate::channels::ActorHooks;
 use crate::channels::ActorIdHandle;
@@ -64,9 +65,10 @@ use crate::channels::WorkerInterface;
 use crate::channels::attach;
 use crate::cluster::ClusterNode;
 use crate::cluster::Committer;
+use crate::cluster::Count;
 use crate::cluster::Deadlines;
-use crate::cluster::Owned;
-use crate::cluster::Owner;
+use crate::cluster::Leader;
+use crate::cluster::Led;
 use crate::cluster::ResultTask;
 use crate::cluster::RpcConnection;
 use crate::cluster::is_moved;
@@ -118,7 +120,7 @@ pub struct ActorNamespace {
     actors: RefCell<LinkedHashMap<String, Rc<ActorContainer>>>,
     /// The cleanup loop, started by the first request; dropped with the namespace.
     cleanup_task: RefCell<Option<TaskHandle>>,
-    /// Set in cluster mode for a namespace on disk: its actors are owned by one instance of
+    /// Set in cluster mode for a namespace on disk: its actors are led by one instance of
     /// the cluster at a time, and replicated.
     cluster: OnceCell<Rc<ClusterNode>>,
     /// The namespace's directory, once linked on disk.
@@ -184,7 +186,7 @@ impl ActorNamespace {
         self.broken.set(true);
     }
 
-    /// Puts a durable namespace on disk under the cluster's ownership; before `link`.
+    /// Puts a durable namespace on disk under the cluster's control; before `link`.
     pub fn set_cluster(&self, cluster: Rc<ClusterNode>) {
         if let Some(unique_key) = self.unique_key() {
             cluster.add_namespace(unique_key, Weak::clone(&self.this));
@@ -234,27 +236,27 @@ impl ActorNamespace {
         find(&root, parts.next().and_then(|n| n.parse().ok()))
     }
 
-    /// The owner of the actor with `id`: a container here, holding its ownership, or a session
-    /// with the instance that owns it. For a request a peer sent (`remote`), a draining instance
-    /// is no hop to another: the peer is answered as `moved`, so that it finds the owner itself
+    /// The leader of the actor with `id`: a container here, holding its leadership, or a session
+    /// with the instance that leads it. For a request a peer sent (`remote`), a draining instance
+    /// is no hop to another: the peer is answered as `moved`, so that it finds the leader itself
     /// and its route cache stops pointing here.
     async fn resolve(&self, id: KjOwn<ActorIdHandle>, remote: bool) -> Result<Resolved> {
         if self.broken.get() {
             return Err(invalid_config_error());
         }
         let key = ffi::actor_id_key(&id);
-        if let Some(container) = self.owned_container(&key) {
+        if let Some(container) = self.led_container(&key) {
             return Ok(Resolved::Here(Client(container)));
         }
         let cluster = self
             .cluster()
             .ok_or_else(|| kj::failed!("not in a cluster"))?;
         // One cold resolution per actor: the rest wait for it, then find its container or its
-        // cached route, rather than each reading and claiming the owner record in the bucket.
+        // cached route, rather than each reading and claiming the leader record in the bucket.
         let pending = self.resolving.borrow().get(&key).cloned();
         let _first = if let Some(done) = pending {
             done.notified().await;
-            if let Some(container) = self.owned_container(&key) {
+            if let Some(container) = self.led_container(&key) {
                 return Ok(Resolved::Here(Client(container)));
             }
             None
@@ -269,8 +271,8 @@ impl ActorNamespace {
         let unique_key = self.unique_key().unwrap_or_default().to_owned();
         let route = || cluster.route(&unique_key, &self.service, &self.class_name, &key);
         let mut found = route().await?;
-        if let Owner::Releasing(epoch) = found {
-            // Owned here but not running: this draining instance lets it go, then sends the
+        if let Leader::Releasing(epoch) = found {
+            // Led here but not running: this draining instance lets it go, then sends the
             // request on to whoever claims it.
             if cluster.release(&unique_key, &key, epoch).await {
                 self.clear_storage(&key);
@@ -279,12 +281,12 @@ impl ActorNamespace {
         }
         let draining = || moved(&format!("{unique_key}/{key}: this node is draining"));
         match found {
-            Owner::Releasing(_) => Err(draining()),
-            Owner::Remote(..) if remote && cluster.cluster.is_draining() => Err(draining()),
-            Owner::Remote(connection, node) => Ok(Resolved::Remote(connection, node)),
-            Owner::Here(epoch) => {
+            Leader::Releasing(_) => Err(draining()),
+            Leader::Remote(..) if remote && cluster.cluster.is_draining() => Err(draining()),
+            Leader::Remote(connection, node) => Ok(Resolved::Remote(connection, node)),
+            Leader::Here(epoch) => {
                 // A concurrent request may have taken it meanwhile.
-                if let Some(container) = self.owned_container(&key) {
+                if let Some(container) = self.led_container(&key) {
                     return Ok(Resolved::Here(Client(container)));
                 }
                 // A container added once the handoff began might never be handed off.
@@ -292,8 +294,8 @@ impl ActorNamespace {
                     return Err(moved(&format!("{key}: this node is draining")));
                 }
                 let container = ActorContainer::new_root(key.clone(), self, id);
-                let owned = Owned::new(Rc::clone(cluster), &unique_key, &key, epoch);
-                *container.owned.borrow_mut() = Some(owned);
+                let led = Led::new(Rc::clone(cluster), &unique_key, &key, epoch);
+                *container.led.borrow_mut() = Some(led);
                 let replaced = self.actors.borrow_mut().insert(key, Rc::clone(&container));
                 drop(replaced);
                 Ok(Resolved::Here(Client(container)))
@@ -338,11 +340,11 @@ impl ActorNamespace {
         }
     }
 
-    fn owned_container(&self, key: &str) -> Option<Rc<ActorContainer>> {
+    fn led_container(&self, key: &str) -> Option<Rc<ActorContainer>> {
         let actors = self.actors.borrow();
         let container = actors.get(key)?;
         container
-            .owned
+            .led
             .borrow()
             .is_some()
             .then(|| Rc::clone(container))
@@ -427,12 +429,17 @@ impl ActorNamespace {
     /// The channel of the actor with `id`, started on first use. `persistent` is recorded on the
     /// channel: whether stubs to it may be stored.
     pub fn channel(&self, id: KjOwn<ActorIdHandle>, persistent: Persistent) -> Rc<dyn Channel> {
-        self.channel_for(id, persistent, false)
+        self.channel_for(id, persistent, false, None)
     }
 
-    /// The channel of the actor with `id` for a peer's or the debug port's request.
-    pub fn peer_channel(&self, id: KjOwn<ActorIdHandle>) -> Rc<dyn Channel> {
-        self.channel_for(id, false, true)
+    /// The channel of the actor with `id` for the debug port's request, or with `session` a
+    /// peer's, which counts the requests started on it.
+    pub fn peer_channel(
+        &self,
+        id: KjOwn<ActorIdHandle>,
+        session: Option<Rc<Count>>,
+    ) -> Rc<dyn Channel> {
+        self.channel_for(id, false, true, session)
     }
 
     fn channel_for(
@@ -440,6 +447,7 @@ impl ActorNamespace {
         id: KjOwn<ActorIdHandle>,
         persistent: Persistent,
         remote: bool,
+        session: Option<Rc<Count>>,
     ) -> Rc<dyn Channel> {
         if self.cluster().is_some() {
             return Rc::new(RoutedChannel {
@@ -447,6 +455,7 @@ impl ActorNamespace {
                 id,
                 persistent,
                 remote,
+                session,
                 bound: Rc::default(),
             });
         }
@@ -481,9 +490,9 @@ impl ActorNamespace {
 
     /// Stops every actor that is left as this instance's handoff ends; peers take them over
     /// once it left the cluster. Any request still in flight is cancelled, as it could not
-    /// commit once a peer owns the object. A later request that still reaches one here, through
+    /// commit once a peer leads the object. A later request that still reaches one here, through
     /// a stub or a peer that found it here, started nothing: it is answered as `moved`, so that
-    /// it can follow the actor to its next owner. Those left at `until` are left as they are
+    /// it can follow the actor to its next leader. Those left at `until` are left as they are
     /// (`stop_all`).
     pub async fn release_all(&self, until: Instant) {
         self.stop_all(Some(until), |key, container| {
@@ -699,31 +708,31 @@ impl ActorNamespaceHandle {
             return namespace.container_for(id).start_request(metadata);
         };
         // A draining instance starts nothing: the alarm runs where the object goes, once peers
-        // adopt this instance's alarms as it leaves, or the next owner opens the object.
+        // adopt this instance's alarms as it leaves, or the next leader opens the object.
         if node.cluster.is_draining() {
-            return Ok(ffi::alarm_owned_elsewhere(ffi::AlarmElsewhere::Retry));
+            return Ok(AlarmLedElsewhere::new(AlarmElsewhere::Retry).into_kj());
         }
-        // Only an object's owner runs its alarm. One that moved since this instance scheduled
+        // Only an object's leader runs its alarm. One that moved since this instance scheduled
         // the alarm has it scheduled where it lives now, since opening an object schedules its
-        // alarm, unless the owner died before indexing it: this instance fires it again until
-        // the owner has outlived that (`Index::elsewhere`).
+        // alarm, unless the leader died before indexing it: this instance fires it again until
+        // the leader has outlived that (`Index::elsewhere`).
         let key = ffi::actor_id_key(&id);
         Ok(PromisedInterface::new(async move {
             match namespace.resolve(id, false).await? {
                 Resolved::Here(client) => client.start_request(metadata),
-                Resolved::Remote(_, owner) => {
+                Resolved::Remote(_, leader) => {
                     let unique_key = namespace.unique_key().unwrap_or_default();
                     let again = node
                         .cluster
-                        .alarm_elsewhere(unique_key, &key, &owner, cluster::now_ms())
+                        .alarm_elsewhere(unique_key, &key, &leader, cluster::now_ms())
                         .await
                         .unwrap_or(true);
                     let then = if again {
-                        ffi::AlarmElsewhere::Retry
+                        AlarmElsewhere::Retry
                     } else {
-                        ffi::AlarmElsewhere::Done
+                        AlarmElsewhere::Done
                     };
-                    Ok(ffi::alarm_owned_elsewhere(then))
+                    Ok(AlarmLedElsewhere::new(then).into_kj())
                 }
             }
         })
@@ -816,7 +825,7 @@ impl Resolved {
     }
 }
 
-/// A stub's channel to an actor in a clustered namespace. Its first request finds the owner;
+/// A stub's channel to an actor in a clustered namespace. Its first request finds the leader;
 /// the stub stays with that instance, as a local stub stays with its container, until the
 /// instance answers that the object moved, or the connection to it is lost (`MovedHook`).
 /// A failure before the request reaches that instance is marked as not delivered
@@ -827,7 +836,43 @@ struct RoutedChannel {
     persistent: Persistent,
     /// Whether its requests come from a peer (or the debug port).
     remote: bool,
+    /// The peer's session, which counts the requests started on it.
+    session: Option<Rc<Count>>,
     bound: Rc<RefCell<Option<Rc<Resolved>>>>,
+}
+
+/// Answers `moved` to a peer's request for the object `key` that waited for its handoff, past
+/// the time to relay it (`ClusterNode::handed_off_relay_deadline`).
+fn handed_off(key: &str) -> crate::Error {
+    tracing::info!(
+        "cluster: {key}: a peer's request that waited for its handoff is answered moved"
+    );
+    moved("the Durable Object was handed off")
+}
+
+/// Whether `deadline` passed.
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Resolves the object `id` of `namespace` for a request (`ActorNamespace::resolve`), which a
+/// relay of a request that waited for its handoff must have started by `relay_by`. Resolving runs
+/// nothing on the object, so a resolution that outlasts that is answered `moved` still: the outer
+/// error; the inner one is the resolution's.
+async fn resolve_by(
+    namespace: &ActorNamespace,
+    id: KjOwn<ActorIdHandle>,
+    remote: bool,
+    relay_by: Option<Instant>,
+    key: &str,
+) -> Result<Result<Resolved>> {
+    let resolving = namespace.resolve(id, remote);
+    match relay_by {
+        Some(by) => tokio::time::timeout_at(by, resolving)
+            .await
+            .map_err(|_| handed_off(key)),
+        None => Ok(resolving.await),
+    }
 }
 
 impl Channel for RoutedChannel {
@@ -856,14 +901,23 @@ impl Channel for RoutedChannel {
             ffi::stamp_current_actor_cause(metadata.as_mut());
         }
         let cause = Cause::of_request(&metadata);
-        let counted = remote.then(|| namespace.cluster().map(|node| node.peer_request()));
+        let peer = remote && self.session.is_some();
+        let counted = match namespace.cluster() {
+            Some(node) if remote => Some(node.peer_request(self.session.as_ref())?),
+            _ => None,
+        };
         Ok(PromisedInterface::new(async move {
             // A peer's request that waited for a handoff is sent on to where the object went, so
-            // that it does not outlast its caller's retries. It binds nothing, so that the peer's
-            // next request is answered `moved` and finds the object itself (`resolve`). Any request
-            // a draining instance sends to a peer names it, so that the peer does not route it back
-            // here on a route from before the handoff.
+            // that it does not outlast its caller's retries, while there is time for it: until
+            // `ClusterNode::handed_off_relay_deadline`, as it is resolved and as it starts. After
+            // that it is answered `moved`, nothing having run. The debug port's requests are always
+            // sent on. It binds nothing, so that the peer's next request is answered `moved` and
+            // finds the object itself (`resolve`). Any request a draining instance sends to a peer
+            // names it, so that the peer does not route it back here on a route from before the
+            // handoff.
             let mut forward = false;
+            // When a relay of a peer's request that waited for a handoff must have started by.
+            let mut relay_by: Option<Instant> = None;
             let resolved = loop {
                 // A resolution over a session known to be down would fail unsent: resolve again.
                 let live = bound
@@ -873,8 +927,9 @@ impl Channel for RoutedChannel {
                 let resolved = if let Some(resolved) = live.filter(|_| !forward) {
                     resolved
                 } else {
-                    let resolved = namespace.resolve(ffi::actor_id_clone(&id), remote && !forward);
-                    let resolved = Rc::new(resolved.await.map_err(not_delivered)?);
+                    let id = ffi::actor_id_clone(&id);
+                    let resolved = resolve_by(&namespace, id, remote && !forward, relay_by, &key);
+                    let resolved = Rc::new(resolved.await?.map_err(not_delivered)?);
                     let mut bound = bound.borrow_mut();
                     match &*bound {
                         _ if forward => resolved,
@@ -897,6 +952,12 @@ impl Channel for RoutedChannel {
                 // Nothing ran: once the object is gone, the request follows it.
                 let _ = handoff.wait_for(|done| *done).await;
                 forget(&bound, &resolved);
+                if peer && let Some(node) = namespace.cluster() {
+                    relay_by = node.handed_off_relay_deadline();
+                    if passed(relay_by) {
+                        return Err(handed_off(&key));
+                    }
+                }
                 forward = remote;
             };
             if matches!(&*resolved, Resolved::Remote(..))
@@ -924,6 +985,8 @@ impl Channel for RoutedChannel {
                         Err(e)
                     }
                 },
+                // Checked again as it starts: resolving can take long.
+                Resolved::Remote(..) if passed(relay_by) => Err(handed_off(&hook.key)),
                 Resolved::Remote(connection, _) => Ok(ffi::worker_interface_watch_peer(
                     attach(connection.start_request(metadata), Rc::clone(connection)),
                     Box::new(hook),
@@ -1060,8 +1123,8 @@ pub struct ActorContainer {
     /// A committed hook-bearing retirement. The container owns the task even if every eviction
     /// caller goes away; requests and concurrent evictions wait for its shared result.
     retirement: RefCell<Option<Shared<RemoteHandle<Result<()>>>>>,
-    /// A clustered root's ownership, for as long as the container is in its namespace's map.
-    owned: RefCell<Option<Owned>>,
+    /// A clustered root's leadership, for as long as the container is in its namespace's map.
+    led: RefCell<Option<Led>>,
     /// Set as a clustered root is handed off (`hand_off`), and true once it is gone.
     handoff: RefCell<Option<watch::Sender<bool>>>,
     /// How busy a clustered root has been: a draining instance hands off the busiest first.
@@ -1132,7 +1195,7 @@ impl ActorContainer {
             on_broken_task: RefCell::new(None),
             shutdown_task: RefCell::new(None),
             retirement: RefCell::new(None),
-            owned: RefCell::new(None),
+            led: RefCell::new(None),
             handoff: RefCell::new(None),
             heat: Cell::new(Heat::default()),
             causes: RefCell::new(Causes::default()),
@@ -1345,21 +1408,21 @@ impl ActorContainer {
                 root_key: self.root_key.clone(),
             });
             let restoring = self
-                .owned
+                .led
                 .borrow()
                 .as_ref()
                 .map(|o| (o.restore(layout), o.retire()));
             let Some((restore, retire)) = restoring else {
-                return Err(kj::failed!("a clustered actor without ownership"));
+                return Err(kj::failed!("a clustered actor without leadership"));
             };
             if let Err(e) = restore.await {
                 self.abort(Some(e.clone()));
                 ns.remove_container(self);
                 return Err(e);
             }
-            // Released meanwhile: its ownership went before the restore opened the object here.
+            // Released meanwhile: its leadership went before the restore opened the object here.
             // Unless another container serves the object now, what the restore opened goes too.
-            if self.broken_reason.borrow().is_some() && ns.owned_container(&self.key).is_none() {
+            if self.broken_reason.borrow().is_some() && ns.led_container(&self.key).is_none() {
                 retire.run();
             }
         } else {
@@ -1559,9 +1622,9 @@ impl ActorContainer {
         drop(actor);
     }
 
-    /// Closes a clustered actor's database and takes its ownership for the caller to give up,
-    /// so nothing writes behind the next owner.
-    fn release(&self, actor: Option<&KjOwn<ffi::ActorHandle>>) -> Option<Owned> {
+    /// Closes a clustered actor's database and takes its leadership for the caller to give up,
+    /// so nothing writes behind the next leader.
+    fn release(&self, actor: Option<&KjOwn<ffi::ActorHandle>>) -> Option<Led> {
         if let Some(actor) = actor
             && self
                 .namespace
@@ -1570,7 +1633,7 @@ impl ActorContainer {
         {
             ffi::actor_close_storage(actor);
         }
-        self.owned.borrow_mut().take()
+        self.led.borrow_mut().take()
     }
 
     /// Aborts the actor and its facets; every request on them fails with `reason`. Without one
@@ -1588,14 +1651,15 @@ impl ActorContainer {
         drop(self.stop(reason, later));
     }
 
-    /// `abort_then`, which gives the ownership the actor held to the caller.
-    fn stop(&self, reason: Option<crate::Error>, later: Option<crate::Error>) -> Option<Owned> {
+    /// `abort_then`, which gives the leadership the actor held to the caller.
+    fn stop(&self, reason: Option<crate::Error>, later: Option<crate::Error>) -> Option<Led> {
         if self.broken_reason.borrow().is_some() {
             return None;
         }
         let actor = self.actor.borrow_mut().take();
         if let Some(actor) = &actor {
-            // Only an error cancels a committed hook, which must stop before ownership is released.
+            // Only an error cancels a committed hook, which must stop before leadership is
+            // released.
             let actor_reason = reason.clone().or_else(|| {
                 self.retirement.borrow().as_ref().map(|_| {
                     kj::disconnected!(
@@ -1603,7 +1667,10 @@ impl ActorContainer {
                     )
                 })
             });
-            ffi::actor_abort(actor, &AbortReason(actor_reason));
+            match actor_reason {
+                Some(reason) => ffi::actor_abort(actor, cxx::KjException::from(reason)),
+                None => ffi::actor_stop(actor),
+            }
         }
         for facet in self.facets.borrow().values() {
             facet.abort(reason.clone());
@@ -1616,9 +1683,9 @@ impl ActorContainer {
                 .or(reason)
                 .unwrap_or_else(|| kj::failed!("jsg.Error: Actor aborted for unknown reason.")),
         );
-        let owned = self.release(actor.as_deref());
+        let led = self.release(actor.as_deref());
         drop(actor);
-        owned
+        led
     }
 
     /// Whether this actor or a facet of it has a request in flight.
@@ -1644,8 +1711,8 @@ impl ActorContainer {
 
     /// Hands a clustered root off as this instance drains, once `handoffs` marked it. Its
     /// requests in flight may finish until `in_flight`, and are cancelled then. The object then
-    /// stops and, with one of the `slots`, its Docker container stops and its ownership is
-    /// released to the next claim anywhere (`Owned::hand_off`).
+    /// stops and, with one of the `slots`, its Docker container stops and its leadership is
+    /// released to the next claim anywhere (`Led::hand_off`).
     async fn hand_off(
         self: Rc<Self>,
         ns: Weak<ActorNamespace>,
@@ -1658,7 +1725,7 @@ impl ActorContainer {
             tokio::time::sleep(HANDOFF_POLL).await;
         }
         let later = moved(&format!("{}: this node is draining", self.key));
-        let owned = self.stop(self.cancelled(), Some(later));
+        let led = self.stop(self.cancelled(), Some(later));
         if let Some(ns) = ns.upgrade() {
             ns.remove_container(&self);
             let Ok(_slot) = slots.acquire().await else {
@@ -1672,8 +1739,8 @@ impl ActorContainer {
                 let e = crate::Error::from(e);
                 tracing::warn!("stopping {}'s container: {}", self.key, e.description());
             }
-            if let Some(owned) = owned
-                && owned.hand_off().await
+            if let Some(led) = led
+                && led.hand_off().await
             {
                 ns.clear_storage(&self.key);
             }
@@ -1868,7 +1935,7 @@ async fn retire_actor(
     if let Err(error) = &result
         && container.require_not_broken().is_ok()
     {
-        ffi::actor_abort(&actor, &AbortReason(Some(error.clone())));
+        ffi::actor_abort(&actor, cxx::KjException::from(error.clone()));
         container.broken(error);
     }
     // Close the old actor's storage before releasing requests to its successor.
@@ -1987,7 +2054,7 @@ async fn resolve_facet_start(
 ) -> Result<()> {
     let ffi::FacetStartInfo { id, actor_class } = ffi::facet_start_resolve(start).await?;
     if let Some(container) = container.upgrade() {
-        let class = actor_class.0;
+        let class = Rc::clone(actor_class.rust()?);
         *container.class_and_id.borrow_mut() = ClassState::Ready { class, id };
     }
     Ok(())
@@ -2000,7 +2067,7 @@ impl Drop for ActorContainer {
         }
         let actor = self.actor.get_mut().take();
         if let Some(actor) = &actor {
-            ffi::actor_abort(actor, &AbortReason(None));
+            ffi::actor_stop(actor);
         }
         drop(self.release(actor.as_deref()));
     }
@@ -2338,6 +2405,10 @@ pub async fn hand_off_all(namespaces: &[Rc<ActorNamespace>], deadlines: Deadline
         .flat_map(|ns| ns.handoffs(deadlines.in_flight, &slots))
         .map(Some)
         .collect();
+    tracing::info!(
+        "cluster: stopping: handing off Durable Objects: {}",
+        handoffs.len()
+    );
     let heats: Vec<Heat> = handoffs.iter().flatten().map(|(heat, _)| *heat).collect();
     let order = cluster_logic::handoff::busiest_first(&heats, cluster::now_ms());
     let ordered: Vec<_> = order

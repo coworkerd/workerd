@@ -4,15 +4,20 @@
 
 // Live API objects across a startup snapshot. A case Worker's top level creates objects whose
 // native side has to travel through the snapshot (Headers, URL, TextEncoder, crypto, navigator,
-// the text/data/JSON bindings; node:fs in startup-snapshot-wrappables-fs-test.js) and at request
-// time reports whether they still hold their state and still work. Negative cases leave an object
-// the snapshot cannot carry reachable, or do not qualify for the pipeline, and must start as plain
-// Workers. The runner asserts the reports. Under the startup-snapshot autogate every service here
-// goes through the zygote; without it they are plain Workers and the same assertions hold with
-// snapshotUsed false.
+// the text/data/JSON bindings; node:fs in startup-snapshot-wrappables-fs-test.js, file system
+// handles in startup-snapshot-wrappables-webfs-test.js) and at request time reports whether they
+// still hold their state and still work. Negative cases leave an object the snapshot cannot carry
+// reachable, or do not qualify for the pipeline, and must start as plain Workers. The runner
+// asserts the reports. Under the startup-snapshot autogate every service here goes through the
+// zygote; without it they are plain Workers and the same assertions hold with snapshotUsed false.
 
 import { deepStrictEqual, strictEqual } from 'node:assert';
-import { DurableObject, WorkerEntrypoint, env } from 'cloudflare:workers';
+import {
+  DurableObject,
+  WorkerEntrypoint,
+  env,
+  tracing,
+} from 'cloudflare:workers';
 // Whether a Worker was started from a startup snapshot is asked at request time: at module scope
 // the answer would be the zygote's and be baked into the snapshot.
 import unsafe from 'workerd:unsafe';
@@ -21,7 +26,9 @@ const MODE = env.MODE;
 
 // Top-level state every case creates. Each object is a JSG resource whose C++ side the snapshot
 // carries either as a snapshotClone() (Headers, URL, TextDecoder) or by recreating a stateless
-// type (TextEncoder, Crypto, SubtleCrypto, Navigator).
+// type (Crypto, SubtleCrypto, Navigator), except the TextEncoder: only @all-autogates runs the
+// pipeline, and the TS_TEXT_ENCODER autogate makes it the bootstrap's TypeScript class there,
+// which has no C++ side.
 const headers = new Headers({ 'x-a': '1', 'content-type': 'text/plain' });
 headers.append('x-a', '2');
 const url = new URL('https://example.com/p/a/t/h?query=string&x=1#hash');
@@ -41,14 +48,26 @@ const dataAtTopLevel = env.DATA;
 let controller = null;
 let params = null;
 let kept = null;
+// The C++ streams cases: a promise the top level leaves pending, and the stream parked on it.
+let gate = null;
+let resolveGate = null;
+let stream = null;
+let pending = null;
+// The performance cases.
+let performanceAtTopLevel = null;
+let nowAtTopLevel = 0;
+// The span case.
+let span = null;
+let endedSpan = null;
 // The finalization case's registry and what its cleanup callback did. The handler reads this
 // object, which keeps the registry reachable: an unreachable registry never runs its callback.
 const finalization = { registry: null, cleaned: [], headers: null };
 
 switch (MODE) {
   case 'unclonable':
-    // Neither stateless nor clonable: the zygote rejects the snapshot.
-    controller = new AbortController();
+    // Neither stateless nor clonable: a signal that has aborted holds its reason, a JavaScript
+    // value, so the zygote rejects the snapshot.
+    controller = AbortSignal.abort('unclonable');
     break;
   case 'midstream-decoder':
     // A decoder with the first byte of a two-byte character pending.
@@ -60,6 +79,54 @@ switch (MODE) {
     // created lazily, but a reference the top level keeps makes it reachable. The TypeScript one
     // (the TS_URL autogate) is a JavaScript object over its URL's LegacyUrlHandle, and travels.
     params = url.searchParams;
+    break;
+  case 'cpp-streams-pending-pull':
+    // A C++ stream whose pull() returns a promise the top level leaves pending: the controller
+    // chains a C++ continuation onto it, whose opaque data no snapshot can carry. Not an async
+    // pull(): a suspended async function fails the zygote earlier and for its own reason.
+    gate = new Promise((resolve) => (resolveGate = resolve));
+    stream = new ReadableStream({
+      pull(c) {
+        return gate.then((chunk) => {
+          c.enqueue(chunk);
+          c.close();
+        });
+      },
+    });
+    break;
+  case 'cpp-streams-pending-cancel':
+    // cancel() returns a promise the top level leaves pending: as with pull(), the C++ side chains
+    // a continuation onto it.
+    gate = new Promise((resolve) => (resolveGate = resolve));
+    stream = new ReadableStream({
+      cancel() {
+        return gate;
+      },
+    });
+    pending = stream.cancel();
+    break;
+  case 'performance':
+    // Touching the global creates the Performance object, which the snapshot clones.
+    performanceAtTopLevel = performance;
+    nowAtTopLevel = performance.now();
+    break;
+  case 'performance-entries':
+    // A recorded entry is a jsg::Ref the clone cannot carry.
+    performance.mark('top-level');
+    break;
+  case 'span':
+    // Outside a request tracing.startSpan() returns a span that records nothing, which the
+    // snapshot clones. Nothing the top level does to such a span leaves state behind.
+    span = tracing.startSpan('top-level');
+    span.setAttribute('key', 'value');
+    endedSpan = tracing.startSpan('ended');
+    endedSpan.end();
+    break;
+  case 'abort':
+    // An AbortController and its signal, both wrapped at the top level: the restored controller
+    // must still own the restored signal.
+    controller = new AbortController();
+    kept = controller.signal;
     break;
   case 'gc':
     // Wrappers created and dropped before the snapshot: their collection in the zygote must not
@@ -147,7 +214,7 @@ async function checks() {
   };
   switch (MODE) {
     case 'unclonable':
-      result.controller = !controller.signal.aborted;
+      result.controller = controller.aborted;
       break;
     case 'searchparams':
       result.params = params.get('query') === 'string';
@@ -158,6 +225,12 @@ async function checks() {
       break;
     case 'midstream-decoder':
       result.midStreamDecoder = kept.decode(new Uint8Array([0xa9])) === 'é';
+      break;
+    case 'abort':
+      result.abortSignalIdentity = controller.signal === kept;
+      result.abortNotYet = !kept.aborted;
+      controller.abort('now');
+      result.abortWorks = kept.aborted && kept.reason === 'now';
       break;
     case 'gc':
       collect();
@@ -182,6 +255,57 @@ async function checks() {
         finalization.headers.get('x-held') === 'b';
       break;
     }
+    case 'cpp-streams-pending-pull':
+      resolveGate(new TextEncoder().encode('ok'));
+      result.pendingPullRead = (await new Response(stream).text()) === 'ok';
+      break;
+    case 'cpp-streams-pending-cancel':
+      resolveGate();
+      await pending;
+      result.pendingCancelSettled = true;
+      break;
+    case 'performance':
+      result.performanceIdentity = performanceAtTopLevel === performance;
+      result.performanceNow = performance.now() >= nowAtTopLevel;
+      result.performanceMark =
+        performance.mark('request').name === 'request' &&
+        performance.getEntriesByName('request').length === 1;
+      break;
+    case 'performance-entries':
+      result.performanceEntries =
+        performance.getEntriesByName('top-level').length === 1;
+      break;
+    case 'span': {
+      const context = span.spanContext();
+      const requestSpan = tracing.startSpan('request');
+      result.spanType =
+        span instanceof tracing.Span && endedSpan instanceof tracing.Span;
+      result.spanDistinct = span !== endedSpan;
+      result.spanNotTraced = !span.isTraced && !endedSpan.isTraced;
+      result.spanContext =
+        context.traceId === '0'.repeat(32) &&
+        context.spanId === '0'.repeat(16) &&
+        context.traceFlags === 0;
+      // Every mutator returns the span it was called on.
+      result.spanChaining =
+        span.setAttribute('key', 'value') === span &&
+        span.setAttributes({ a: 1, b: true }) === span &&
+        span.updateName('renamed') === span &&
+        span.setStatus({ code: 'error', message: 'failed' }) === span;
+      span.recordException(new Error('boom'));
+      span.end();
+      endedSpan.end();
+      result.spanEnded = !span.isTraced && !endedSpan.isTraced;
+      // The runtime takes the span as an argument and hands the same object back.
+      result.spanActive =
+        tracing.withActiveSpan(span, () => tracing.getActiveSpan()) === span;
+      // A span of this request is another object of the same type.
+      result.spanOfRequest =
+        requestSpan !== span &&
+        Object.getPrototypeOf(requestSpan) === Object.getPrototypeOf(span);
+      requestSpan.end();
+      break;
+    }
     case 'bindings':
       // Capability bindings. The RPC calls go through the wildcard property handler of the
       // Fetcher template and of a subclass's.
@@ -197,6 +321,12 @@ export async function report(extraChecks = {}) {
   return {
     mode: MODE,
     snapshotUsed: unsafe.startedFromStartupSnapshot(),
+    // Whether this Worker's streams are the TypeScript implementation: under the TS_WEB_STREAMS
+    // autogate they are for every Worker, the cpp-streams cases included. User code cannot read
+    // an autogate, but unlike a JSG class, a TypeScript class's source text is not [native code].
+    tsStreams: !Function.prototype.toString
+      .call(ReadableStream)
+      .includes('[native code]'),
     envKeys: Object.keys(env),
     checks: { ...(await checks()), ...extraChecks },
   };
@@ -219,9 +349,16 @@ export class Counter extends DurableObject {
 }
 
 async function test(ctrl, env) {
-  // The runner went through the same pipeline as the cases: whether it was started from a
-  // snapshot says whether the pipeline is on in this variant.
-  const pipelineOn = unsafe.startedFromStartupSnapshot();
+  // Only the @all-autogates variant runs the pipeline, and TEST_WORKERD is on exactly there. The
+  // runner went through the same pipeline as the cases, so it must have started from the
+  // snapshot exactly when the pipeline is on; otherwise its top level is not transferable, and
+  // every case would be checked against a pipeline that is off.
+  const pipelineOn = unsafe.isTestAutogateEnabled();
+  strictEqual(
+    unsafe.startedFromStartupSnapshot(),
+    pipelineOn,
+    'runner: snapshotUsed'
+  );
   // Whether URL is the TypeScript implementation (the TS_URL autogate), which decides whether the
   // searchparams case can be carried. User code cannot read an autogate, but unlike a JSG class,
   // a TypeScript class's source text is not [native code].
@@ -235,27 +372,53 @@ async function test(ctrl, env) {
     'control',
     'state',
     'state-url-standard',
+    'abort',
     'gc',
     'finalization',
     'bindings',
+    // C++ streams: the pipeline takes a Worker without typescript_implemented_streams all the
+    // same; only a C++ stream with a parked pull() would fail its zygote, and this module scope
+    // has none.
+    'cpp-streams',
+    'performance',
+    'span',
+    // File system handles: see startup-snapshot-wrappables-webfs-test.js.
+    'webfs-tmp',
+    'webfs-bundle',
+    // node:fs and node:url: the module scope reaches UrlUtil, a Rust JSG resource
+    // (src/rust/api/url.rs) marked snapshot_stateless.
+    'fs',
     ...(tsUrl ? ['searchparams'] : []),
   ];
-  // Cases that fail the zygote, or do not qualify for the pipeline: always plain Workers. The
-  // module scope of node:fs reaches UrlUtil, a Rust JSG resource (src/rust/api/url.rs); Rust
-  // resource types have no snapshot transfer, so the fs case falls back until they do.
+  // Cases that fail the zygote: always plain Workers.
   const fallback = [
-    'fs',
     'unclonable',
     ...(tsUrl ? [] : ['searchparams']),
     'midstream-decoder',
-    'no-ts-streams',
+    // A recorded performance entry is JavaScript state the clone cannot carry.
+    'performance-entries',
+  ];
+  // Streams the top level leaves awaiting a promise. A C++ stream chains a C++ continuation onto
+  // it, which the snapshot cannot carry, so the case is a plain Worker. Under the TS_WEB_STREAMS
+  // autogate the case gets TypeScript streams, whose continuations are JavaScript reactions the
+  // snapshot carries; the case's report says which it got.
+  const pendingStreams = [
+    'cpp-streams-pending-pull',
+    'cpp-streams-pending-cancel',
   ];
 
+  // expectedSnapshotUsed is a boolean, or a function of the case's report.
   const run = async (name, expectedSnapshotUsed) => {
     const response = await env[name].fetch('http://case/');
     const r = await response.json();
     strictEqual(r.mode, name);
-    strictEqual(r.snapshotUsed, expectedSnapshotUsed, `${name}: snapshotUsed`);
+    strictEqual(
+      r.snapshotUsed,
+      typeof expectedSnapshotUsed === 'function'
+        ? expectedSnapshotUsed(r)
+        : expectedSnapshotUsed,
+      `${name}: snapshotUsed`
+    );
     for (const [check, value] of Object.entries(r.checks)) {
       strictEqual(value, true, `${name}: ${check}`);
     }
@@ -274,6 +437,9 @@ async function test(ctrl, env) {
   }
   for (const name of fallback) {
     await run(name, false);
+  }
+  for (const name of pendingStreams) {
+    await run(name, (r) => pipelineOn && r.tsStreams);
   }
 }
 

@@ -6,6 +6,7 @@
 #include <workerd/jsg/setup.h>
 #include <workerd/server/factory/worker-factory.h>
 #include <workerd/server/server/bridge.rs.h>
+#include <workerd/server/workerd.capnp.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/capnp-mock.h>
 #include <workerd/util/thread-scopes.h>
@@ -29,6 +30,8 @@
 #include <unistd.h>
 #endif
 
+using namespace kj_rs;
+
 namespace workerd::server {
 namespace {
 
@@ -40,10 +43,10 @@ namespace {
 
 #ifndef KJ_EXPECT_AT
 #define KJ_EXPECT_AT(cond, location, ...)                                                          \
-  if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond)                                           \
-    ;                                                                                              \
-  else                                                                                             \
-    KJ_FAIL_EXPECT_AT(location, "failed: expected " #cond, _kjCondition, ##__VA_ARGS__)
+  if (auto _kjCondition = ::kj::_::MAGIC_ASSERT << cond) {                                         \
+  } else {                                                                                         \
+    KJ_FAIL_EXPECT_AT(location, "failed: expected " #cond, _kjCondition, ##__VA_ARGS__)            \
+  }
 #endif
 
 jsg::V8System v8System({"--expose-gc"_kj});
@@ -125,6 +128,29 @@ class TestStream {
     } else {
       KJ_EXPECT_AT(actual == expected, loc);
     }
+  }
+
+  // Like recv(), but for data that is still in flight: waits for exactly as many bytes as
+  // `expected` has (ignoring `\r`s) before comparing, instead of only taking what has already
+  // arrived.
+  void recvWaiting(kj::StringPtr expected, kj::SourceLocation loc = {}) {
+    kj::Vector<char> buffer(expected.size() + 1);
+    KJ_IF_SOME(p, premature) {
+      buffer.add(p);
+      premature = kj::none;
+    }
+    while (buffer.size() < expected.size()) {
+      char c;
+      if (stream->tryRead(&c, 1, 1).wait(ws) == 0) {
+        break;
+      }
+      if (c != '\r') {
+        buffer.add(c);
+      }
+    }
+    buffer.add('\0');
+    auto actual = kj::String(buffer.releaseAsArray());
+    KJ_EXPECT_AT(actual == expected, loc);
   }
   void recvRegex(kj::StringPtr matcher, kj::SourceLocation loc = {}) {
     auto actual = readAllAvailable();
@@ -438,8 +464,13 @@ class Server: public kj::PtrTarget {
                      .then([weakThis = addWeakToThis()]() {
       KJ_REQUIRE_NONNULL(weakThis.tryGet(), "test server destroyed before drain").get().drain();
     }).eagerlyEvaluate(nullptr);
-    return server.run(debugPort.asPtr().as<kj_rs::RustUncheckedUtf8>())
+    return server.run(debugPort.asPtr().as<RustUncheckedUtf8>())
         .attach(kj::mv(drain), reports(server));
+  }
+
+  // Sends the server the drain signal, as SIGTERM does.
+  void drain() {
+    get().drain();
   }
 
   kj::Promise<bool> test(jsg::V8System& v8System,
@@ -448,8 +479,7 @@ class Server: public kj::PtrTarget {
       kj::StringPtr entrypointPattern) {
     auto& server = start(v8System, config);
     return server
-        .test(servicePattern.as<kj_rs::RustUncheckedUtf8>(),
-            entrypointPattern.as<kj_rs::RustUncheckedUtf8>())
+        .test(servicePattern.as<RustUncheckedUtf8>(), entrypointPattern.as<RustUncheckedUtf8>())
         .attach(reports(server));
   }
 
@@ -465,13 +495,15 @@ class Server: public kj::PtrTarget {
     paramsMessage.setRoot(params);
     auto paramsWords = capnp::messageToFlatArray(paramsMessage);
     auto outcome = co_await server
-                       .bench(servicePattern.as<kj_rs::RustUncheckedUtf8>(),
-                           entrypointPattern.as<kj_rs::RustUncheckedUtf8>(),
+                       .bench(servicePattern.as<RustUncheckedUtf8>(),
+                           entrypointPattern.as<RustUncheckedUtf8>(),
                            kj::arrayPtr(reinterpret_cast<const uint64_t*>(paramsWords.begin()),
                                paramsWords.size())
-                               .as<kj_rs::Rust>())
+                               .as<Rust>())
                        .attach(reports(server));
-    capnp::FlatArrayMessageReader reportMessage(asWords(kj::from<kj_rs::Rust>(outcome.report)));
+    // A report can be larger than capnp's default traversal limit.
+    capnp::FlatArrayMessageReader reportMessage(asWords(outcome.report.as<Kj>()),
+        capnp::ReaderOptions{.traversalLimitInWords = kj::maxValue});
     report.setGroups(reportMessage.getRoot<bench::BenchReport>().getGroups());
     co_return outcome.passed;
   }
@@ -479,10 +511,10 @@ class Server: public kj::PtrTarget {
   // The two ends of a connection to `addr`: the server's listener or the test take what the
   // other makes.
   kj::Own<kj::AsyncIoStream> connect(kj::StringPtr addr) {
-    return get().connect(addr.as<kj_rs::RustUncheckedUtf8>());
+    return get().connect(addr.as<RustUncheckedUtf8>());
   }
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept(kj::StringPtr addr) {
-    return get().accept(addr.as<kj_rs::RustUncheckedUtf8>());
+    return get().accept(addr.as<RustUncheckedUtf8>());
   }
 
   // Takes the server apart. A service that still holds the factory afterwards is logged as an
@@ -521,15 +553,16 @@ class Server: public kj::PtrTarget {
     auto factory = kj::heap<WorkerFactory>(v8System, timer, monotonicClock, network, entropySource,
         fs, kj::mv(options),
         kj::arrayPtr(reinterpret_cast<const uint64_t*>(words.begin()), words.size())
-            .as<kj_rs::RustCopy>());
+            .as<RustCopy>());
     auto& started = *server.emplace(new_in_process_server(kj::mv(factory)));
+    started.mock_internet();
     for (auto& [deployment, service]: deploymentServices) {
-      started.add_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
-          service.asPtr().as<kj_rs::RustUncheckedUtf8>());
+      started.add_deployment_service(
+          deployment.asPtr().as<RustUncheckedUtf8>(), service.asPtr().as<RustUncheckedUtf8>());
     }
     for (auto& [deployment, service]: skippedDeploymentServices) {
-      started.add_skipped_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
-          service.asPtr().as<kj_rs::RustUncheckedUtf8>());
+      started.add_skipped_deployment_service(
+          deployment.asPtr().as<RustUncheckedUtf8>(), service.asPtr().as<RustUncheckedUtf8>());
     }
     return started;
   }
@@ -600,6 +633,11 @@ class TestServer final: private kj::EntropySource {
   // every declared warning was actually reported.
   void expectWarnings(kj::StringPtr expected) {
     expectedWarnings = kj::mv(expected);
+  }
+
+  // Tracing needs distinct span IDs even when the entropy is deterministic.
+  void useUniqueEntropy() {
+    nextEntropy = 1;
   }
 
   // Start the server. Call before connect().
@@ -811,7 +849,17 @@ class TestServer final: private kj::EntropySource {
   // ---------------------------------------------------------------------------
   // implements EntropySource
 
+  kj::Maybe<uint64_t> nextEntropy;
+
   void generate(kj::ArrayPtr<kj::byte> buffer) override {
+    KJ_IF_SOME(sequence, nextEntropy) {
+      uint64_t value = sequence++;
+      for (auto& byte: buffer) {
+        byte = value & 0xff;
+        value >>= 8;
+      }
+      return;
+    }
     kj::byte random = 4;  // chosen by fair die roll by Randall Munroe in 2007.
                           // guaranteed to be random.
     buffer.fill(random);
@@ -913,7 +961,7 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
       name = "worker",
       worker = (
         compatibilityDate = "2024-01-01",
-        compatibilityFlags = ["experimental"],
+        compatibilityFlags = ["udp_ingress"],
         modules = [(
           name = "worker.js",
           esModule =
@@ -935,7 +983,6 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
     )]
   ))"_kj);
 
-  test.server.allowExperimental();
   test.start();
 
   // The second flow is only served if the server survived the first exception.
@@ -949,8 +996,14 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
   }
 }
 
-// `compatibilityFlags` is a config list literal.
-void testClientDisconnectCancelsResponseBody(kj::StringPtr compatibilityFlags) {
+// How a test worker gets its streams implementation: the default, which the TS_WEB_STREAMS
+// autogate decides, or the TypeScript streams, through the typescript_implemented_streams flag.
+enum class StreamsSelection { DEFAULT, TYPESCRIPT_FLAG };
+
+void testClientDisconnectCancelsResponseBody(StreamsSelection streams) {
+  auto compatibilityFlags = streams == StreamsSelection::TYPESCRIPT_FLAG
+      ? R"(["typescript_implemented_streams"])"_kj
+      : "[]"_kj;
   TestServer test(singleWorker(kj::str(R"((
     compatibilityDate = "2024-10-01",
     compatibilityFlags = )"_kj,
@@ -993,16 +1046,24 @@ void testClientDisconnectCancelsResponseBody(kj::StringPtr compatibilityFlags) {
     // Dropping the connection here disconnects the client while the body is still open.
   }
 
+  // The C++ streams cancel the source of a dropped pump with undefined; the TypeScript streams,
+  // with the AbortError they give a destination that went away. workerd's streams suite records
+  // the divergence (src/tests/streams/readable/AGENTS.md, divergence 38). The autogate is read
+  // here, once the server's config has initialized it.
+  bool typescriptStreams = streams == StreamsSelection::TYPESCRIPT_FLAG ||
+      util::Autogate::isEnabled(util::AutogateKey::TS_WEB_STREAMS);
   auto conn = test.connect("test-addr");
-  conn.httpGet200("/state", "canceled:undefined");
+  conn.httpGet200("/state",
+      typescriptStreams ? "canceled:AbortError: The stream's destination was disconnected."_kj
+                        : "canceled:undefined"_kj);
 }
 
 KJ_TEST("Server: client disconnect cancels a JavaScript ReadableStream response body") {
-  testClientDisconnectCancelsResponseBody("[]");
+  testClientDisconnectCancelsResponseBody(StreamsSelection::DEFAULT);
 }
 
 KJ_TEST("Server: client disconnect cancels a TypeScript-implemented ReadableStream response body") {
-  testClientDisconnectCancelsResponseBody(R"(["typescript_implemented_streams"])");
+  testClientDisconnectCancelsResponseBody(StreamsSelection::TYPESCRIPT_FLAG);
 }
 
 KJ_TEST("Server: serve basic Service Worker") {
@@ -1152,7 +1213,7 @@ KJ_TEST("Server: a short cluster key is refused") {
   TestServer test(clusterConfig("0123456789abcdef"));
   test.server.allowExperimental();
   test.expectErrors(R"(
-    cluster.key must be at least 32 bytes.
+    cluster.key must be at least 32 bytes. Fix it in the config, or set WORKERD_CLUSTER_KEY or a file named by WORKERD_CLUSTER_KEY_FILE, which override it.
   )"_blockquote);
 }
 
@@ -4028,6 +4089,73 @@ KJ_TEST("Server: a tail worker gets the outcome of an onHibernate handler that r
   tail.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 }
 
+KJ_TEST("Server: a tail worker gets canceled when an onHibernate handler is aborted") {
+  TestServer test(R"((
+    services = [
+      (name = "main", worker = (
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental", "unsafe_module"],
+        modules = [(name = "main.js", esModule =
+          `import { DurableObject } from "cloudflare:workers";
+          `import { onHibernate } from "cloudflare:durable-objects";
+          `import unsafe from "workerd:unsafe";
+          `// Named "test" to also verify that a Durable Object class of that name is still traced.
+          `export class test extends DurableObject {
+          `  fetch() { return new Response("OK"); }
+          `  async [onHibernate]() {
+          `    await this.env.GATE.fetch("http://hook/");
+          `  }
+          `}
+          `export default {
+          `  async fetch(request, env) {
+          `    if (new URL(request.url).pathname === "/abort") {
+          `      await unsafe.abortAllDurableObjects();
+          `      return new Response("aborted");
+          `    }
+          `    return env.NS.getByName("actor").fetch(request);
+          `  }
+          `};
+        )],
+        bindings = [
+          (name = "NS", durableObjectNamespace = "test"),
+          (name = "GATE", service = "gate"),
+        ],
+        durableObjectNamespaces = [(className = "test", uniqueKey = "on-hibernate-abort-tail")],
+        durableObjectStorage = (inMemory = void),
+        tails = ["tail"],
+      )),
+      (name = "tail", worker = (
+        compatibilityDate = "2026-01-01",
+        modules = [(name = "main.js", esModule =
+          `export default {
+          `  async tail(traces, env) {
+          `    for (const trace of traces.filter((trace) => trace.event.reason)) {
+          `      await env.OUT.fetch(`http://tail/${trace.event.reason}/${trace.outcome}`);
+          `    }
+          `  }
+          `};
+        )],
+        bindings = [(name = "OUT", service = "tail-out")],
+      )),
+      (name = "gate", external = (address = "hook-addr")),
+      (name = "tail-out", external = (address = "tail-addr")),
+    ],
+    sockets = [(name = "http", address = "test-addr", service = "main")],
+  ))"_kj);
+  test.server.allowExperimental();
+  test.start();
+  test.connect("test-addr").httpGet200("/", "OK");
+
+  test.wait(10);
+  auto hook = test.receiveSubrequest("hook-addr");
+  hook.recvRegex("GET / HTTP/1.1\n[\\s\\S]*\n\n");
+  test.connect("test-addr").httpGet200("/abort", "aborted");
+
+  auto tail = test.receiveSubrequest("tail-addr");
+  tail.recvRegex("GET /inactive/canceled HTTP/1.1\n[\\s\\S]*\n\n");
+  tail.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+}
+
 KJ_TEST("Server: a stub that onHibernate restores reaches the actor's next instance") {
   TestServer test(R"((
     services = [
@@ -4653,6 +4781,95 @@ KJ_TEST("Server: Durable Objects websocket hibernation") {
   KJ_EXPECT(wsConn.isEof());
 }
 
+KJ_TEST("Server: Durable Objects websocket close() persists across hibernations") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2023-08-17",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(request, env) {
+                `    let id = env.ns.idFromName("closed-across-hibernation");
+                `    return await env.ns.get(id).fetch(request);
+                `  }
+                `}
+                `
+                `export class MyActorClass {
+                `  constructor(state) {
+                `    this.state = state;
+                `    // Counts requests served by this instance. A count of 1 on a later request
+                `    // shows the actor was evicted and constructed again in between.
+                `    this.reqCount = 0;
+                `  }
+                `
+                `  async fetch(request) {
+                `    this.reqCount += 1;
+                `    if (request.url.endsWith("/")) {
+                `      let pair = new WebSocketPair();
+                `      this.state.acceptWebSocket(pair[1]);
+                `      return new Response(null, {status: 101, webSocket: pair[0]});
+                `    }
+                `
+                `    let [ws] = this.state.getWebSockets();
+                `    if (request.url.endsWith("/close")) {
+                `      ws.close(1000, "closed by DO");
+                `    }
+                `    let sendThrew = false;
+                `    try { ws.send("sent after close"); } catch (e) { sendThrew = true; }
+                `    return new Response(
+                `        `readyState=${ws.readyState} sendThrew=${sendThrew} reqCount=${this.reqCount}`);
+                `  }
+                `}
+            )
+          ],
+          bindings = [(name = "ns", durableObjectNamespace = "MyActorClass")],
+          durableObjectNamespaces = [
+            ( className = "MyActorClass",
+              uniqueKey = "mykey",
+            )
+          ],
+          durableObjectStorage = (inMemory = void)
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello"
+      )
+    ]
+  ))"_kj);
+
+  test.start();
+  auto wsConn = test.connect("test-addr");
+  wsConn.upgradeToWebSocket();
+
+  // The actor closes the WebSocket. The client reads the Close frame but never sends one back, so
+  // the WebSocket stays CLOSING.
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/close", "readyState=2 sendThrew=true reqCount=2");
+  }
+  wsConn.recvWebSocketClose(1000);
+
+  // Force hibernation by waiting 10 seconds.
+  test.wait(10);
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/state", "readyState=2 sendThrew=true reqCount=1");
+  }
+
+  // Force hibernation again. This one saves the state that the previous wake-up restored.
+  test.wait(10);
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/state", "readyState=2 sendThrew=true reqCount=1");
+  }
+}
+
 KJ_TEST("Server: Durable Objects websocket constructor throws after send") {
   // This is a regression test for https://jira.cfdata.org/browse/VULN-146323,
   // It should be run under ASAN.
@@ -5224,6 +5441,288 @@ KJ_TEST("Server: a deployment service's warnings are attributed to its deploymen
 }
 
 // =======================================================================================
+// Test OTLP export through configured services
+
+KJ_TEST("Server: OTLP collector must exist") {
+  TestServer test(R"((tracing = (otlp = "missing")))"_kj);
+  test.expectErrors(R"(
+    tracing.otlp refers to a service "missing", but no such service is defined.
+  )"_blockquote);
+}
+
+KJ_TEST("Server: OTLP exports dynamic workers and excludes every collector entrypoint") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `export default {
+            `  async fetch(req, env) {
+            `    const worker = env.LOADER.get("dynamic", () => ({
+            `      compatibilityDate: "2025-01-01",
+            `      mainModule: "main.js",
+            `      modules: {
+            `        "main.js": "export default { async fetch(req, env, ctx) { return ctx.tracing.enterSpan('dynamic-operation', async () => new Response('OK')); } }",
+            `      },
+            `    }));
+            `    return worker.getEntrypoint().fetch(req);
+            `  }
+            `}
+          )],
+          bindings = [(name = "LOADER", workerLoader = ())],
+        )
+      ),
+      ( name = "collector",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `import {WorkerEntrypoint} from "cloudflare:workers";
+            `let count = 0;
+            `let dynamic = false;
+            `export class Sink extends WorkerEntrypoint {
+            `  async fetch(req) {
+            `    if (new URL(req.url).pathname !== "/v1/traces" ||
+            `        req.headers.get("content-type") !== "application/x-protobuf") {
+            `      throw new Error("invalid OTLP request");
+            `    }
+            `    const body = new TextDecoder().decode(await req.arrayBuffer());
+            `    dynamic ||= body.includes("dynamic-operation");
+            `    if (++count > 2) throw new Error("collector was traced recursively");
+            `    return new Response(null, {status: 204});
+            `  }
+            `}
+            `export default {
+            `  fetch() { return new Response(count + ":" + dynamic); }
+            `}
+          )],
+        )
+      ),
+    ],
+    tracing = (otlp = (name = "collector", entrypoint = "Sink")),
+    sockets = [
+      (name = "main", address = "test-addr", service = "hello"),
+      (name = "stats", address = "stats-addr", service = "collector"),
+    ],
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.useUniqueEntropy();
+  test.start();
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "OK");
+  test.wait(1);
+
+  auto stats = test.connect("stats-addr");
+  stats.httpGet200("/", "2:true");
+  test.wait(1);
+  stats.httpGet200("/", "2:true");
+}
+
+KJ_TEST("Server: OTLP shares export concurrency and drains queued requests across workers") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `export default {
+            `  fetch(req, env, ctx) {
+            `    const name = "export-" + new URL(req.url).pathname.slice(1);
+            `    return ctx.tracing.enterSpan(name, () => new Response("OK"));
+            `  }
+            `}
+          )],
+        )
+      ),
+      ( name = "other",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `export default {
+            `  fetch(req, env, ctx) {
+            `    const name = "export-" + new URL(req.url).pathname.slice(1);
+            `    return ctx.tracing.enterSpan(name, () => new Response("OK"));
+            `  }
+            `}
+          )],
+        )
+      ),
+      ( name = "collector",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `let hold = true;
+            `const queued = new Set();
+            `export default {
+            `  async fetch(req) {
+            `    if (req.method === "POST") {
+            `      const body = await req.arrayBuffer();
+            `      const text = new TextDecoder().decode(body);
+            `      for (const [name] of text.matchAll(/export-queued-\d+/g)) queued.add(name);
+            `      if (hold) await fetch("http://gate");
+            `      return new Response(null, {status: 204});
+            `    }
+            `    if (new URL(req.url).pathname === "/release") {
+            `      hold = false;
+            `      return new Response("OK");
+            `    }
+            `    return new Response(String(queued.size));
+            `  }
+            `}
+          )],
+        )
+      ),
+    ],
+    tracing = (otlp = "collector"),
+    sockets = [
+      (name = "main", address = "test-addr", service = "hello"),
+      (name = "other", address = "other-addr", service = "other"),
+      (name = "stats", address = "stats-addr", service = "collector"),
+    ],
+  ))"_kj);
+
+  test.useUniqueEntropy();
+  test.start();
+  auto conn = test.connect("test-addr");
+  auto other = test.connect("other-addr");
+  kj::Vector<TestStream> held;
+  for (auto i: kj::zeroTo(16)) {
+    (i % 2 == 0 ? conn : other).httpGet200(kj::str("/active-", i), "OK");
+    held.add(test.receiveInternetSubrequest("gate"));
+  }
+
+  // Both workers still complete invocations while the shared collector is stalled.
+  for (auto i: kj::zeroTo(2)) {
+    (i % 2 == 0 ? conn : other).httpGet200(kj::str("/queued-", i), "OK");
+  }
+  auto extra = test.server.accept("gate");
+  KJ_EXPECT(!extra.poll(test.ws), "more than 16 exports reached the collector");
+
+  auto stats = test.connect("stats-addr");
+  stats.httpGet200("/release", "OK");
+  held[0].send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  test.wait(1);
+  stats.httpGet200("/stats", "2");
+
+  conn.httpGet200("/queued-2", "OK");
+  test.wait(1);
+  stats.httpGet200("/stats", "3");
+  for (uint i = 1; i < held.size(); ++i) {
+    held[i].send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  }
+  test.wait(1);
+}
+
+KJ_TEST("Server: OTLP timeouts cover response bodies and release concurrency slots") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `export default { fetch() { return new Response("OK"); } }
+          )],
+        )
+      ),
+      (name = "collector", external = (address = "collector-addr")),
+    ],
+    tracing = (otlp = "collector"),
+    sockets = [(name = "main", address = "test-addr", service = "hello")],
+  ))"_kj);
+
+  test.start();
+  auto conn = test.connect("test-addr");
+  kj::HttpHeaderTable headerTable;
+  kj::Vector<TestStream> held;
+  for (uint i = 0; i < 16; ++i) {
+    conn.httpGet200("/", "OK");
+    auto collector = test.receiveSubrequest("collector-addr");
+    auto input = kj::newHttpInputStream(collector.getStream(), headerTable);
+    auto request = input->readRequest().wait(test.ws);
+    KJ_EXPECT(request.body->readAllBytes().wait(test.ws).size() > 0);
+    held.add(kj::mv(collector));
+  }
+  // One response supplies headers but never finishes its body; the others never send headers.
+  held[0].send("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n");
+  conn.httpGet200("/queued", "OK");
+  auto pending = test.server.accept("collector-addr");
+  test.wait(9);
+  KJ_EXPECT(!pending.poll(test.ws), "a concurrency slot was released before the timeout");
+  KJ_EXPECT(!held[0].isEof());
+  {
+    class TimeoutLogs final: public kj::ExceptionCallback {
+     public:
+      uint count = 0;
+      void logMessage(kj::LogSeverity severity,
+          const char* file,
+          int line,
+          int contextDepth,
+          kj::String&& text) override {
+        if (severity == kj::LogSeverity::ERROR &&
+            text.contains("error exporting spans to the OTLP collector") &&
+            text.contains("operation timed out")) {
+          ++count;
+          return;
+        }
+        kj::ExceptionCallback::logMessage(severity, file, line, contextDepth, kj::mv(text));
+      }
+    } logs;
+    test.wait(1);
+    KJ_EXPECT(logs.count == 16);
+  }
+  for (auto& collector: held) {
+    KJ_EXPECT(collector.isEof(), "timed-out export was not canceled");
+  }
+  KJ_ASSERT(pending.poll(test.ws), "queued export did not start after timeouts");
+  TestStream recovered(test.ws, pending.wait(test.ws));
+  auto input = kj::newHttpInputStream(recovered.getStream(), headerTable);
+  auto request = input->readRequest().wait(test.ws);
+  KJ_EXPECT(request.body->readAllBytes().wait(test.ws).size() > 0);
+  recovered.send("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+  test.wait(10);
+  KJ_EXPECT(!test.server.accept("collector-addr").poll(test.ws), "failed exports were retried");
+}
+
+KJ_TEST("Server: OTLP shutdown cancels active and queued collector requests") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [(name = "main.js", esModule =
+            `export default { fetch() { return new Response("OK"); } }
+          )],
+        )
+      ),
+      (name = "collector", external = (address = "collector-addr")),
+    ],
+    tracing = (otlp = "collector"),
+    sockets = [(name = "main", address = "test-addr", service = "hello")],
+  ))"_kj);
+
+  test.start();
+  auto conn = test.connect("test-addr");
+  for (uint i = 0; i < 17; ++i) {
+    conn.httpGet200("/", "OK");
+  }
+  auto pending = test.server.accept("collector-addr");
+  KJ_ASSERT(pending.poll(test.ws), "no export reached the collector");
+  auto collector = pending.wait(test.ws);
+  kj::HttpHeaderTable headerTable;
+  auto input = kj::newHttpInputStream(*collector, headerTable);
+  auto request = input->readRequest().wait(test.ws);
+  KJ_EXPECT(request.method == kj::HttpMethod::POST);
+  KJ_EXPECT(request.url == "/v1/traces"_kj);
+  KJ_EXPECT(request.body->readAllBytes().wait(test.ws).size() > 0);
+
+  // Close while all 16 slots are occupied and another request is queued. The fixture checks
+  // that cancellation releases every service and its factory, without logging an export error.
+  test.runTask = kj::none;
+  test.server.close().wait(test.ws);
+}
+
+// =======================================================================================
 // Test HttpOptions on receive
 
 KJ_TEST("Server: serve proxy requests") {
@@ -5491,6 +5990,105 @@ KJ_TEST("Server: drain incoming HTTP connections") {
 
   // And then the connection is, in fact, closed.
   KJ_EXPECT(conn2.isEof());
+}
+
+// A worker that answers "hello" on "test-addr", served with `shutdownDelayMs` set to `delayMs`.
+kj::String helloWithShutdownDelay(kj::StringPtr delayMs) {
+  return kj::str(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript =
+              `addEventListener("fetch", event => {
+              `  event.respondWith(new Response("hello"));
+              `})
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello"
+      )
+    ],
+    shutdownDelayMs = )"_kj,
+      delayMs, R"(
+  ))"_kj);
+}
+
+KJ_TEST("Server: the shutdown delay serves on after the drain signal, then drains") {
+  TestServer test(helloWithShutdownDelay("20000"));
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "hello");
+
+  test.server.drain();
+
+  // Until the delay ends, open connections and new ones are served as before.
+  conn.httpGet200("/", "hello");
+  KJ_EXPECT(!conn.isEof());
+  test.wait(19);
+  conn.httpGet200("/", "hello");
+  auto conn2 = test.connect("test-addr");
+  conn2.httpGet200("/", "hello");
+  conn2.send("GET");
+
+  // Then the server drains: idle connections close, the one with a request in progress finishes
+  // it, and new ones are not accepted.
+  test.wait(1);
+  KJ_EXPECT(conn.isEof());
+  KJ_EXPECT(!conn2.isEof());
+  KJ_EXPECT(test.connectHangs("test-addr"));
+  conn2.send(" / HTTP/1.1\nHost: foo\n\n");
+  conn2.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+  KJ_EXPECT(conn2.isEof());
+}
+
+KJ_TEST("Server: a second drain signal cuts the shutdown delay short") {
+  TestServer test(helloWithShutdownDelay("1000000"));
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  auto conn2 = test.connect("test-addr");
+  test.server.drain();
+  conn.httpGet200("/", "hello");
+  conn2.httpGet200("/", "hello");
+  conn2.send("GET");
+  KJ_EXPECT(!conn.isEof());
+
+  test.server.drain();
+  KJ_EXPECT(conn.isEof());
+  KJ_EXPECT(!conn2.isEof());
+  KJ_EXPECT(test.connectHangs("test-addr"));
+  conn2.send(" / HTTP/1.1\nHost: foo\n\n");
+  conn2.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+  KJ_EXPECT(conn2.isEof());
+}
+
+KJ_TEST("Server: a drain signal sent before the server serves drains it at once") {
+  TestServer test(helloWithShutdownDelay("20000"));
+  // `run()` creates the server, which starts once the promise is polled: the signal is pending
+  // as it starts, as a SIGTERM that arrives while the process starts is.
+  auto run = test.server.run(v8System, *test.config);
+  test.server.drain();
+
+  // With no connections to finish, the run ends without the timer advancing.
+  KJ_EXPECT(run.poll(test.ws));
+  run.wait(test.ws);
 }
 
 // =======================================================================================
@@ -6429,9 +7027,10 @@ KJ_TEST("Server: re-put of raw cache.match() body resolves") {
 
     seed)"_blockquote);
 
-  // The GET's response is complete, so its connection is back in the cache service's pool and
-  // the PUT goes over it.
-  getSubreq.recv(R"(
+  // The PUT is issued while the GET's body is still being read, so it goes out on a second
+  // connection, and its bytes arrive asynchronously.
+  auto putSubreq = test.receiveSubrequest("cache-host");
+  putSubreq.recvWaiting(R"(
     PUT / HTTP/1.1
     Content-Length: 92
     Host: foo
@@ -6442,7 +7041,7 @@ KJ_TEST("Server: re-put of raw cache.match() body resolves") {
     CF-Cache-Status: HIT
 
     seed)"_blockquote);
-  getSubreq.send(R"(
+  putSubreq.send(R"(
     HTTP/1.1 204 No Content
     Content-Length: 0
 
@@ -6616,6 +7215,113 @@ KJ_TEST("Server: cache name is passed through to service") {
     KJ_EXPECT_LOG(INFO, "other test");
     KJ_EXPECT_LOG(DBG, "[ PASS ] another");
     KJ_EXPECT(!test.server.test(v8System, *test.config, "*", "*").wait(test.ws));
+  }
+}
+
+KJ_TEST("Server: test command failures") {
+  kj::StringPtr config = R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export let notFunction = {
+                `  test: 42,
+                `}
+                `export let rejects = {
+                `  test() { return Promise.reject(new Error("async boom")); }
+                `}
+                `export let throws = {
+                `  test() { throw new TypeError("sync boom"); }
+                `}
+                `export let waitUntil = {
+                `  test(controller, env, ctx) {
+                `    ctx.waitUntil(Promise.reject(new Error("later boom")));
+                `  }
+                `}
+            )
+          ]
+        )
+      ),
+      ( name = "sw",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript = `addEventListener("test", () => {});
+        )
+      ),
+      ( name = "classes",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `import {WorkerEntrypoint} from "cloudflare:workers";
+                `export class ConstructorThrows extends WorkerEntrypoint {
+                `  constructor(ctx, env) {
+                `    super(ctx, env);
+                `    throw new Error("constructor boom");
+                `  }
+                `  test() {}
+                `}
+            )
+          ]
+        )
+      ),
+    ]
+  ))"_kj;
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:notFunction");
+    KJ_EXPECT_LOG(INFO, "jsg.Error: Entrypoint does not export a test() function.");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:notFunction");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "notFunction").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:rejects");
+    KJ_EXPECT_LOG(INFO, "Error: async boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:rejects");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "rejects").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:throws");
+    KJ_EXPECT_LOG(INFO, "TypeError: sync boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:throws");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "throws").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:waitUntil");
+    KJ_EXPECT_LOG(INFO, "Error: later boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:waitUntil");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "waitUntil").wait(test.ws));
+  }
+
+  // A class entrypoint is constructed in the test's waitUntil task, so a constructor that throws
+  // fails the test.
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] classes:ConstructorThrows");
+    KJ_EXPECT_LOG(INFO, "Error: constructor boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] classes:ConstructorThrows");
+    KJ_EXPECT(
+        !test.server.test(v8System, *test.config, "classes", "ConstructorThrows").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] sw");
+    KJ_EXPECT_LOG(
+        INFO, "jsg.Error: Tests are not currently supported with Service Workers syntax.");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] sw");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "sw", "default").wait(test.ws));
   }
 }
 
@@ -6874,6 +7580,144 @@ KJ_TEST("Server: bench command") {
   }
 }
 
+KJ_TEST("Server: bench drains the request, so its waitUntil tasks continue") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  // The default entrypoint's group runs first. Its case's teardown, the last thing its bench()
+  // does, starts a waitUntil task whose subrequest makes subrequests until the next group opens a
+  // gate, so the task can finish only once the first group's request is draining. The next group's
+  // setup opens the gate and makes subrequests until the task has run, and its case checks that it
+  // did.
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `const once = {warmup: 0, batch: 1, samples: 1};
+                `const ping = async (env) => (await env.SELF.fetch("http://x/")).text();
+                `export default {
+                `  async fetch(request, env) {
+                `    if (new URL(request.url).pathname == "/wait") {
+                `      while (!globalThis.open) await ping(env);
+                `    }
+                `    return new Response("ok");
+                `  },
+                `  bench(b, env, ctx) {
+                `    b.run("starts a waitUntil task", () => {}, {...once, teardown() {
+                `      ctx.waitUntil(env.SELF.fetch("http://x/wait").then((r) => r.text())
+                `          .then(() => { globalThis.drained = true; }));
+                `    }});
+                `  }
+                `}
+                `export let check = {
+                `  bench(b, env) {
+                `    b.run("the waitUntil task ran", () => {
+                `      if (!globalThis.drained) throw new Error("the waitUntil task did not run");
+                `    }, {...once, async setup() {
+                `      globalThis.open = true;
+                `      for (let i = 0; i < 100 && !globalThis.drained; i++) await ping(env);
+                `    }});
+                `  }
+                `}
+            )
+          ],
+          bindings = [( name = "SELF", service = "hello" )]
+        )
+      ),
+    ]
+  ))"_kj);
+  capnp::MallocMessageBuilder paramsMessage;
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  KJ_EXPECT(test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "*")
+                .wait(test.ws));
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 2);
+  KJ_EXPECT(groups[1].getName() == "hello:check");
+  KJ_ASSERT(groups[1].getCases().size() == 1);
+  KJ_EXPECT(groups[1].getCases()[0].getStatus() == bench::BenchReport::Case::Status::OK,
+      groups[1].getCases()[0].getError());
+}
+
+KJ_TEST("Server: bench fails under Service Workers syntax") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          serviceWorkerScript = `addEventListener("bench", () => {});
+        )
+      ),
+    ]
+  ))"_kj);
+  capnp::MallocMessageBuilder paramsMessage;
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  KJ_EXPECT_LOG(DBG, "jsg.Error: Benchmarks are not currently supported with Service Workers");
+  KJ_EXPECT(!test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "*")
+                 .wait(test.ws));
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 1);
+  KJ_EXPECT(groups[0].getError() ==
+          "expected exportedHandler != nullptr; jsg.Error: Benchmarks are not currently supported "
+          "with Service Workers syntax."_kj,
+      groups[0].getError());
+}
+
+KJ_TEST("Server: bench groups can be larger than capnp's default traversal limit") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  // The case's name is 72 MiB, past the default limit of 8M words (64 MiB) for reading a message.
+  kj::StringPtr config = R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  bench(b) { b.run("x".repeat(72 << 20), () => {}, {warmup: 0, batch: 1, samples: 1}); }
+                `}
+            )
+          ]
+        )
+      ),
+    ]
+  ))"_kj;
+
+  TestServer test(config);
+  capnp::MallocMessageBuilder paramsMessage;
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  KJ_EXPECT_LOG(DBG, "[ BENCH ] hello");
+  KJ_EXPECT_LOG(DBG, "[ DONE ] hello (");
+  KJ_EXPECT(test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "default")
+                .wait(test.ws));
+
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 1);
+  KJ_EXPECT(!groups[0].hasError(), groups[0].getError());
+  auto cases = groups[0].getCases();
+  KJ_ASSERT(cases.size() == 1);
+  KJ_EXPECT(cases[0].getStatus() == bench::BenchReport::Case::Status::OK, cases[0].getError());
+  KJ_EXPECT(cases[0].getName().size() == 72 << 20);
+}
+
 // =======================================================================================
 
 KJ_TEST("Server: JS RPC over HTTP connections") {
@@ -6926,7 +7770,7 @@ KJ_TEST("Server: UDP RPC over HTTP connections") {
       ( name = "worker",
         worker = (
           compatibilityDate = "2024-02-23",
-          compatibilityFlags = ["experimental"],
+          compatibilityFlags = ["udp_ingress"],
           modules = [(
             name = "main.js",
             esModule =
@@ -6948,7 +7792,6 @@ KJ_TEST("Server: UDP RPC over HTTP connections") {
     ]
   ))"_kj);
 
-  test.server.allowExperimental();
   test.start();
 
   test.sendUdp("udp-address", "peer:1234", "hello"_kjb);
@@ -9090,20 +9933,26 @@ auto makePipeFds() {
   };
 }
 
+// Reads the next line from `fd` and passes it to `f`, skipping the startup snapshot pipeline's
+// INFO lines: whether the Worker started from a snapshot or fell back is not what the callers
+// check, and TestServer installs no JsonLogger, so KJ logs them as plain text.
 template <typename Func>
 auto expectLogLine(int fd, Func&& f) {
   char buffer[4096]{};
-  int pos = 0;
-  char c;
-  while (read(fd, &c, 1) == 1) {
-    if (c == '\n') {
-      break;
+  for (;;) {
+    int pos = 0;
+    char c;
+    while (read(fd, &c, 1) == 1) {
+      if (c == '\n') {
+        break;
+      }
+      if (pos < sizeof(buffer) - 1) {
+        buffer[pos++] = c;
+      }
     }
-    if (pos < sizeof(buffer) - 1) {
-      buffer[pos++] = c;
-    }
+    buffer[pos] = '\0';  // null-terminate
+    if (!kj::StringPtr(buffer).contains("startup snapshot"_kj)) break;
   }
-  buffer[pos] = '\0';  // null-terminate
 
   kj::StringPtr logline(buffer);
   f(logline);
@@ -10169,6 +11018,128 @@ MF-Access-Blob: {"app_aud":"test-aud-12345","jwt_claims":{"email":"test@example.
 
   // Request without the header — ctx.access should be undefined.
   conn.httpGet200("/", "no-access");
+}
+
+KJ_TEST("Server: ctx.access belongs to the request its ctx was created for") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-08-01",
+          accessBlobHeader = "MF-Access-Blob",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `let stashed;
+                `export default {
+                `  async fetch(request, env, ctx) {
+                `    if (new URL(request.url).pathname == "/stash") {
+                `      stashed = ctx;
+                `      return new Response("stashed");
+                `    }
+                `    let stashedAud;
+                `    try {
+                `      stashedAud = String(stashed.access?.aud);
+                `    } catch (e) {
+                `      stashedAud = e.message.startsWith(
+                `          "Cannot perform I/O on behalf of a different request") ? "threw" : e.message;
+                `    }
+                `    return new Response(stashedAud + " " + ctx.access?.aud);
+                `  }
+                `}
+            )
+          ],
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello",
+        http = ()
+      )
+    ]
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+
+  // The stashed ctx's `access` is first read during the second request. It must still describe
+  // the first request, so reading its audience throws rather than reporting the reader's.
+  conn.send(R"(GET /stash HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-a"}
+
+)"_kj);
+  conn.recvHttp200("stashed");
+  conn.send(R"(GET /read HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-b"}
+
+)"_kj);
+  conn.recvHttp200("threw aud-b");
+
+  // A stashed ctx whose request had no Access stays without it, even when read from a request
+  // that has Access.
+  conn.httpGet200("/stash", "stashed");
+  conn.send(R"(GET /read HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-c"}
+
+)"_kj);
+  conn.recvHttp200("undefined aud-c");
+}
+
+KJ_TEST("Server: a ctx shared by every request has no ctx.access") {
+  // Under nonclass_entrypoint_reuses_ctx_across_invocations every request gets the ctx created
+  // when the Worker started, which belongs to no request, so it must not take on the Access
+  // identity of whichever request reads it first.
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-08-01",
+          compatibilityFlags = ["nonclass_entrypoint_reuses_ctx_across_invocations"],
+          accessBlobHeader = "MF-Access-Blob",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(request, env, ctx) {
+                `    return new Response(String(ctx.access?.aud));
+                `  }
+                `}
+            )
+          ],
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello",
+        http = ()
+      )
+    ]
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+
+  conn.send(R"(GET / HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-a"}
+
+)"_kj);
+  conn.recvHttp200("undefined");
+  conn.send(R"(GET / HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-b"}
+
+)"_kj);
+  conn.recvHttp200("undefined");
 }
 
 KJ_TEST("Server: ctx.access.getIdentity() dispatches to accessBindingService") {

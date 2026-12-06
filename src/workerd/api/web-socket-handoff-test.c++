@@ -185,10 +185,43 @@ KJ_TEST("node socket handoff follows an untouched actor stub WebSocket through R
   KJ_EXPECT(observed.forwardedMarker == OFFER);
 }
 
+KJ_TEST("node socket handoff recognizes the original prototype after constructor.prototype changes") {
+  auto observed = checkUpgrade({.edit = R"JS(
+    const original = Object.getPrototypeOf(socket);
+    if (!Reflect.set(WebSocket, 'prototype', {}) || WebSocket.prototype === original) {
+      throw new Error('expected to replace the public constructor prototype');
+    }
+  )JS"_kj});
+  KJ_EXPECT(observed.eligibleOffer == TOKEN);
+  KJ_EXPECT(observed.forwardedMarker == OFFER);
+}
+
 KJ_TEST("node socket handoff declines a WebSocket with an own event handler") {
   expectOrdinaryUpgrade({.edit = R"JS(
-    socket.onmessage = () => {};
+    Object.defineProperty(socket, 'onmessage', { value: () => {} });
     if (!Object.hasOwn(socket, 'onmessage')) throw new Error('expected own handler');
+  )JS"_kj});
+}
+
+KJ_TEST("node socket handoff declines a WebSocket after its IDL event handler was set") {
+  expectOrdinaryUpgrade({.edit = R"JS(
+    const handler = () => {};
+    socket.onmessage = handler;
+    if (socket.onmessage !== handler || Object.hasOwn(socket, 'onmessage')) {
+      throw new Error('expected a registered WebSocket event handler');
+    }
+    socket.onmessage = null;
+  )JS"_kj});
+}
+
+KJ_TEST("node socket handoff declines an overridden WebSocket prototype handler without calling it") {
+  expectOrdinaryUpgrade({.edit = R"JS(
+    Object.defineProperty(Object.getPrototypeOf(socket), 'onmessage', {
+      get() {
+        globalThis.handoffPropertyTrap = true;
+        throw new Error('unexpected event handler lookup');
+      },
+    });
   )JS"_kj});
 }
 

@@ -30,6 +30,10 @@ unsafe extern "C" {
     fn latin1_utf8_length(ptr: *const u8, len: usize) -> usize;
     #[link_name = "cxxbridge1$latin1$convert_to_utf8"]
     fn latin1_convert_to_utf8(ptr: *const u8, len: usize, out: *mut u8) -> usize;
+    #[link_name = "cxxbridge1$utf16$utf8_length_lossy"]
+    fn utf16_utf8_length_lossy(ptr: *const u16, len: usize) -> usize;
+    #[link_name = "cxxbridge1$utf16$convert_to_utf8_lossy"]
+    fn utf16_convert_to_utf8_lossy(ptr: *const u16, len: usize, out: *mut u8) -> usize;
 }
 
 #[unsafe(export_name = "cxxbridge1$string$from_latin1")]
@@ -38,20 +42,29 @@ unsafe extern "C" fn string_from_latin1(
     ptr: *const u8,
     len: usize,
 ) {
-    // Safety: the bridge representation and ownership invariants satisfy this operation.
-    let slice = unsafe { slice::from_raw_parts(ptr, len) };
+    // Read the input once and measure and convert the copy, since another thread may rewrite the
+    // input (see String::latin1 in cxx.h). For ASCII, the copy is the result.
+    // The copy goes through a raw pointer, not a `&[u8]`, because a shared reference must not
+    // point at bytes that change while it exists.
+    let mut copy = Vec::<u8>::with_capacity(len);
+    // Safety: `ptr` is valid for reads of `len` bytes, `copy` has room for them, and the two don't
+    // overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(ptr, copy.as_mut_ptr(), len);
+        copy.set_len(len);
+    }
     let this = this.as_mut_ptr();
-    // Safety: `ptr` is valid for reads of `len` bytes.
-    let owned = if unsafe { latin1_validate_ascii(ptr, len) } {
+    // Safety: `copy` is valid for reads of `len` bytes.
+    let owned = if unsafe { latin1_validate_ascii(copy.as_ptr(), len) } {
         // Safety: ASCII is valid UTF-8.
-        unsafe { String::from_utf8_unchecked(slice.to_vec()) }
+        unsafe { String::from_utf8_unchecked(copy) }
     } else {
-        // Safety: `ptr` is valid for reads of `len` bytes.
-        let utf8_len = unsafe { latin1_utf8_length(ptr, len) };
+        // Safety: `copy` is valid for reads of `len` bytes.
+        let utf8_len = unsafe { latin1_utf8_length(copy.as_ptr(), len) };
         let mut utf8 = Vec::<u8>::with_capacity(utf8_len);
         // Safety: Latin-1 converts to exactly `utf8_len` bytes of UTF-8, which `utf8` has room
-        // for.
-        let written = unsafe { latin1_convert_to_utf8(ptr, len, utf8.as_mut_ptr()) };
+        // for, and nothing else can change `copy`.
+        let written = unsafe { latin1_convert_to_utf8(copy.as_ptr(), len, utf8.as_mut_ptr()) };
         debug_assert_eq!(written, utf8_len);
         // Safety: simdutf initialized the first `written` bytes.
         unsafe { utf8.set_len(written) };
@@ -121,9 +134,18 @@ unsafe extern "C" fn string_from_utf16_lossy(
     ptr: *const u16,
     len: usize,
 ) {
-    // Safety: the bridge representation and ownership invariants satisfy this operation.
-    let slice = unsafe { slice::from_raw_parts(ptr, len) };
-    let owned = String::from_utf16_lossy(slice);
+    // Safety: `ptr` is valid for reads of `len` code units.
+    let utf8_len = unsafe { utf16_utf8_length_lossy(ptr, len) };
+    let mut utf8 = Vec::<u8>::with_capacity(utf8_len);
+    // Safety: the UTF-16 input converts to exactly `utf8_len` bytes of UTF-8, unpaired surrogates
+    // included, which `utf8` has room for.
+    let written = unsafe { utf16_convert_to_utf8_lossy(ptr, len, utf8.as_mut_ptr()) };
+    // The length and convert functions must agree, so abort in release builds too if they don't.
+    assert_eq!(written, utf8_len);
+    // Safety: simdutf initialized the first `written` bytes.
+    unsafe { utf8.set_len(written) };
+    // Safety: simdutf writes valid UTF-8, replacing unpaired surrogates with U+FFFD.
+    let owned = unsafe { String::from_utf8_unchecked(utf8) };
     let this = this.as_mut_ptr();
     // Safety: the bridge representation and ownership invariants satisfy this operation.
     unsafe { ptr::write(this, owned) }

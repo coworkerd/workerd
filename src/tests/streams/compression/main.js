@@ -19,6 +19,7 @@ export {
   constructorSurface,
   nodeStreamWebAliases,
   accessorBrandChecks,
+  runtimeClassMark,
 } from 'api-surface';
 
 export {
@@ -135,3 +136,12 @@ export {
 export { internalDictionariesIgnorePollution } from 'pollution';
 
 export { structuredCloneCompressionStreams } from 'transfer';
+
+export {
+  brotliDecodesKnownVector,
+  brotliLargeRoundTrip,
+  brotliCorruptInputRejectsWrite,
+  brotliTrailingDataRejectsWrite,
+  brotliCloseWithoutDataRejects,
+  brotliTruncatedStreamRejectsClose,
+} from 'brotli';

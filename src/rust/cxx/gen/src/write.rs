@@ -29,7 +29,6 @@ use syntax::trivial::{self};
 
 use crate::Opt;
 use crate::block::Block;
-use crate::builtin;
 use crate::include;
 use crate::nested::NamespaceEntries;
 use crate::out::OutFile;
@@ -39,7 +38,7 @@ pub fn r#gen(apis: &[Api], types: &Types, opt: &Opt, kind: OutputKind) -> Vec<u8
     let mut out_file = OutFile::new(kind, opt, types);
     let out = &mut out_file;
 
-    pick_includes_and_builtins(out, apis);
+    pick_includes(out, apis);
     out.include.extend(&opt.include);
 
     write_forward_declarations(out, apis);
@@ -47,7 +46,6 @@ pub fn r#gen(apis: &[Api], types: &Types, opt: &Opt, kind: OutputKind) -> Vec<u8
     write_functions(out, apis);
     write_generic_instantiations(out);
 
-    builtin::write(out);
     include::write(out);
 
     out_file.content()
@@ -204,7 +202,6 @@ fn write_std_specializations(out: &mut OutFile, apis: &[Api]) {
             && derive::contains(&strct.derives, Trait::Hash)
         {
             out.next_section();
-            out.include.cstddef = true;
             out.include.functional = true;
             let qualified = strct.name.to_fully_qualified();
             writeln!(out, "template <> struct hash<{}> {{", qualified);
@@ -227,7 +224,7 @@ fn write_std_specializations(out: &mut OutFile, apis: &[Api]) {
     out.end_block(Block::Namespace("std"));
 }
 
-fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
+fn pick_includes(out: &mut OutFile, apis: &[Api]) {
     for api in apis {
         if let Api::Include(include) = api {
             out.include.insert(include);
@@ -236,24 +233,10 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
 
     for ty in out.types {
         match ty {
-            Type::Ident(ident) => match Atom::from(&ident.rust) {
-                Some(U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64) => out.include.cstdint = true,
-                Some(Usize) => out.include.cstddef = true,
-                Some(Isize) => out.builtin.rust_isize = true,
-                Some(CxxString) => out.include.string = true,
-                Some(RustString) => out.builtin.rust_string = true,
-                Some(Bool | Char | F32 | F64) | None => {}
-            },
-            Type::RustBox(_) => out.builtin.rust_box = true,
-            Type::RustVec(_) => out.builtin.rust_vec = true,
-            Type::UniquePtr(_) => out.include.memory = true,
-            Type::SharedPtr(_) | Type::WeakPtr(_) => out.include.memory = true,
-            Type::Str(_) => out.builtin.rust_str = true,
+            Type::UniquePtr(_) | Type::SharedPtr(_) | Type::WeakPtr(_) => {
+                out.include.memory = true;
+            }
             Type::CxxVector(_) => out.include.vector = true,
-            Type::Fn(_) => out.builtin.rust_fn = true,
-            Type::SliceRef(_) => out.builtin.rust_slice = true,
-            Type::Array(_) => out.include.array = true,
-            Type::Ref(_) | Type::Void(_) | Type::Ptr(_) => {}
             Type::Future(_)
             | Type::KjMaybe(_)
             | Type::KjOwn(_)
@@ -264,6 +247,20 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
             Type::KjDate(_) => {
                 out.include.kj_date = true;
             }
+            // The rest are declared by rust/cxx.h, the standard headers it includes, or the
+            // bridge's own includes. That includes kj::Exception and the helpers that pass one by
+            // value.
+            Type::Ident(_)
+            | Type::RustBox(_)
+            | Type::RustVec(_)
+            | Type::Str(_)
+            | Type::Fn(_)
+            | Type::SliceRef(_)
+            | Type::Array(_)
+            | Type::Ref(_)
+            | Type::Void(_)
+            | Type::Ptr(_)
+            | Type::KjException(_) => {}
         }
     }
 }
@@ -360,7 +357,8 @@ fn write_struct<'a>(out: &mut OutFile<'a>, strct: &'a Struct, methods: &[&Extern
         );
     }
 
-    out.include.type_traits = true;
+    write_as_method(out);
+
     writeln!(out, "  using IsRelocatable = ::std::true_type;");
 
     if derive::contains(&strct.derives, Trait::JsgStruct) {
@@ -378,6 +376,17 @@ fn write_struct<'a>(out: &mut OutFile<'a>, strct: &'a Struct, methods: &[&Extern
 
     writeln!(out, "}};");
     writeln!(out, "#endif  // {}", guard);
+}
+
+/// Writes the `as<T>()` conversion customization point that `rust/cxx.h` gives its own FFI
+/// types: deducing `this` forwards `*this` to the ADL-found `asImpl(T*, value)` with its
+/// constness and value category intact, so one overload covers all four ref-qualifiers.
+fn write_as_method(out: &mut OutFile) {
+    writeln!(out, "  template <typename T, typename Self>");
+    writeln!(
+        out,
+        "  auto as(this Self &&self) {{ return asImpl(static_cast<T *>(nullptr), ::std::forward<Self>(self)); }}",
+    );
 }
 
 fn write_struct_decl(out: &mut OutFile, ident: &Pair) {
@@ -406,7 +415,6 @@ fn write_opaque_type<'a>(out: &mut OutFile<'a>, ety: &'a ExternType, methods: &[
     writeln!(out, "#define {}", guard);
     write_doc(out, "", &ety.doc);
 
-    out.builtin.opaque = true;
     writeln!(
         out,
         "struct {} final : public ::rust::Opaque {{",
@@ -430,11 +438,11 @@ fn write_opaque_type<'a>(out: &mut OutFile<'a>, ety: &'a ExternType, methods: &[
         }
     }
 
+    write_as_method(out);
+
     writeln!(out, "  ~{}() = delete;", ety.name.cxx);
     writeln!(out);
 
-    out.builtin.layout = true;
-    out.include.cstddef = true;
     writeln!(out, "private:");
     writeln!(out, "  friend ::rust::layout;");
     writeln!(out, "  struct layout {{");
@@ -474,7 +482,6 @@ fn check_enum<'a>(out: &mut OutFile<'a>, enm: &'a Enum) {
         EnumRepr::Native { atom, .. } => *atom,
     };
     out.set_namespace(&enm.name.namespace);
-    out.include.type_traits = true;
     writeln!(
         out,
         "static_assert(::std::is_enum<{}>::value, \"expected enum\");",
@@ -529,7 +536,6 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
     //
 
     let id = alias.name.to_fully_qualified();
-    out.builtin.relocatable = true;
     writeln!(out, "static_assert(");
     if reasons
         .iter()
@@ -545,7 +551,6 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
         //     --- means something totally different:
         //     void f(char buf[N]);
         //
-        out.builtin.relocatable_or_array = true;
         writeln!(out, "    ::rust::IsRelocatableOrArray<{}>::value,", id);
     } else {
         writeln!(out, "    ::rust::IsRelocatable<{}>::value,", id);
@@ -613,7 +618,6 @@ fn write_struct_operator_decls<'a>(out: &mut OutFile<'a>, strct: &'a Struct) {
     }
 
     if derive::contains(&strct.derives, Trait::Hash) {
-        out.include.cstddef = true;
         let link_name = mangle::operator(&strct.name, "hash");
         writeln!(
             out,
@@ -761,12 +765,19 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     out.set_namespace(&efn.name.namespace);
     out.begin_block(Block::ExternC);
     begin_function_definition(out);
-    // C++ functions always return a Result: an exception must never be allowed to
-    // escape through the extern "C" boundary (that would terminate the process), so
-    // the shim catches everything and hands the exception to Rust, which turns it
-    // into an `Err` for fallible signatures and a panic for infallible ones.
-    out.builtin.ptr_len = true;
-    write!(out, "::rust::repr::Result ");
+    // C++ functions return a Result: an exception must never be allowed to escape
+    // through the extern "C" boundary (that would terminate the process), so the shim
+    // catches everything and hands the exception to Rust, which turns it into an `Err`
+    // for fallible signatures and a panic for infallible ones.
+    //
+    // A #[nothrow] function's shim calls it without catching, so that it is a few
+    // instructions with no exception handling, which LTO can inline into Rust. Rust
+    // declares it extern "C-unwind", so an exception it throws anyway is defined behavior.
+    if efn.nothrow {
+        write!(out, "void ");
+    } else {
+        write!(out, "::rust::repr::Result ");
+    }
     let mangled = mangle::extern_fn(efn, out.types);
     write!(out, "{}(", mangled);
     if let Some(receiver) = &efn.receiver {
@@ -794,11 +805,22 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         write_indirect_return_type_space(out, ret);
         write!(out, "*return$");
     }
-    writeln!(out, ") noexcept {{");
+    if efn.nothrow {
+        writeln!(out, ") {{");
+    } else {
+        writeln!(out, ") noexcept {{");
+    }
+    // Converting the function to a pointer of the declared type checks, at compile time, that the
+    // C++ signature matches the bridge's exactly. A free function is converted only in an
+    // unevaluated operand and then called by name: under -fsanitize=cfi-icall its address is its
+    // CFI jump table entry, and a call through that can't be inlined.
     write!(out, "  ");
+    if efn.receiver.is_none() {
+        write!(out, "static_assert(sizeof(static_cast<");
+    }
     write_return_type(out, &efn.ret);
     match &efn.receiver {
-        None => write!(out, "(*{}$)(", efn.name.rust),
+        None => write!(out, "(*)("),
         Some(receiver) => write!(
             out,
             "({}::*{}$)(",
@@ -818,23 +840,22 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     {
         write!(out, " const");
     }
-    write!(out, " = ");
     match &efn.receiver {
-        None => write!(out, "{}", efn.name.to_fully_qualified()),
+        None => write!(out, ">(&{})) != 0)", efn.name.to_fully_qualified()),
         Some(receiver) => write!(
             out,
-            "&{}::{}",
+            " = &{}::{}",
             out.types.resolve(&receiver.ty).name.to_fully_qualified(),
             efn.name.cxx,
         ),
     }
     writeln!(out, ";");
     write!(out, "  ");
-    out.builtin.trycatch = true;
-    writeln!(out, "return ::rust::repr::Result::run([&] {{");
-    write!(out, "        ");
+    if !efn.nothrow {
+        writeln!(out, "return ::rust::repr::Result::run([&] {{");
+        write!(out, "        ");
+    }
     if indirect_return && let Some(ret) = &efn.ret {
-        out.include.new = true;
         write!(out, "new (return$) ");
         write_indirect_return_type(out, ret);
         write!(out, "(");
@@ -844,10 +865,13 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         Some(Type::KjDate(_)) => {
             write!(out, "::kj_rs::repr::toNanos(");
         }
+        Some(Type::KjException(_)) => {
+            write!(out, "::rust::repr::releaseException(");
+        }
         _ => {}
     }
     match &efn.receiver {
-        None => write!(out, "{}$(", efn.name.rust),
+        None => write!(out, "{}(", efn.name.to_fully_qualified()),
         Some(_) => write!(out, "(self.*{}$)(", efn.name.rust),
     }
     for (i, arg) in efn.args.iter().enumerate() {
@@ -860,14 +884,16 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     match &efn.ret {
         Some(Type::RustBox(_)) => write!(out, ".into_raw()"),
         Some(Type::UniquePtr(_)) => write!(out, ".release()"),
-        Some(Type::KjDate(_)) => write!(out, ")"),
+        Some(Type::KjDate(_) | Type::KjException(_)) => write!(out, ")"),
         _ => {}
     }
     if indirect_return {
         write!(out, ")");
     }
     writeln!(out, ";");
-    writeln!(out, "  }});");
+    if !efn.nothrow {
+        writeln!(out, "  }});");
+    }
     writeln!(out, "}}");
     for arg in &efn.args {
         if let Type::Fn(f) = &arg.ty {
@@ -890,15 +916,16 @@ fn write_cxx_shim_arg(out: &mut OutFile, arg: &Var) {
             write!(out, "({})", arg.name.cxx);
         }
         Type::RustVec(_) => {
-            out.builtin.unsafe_bitcopy = true;
             write_type(out, &arg.ty);
             write!(out, "(::rust::unsafe_bitcopy, *{})", arg.name.cxx);
         }
         Type::KjDate(_) => {
             write!(out, "::kj_rs::repr::fromNanos({})", arg.name.cxx);
         }
+        Type::KjException(_) => {
+            write!(out, "::rust::repr::takeException({})", arg.name.cxx);
+        }
         t if t == RustString => {
-            out.builtin.unsafe_bitcopy = true;
             write!(
                 out,
                 "::rust::String(::rust::unsafe_bitcopy, *{})",
@@ -906,7 +933,6 @@ fn write_cxx_shim_arg(out: &mut OutFile, arg: &Var) {
             );
         }
         t if out.types.needs_indirect_abi(t) => {
-            out.include.utility = true;
             write!(out, "::std::move(*{})", arg.name.cxx);
         }
         _ => {
@@ -964,7 +990,6 @@ fn write_rust_function_decl_impl(
     out.next_section();
 
     // rust functions always throw because of panic
-    out.builtin.ptr_len = true;
     write!(out, "::rust::repr::Result ");
 
     write!(out, "{}(", link_name);
@@ -1005,6 +1030,7 @@ fn write_rust_function_decl_impl(
             Type::Future(_) => {
                 write!(out, "::kj_rs::repr::RustFuture ");
             }
+            Type::KjException(_) => write!(out, "::kj::Exception *"),
             ret => write_type_space(out, ret),
         }
         write!(out, "*return$");
@@ -1103,8 +1129,6 @@ fn write_rust_function_shim_impl(
         });
     for arg in &sig.args {
         if arg.ty != RustString && out.types.needs_indirect_abi(&arg.ty) {
-            out.include.utility = true;
-            out.builtin.manually_drop = true;
             write!(out, "  ::rust::ManuallyDrop<");
             write_type(out, &arg.ty);
             writeln!(out, "> {}$(::std::move({0}));", arg.name.cxx);
@@ -1114,7 +1138,6 @@ fn write_rust_function_shim_impl(
     // rust functions always use indirect return
     let indirect_return = sig.ret.is_some();
     if let Some(ret) = &sig.ret {
-        out.builtin.maybe_uninit = true;
         write!(out, "::rust::MaybeUninit<");
         match ret {
             Type::Ref(ret) => {
@@ -1127,12 +1150,12 @@ fn write_rust_function_shim_impl(
             Type::Future(_) => {
                 write!(out, "::kj_rs::repr::RustFuture");
             }
+            Type::KjException(_) => write!(out, "::kj::Exception *"),
             ret => write_type(out, ret),
         }
         writeln!(out, "> return$;");
         write!(out, "  ");
     }
-    out.builtin.ptr_len = true;
     write!(out, "::rust::repr::Result error$ = ");
 
     write!(out, "{}(", invoke);
@@ -1145,6 +1168,15 @@ fn write_rust_function_shim_impl(
     for arg in &sig.args {
         if needs_comma {
             write!(out, ", ");
+        }
+        if let Type::KjException(_) = &arg.ty {
+            write!(
+                out,
+                "::rust::repr::releaseException(::std::move({}))",
+                arg.name.cxx,
+            );
+            needs_comma = true;
+            continue;
         }
         if out.types.needs_indirect_abi(&arg.ty) {
             write!(out, "&");
@@ -1179,15 +1211,14 @@ fn write_rust_function_shim_impl(
         write!(out, ")");
     }
     writeln!(out, ";");
-    out.builtin.rust_error = true;
     writeln!(out, "  error$.check();");
 
     if let Some(ret) = &sig.ret {
         write!(out, "  return ");
         match ret {
             Type::Ref(_) => write!(out, "*return$.value"),
+            Type::KjException(_) => write!(out, "::rust::repr::takeException(return$.value)"),
             _ => {
-                out.include.utility = true;
                 write!(out, "::std::move(return$.value)");
             }
         }
@@ -1225,9 +1256,9 @@ fn write_indirect_return_type(out: &mut OutFile, ty: &Type) {
         Type::Future(_) => write!(out, "kj_rs::repr::KjPromiseNodeImpl"),
         // kj::Date travels across the boundary as nanoseconds since the unix epoch.
         Type::KjDate(_) => {
-            out.include.cstdint = true;
             write!(out, "::std::int64_t");
         }
+        Type::KjException(_) => write!(out, "::kj::Exception *"),
         _ => write_type(out, ty),
     }
 }
@@ -1235,7 +1266,7 @@ fn write_indirect_return_type(out: &mut OutFile, ty: &Type) {
 fn write_indirect_return_type_space(out: &mut OutFile, ty: &Type) {
     write_indirect_return_type(out, ty);
     match ty {
-        Type::RustBox(_) | Type::UniquePtr(_) | Type::Ref(_) => {}
+        Type::RustBox(_) | Type::UniquePtr(_) | Type::Ref(_) | Type::KjException(_) => {}
         Type::Str(_) | Type::SliceRef(_) => write!(out, " "),
         _ => write_space_after_type(out, ty),
     }
@@ -1247,6 +1278,7 @@ fn write_extern_arg(out: &mut OutFile, arg: &Var) {
             write_type_space(out, &ty.inner);
             write!(out, "*");
         }
+        Type::KjException(_) => write!(out, "::kj::Exception *"),
         _ => write_type_space(out, &arg.ty),
     }
     if out.types.needs_indirect_abi(&arg.ty) {
@@ -1362,6 +1394,7 @@ fn write_type(out: &mut OutFile, ty: &Type) {
         }
         Type::Void(_) => write!(out, "void"),
         Type::KjDate(_) => write!(out, "::kj::Date"),
+        Type::KjException(_) => write!(out, "::kj::Exception"),
         Type::Future(ty) => {
             write!(out, "kj::Promise<");
             write_type(out, &ty.output);
@@ -1409,6 +1442,7 @@ fn write_space_after_type(out: &mut OutFile, ty: &Type) {
         | Type::Str(_)
         | Type::KjMaybe(_)
         | Type::KjDate(_)
+        | Type::KjException(_)
         | Type::CxxVector(_)
         | Type::RustVec(_)
         | Type::SliceRef(_)
@@ -1533,8 +1567,6 @@ fn write_rust_vec_extern(out: &mut OutFile, key: NamedImplKey) {
     let inner = element.to_typename(out.types);
     let instance = element.to_mangled(out.types);
 
-    out.include.cstddef = true;
-
     writeln!(
         out,
         "void cxxbridge1$rust_vec${}$new(::rust::Vec<{}> const *ptr) noexcept;",
@@ -1613,8 +1645,6 @@ fn write_rust_vec_impl(out: &mut OutFile, key: NamedImplKey) {
     let element = key.rust;
     let inner = element.to_typename(out.types);
     let instance = element.to_mangled(out.types);
-
-    out.include.cstddef = true;
 
     writeln!(out, "template <>");
     begin_function_definition(out);
@@ -1710,9 +1740,7 @@ fn write_kj_own(out: &mut OutFile, key: NamedImplKey) {
     let inner = resolve.name.to_fully_qualified();
     let instance = ident.to_mangled(out.types);
 
-    out.include.utility = true;
     out.include.kj_rs = true;
-    out.builtin.is_complete = true;
 
     writeln!(
         out,
@@ -1774,7 +1802,6 @@ fn write_kj_maybe(out: &mut OutFile, key: NamedImplKey) {
     let resolve = out.types.resolve(ident);
     let inner = resolve.name.to_fully_qualified();
 
-    out.include.utility = true;
     out.include.kj_rs = true;
     writeln!(
         out,
@@ -1794,7 +1821,6 @@ fn write_kj_rc(out: &mut OutFile, key: NamedImplKey) {
     let resolve = out.types.resolve(ident);
     let inner = resolve.name.to_fully_qualified();
 
-    out.include.utility = true;
     out.include.kj_rs = true;
 
     writeln!(
@@ -1821,7 +1847,6 @@ fn write_kj_arc(out: &mut OutFile, key: NamedImplKey) {
     let resolve = out.types.resolve(ident);
     let inner = resolve.name.to_fully_qualified();
 
-    out.include.utility = true;
     out.include.kj_rs = true;
 
     writeln!(
@@ -1849,8 +1874,6 @@ fn write_unique_ptr(out: &mut OutFile, key: NamedImplKey) {
 
 // Shared by UniquePtr<T> and UniquePtr<CxxVector<T>>.
 fn write_unique_ptr_common(out: &mut OutFile, ty: UniquePtr) {
-    out.include.new = true;
-    out.include.utility = true;
     let inner = ty.to_typename(out.types);
     let instance = ty.to_mangled(out.types);
 
@@ -1871,7 +1894,6 @@ fn write_unique_ptr_common(out: &mut OutFile, ty: UniquePtr) {
     };
 
     if conditional_delete {
-        out.builtin.is_complete = true;
         let definition = match ty {
             UniquePtr::Ident(ty) => &out.types.resolve(ty).name.cxx,
             UniquePtr::CxxVector(_) => unreachable!(),
@@ -1903,7 +1925,6 @@ fn write_unique_ptr_common(out: &mut OutFile, ty: UniquePtr) {
     writeln!(out, "}}");
 
     if can_construct_from_value {
-        out.builtin.maybe_uninit = true;
         begin_function_definition(out);
         writeln!(
             out,
@@ -1954,7 +1975,6 @@ fn write_unique_ptr_common(out: &mut OutFile, ty: UniquePtr) {
         instance, inner,
     );
     if conditional_delete {
-        out.builtin.deleter_if = true;
         writeln!(
             out,
             "  ::rust::deleter_if<::rust::detail::is_complete<{}>::value>{{}}(ptr);",
@@ -1971,9 +1991,6 @@ fn write_shared_ptr(out: &mut OutFile, key: NamedImplKey) {
     let resolve = out.types.resolve(ident);
     let inner = resolve.name.to_fully_qualified();
     let instance = resolve.name.to_symbol();
-
-    out.include.new = true;
-    out.include.utility = true;
 
     // Some aliases are to opaque types; some are to trivial types. We can't
     // know at code generation time, so we generate both C++ and Rust side
@@ -2002,7 +2019,6 @@ fn write_shared_ptr(out: &mut OutFile, key: NamedImplKey) {
     writeln!(out, "}}");
 
     if can_construct_from_value {
-        out.builtin.maybe_uninit = true;
         begin_function_definition(out);
         writeln!(
             out,
@@ -2051,9 +2067,6 @@ fn write_weak_ptr(out: &mut OutFile, key: NamedImplKey) {
     let resolve = out.types.resolve(&key);
     let inner = resolve.name.to_fully_qualified();
     let instance = resolve.name.to_symbol();
-
-    out.include.new = true;
-    out.include.utility = true;
 
     writeln!(
         out,
@@ -2120,10 +2133,6 @@ fn write_cxx_vector(out: &mut OutFile, key: NamedImplKey) {
     let element = key.rust;
     let inner = element.to_typename(out.types);
     let instance = element.to_mangled(out.types);
-
-    out.include.cstddef = true;
-    out.include.utility = true;
-    out.builtin.destroy = true;
 
     begin_function_definition(out);
     writeln!(

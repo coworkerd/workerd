@@ -351,11 +351,7 @@ class JsArrayBufferView final: public JsBase<v8::ArrayBufferView, JsArrayBufferV
   kj::ArrayPtr<T> asArrayPtr() {
     JSG_REQUIRE(!isImmutable(), TypeError, "ArrayBufferView is immutable");
     v8::Local<v8::ArrayBufferView> inner = *this;
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     auto buf = inner->GetBuffer();
-#else
-    auto buf = inner->Buffer();
-#endif
     if (buf->WasDetached()) [[unlikely]] {
       return nullptr;
     }
@@ -377,11 +373,7 @@ class JsArrayBufferView final: public JsBase<v8::ArrayBufferView, JsArrayBufferV
   template <typename T = kj::byte>
   kj::ArrayPtr<const T> asArrayPtr() const {
     v8::Local<v8::ArrayBufferView> inner = *this;
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     auto buf = inner->GetBuffer();
-#else
-    auto buf = inner->Buffer();
-#endif
     if (buf->WasDetached()) [[unlikely]] {
       return nullptr;
     }
@@ -440,11 +432,7 @@ class JsArrayBufferView final: public JsBase<v8::ArrayBufferView, JsArrayBufferV
   bool isResizable() const;
 
   bool isImmutable() const {
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     return inner->GetBuffer()->IsImmutable();
-#else
-    return inner->Buffer()->IsImmutable();
-#endif
   }
 
   operator JsBufferSource() const;
@@ -479,11 +467,7 @@ class JsUint8Array final: public JsBase<v8::Uint8Array, JsUint8Array> {
   kj::ArrayPtr<T> asArrayPtr() {
     JSG_REQUIRE(!isImmutable(), TypeError, "ArrayBufferView is immutable");
     v8::Local<v8::Uint8Array> inner = *this;
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     auto buf = inner->GetBuffer();
-#else
-    auto buf = inner->Buffer();
-#endif
     if (buf->WasDetached()) [[unlikely]] {
       return nullptr;
     }
@@ -505,11 +489,7 @@ class JsUint8Array final: public JsBase<v8::Uint8Array, JsUint8Array> {
   template <typename T = kj::byte>
   kj::ArrayPtr<const T> asArrayPtr() const {
     v8::Local<v8::Uint8Array> inner = *this;
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     auto buf = inner->GetBuffer();
-#else
-    auto buf = inner->Buffer();
-#endif
     if (buf->WasDetached()) [[unlikely]] {
       return nullptr;
     }
@@ -549,11 +529,7 @@ class JsUint8Array final: public JsBase<v8::Uint8Array, JsUint8Array> {
 
   // Set up for later when immutable arraybuffer is a thing
   bool isImmutable() const {
-#if V8_MAJOR_VERSION > 15 || V8_MINOR_VERSION >= 8
     return inner->GetBuffer()->IsImmutable();
-#else
-    return inner->Buffer()->IsImmutable();
-#endif
   }
 
   operator JsArrayBufferView() const;
@@ -588,6 +564,8 @@ class JsBufferSource final: public JsBase<v8::Value, JsBufferSource> {
   bool isIntegerType() const;
 
   bool isSharedArrayBuffer() const;
+  // True for a SharedArrayBuffer or for a view onto one.
+  bool isBackedBySharedArrayBuffer() const;
   bool isArrayBuffer() const;
   bool isArrayBufferView() const;
   bool isResizable() const;
@@ -661,6 +639,11 @@ class JsString final: public JsBase<v8::String, JsString> {
   // IMPORTANT: This method does NOT flatten the V8 string or hold V8 heap locks. It safely
   // copies data out of V8's heap into your buffer. This makes it safe to use before calling
   // GC-triggering operations like Lock::allocBackingStore().
+  //
+  // For the byte and uint16_t buffers V8 does not report how much it copied, and for a string
+  // corrupted inside the V8 sandbox it can leave any of the `written` elements untouched. A
+  // buffer of native memory must therefore be initialized before it is passed here, or its
+  // previous contents are read as string data.
   WriteIntoStatus writeInto(
       Lock& js, kj::ArrayPtr<char> buffer, WriteFlags options = WriteFlags::NONE) const;
   WriteIntoStatus writeInto(
@@ -922,10 +905,13 @@ inline kj::Array<T> JsString::toArray(Lock& js, WriteFlags options) const {
   if constexpr (kj::isSameType<T, kj::byte>()) {
     KJ_DASSERT(inner->ContainsOnlyOneByte());
     auto buf = kj::heapArray<kj::byte>(inner->Length());
+    // Zeroed because V8 may not fill it; see writeInto().
+    buf.asPtr().fill(0);
     inner->WriteOneByte(js.v8Isolate, 0, buf.size(), buf.begin(), options);
     return kj::mv(buf);
   } else {
     auto buf = kj::heapArray<uint16_t>(inner->Length());
+    buf.asPtr().fill(0);
     inner->Write(js.v8Isolate, 0, buf.size(), buf.begin(), options);
     return kj::mv(buf);
   }
@@ -1003,7 +989,8 @@ class JsFunction final: public JsBase<v8::Function, JsFunction> {
   // new object.
   JsObject newInstance(Lock& js, v8::LocalVector<v8::Value>& args) const;
 
-  // Gets the function's length property.
+  // Gets the function's length property, truncated and clamped to the range of size_t. A
+  // length that isn't a number, or is NaN, gives 0.
   size_t length(Lock& js) const;
 
   // Gets the function's name property.

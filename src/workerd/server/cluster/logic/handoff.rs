@@ -4,7 +4,7 @@
 
 //! A draining instance's handoff: how its stop deadline is spent, which
 //! object it hands off first, and which peer it sends a request for an
-//! object no live instance owns.
+//! object no live instance leads.
 //!
 //! On SIGTERM an instance hands its objects to its peers, busiest first,
 //! while it keeps serving the rest. It then leaves the cluster, lets its
@@ -130,7 +130,7 @@ pub fn busiest_first(heats: &[Heat], now_ms: u64) -> Vec<usize> {
 
 /// The peer a draining instance sends a request for `object` to.
 ///
-/// When no live instance owns the object, the peer claims it: of `peers`,
+/// When no live instance leads the object, the peer claims it: of `peers`,
 /// the one with the highest weight for the object. Every request for one
 /// object goes to the same peer, and objects spread evenly over the peers.
 pub fn successor<'a>(object: &str, peers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
@@ -141,7 +141,7 @@ pub fn successor<'a>(object: &str, peers: impl IntoIterator<Item = &'a str>) -> 
 
 /// FNV-1a over the object and the peer, then the finalizer of `SplitMix64`,
 /// which FNV's weak mixing of the last bytes needs.
-fn weight(object: &str, peer: &str) -> u64 {
+pub fn weight(object: &str, peer: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let bytes = object.bytes().chain([0xff]).chain(peer.bytes());
     for byte in bytes {
