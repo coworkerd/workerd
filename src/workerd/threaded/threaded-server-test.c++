@@ -4514,6 +4514,13 @@ KJ_TEST("the young generation is the size the growth bound assumes") {
   }
 }
 
+void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::Value> value) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked(), value)
+                .FromJust());
+}
+
 void synchronousGrowthComponent(kj::StringPtr code,
     bool externalGrowth,
     uint32_t limitMiB = 32,
@@ -4715,6 +4722,49 @@ KJ_TEST("resizable growth is charged at a settled host boundary") {
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=64;i++) step(i);",
       true);
+}
+
+// External strings (a module's source is one) count in V8's backing-store bytes, not in its
+// external memory, and the process reservation charges module source separately. The process
+// figure for other external memory is total - backing + carried: the string's bytes cancel, and
+// other external memory still counts (the worked example at MemoryBudget::processOther()).
+KJ_TEST("an external string is not charged to the process twice") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/external-string\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  struct Source final: v8::String::ExternalOneByteStringResource {
+    std::string bytes = std::string(2 << 20, 'x');
+    const char* data() const override {
+      return bytes.data();
+    }
+    size_t length() const override {
+      return bytes.size();
+    }
+  };
+  setGlobal(context, "source",
+      v8::String::NewExternalOneByte(isolate, new Source).ToLocalChecked());
+  setGlobal(context, "owned", v8::ArrayBuffer::New(isolate, 16ull << 20));
+  v8::ExternalMemoryAccounter accounter;
+  accounter.Increase(isolate, 1ull << 20);
+  KJ_DEFER(accounter.Decrease(isolate, 1ull << 20));
+  limits.memory->settleObservation();
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  KJ_EXPECT(stats.external_memory() >= (18ull << 20), stats.external_memory());
+  KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
+  KJ_EXPECT(reservation->otherExternal >= (1ull << 20), reservation->otherExternal);
+  KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
 KJ_TEST("settled resizable backing remains charged through the next epilogue") {

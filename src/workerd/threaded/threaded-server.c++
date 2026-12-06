@@ -1219,6 +1219,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     settlingObservation = false;
     observe(true);
   }
+  // The bytes besides the heap and the owned buffers that the process reservation charges.
+  // `backing` counts external strings, which `total` does not (the reservation charges module
+  // sources separately, through `source`), and `carried` holds them once a settle has seen them.
+  // The signed sum lets the two cancel. Example: 2 MiB of module source, a 16 MiB buffer from
+  // Allocate(), 1 MiB of other external memory: total = 17, backing = 18, owned = 16, so after a
+  // settle carried = 2. Clamping total - backing at zero gave 0 + 2 = 2 MiB, the module source a
+  // second time and the 1 MiB not at all; the signed sum gives 17 - 18 + 2 = 1 MiB.
+  static uint64_t processOther(uint64_t total, uint64_t backing, uint64_t carried) {
+    return uint64_t(kj::max(int64_t(0), int64_t(total) - int64_t(backing) + int64_t(carried)));
+  }
   void observe(bool settled = false) {
     // A host boundary ends an allocator retry episode even if no subsequent
     // allocation succeeded (direct calls and V8 always_allocate are examples).
@@ -1244,7 +1254,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto other = independent + carried;
     heap.store(stats.used_heap_size() + other);
     recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
-    updateReservation(stats, other);
+    updateReservation(stats, processOther(total, backing, carried));
     if (processPressure()) return;
     auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
     auto pending = settled ? refusedSize.load() : 0;
@@ -1272,7 +1282,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // Every real collection updates process figures. The separately maintained
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
-    updateReservation(stats, independent + carried,
+    updateReservation(stats, processOther(total, backing, carried),
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     if (processPressure() || settlingObservation) return;
     // Young collections must retain the heap-only limit even during a refusal.
