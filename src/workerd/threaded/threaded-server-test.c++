@@ -4445,9 +4445,11 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
+  uint64_t expectedOwned = 0;
   for (auto code:
       {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
         "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
+    expectedOwned += 16ull << 20;
     auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
     KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
     isolate->LowMemoryNotification();
@@ -4456,7 +4458,7 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
     auto owned = limits.memory->external.load();
     auto total = isolate->GetExternalMemory();
     KJ_EXPECT(total >= static_cast<int64_t>(stats.external_memory()));
-    KJ_EXPECT(owned == (16ull << 20));
+    KJ_EXPECT(owned == expectedOwned, owned);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   }
   KJ_EXPECT(isolate->GetExternalMemory() >= (32ll << 20));
@@ -4514,6 +4516,20 @@ KJ_TEST("the young generation is the size the growth bound assumes") {
   }
 }
 
+// An ArrayBuffer whose memory the tenant's allocator did not allocate (as the runtime's own
+// buffers): V8 counts it as external backing memory, the budget does not own it.
+v8::Local<v8::ArrayBuffer> nonOwnedBuffer(
+    v8::Isolate* isolate, MemoryBudget& memory, size_t length) {
+  auto* inner = memory.inner;
+  auto* data = inner->Allocate(length);
+  KJ_ASSERT(data != nullptr);
+  auto store = v8::ArrayBuffer::NewBackingStore(data, length,
+      [](void* data, size_t length, void* inner) {
+    static_cast<v8::ArrayBuffer::Allocator*>(inner)->Free(data, length);
+  }, inner);
+  return v8::ArrayBuffer::New(isolate, std::move(store));
+}
+
 void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::Value> value) {
   auto* isolate = v8::Isolate::GetCurrent();
   KJ_ASSERT(context->Global()
@@ -4522,7 +4538,7 @@ void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::V
 }
 
 void synchronousGrowthComponent(kj::StringPtr code,
-    bool externalGrowth,
+    bool ownedGrowth,
     uint32_t limitMiB = 32,
     ResourceBudget::ReclaimMode mode = ResourceBudget::ReclaimMode::NONE,
     bool boundHolds = true) {
@@ -4562,14 +4578,7 @@ void synchronousGrowthComponent(kj::StringPtr code,
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
   KJ_EXPECT(collections > 0);
-  if (externalGrowth) {
-    KJ_EXPECT(!result.IsEmpty());
-    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-    caught.Reset();
-    execution.finish();
-  } else {
-    KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
-  }
+  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
       unsigned(cause.load()), isolate->GetExternalMemory());
   fprintf(stdout, "SYNCHRONOUS_GROWTH limitMiB=%u peak=%llu bound=%llu collections=%u full=%u\n",
@@ -4582,12 +4591,14 @@ void synchronousGrowthComponent(kj::StringPtr code,
         limitMiB, limits.memory->peakUsedBytes.load());
   }
   KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
-  if (externalGrowth) {
-    // This fixture only retains a resizable backing store. The tenant ceiling
-    // includes heap bytes, so its external component can be below 32 MiB.
-    KJ_EXPECT(reservation->otherExternal > 0);
-    KJ_EXPECT(reservation->otherExternal == uint64_t(isolate->GetExternalMemory()),
-        reservation->otherExternal, isolate->GetExternalMemory());
+  if (ownedGrowth) {
+    // The call grows a buffer whose pages the budget charges as they are committed: the owned
+    // bytes never pass the limit, they went past half of it before a commit was refused, and the
+    // process reservation holds exactly them.
+    auto owned = limits.memory->external.load();
+    KJ_EXPECT(owned <= (uint64_t(limitMiB) << 20), owned);
+    KJ_EXPECT(owned > (uint64_t(limitMiB) << 19), owned);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
   }
   caught.Reset();
   execution.finish();
@@ -4716,12 +4727,213 @@ KJ_TEST("a CPU limit ends an optimized nest of short loops") {
       1000);
 }
 
-KJ_TEST("resizable growth is charged at a settled host boundary") {
+// MemoryBudget::ResizablePages, the page allocator V8 takes a resizable buffer's pages from:
+// reserving charges nothing, a commit at the end of the accessible prefix charges what it adds
+// or is refused, decommitting the end of the prefix returns its charge, freeing returns the rest.
+KJ_TEST("the budget's page allocator charges committed pages and returns them") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  auto* region = static_cast<uint8_t*>(pages.AllocatePages(
+      nullptr, 64 * MiB, pages.AllocatePageSize(), v8::PageAllocator::kNoAccess));
+  KJ_ASSERT(region != nullptr);
+  KJ_EXPECT(memory.external.load() == 0);
+  KJ_EXPECT(pages.SetPermissions(region, 16 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 16 * MiB, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 16 * MiB, reservation->ownedExternal);
+  // Committing the same prefix again charges nothing.
+  KJ_EXPECT(pages.SetPermissions(region, 16 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 16 * MiB, memory.external.load());
+  // Past the limit the commit is refused, the pages stay inaccessible, and the refused size
+  // waits for the next collection as a refused allocation does.
+  KJ_EXPECT(!pages.SetPermissions(region, 40 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 16 * MiB, memory.external.load());
+  KJ_EXPECT(memory.refusedSize.load() == 24 * MiB, memory.refusedSize.load());
+  KJ_EXPECT(state->load() == LimitCause::NONE);
+  // Decommitting the end of the prefix returns its charge, through either call V8 uses.
+  KJ_EXPECT(pages.SetPermissions(region + 12 * MiB, 4 * MiB, v8::PageAllocator::kNoAccess));
+  KJ_EXPECT(memory.external.load() == 12 * MiB, memory.external.load());
+  KJ_EXPECT(pages.DecommitPages(region + 8 * MiB, 4 * MiB));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  KJ_EXPECT(pages.FreePages(region, 64 * MiB));
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// ResizablePages defines every virtual function of V8's PageAllocator, so none falls back to a
+// default of the base class that bypasses the charge. page-allocator-virtuals.inc lists the
+// virtual functions V8's header declares (generated from it by page-allocator-virtuals.awk); a
+// V8 that adds one fails here until ResizablePages defines it and lists it in ENTRY_POINTS.
+KJ_TEST("the budget's page allocator defines each virtual function of V8's PageAllocator") {
+  constexpr const char* DECLARED[] = {
+#include "workerd/threaded/page-allocator-virtuals.inc"
+  };
+  auto sorted = [](auto begin, auto end) {
+    std::vector<std::string> names(begin, end);
+    std::sort(names.begin(), names.end());
+    return names;
+  };
+  auto declared = sorted(std::begin(DECLARED), std::end(DECLARED));
+  auto defined = sorted(std::begin(MemoryBudget::ResizablePages::ENTRY_POINTS),
+      std::end(MemoryBudget::ResizablePages::ENTRY_POINTS));
+  auto joined = [](const std::vector<std::string>& names) {
+    std::string text;
+    for (auto& name: names) text += name + " ";
+    return text;
+  };
+  KJ_EXPECT(declared.size() >= 10, declared.size());
+  KJ_EXPECT(declared == defined, joined(declared).c_str(), joined(defined).c_str());
+}
+
+// The runtime can hold a buffer past its isolate (a backing store kept by native code). Its pages
+// are freed when the last reference goes, on any thread; the budget and the isolate group's
+// sandbox stay alive until then, and the charge returns to the process reservation.
+KJ_TEST("a resizable buffer kept past its isolate returns its charge when freed on another thread") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  std::shared_ptr<v8::BackingStore> kept;
+  std::weak_ptr<MemoryBudget> memory;
+  {
+    IsolateLimits limits(
+        10000, 32, kj::str("\"workerId\":\"a/kept-buffer\","), reservation, newGroup());
+    memory = limits.memory;
+    auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+    customizeEntered(limits, isolate);
+    {
+      v8::Locker locker(isolate);
+      v8::Isolate::Scope entered(isolate);
+      v8::HandleScope handles(isolate);
+      auto context = v8::Context::New(isolate);
+      v8::Context::Scope inContext(context);
+      auto source = v8::String::NewFromUtf8Literal(isolate,
+          "const kept = new ArrayBuffer(0, {maxByteLength: 64*1024*1024});"
+          "kept.resize(8*1024*1024); kept");
+      auto result =
+          v8::Script::Compile(context, source).ToLocalChecked()->Run(context).ToLocalChecked();
+      kept = result.As<v8::ArrayBuffer>()->GetBackingStore();
+      KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+    }
+    isolate->Dispose();
+  }
+  KJ_EXPECT(!memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+  std::thread([&] { kept.reset(); }).join();
+  KJ_EXPECT(memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// V8 frees buffers on its sweeper threads while the isolate's thread commits pages of others:
+// commits, decommits and frees from several threads at once leave no charge behind. (A build
+// with ThreadSanitizer checks the region table's lock here.)
+KJ_TEST("page commits and frees from several threads keep the charge exact") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(128, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  const size_t page = pages.AllocatePageSize();
+  std::atomic<unsigned> failures{0};
+  std::barrier start(4);
+  std::vector<std::thread> threads;
+  for (int thread = 0; thread < 4; thread++) {
+    threads.emplace_back([&] {
+      start.arrive_and_wait();
+      for (int round = 0; round < 500; round++) {
+        auto* region = static_cast<uint8_t*>(
+            pages.AllocatePages(nullptr, 16 * page, page, v8::PageAllocator::kNoAccess));
+        if (region == nullptr) {
+          failures++;
+          continue;
+        }
+        bool done = pages.SetPermissions(region, 4 * page, v8::PageAllocator::kReadWrite) &&
+            pages.SetPermissions(region, 8 * page, v8::PageAllocator::kReadWrite) &&
+            pages.SetPermissions(region + 6 * page, 2 * page, v8::PageAllocator::kNoAccess) &&
+            pages.DecommitPages(region + 4 * page, 2 * page) &&
+            pages.SetPermissions(region, 12 * page, v8::PageAllocator::kReadWrite) &&
+            pages.FreePages(region, 16 * page);
+        if (!done) failures++;
+      }
+    });
+  }
+  for (auto& thread: threads) thread.join();
+  KJ_EXPECT(failures.load() == 0, failures.load());
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// A resizable buffer's pages are charged when they are committed: a loop that grows one past
+// the limit ends at the commit that would pass it (a RangeError, and the call ends as MEMORY),
+// whether it only resizes, allocates between resizes without calling a function, or calls a
+// function per step. Before, no commit was charged: the loop that only resizes reached the
+// buffer's 256 MiB maximum without a collection, and the others reached it unless a collection
+// happened to look.
+KJ_TEST("a loop that only resizes a buffer ends at a 32 MiB limit") {
+  synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
+                             "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);",
+      true);
+}
+
+KJ_TEST("a builtin-only loop of resizes and allocations ends at a 32 MiB limit") {
+  synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
+                             "for(let i=1;i<=256;i++) {"
+                             " kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }",
+      true);
+}
+
+KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit") {
   synchronousGrowthComponent(
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024});"
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=64;i++) step(i);",
       true);
+}
+
+KJ_TEST("a growable SharedArrayBuffer is charged as it grows") {
+  synchronousGrowthComponent(
+      "globalThis.kept=new SharedArrayBuffer(0,{maxByteLength:256*1024*1024});"
+      "for(let i=1;i<=256;i++) kept.grow(i*1024*1024);",
+      true);
+}
+
+// The process reservation sees a resizable buffer's bytes as soon as the call returns, exactly
+// once, without a settled observation (before, they waited for one, as bytes of another owner).
+KJ_TEST("a 16 MiB resizable buffer under a 128 MiB limit is charged exactly at the host boundary") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/resizable-exact\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024}); kept.resize(16*1024*1024);");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  KJ_ASSERT(!script->Run(context).IsEmpty());
+  execution.finish();
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(limits.memory->settledNonOwnedBacking == 0, limits.memory->settledNonOwnedBacking);
+  KJ_EXPECT(limits.memory->external.load() == (16ull << 20), limits.memory->external.load());
+  KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
+  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
 }
 
 // External strings (a module's source is one) count in V8's backing-store bytes, not in its
@@ -4767,7 +4979,19 @@ KJ_TEST("an external string is not charged to the process twice") {
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
-KJ_TEST("settled resizable backing remains charged through the next epilogue") {
+// WebAssembly memories keep V8's page allocator: V8 charges each by an estimate of its size,
+// rounded up to a power of two, which the tenant limit counts at the next collection or host
+// boundary. This test checks that counting: a memory grown past the limit in one turn sets the
+// isolate's limit state to MEMORY. It checks the counting only.
+KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn is counted against the limit") {
+  synchronousGrowthComponent(
+      "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
+      "for(let step=0;step<32;step++){ memory.grow(256); const view=new Uint8Array(memory.buffer);"
+      " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
+      false, 32, ResourceBudget::ReclaimMode::NONE, false);
+}
+
+KJ_TEST("settled non-owned backing remains charged through the next epilogue") {
   initializeV8();
   auto budget =
       std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
@@ -4783,8 +5007,8 @@ KJ_TEST("settled resizable backing remains charged through the next epilogue") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto source = v8::String::NewFromUtf8Literal(
-      isolate, "globalThis.kept=new ArrayBuffer(32*1024*1024,{maxByteLength:64*1024*1024});");
+  setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 32ull << 20));
+  auto source = v8::String::NewFromUtf8Literal(isolate, "kept.byteLength");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
@@ -4822,7 +5046,10 @@ KJ_TEST("released settled backing lowers the carry without another settle") {
     auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
     KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
   };
-  run("globalThis.kept=new ArrayBuffer(20*1024*1024,{maxByteLength:32*1024*1024});");
+  {
+    v8::HandleScope temporary(isolate);
+    setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 20ull << 20));
+  }
   limits.memory->settleObservation();
   KJ_ASSERT(reservation->otherExternal == (20ull << 20));
   run("kept=null;");

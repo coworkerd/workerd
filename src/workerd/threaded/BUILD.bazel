@@ -172,6 +172,27 @@ wd_cc_library(
     deps = THREADED_DEPS,
 )
 
+# The names of the virtual functions that V8's header declares in class PageAllocator, for the
+# test that MemoryBudget's page allocator defines each of them.
+genrule(
+    name = "page-allocator-virtuals-gen",
+    testonly = True,
+    srcs = [
+        "page-allocator-virtuals.awk",
+        "@v8//:public_header_files",
+    ],
+    outs = ["page-allocator-virtuals.inc"],
+    cmd = "for f in $(locations @v8//:public_header_files); do case $$f in */include/v8-platform.h) awk -f $(location page-allocator-virtuals.awk) $$f > $@ ;; esac; done; test -s $@",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+wd_cc_library(
+    name = "page-allocator-virtuals",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:linux"],
+    textual_hdrs = [":page-allocator-virtuals-gen"],
+)
+
 kj_test(
     # A run with seven child processes making near-GiB allocations took about
     # 20 seconds, past the 15-second timeout for a medium test.
@@ -181,6 +202,7 @@ kj_test(
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":isolate-thread-metadata-for-test",
+        ":page-allocator-virtuals",
         ":server-source",
     ],
 )
