@@ -1590,6 +1590,8 @@ struct IsolateLimits final: IsolateLimitEnforcer {
     }
     return params;
   }
+  bool allowsV8LoadingMode() const override { return false; }
+
   // Called with the isolate entered (Worker::Isolate, sourceJsonFailure): with the V8 sandbox,
   // its own sandbox must be secure before it runs any code.
   void customizeIsolate(v8::Isolate *value) override {

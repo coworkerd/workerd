@@ -42,6 +42,9 @@ class IsolateLimitEnforcer: public kj::Refcounted {
   // Further customize the isolate immediately after startup.
   virtual void customizeIsolate(v8::Isolate* isolate) = 0;
 
+  // Embedders with tenant heap limits can keep normal collection behavior during startup.
+  virtual bool allowsV8LoadingMode() const { return true; }
+
   virtual ActorCacheSharedLruOptions getActorCacheLruOptions() = 0;
 
   // Like LimitEnforcer::enterJs(), but used to enforce limits on script startup.

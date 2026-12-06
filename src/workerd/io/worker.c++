@@ -1287,7 +1287,8 @@ Worker::Isolate::Isolate(kj::Own<Api> apiParam,
     KJ_DASSERT(lock->v8Isolate->GetData(jsg::SET_DATA_ISOLATE) == nullptr);
     lock->v8Isolate->SetData(jsg::SET_DATA_ISOLATE, this);
 
-    if (!util::Autogate::isEnabled(util::AutogateKey::NO_LOADING_MODE)) {
+    if (limitEnforcer->allowsV8LoadingMode() &&
+        !util::Autogate::isEnabled(util::AutogateKey::NO_LOADING_MODE)) {
       // Lets the heap grow past its allocation limit instead of running a full GC during startup
       // and an early first request. V8 drops the mode by itself after 7 seconds;
       // completedRequest() ends it sooner.
