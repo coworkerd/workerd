@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Remove only the loop stack checks of loops with a small
+ iteration count
+
+LoopStackCheckElisionReducer set a flag when it bound the header of a loop
+with fewer than kMaxIterForStackCheckRemoval iterations, and removed the
+next loop stack check it met while the flag was set. When that loop had no
+stack check of its own, which is the case for the loop that initializes the
+elements of a new array (created by machine lowering), the check removed was
+the one of another loop: the loop around it, or a loop inside it. That loop
+then never handled interrupts in optimized code. A loop that allocates an
+array per iteration could not be ended by TerminateExecution, so neither a
+CPU limit nor a heap limit of the embedder ended it, and it kept allocating
+until the process ran out of memory.
+
+LoopUnrollingAnalyzer now records the indices of the loop stack checks to
+remove: those in blocks whose innermost loop has a small iteration count.
+LoopStackCheckElisionReducer removes exactly those. The last iteration of a
+partially unrolled loop keeps its check unless the loop's own iteration
+count is small, as before.
+
+diff --git a/src/compiler/turboshaft/graph.h b/src/compiler/turboshaft/graph.h
+index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..48a0b8b8701981e97e605f00cbd478b8b9ede978 100644
+--- a/src/compiler/turboshaft/graph.h
++++ b/src/compiler/turboshaft/graph.h
+@@ -1281,8 +1281,9 @@ class Graph {
+ 
+   LoopUnrollingAnalyzer* loop_unrolling_analyzer_ = nullptr;
+ 
+-  // {stack_checks_to_remove_} contains the BlockIndex of loop headers whose
+-  // stack checks should be removed.
++  // {stack_checks_to_remove_} contains the OpIndex ids of the loop stack checks
++  // that the next copy of this graph should remove (see
++  // LoopUnrollingAnalyzer::DetectUnrollableLoops).
+   // TODO(dmercadier): using the Zone for a resizable structure is not great
+   // (because it tends to waste memory), but using a newed/malloced structure in
+   // the Graph means that we have to remember to delete/free it, which isn't
+diff --git a/src/compiler/turboshaft/loop-unrolling-reducer.cc b/src/compiler/turboshaft/loop-unrolling-reducer.cc
+index 2eb3dac156562041444a298cc5ca1e3543a46a8e..ab061adb351048abdb33e5248f1743c5cb1aa5c2 100644
+--- a/src/compiler/turboshaft/loop-unrolling-reducer.cc
++++ b/src/compiler/turboshaft/loop-unrolling-reducer.cc
+@@ -37,9 +37,36 @@ void LoopUnrollingAnalyzer::DetectUnrollableLoops() {
+     if (ShouldFullyUnrollLoop(start) || ShouldPartiallyUnrollLoop(start)) {
+       can_unroll_at_least_one_loop_ = true;
+     }
++  }
+ 
+-    if (iter_count.IsSmallerThan(kMaxIterForStackCheckRemoval)) {
+-      stack_checks_to_remove_.insert(start->index().id());
++  // The loop stack checks of loops with a small iteration count can go: such a
++  // loop ends soon anyway, and the stack check of the loop around it (if any)
++  // takes interrupts. Only the checks of the loop's own iterations go, i.e.
++  // those in blocks whose innermost loop is that loop: an inner loop has an
++  // iteration count of its own, and the check of an outer loop is the one that
++  // takes interrupts while the outer loop runs.
++  for (const Block& block : input_graph_->blocks()) {
++    const Block* header =
++        block.IsLoop() ? &block : loop_finder_.GetLoopHeader(&block);
++    if (header == nullptr) continue;
++    if (!GetIterationCount(header).IsSmallerThan(
++            kMaxIterForStackCheckRemoval)) {
++      continue;
++    }
++    for (OpIndex index : input_graph_->OperationIndices(block)) {
++      const Operation& op = input_graph_->Get(index);
++      if (const JSStackCheckOp* check = op.TryCast<JSStackCheckOp>()) {
++        if (check->kind == JSStackCheckOp::Kind::kLoop) {
++          stack_checks_to_remove_.insert(index.id());
++        }
++      }
++#if V8_ENABLE_WEBASSEMBLY
++      if (const WasmStackCheckOp* check = op.TryCast<WasmStackCheckOp>()) {
++        if (check->kind == WasmStackCheckOp::Kind::kLoop) {
++          stack_checks_to_remove_.insert(index.id());
++        }
++      }
++#endif
+     }
+   }
+ }
+diff --git a/src/compiler/turboshaft/loop-unrolling-reducer.h b/src/compiler/turboshaft/loop-unrolling-reducer.h
+index 3cd0212aa381ac0725e7310c35283ceaed346b67..7a3554318221338b35d648789322f4faff6c2d8b 100644
+--- a/src/compiler/turboshaft/loop-unrolling-reducer.h
++++ b/src/compiler/turboshaft/loop-unrolling-reducer.h
+@@ -312,25 +312,16 @@ class LoopStackCheckElisionReducer : public Next {
+  public:
+   TURBOSHAFT_REDUCER_BOILERPLATE(LoopStackCheckElision)
+ 
+-  void Bind(Block* new_block) {
+-    Next::Bind(new_block);
+-    if (!remove_stack_checks_) return;
+-
+-    if (new_block->IsLoop()) {
+-      const Block* origin = new_block->OriginForBlockEnd();
+-      if (origin) {
+-        if (stack_checks_to_remove_.contains(origin->index().id())) {
+-          skip_next_stack_check_ = true;
+-        }
+-      }
+-    }
+-  }
+-
++  // A loop stack check is removed only if the analysis named that very check.
++  // (Removing "the next loop stack check after the header of a loop with a
++  // small iteration count" removed the check of an outer or inner loop
++  // whenever the small loop had no check of its own, for instance a loop that
++  // initializes the elements of a new array: the outer loop then never took
++  // interrupts, so a termination requested by the embedder never ended it.)
+   V<None> REDUCE_INPUT_GRAPH(JSStackCheck)(V<None> ig_idx,
+                                            const JSStackCheckOp& stack_check) {
+-    if (skip_next_stack_check_ &&
+-        stack_check.kind == JSStackCheckOp::Kind::kLoop) {
+-      skip_next_stack_check_ = false;
++    if (stack_checks_to_remove_.contains(ig_idx.id())) {
++      DCHECK_EQ(stack_check.kind, JSStackCheckOp::Kind::kLoop);
+       return {};
+     }
+     return Next::ReduceInputGraphJSStackCheck(ig_idx, stack_check);
+@@ -339,9 +330,8 @@ class LoopStackCheckElisionReducer : public Next {
+ #if V8_ENABLE_WEBASSEMBLY
+   V<None> REDUCE_INPUT_GRAPH(WasmStackCheck)(
+       V<None> ig_idx, const WasmStackCheckOp& stack_check) {
+-    if (skip_next_stack_check_ &&
+-        stack_check.kind == WasmStackCheckOp::Kind::kLoop) {
+-      skip_next_stack_check_ = false;
++    if (stack_checks_to_remove_.contains(ig_idx.id())) {
++      DCHECK_EQ(stack_check.kind, WasmStackCheckOp::Kind::kLoop);
+       return V<None>::Invalid();
+     }
+     return Next::ReduceInputGraphWasmStackCheck(ig_idx, stack_check);
+@@ -349,14 +339,11 @@ class LoopStackCheckElisionReducer : public Next {
+ #endif
+ 
+  private:
+-  bool skip_next_stack_check_ = false;
+-
+-  // The analysis should have ran before the CopyingPhase starts, and stored in
+-  // `PipelineData::Get().stack_checks_to_remove()` the loops whose stack checks
+-  // should be removed.
++  // The analysis ran before the CopyingPhase started, and stored in the input
++  // graph's `stack_checks_to_remove()` the input graph indices of the loop
++  // stack checks to remove.
+   const ZoneAbslFlatHashSet<uint32_t>& stack_checks_to_remove_ =
+       __ input_graph().stack_checks_to_remove();
+-  bool remove_stack_checks_ = !stack_checks_to_remove_.empty();
+ 
+   JSHeapBroker* broker_ = __ data() -> broker();
+ };
+@@ -506,8 +493,6 @@ class LoopUnrollingReducer : public Next {
+   // {unrolling_} is true if a loop is currently being unrolled.
+   UnrollingStatus unrolling_ = UnrollingStatus::kNotUnrolling;
+   bool skip_next_stack_check_ = false;
+-  const ZoneAbslFlatHashSet<uint32_t>& stack_checks_to_remove_ =
+-      __ input_graph().stack_checks_to_remove();
+ 
+   const Block* current_loop_header_ = nullptr;
+   JSHeapBroker* broker_ = __ data() -> broker();
+@@ -557,7 +542,8 @@ bool LoopUnrollingReducer<Next>::PartiallyUnrollLoop(const Block* header) {
+     bool is_last_iteration = i == unroll_count - 2;
+     bool skip_stack_check =
+         !is_last_iteration ||
+-        stack_checks_to_remove_.contains(header->index().id());
++        analyzer_.GetIterationCount(header).IsSmallerThan(
++            LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval);
+     ScopedModification<bool> inner_skip_stack_checks(&skip_next_stack_check_,
+                                                      skip_stack_check);
+ 
+diff --git a/test/mjsunit/compiler/loop-stack-check-around-small-loop.js b/test/mjsunit/compiler/loop-stack-check-around-small-loop.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdf0cee1a14d11a50faee09e1b072a46f2ae523c
+--- /dev/null
++++ b/test/mjsunit/compiler/loop-stack-check-around-small-loop.js
+@@ -0,0 +1,57 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// Flags: --allow-natives-syntax
++
++// Optimized loops with an unknown iteration count keep their stack check when
++// they contain a loop with a small iteration count, so that terminating the
++// worker that runs them ends them. The first loop allocates an array per
++// iteration (whose element initialization is a small loop without a stack
++// check); the second runs a loop with an unknown iteration count inside one
++// with a small iteration count.
++
++function workerCode() {
++  const progress = new Int32Array(new SharedArrayBuffer(4));
++  const ring = [];
++
++  function allocating(n) {
++    for (let i = 0; i < n; i++) {
++      ring[i & 15] = new Array(4096);
++      progress[0] = i;
++    }
++  }
++
++  function nested(n) {
++    let sum = 0;
++    for (let j = 0; j < 3; j++) {
++      for (let i = 0; i < n; i++) {
++        sum = (sum + i) | 0;
++        progress[0] = i;
++      }
++    }
++    return sum;
++  }
++
++  onmessage = function({data}) {
++    const f = data === 'allocating' ? allocating : nested;
++    %PrepareFunctionForOptimization(f);
++    f(10);
++    f(10);
++    %OptimizeFunctionOnNextCall(f);
++    f(10);
++    postMessage(progress.buffer);
++    // About 2**30 iterations: without a stack check in the loop, the worker
++    // runs for minutes.
++    f(0x3fffffff);
++  };
++}
++
++for (const kind of ['allocating', 'nested']) {
++  const worker = new Worker(workerCode, {type: 'function'});
++  worker.postMessage(kind);
++  const progress = new Int32Array(worker.getMessage());
++  // Let the optimized loop run for a while before terminating the worker.
++  while (Atomics.load(progress, 0) < 100000) {}
++  worker.terminateAndWait();
++}
+diff --git a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
+index 122d542d797c27f76109737281615d541d2533a1..0da8dfa70eebf118d3b541213ec9cbd7db19ad0e 100644
+--- a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
++++ b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
+@@ -34,6 +34,26 @@ const Block& GetFirstLoop(const Graph& graph) {
+   UNREACHABLE();
+ }
+ 
++std::vector<const Block*> GetLoops(const Graph& graph) {
++  std::vector<const Block*> loops;
++  for (const Block& block : graph.blocks()) {
++    if (block.IsLoop()) loops.push_back(&block);
++  }
++  return loops;
++}
++
++// Returns the indices of the loop stack checks of {graph}, in graph order.
++std::vector<OpIndex> GetLoopStackChecks(const Graph& graph) {
++  std::vector<OpIndex> checks;
++  for (OpIndex index : graph.AllOperationIndices()) {
++    const JSStackCheckOp* check = graph.Get(index).TryCast<JSStackCheckOp>();
++    if (check != nullptr && check->kind == JSStackCheckOp::Kind::kLoop) {
++      checks.push_back(index);
++    }
++  }
++  return checks;
++}
++
+ #define BUILTIN_CMP_LIST(V) \
+   V(Uint32LessThan)         \
+   V(Uint32LessThanOrEqual)  \
+@@ -319,8 +339,10 @@ TEST_P(LoopUnrollingAnalyzerSmallLoopTest, ExactLoopIterCount) {
+   auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
+ 
+   const Block& loop = GetFirstLoop(test.graph());
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, checks.size());
+   ASSERT_EQ(1u, stack_checks_to_remove.size());
+-  EXPECT_TRUE(stack_checks_to_remove.contains(loop.index().id()));
++  EXPECT_TRUE(stack_checks_to_remove.contains(checks[0].id()));
+ 
+   IterationCount iter_count = analyzer.GetIterationCount(&loop);
+   ASSERT_TRUE(iter_count.IsExact());
+@@ -358,11 +380,13 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
+   auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
+ 
+   const Block& loop = GetFirstLoop(test.graph());
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, checks.size());
+ 
+   if (params.expected_iter_count <=
+       LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval) {
+     EXPECT_EQ(1u, stack_checks_to_remove.size());
+-    EXPECT_TRUE(stack_checks_to_remove.contains(loop.index().id()));
++    EXPECT_TRUE(stack_checks_to_remove.contains(checks[0].id()));
+ 
+     IterationCount iter_count = analyzer.GetIterationCount(&loop);
+     ASSERT_TRUE(iter_count.IsApprox());
+@@ -370,7 +394,7 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
+         LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval));
+   } else {
+     EXPECT_EQ(0u, stack_checks_to_remove.size());
+-    EXPECT_FALSE(stack_checks_to_remove.contains(loop.index().id()));
++    EXPECT_FALSE(stack_checks_to_remove.contains(checks[0].id()));
+ 
+     IterationCount iter_count = analyzer.GetIterationCount(&loop);
+     ASSERT_TRUE(iter_count.IsApprox());
+@@ -410,8 +434,10 @@ TEST_P(LoopUnrollingAnalyzerOverflowTest, LargeLoopIterCount) {
+   auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
+ 
+   const Block& loop = GetFirstLoop(test.graph());
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, checks.size());
+   EXPECT_EQ(0u, stack_checks_to_remove.size());
+-  EXPECT_FALSE(stack_checks_to_remove.contains(loop.index().id()));
++  EXPECT_FALSE(stack_checks_to_remove.contains(checks[0].id()));
+ 
+   IterationCount iter_count = analyzer.GetIterationCount(&loop);
+   EXPECT_TRUE(iter_count.IsUnknown());
+@@ -421,6 +447,84 @@ INSTANTIATE_TEST_SUITE_P(LoopUnrollingAnalyzerTest,
+                          LoopUnrollingAnalyzerOverflowTest,
+                          ::testing::ValuesIn(kUnderOverflowBoundedLoops));
+ 
++// A loop with a small iteration count and no stack check of its own (like the
++// loop that initializes the elements of a new array) does not take away the
++// stack check of the loop around it, whose iteration count is unknown: that
++// check is what lets the outer loop be interrupted.
++TEST_F(LoopUnrollingAnalyzerTest, OuterLoopKeepsItsStackCheck) {
++  constexpr std::array kReps = {RegisterRepresentation::Word32()};
++  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
++    using AssemblerT = std::remove_reference_t<decltype(Asm)>::assembler_t;
++    V<Word32> cond = Asm.GetParameter<Word32>(0);
++
++    WHILE(cond) {
++      ScopedVar<Word32, AssemblerT> index(&Asm, 0);
++      WHILE(EmitCmp(Asm, Cmp::kInt32LessThan, index, 100)) {
++        index = EmitBinop(Asm, Binop::kWord32Add, index, 1);
++      }
++      __ JSLoopStackCheck(__ NoContextConstant(), Asm.BuildFrameState());
++    }
++
++    __ Return(__ Word32Constant(0));
++  });
++
++  LoopUnrollingAnalyzer analyzer(test.zone(), &test.graph(), false);
++  std::vector<const Block*> loops = GetLoops(test.graph());
++  ASSERT_EQ(2u, loops.size());
++  EXPECT_TRUE(analyzer.GetIterationCount(loops[0]).IsUnknown());
++  EXPECT_TRUE(analyzer.GetIterationCount(loops[1]).IsSmallerThan(
++      LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval));
++
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, checks.size());
++  EXPECT_TRUE(test.graph().stack_checks_to_remove().empty());
++
++  test.Run<LoopStackCheckElisionReducer>();
++  std::vector<OpIndex> remaining = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, remaining.size());
++  EXPECT_EQ(checks[0], test.graph().operation_origins()[remaining[0]]);
++}
++
++// In a loop with a small iteration count, only that loop's own stack check
++// goes: a loop inside it with an unknown iteration count keeps its check.
++TEST_F(LoopUnrollingAnalyzerTest, InnerLoopKeepsItsStackCheck) {
++  constexpr std::array kReps = {RegisterRepresentation::Word32()};
++  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
++    using AssemblerT = std::remove_reference_t<decltype(Asm)>::assembler_t;
++    V<Word32> cond = Asm.GetParameter<Word32>(0);
++
++    ScopedVar<Word32, AssemblerT> index(&Asm, 0);
++    WHILE(EmitCmp(Asm, Cmp::kInt32LessThan, index, 3)) {
++      WHILE(cond) {
++        __ JSLoopStackCheck(__ NoContextConstant(), Asm.BuildFrameState());
++      }
++      __ JSLoopStackCheck(__ NoContextConstant(), Asm.BuildFrameState());
++      index = EmitBinop(Asm, Binop::kWord32Add, index, 1);
++    }
++
++    __ Return(index);
++  });
++
++  LoopUnrollingAnalyzer analyzer(test.zone(), &test.graph(), false);
++  std::vector<const Block*> loops = GetLoops(test.graph());
++  ASSERT_EQ(2u, loops.size());
++  EXPECT_TRUE(analyzer.GetIterationCount(loops[0]).IsSmallerThan(
++      LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval));
++  EXPECT_TRUE(analyzer.GetIterationCount(loops[1]).IsUnknown());
++
++  // In graph order: the inner loop's check, then the outer loop's.
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(2u, checks.size());
++  auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
++  ASSERT_EQ(1u, stack_checks_to_remove.size());
++  EXPECT_TRUE(stack_checks_to_remove.contains(checks[1].id()));
++
++  test.Run<LoopStackCheckElisionReducer>();
++  std::vector<OpIndex> remaining = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, remaining.size());
++  EXPECT_EQ(checks[0], test.graph().operation_origins()[remaining[0]]);
++}
++
+ #ifdef V8_ENABLE_WEBASSEMBLY
+ struct BoundedPartialLoop {
+   int init;
