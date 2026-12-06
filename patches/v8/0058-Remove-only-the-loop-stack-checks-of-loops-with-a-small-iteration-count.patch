@@ -36,10 +36,10 @@ checks remain after the reducer runs. The mjsunit tests run each loop form
 in a worker, terminate the worker once the optimized loop has run a while,
 and check that the loop did not go on to its last iteration.
 diff --git a/src/compiler/turboshaft/graph.h b/src/compiler/turboshaft/graph.h
-index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..48a0b8b8701981e97e605f00cbd478b8b9ede978 100644
+index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..b1bef9c853f9086b73fcd2b94ee8ac2d5933e829 100644
 --- a/src/compiler/turboshaft/graph.h
 +++ b/src/compiler/turboshaft/graph.h
-@@ -1281,8 +1281,9 @@ class Graph {
+@@ -1281,8 +1281,14 @@ class Graph {
  
    LoopUnrollingAnalyzer* loop_unrolling_analyzer_ = nullptr;
  
@@ -47,7 +47,12 @@ index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..48a0b8b8701981e97e605f00cbd478b8
 -  // stack checks should be removed.
 +  // {stack_checks_to_remove_} contains the OpIndex ids of the loop stack checks
 +  // that the next copy of this graph should remove (see
-+  // LoopUnrollingAnalyzer::DetectUnrollableLoops).
++  // LoopUnrollingAnalyzer::DetectUnrollableLoops). The ids are read only by the
++  // first copy after the analysis, and are valid there: the copy of
++  // LoopUnrollingPhase or, when that phase unrolls no loop and makes no copy,
++  // the next one, which for JavaScript is the copy of LoadEliminationPhase (in
++  // WebAssembly the next copy has no LoopStackCheckElisionReducer and reads
++  // none). SwapWithCompanion clears them at the end of every copy.
    // TODO(dmercadier): using the Zone for a resizable structure is not great
    // (because it tends to waste memory), but using a newed/malloced structure in
    // the Graph means that we have to remember to delete/free it, which isn't
