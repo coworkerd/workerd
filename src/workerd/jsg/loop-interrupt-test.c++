@@ -11,11 +11,11 @@
 namespace workerd::jsg::test {
 namespace {
 
-// Optimized code handles interrupts, TerminateExecution among them, at the stack check of each
-// loop. V8 leaves out the stack check of a loop with a small iteration count; the loop around it
-// must keep its own, or a memory or CPU limit cannot end it. --allow-natives-syntax lets the tests
-// optimize the loops before the long call. It applies to the whole process, so this test has its
-// own binary.
+// Optimized code handles interrupts, TerminateExecution among them, at loop stack checks. V8
+// leaves out the stack checks of a loop with a small iteration count that contains neither a loop
+// nor a call; every other loop must keep its own, or a memory or CPU limit cannot end it.
+// --allow-natives-syntax lets the tests optimize the code before the long call. It applies to the
+// whole process, so this test has its own binary.
 V8System v8System({"--allow-natives-syntax"});
 
 struct LoopContext: public Object, public ContextGlobal {
@@ -23,10 +23,21 @@ struct LoopContext: public Object, public ContextGlobal {
 };
 JSG_DECLARE_ISOLATE_TYPE(LoopIsolate, LoopContext);
 
-// `allocating` allocates an array per iteration: initializing its elements is a loop with a small
-// iteration count and no stack check of its own. `nested` runs a loop with an unknown iteration
-// count inside one with a small iteration count. Both write their iteration to `progress[0]`.
-// The script's value is whether both functions run as optimized (Turbofan) code.
+// Each function writes its progress to `progress[0]`. When nothing ends it, each runs far past
+// the point where the test requests the termination (seconds or more; `smallArrays` about a
+// second), so that the call then returns instead of being terminated:
+// - `allocating`: a loop with an unknown iteration count that allocates an array per iteration;
+//   initializing the array's elements is a loop with a small iteration count and no stack check.
+// - `smallNest`: three loops with a small constant iteration count inside each other, with a
+//   cheap body: about 8e9 iterations with `lim` 2000.
+// - `smallArrays`: a loop with a small constant iteration count around `new Array(n)`, whose
+//   element initialization is a loop with an unknown iteration count and no stack check.
+// - `smallCalls`: a loop with a small constant iteration count around a builtin that scans an
+//   array of 4,194,304 elements (the builtin itself has no stack check): 701 scans with `lim` 700.
+// - `smallInside`: a loop with a small iteration count and no call, inside a loop with an unknown
+//   iteration count. This one keeps working when V8 removes the inner loop's check.
+// `lim` ends each loop early, so that the functions can be optimized after short calls. The
+// script's value is whether all functions run as optimized (Turbofan) code.
 constexpr kj::StringPtr LOOPS = R"(
   const progress = new Int32Array(globalThis.progressBuffer);
   const ring = [];
@@ -37,25 +48,59 @@ constexpr kj::StringPtr LOOPS = R"(
     }
     return n;
   }
-  function nested(n) {
+  function smallNest(lim) {
     let sum = 0;
-    for (let j = 0; j < 3; j++) {
-      for (let i = 0; i < n; i++) {
-        sum = (sum + i) | 0;
-        progress[0] = i;
+    for (let i = 0; i < 4999; i++) {
+      if (i > lim) break;
+      for (let j = 0; j < 4999; j++) {
+        if (j > lim) break;
+        for (let k = 0; k < 4999; k++) {
+          if (k > lim) break;
+          sum = (sum + k) | 0;
+        }
+        progress[0] = i * 5000 + j;
       }
     }
     return sum;
   }
+  function smallArrays(n, lim) {
+    for (let i = 0; i < 4999; i++) {
+      if (i > lim) break;
+      ring[i & 15] = new Array(n);
+      progress[0] = i;
+    }
+    return n;
+  }
+  const scanned = new Array(1 << 22).fill(0);
+  function smallCalls(lim) {
+    let found = 0;
+    for (let i = 0; i < 4999; i++) {
+      if (i > lim) break;
+      found += scanned.indexOf(1);
+      progress[0] = i;
+    }
+    return found;
+  }
+  function smallInside(n) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < 100; k++) {
+        sum = (sum + k) | 0;
+      }
+      progress[0] = i;
+    }
+    return sum;
+  }
   let optimized = true;
-  for (const f of [allocating, nested]) {
+  for (const f of [allocating, smallNest, smallArrays, smallCalls, smallInside]) {
     %PrepareFunctionForOptimization(f);
-    f(10);
-    f(10);
+    f(10, 10);
+    f(10, 10);
     %OptimizeFunctionOnNextCall(f);
-    f(10);
+    f(10, 10);
     optimized = optimized && %ActiveTierIsTurbofan(f);
   }
+
   optimized;
 )"_kj;
 
@@ -66,9 +111,10 @@ enum class Request {
   FROM_THREAD,
 };
 
-// Runs `call` after LOOPS and requests termination while it runs. Without a stack check in the
-// running loop the call goes on to its end: each call is sized to run for seconds.
-void expectTerminated(kj::StringPtr call, Request request) {
+// Runs `call` after LOOPS and requests termination while it runs (from another thread: once
+// `progress[0]` passed `threshold`). Without a stack check in the running loop the call goes on
+// to its end.
+void expectTerminated(kj::StringPtr call, Request request, int32_t threshold = 100000) {
   Evaluator<LoopContext, LoopIsolate> e(v8System);
   e.getIsolate().runInLockScope([&](LoopIsolate::Lock& lock) {
     JSG_WITHIN_CONTEXT_SCOPE(lock,
@@ -109,7 +155,7 @@ void expectTerminated(kj::StringPtr call, Request request) {
           // Terminate once the optimized loop has run a while, or give up after 30 seconds.
           auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
           while (!done.load() && std::chrono::steady_clock::now() < deadline) {
-            if (std::atomic_ref<int32_t>(*progress).load(std::memory_order_relaxed) > 100000) {
+            if (std::atomic_ref<int32_t>(*progress).load(std::memory_order_relaxed) > threshold) {
               isolate->TerminateExecution();
               return;
             }
@@ -146,8 +192,20 @@ KJ_TEST("a termination from another thread ends an optimized loop that allocates
   expectTerminated("allocating(4000000)"_kj, Request::FROM_THREAD);
 }
 
-KJ_TEST("a termination from another thread ends an optimized loop inside a short loop") {
-  expectTerminated("nested(1000000000)"_kj, Request::FROM_THREAD);
+KJ_TEST("a termination from another thread ends an optimized nest of short loops") {
+  expectTerminated("smallNest(2000)"_kj, Request::FROM_THREAD);
+}
+
+KJ_TEST("a termination from another thread ends an optimized short loop that allocates arrays") {
+  expectTerminated("smallArrays(16000, 5000)"_kj, Request::FROM_THREAD, 100);
+}
+
+KJ_TEST("a termination from another thread ends an optimized short loop of long builtin calls") {
+  expectTerminated("smallCalls(700)"_kj, Request::FROM_THREAD, 100);
+}
+
+KJ_TEST("a termination from another thread ends an optimized loop around a short loop") {
+  expectTerminated("smallInside(1000000000)"_kj, Request::FROM_THREAD);
 }
 
 }  // namespace

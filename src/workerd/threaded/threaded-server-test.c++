@@ -4639,15 +4639,11 @@ KJ_TEST("a retaining loop of pretenured objects ends as MEMORY (old-generation o
   }
 }
 
-// A loop that calls no JavaScript function and retains nothing, under a CPU limit long enough for
-// V8 to optimize it on the stack: the limit's termination must end the optimized loop, long before
-// the loop's own end (seconds).
-KJ_TEST("a CPU limit ends an optimized loop that allocates arrays without keeping them") {
-  constexpr kj::StringPtr code =
-      "(function() { let last; for (let i = 0; i < 4000000; i++) last = new Array(4096).fill(7);"
-      " return last.length; })()"_kj;
+// Runs `code` under a CPU limit of `cpuMs` and expects the limit's termination to end it.
+void expectCpuLimitEnds(kj::StringPtr label, kj::StringPtr code, uint32_t cpuMs) {
   initializeV8();
-  IsolateLimits limits(500, 128, kj::str("\"workerId\":\"a/optimized-loop\","), nullptr, newGroup());
+  IsolateLimits limits(
+      cpuMs, 128, kj::str("\"workerId\":\"a/optimized-loop\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4662,18 +4658,55 @@ KJ_TEST("a CPU limit ends an optimized loop that allocates arrays without keepin
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 500, 128, limits.identity);
+      isolate, cause, limits.memoryState, limits.memory, 0, cpuMs, 128, limits.identity);
   v8::TryCatch caught(isolate);
   auto started = std::chrono::steady_clock::now();
   auto result = script->Run(context);
   auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - started)
                        .count();
-  fprintf(stdout, "OPTIMIZED_LOOP_CPU elapsedMs=%lld\n", static_cast<long long>(elapsedMs));
-  KJ_EXPECT(result.IsEmpty() && caught.HasTerminated(), elapsedMs);
-  KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()), elapsedMs);
+  fprintf(stdout, "OPTIMIZED_LOOP_CPU case=%s elapsedMs=%lld\n", label.cStr(),
+      static_cast<long long>(elapsedMs));
+  KJ_EXPECT(result.IsEmpty() && caught.HasTerminated(), label, elapsedMs);
+  KJ_EXPECT(cause.load() == LimitCause::CPU, label, unsigned(cause.load()), elapsedMs);
   caught.Reset();
   execution.finish();
+}
+
+// A loop that calls no JavaScript function and retains nothing, under a CPU limit long enough for
+// V8 to optimize it on the stack: the limit's termination must end the optimized loop, long before
+// the loop's own end (seconds).
+KJ_TEST("a CPU limit ends an optimized loop that allocates arrays without keeping them") {
+  expectCpuLimitEnds("allocating"_kj,
+      "(function() { let last; for (let i = 0; i < 4000000; i++) last = new Array(4096).fill(7);"
+      " return last.length; })()"_kj,
+      500);
+}
+
+// Three loops with a small constant iteration count inside each other, with a cheap body, run as
+// optimized code after 2,000 short calls: the CPU limit's termination must end the nest, which
+// runs for about 20 seconds without it. (The warm-up counts calls: outside a request,
+// Date.now() is always 0.)
+KJ_TEST("a CPU limit ends an optimized nest of short loops") {
+  expectCpuLimitEnds("smallNest"_kj, R"(
+    function smallNest(lim) {
+      let sum = 0;
+      for (let i = 0; i < 4999; i++) {
+        if (i > lim) break;
+        for (let j = 0; j < 4999; j++) {
+          if (j > lim) break;
+          for (let k = 0; k < 4999; k++) {
+            if (k > lim) break;
+            sum = (sum + k) | 0;
+          }
+        }
+      }
+      return sum;
+    }
+    for (let n = 0; n < 2000; n++) smallNest(20);
+    smallNest(2600);
+  )"_kj,
+      1000);
 }
 
 KJ_TEST("resizable growth is charged at a settled host boundary") {
