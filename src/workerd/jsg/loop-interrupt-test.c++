@@ -23,9 +23,10 @@ struct LoopContext: public Object, public ContextGlobal {
 };
 JSG_DECLARE_ISOLATE_TYPE(LoopIsolate, LoopContext);
 
-// Each function writes its progress to `progress[0]`. When nothing ends it, each runs far past
-// the point where the test requests the termination (seconds or more; `smallArrays` about a
-// second), so that the call then returns instead of being terminated:
+// Each function writes its progress to `progress[0]` (`wasmProgress[0]` for the WebAssembly one).
+// When nothing ends it, each runs far past the point where the test requests the termination
+// (seconds or more; `smallArrays` about a second), so that the call then returns instead of being
+// terminated:
 // - `allocating`: a loop with an unknown iteration count that allocates an array per iteration;
 //   initializing the array's elements is a loop with a small iteration count and no stack check.
 // - `smallNest`: three loops with a small constant iteration count inside each other, with a
@@ -36,6 +37,7 @@ JSG_DECLARE_ISOLATE_TYPE(LoopIsolate, LoopContext);
 //   array of 4,194,304 elements (the builtin itself has no stack check): 701 scans with `lim` 700.
 // - `smallInside`: a loop with a small iteration count and no call, inside a loop with an unknown
 //   iteration count. This one keeps working when V8 removes the inner loop's check.
+// - `wasmNest`: `smallNest` in WebAssembly.
 // `lim` ends each loop early, so that the functions can be optimized after short calls. The
 // script's value is whether all functions run as optimized (Turbofan) code.
 constexpr kj::StringPtr LOOPS = R"(
@@ -101,6 +103,31 @@ constexpr kj::StringPtr LOOPS = R"(
     optimized = optimized && %ActiveTierIsTurbofan(f);
   }
 
+  // (module
+  //   (memory (export "memory") 1)
+  //   (func (export "nest") (param $lim i32) (result i32) (local $i i32) (local $j i32)
+  //       (local $k i32) (local $sum i32)
+  //     ;; Each loop, in the form whose iteration count V8 computes (the header's branch stays
+  //     ;; in the loop when its condition holds):
+  //     ;; (block (loop (if (i32.lt_s $x 4999) (then (br_if 2 (i32.gt_s $x $lim))
+  //     ;;   ...body... (local.set $x (i32.add $x 1)) (br 1)))))
+  //     ;; $i's body: $j = 0, $j's loop. $j's body: $k = 0, $k's loop, then
+  //     ;; (i32.store (i32.const 0) (i32.add (i32.mul $i 5000) $j)). $k's body: $sum += $k.
+  //     (local.get $sum)))
+  const wasm = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 17, 2,
+    4, 110, 101, 115, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 10, 131, 1, 1, 128, 1, 1, 4,
+    127, 2, 64, 3, 64, 32, 1, 65, 135, 39, 72, 4, 64, 32, 1, 32, 0, 74, 13, 2, 65, 0, 33, 2, 2, 64,
+    3, 64, 32, 2, 65, 135, 39, 72, 4, 64, 32, 2, 32, 0, 74, 13, 2, 65, 0, 33, 3, 2, 64, 3, 64, 32,
+    3, 65, 135, 39, 72, 4, 64, 32, 3, 32, 0, 74, 13, 2, 32, 4, 32, 3, 106, 33, 4, 32, 3, 65, 1, 106,
+    33, 3, 12, 1, 11, 11, 11, 65, 0, 32, 1, 65, 136, 39, 108, 32, 2, 106, 54, 2, 0, 32, 2, 65, 1,
+    106, 33, 2, 12, 1, 11, 11, 11, 32, 1, 65, 1, 106, 33, 1, 12, 1, 11, 11, 11, 32, 4, 11
+  ])));
+  const wasmProgress = new Int32Array(wasm.exports.memory.buffer, 0, 1);
+  const wasmNest = wasm.exports.nest;
+  wasmNest(10);
+  %WasmTierUpFunction(wasmNest);
+  optimized = optimized && %IsTurboFanFunction(wasmNest);
   optimized;
 )"_kj;
 
@@ -111,10 +138,11 @@ enum class Request {
   FROM_THREAD,
 };
 
-// Runs `call` after LOOPS and requests termination while it runs (from another thread: once
-// `progress[0]` passed `threshold`). Without a stack check in the running loop the call goes on
-// to its end.
-void expectTerminated(kj::StringPtr call, Request request, int32_t threshold = 100000) {
+// Runs `call` after LOOPS and requests termination while it runs (from another thread: once the
+// first element of the Int32Array named `progressView` passed `threshold`). Without a stack check
+// in the running loop the call goes on to its end.
+void expectTerminated(kj::StringPtr call, Request request, int32_t threshold = 100000,
+    kj::StringPtr progressView = "progress"_kj) {
   Evaluator<LoopContext, LoopIsolate> e(v8System);
   e.getIsolate().runInLockScope([&](LoopIsolate::Lock& lock) {
     JSG_WITHIN_CONTEXT_SCOPE(lock,
@@ -122,14 +150,19 @@ void expectTerminated(kj::StringPtr call, Request request, int32_t threshold = 1
       auto* isolate = js.v8Isolate;
       auto context = js.v8Context();
       auto buffer = v8::SharedArrayBuffer::New(isolate, sizeof(int32_t));
-      auto* progress = static_cast<int32_t*>(buffer->GetBackingStore()->Data());
       KJ_ASSERT(
           check(context->Global()->Set(context, v8StrIntern(isolate, "progressBuffer"_kj), buffer)));
       auto run = [&](kj::StringPtr code) {
         auto script = check(v8::Script::Compile(context, jsg::v8Str(isolate, code)));
         return script->Run(context);
       };
+      // Compiling the WebAssembly module needs code generation to be allowed.
+      js.setAllowEval(true);
       KJ_ASSERT(check(run(LOOPS))->BooleanValue(isolate), "the loops were not optimized");
+      js.setAllowEval(false);
+      auto view = check(run(progressView)).As<v8::Int32Array>();
+      auto* progress = reinterpret_cast<int32_t*>(
+          static_cast<kj::byte*>(view->Buffer()->Data()) + view->ByteOffset());
 
       struct Collections {
         v8::Isolate* isolate;
@@ -206,6 +239,10 @@ KJ_TEST("a termination from another thread ends an optimized short loop of long 
 
 KJ_TEST("a termination from another thread ends an optimized loop around a short loop") {
   expectTerminated("smallInside(1000000000)"_kj, Request::FROM_THREAD);
+}
+
+KJ_TEST("a termination from another thread ends an optimized WebAssembly nest of short loops") {
+  expectTerminated("wasmNest(2000)"_kj, Request::FROM_THREAD, 100000, "wasmProgress"_kj);
 }
 
 }  // namespace
