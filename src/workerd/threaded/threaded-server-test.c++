@@ -4929,6 +4929,24 @@ KJ_TEST("the budget's page allocator defines each virtual function of V8's PageA
   KJ_EXPECT(declared == defined, joined(declared).c_str(), joined(defined).c_str());
 }
 
+// page-allocator-virtuals.awk reads each form of declaration in its fixture: after an attribute
+// or a macro, a return type on its own line, overloads, bodies, default arguments with braces,
+// two on one line; it skips comments, nested classes, the destructor, other classes. The
+// refused inputs (page-allocator-virtuals-refused.txt) each made it fail, or this would not build.
+#include "workerd/threaded/page-allocator-virtuals-refused.inc"
+KJ_TEST("page-allocator-virtuals.awk reads each form of declaration") {
+  constexpr const char* READ[] = {
+#include "workerd/threaded/page-allocator-virtuals-fixture.inc"
+  };
+  std::vector<std::string> read(std::begin(READ), std::end(READ));
+  std::vector<std::string> expected = {"Plain", "AfterMacro", "AfterAttribute",
+    "ReturnTypeOnItsOwnLine", "Overloaded", "Overloaded", "WithBody", "BracedDefault", "Private",
+    "First", "SecondOnTheSameLine"};
+  std::string text;
+  for (auto& name: read) text += name + " ";
+  KJ_EXPECT(read == expected, text.c_str());
+}
+
 // The runtime can hold a buffer past its isolate (a backing store kept by native code). Its pages
 // are freed when the last reference goes, on any thread; the budget and the isolate group's
 // sandbox stay alive until then, and the charge returns to the process reservation.

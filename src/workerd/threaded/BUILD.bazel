@@ -186,11 +186,48 @@ genrule(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
+# What the script prints for a fixture with each form of declaration it must read; the test
+# compares it with the expected names.
+genrule(
+    name = "page-allocator-virtuals-fixture-gen",
+    testonly = True,
+    srcs = [
+        "page-allocator-virtuals.awk",
+        "page-allocator-virtuals-fixture.txt",
+    ],
+    outs = ["page-allocator-virtuals-fixture.inc"],
+    cmd = "awk -f $(location page-allocator-virtuals.awk) $(location page-allocator-virtuals-fixture.txt) > $@",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The script must fail on each input it cannot read completely; this rule, and so the test that
+# includes its output, fails to build if the script accepts one of them.
+genrule(
+    name = "page-allocator-virtuals-refused-gen",
+    testonly = True,
+    srcs = [
+        "page-allocator-virtuals.awk",
+        "page-allocator-virtuals-refused.txt",
+    ],
+    outs = ["page-allocator-virtuals-refused.inc"],
+    cmd = "awk -v dir=$(@D) '/^----$$/ { n++; next } { print > (dir \"/refused-\" n+0 \".txt\") }' " +
+          "$(location page-allocator-virtuals-refused.txt) && " +
+          "for f in $(@D)/refused-*.txt; do " +
+          "if awk -f $(location page-allocator-virtuals.awk) $$f > /dev/null 2>&1; then " +
+          "echo \"page-allocator-virtuals.awk accepted $$f\" >&2; exit 1; fi; done && " +
+          "rm $(@D)/refused-*.txt && echo '// page-allocator-virtuals.awk refused each input' > $@",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
 wd_cc_library(
     name = "page-allocator-virtuals",
     testonly = True,
     target_compatible_with = ["@platforms//os:linux"],
-    textual_hdrs = [":page-allocator-virtuals-gen"],
+    textual_hdrs = [
+        ":page-allocator-virtuals-fixture-gen",
+        ":page-allocator-virtuals-gen",
+        ":page-allocator-virtuals-refused-gen",
+    ],
 )
 
 kj_test(

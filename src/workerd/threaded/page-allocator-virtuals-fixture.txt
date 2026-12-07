@@ -1,0 +1,47 @@
+// Input for page-allocator-virtuals.awk: each form of declaration it must read. The test
+// "page-allocator-virtuals.awk reads each form of declaration" lists what it must print.
+namespace fixture {
+
+class Other {
+ public:
+  virtual void InAnotherClass() = 0;
+};
+
+class PageAllocator {
+ public:
+  virtual ~PageAllocator() = default;
+  virtual size_t Plain() = 0;
+  V8_WARN_UNUSED_RESULT virtual void* AfterMacro(size_t length) = 0;
+  [[nodiscard]] virtual bool AfterAttribute() = 0;
+  virtual
+  void*
+  ReturnTypeOnItsOwnLine(void* address,
+                         size_t length) = 0;
+  virtual bool Overloaded(void* address) = 0;
+  virtual bool Overloaded(size_t length, bool flag) { return flag; }
+  virtual bool WithBody(void* address, size_t length) {
+    if (length == 0) { return true; }
+    return false;
+  }
+  virtual bool BracedDefault(Hint hint = {}, const char* text = "a;{") = 0;
+  // virtual bool InLineComment() = 0;
+  /* virtual bool InBlockComment() = 0;
+     virtual bool InBlockCommentToo() = 0; */
+  bool NotVirtual(); /* virtual */
+  class Nested {
+   public:
+    virtual ~Nested() = default;
+    virtual void InNestedClass() = 0;
+  };
+  enum Permission { kNoAccess, kRead };
+  int field_ = 0;
+  bool braced_{false};
+#if defined(V8_SOMETHING)
+#endif
+ private:
+  virtual size_t
+  Private() const = 0;
+  virtual void First() = 0; virtual void SecondOnTheSameLine() = 0;
+};
+
+}  // namespace fixture
