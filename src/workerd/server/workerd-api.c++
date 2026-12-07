@@ -173,7 +173,9 @@ struct WorkerdApi::Impl final {
       kj::Own<JsgIsolateObserver> observerParam,
       api::MemoryCacheProvider& memoryCacheProvider,
       const PythonConfig& pythonConfig = defaultConfig,
-      kj::Maybe<jsg::SnapshotConfig> snapshotConfig = kj::none)
+      kj::Maybe<jsg::SnapshotConfig> snapshotConfig = kj::none,
+      kj::Own<jsg::ExternalStringAllocator> externalStringAllocator =
+          jsg::defaultExternalStringAllocator())
       : features(capnp::clone(featuresParam)),
         extensions(extensionsParam),
         observer(kj::atomicAddRef(*observerParam)),
@@ -181,7 +183,7 @@ struct WorkerdApi::Impl final {
             group,
             Configuration(*this),
             kj::mv(observerParam),
-            jsg::defaultExternalStringAllocator(),
+            kj::mv(externalStringAllocator),
             kj::mv(createParams),
             /*instantiateTypeWrapper=*/true,
             kj::mv(snapshotConfig)),
@@ -212,7 +214,8 @@ WorkerdApi::WorkerdApi(jsg::V8System& v8System,
     const PythonConfig& pythonConfig,
     kj::Array<Worker::Api::InboundListener> inboundListeners,
     kj::Maybe<jsg::SnapshotConfig> snapshotConfig,
-    kj::Maybe<const EmbedderBootstrap&> embedderBootstrap)
+    kj::Maybe<const EmbedderBootstrap&> embedderBootstrap,
+    kj::Own<jsg::ExternalStringAllocator> externalStringAllocator)
     : impl(kj::heap<Impl>(v8System,
           features,
           extensions,
@@ -221,7 +224,8 @@ WorkerdApi::WorkerdApi(jsg::V8System& v8System,
           kj::mv(observer),
           memoryCacheProvider,
           pythonConfig,
-          kj::mv(snapshotConfig))),
+          kj::mv(snapshotConfig),
+          kj::mv(externalStringAllocator))),
       inboundListeners(kj::mv(inboundListeners)),
       embedderBootstrap(embedderBootstrap) {}
 WorkerdApi::~WorkerdApi() noexcept(false) {}

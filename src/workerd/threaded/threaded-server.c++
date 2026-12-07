@@ -1860,6 +1860,37 @@ struct CpuExecution {
   }
 };
 
+// The characters of the strings an isolate copies for itself (jsg::copyToExternalOneByteString()
+// and its two-byte form: the new module registry's copy of each module's source). They are the
+// Worker's memory as an ArrayBuffer's store is: charged when they are allocated, refused where a
+// store of their size would be, and given back when V8 disposes of the string. The strings over
+// storage the process keeps (built-in sources, the per-isolate bootstrap's) take nothing from
+// here. V8 does not collect and retry after a refusal, as it does for a store: copyToExternal*
+// throws at once. A refused copy that the limit could hold decides nothing and leaves nothing
+// pending; one larger than the whole limit decides MEMORY at once, as a store that large does. V8
+// disposes of the strings as it disposes of the isolate, so the allocator keeps the budget.
+class BudgetStringAllocator final: public jsg::ExternalStringAllocator {
+ public:
+  explicit BudgetStringAllocator(std::shared_ptr<MemoryBudget> budget): budget(std::move(budget)) {}
+  void *allocate(size_t size) override {
+    if (!budget->reserve(size)) {
+      // Nothing retries a refused copy.
+      budget->clearRefusal();
+      return nullptr;
+    }
+    auto *result = ::operator new(size, std::nothrow);
+    if (result == nullptr) budget->releaseExternal(size);
+    return result;
+  }
+  void deallocate(void *pointer, size_t size) override {
+    ::operator delete(pointer);
+    budget->releaseExternal(size);
+  }
+
+ private:
+  std::shared_ptr<MemoryBudget> budget;
+};
+
 struct IsolateLimits final: IsolateLimitEnforcer {
   // `group` is the group the isolate is created in (tryNewIsolateGroup()).
   IsolateLimits(uint32_t cpuMs,
@@ -1894,6 +1925,10 @@ struct IsolateLimits final: IsolateLimitEnforcer {
       params.array_buffer_allocator_shared = memory;
     }
     return params;
+  }
+  // For the strings the isolate copies for itself (BudgetStringAllocator).
+  kj::Own<jsg::ExternalStringAllocator> newExternalStringAllocator() {
+    return kj::heap<BudgetStringAllocator>(memory);
   }
   bool allowsV8LoadingMode() const override { return false; }
 
@@ -7134,7 +7169,8 @@ struct ThreadedServer {
     }
     auto api = kj::heap<server::WorkerdApi>(v8, flags.asReader(),
         capnp::List<server::config::Extension>::Reader(), limits->getCreateParams(), group,
-        kj::mv(jsgObserver), slot.cache, python);
+        kj::mv(jsgObserver), slot.cache, python, nullptr, kj::none, kj::none,
+        limits->newExternalStringAllocator());
     auto name = kj::str(text(descriptor, "workerId"), "@", text(descriptor, "versionId"));
     // Declared before the isolate so that a load that fails tears its Worker down in this scope.
     kj::Maybe<FatalInvocation> fatal;

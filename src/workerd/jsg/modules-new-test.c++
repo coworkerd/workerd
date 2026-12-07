@@ -879,7 +879,7 @@ class RecordingExternalStringAllocator final: public ExternalStringAllocator {
     allocated.add(kj::arrayPtr(static_cast<const char*>(ptr), size));
     return ptr;
   }
-  void deallocate(void* ptr) override {
+  void deallocate(void* ptr, size_t) override {
     operator delete(ptr);
   }
 

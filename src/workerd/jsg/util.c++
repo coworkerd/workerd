@@ -1133,7 +1133,7 @@ class DefaultExternalStringAllocator final: public ExternalStringAllocator {
   void* allocate(size_t size) override {
     return operator new(size);
   }
-  void deallocate(void* ptr) override {
+  void deallocate(void* ptr, size_t) override {
     operator delete(ptr);
   }
 };
@@ -1297,7 +1297,7 @@ class AllocatedExternString final: public Type {
       : allocator(allocator),
         chars(chars) {}
   ~AllocatedExternString() noexcept(true) {
-    allocator.deallocate(chars.begin());
+    allocator.deallocate(chars.begin(), chars.size() * sizeof(Data));
   }
   KJ_DISALLOW_COPY_AND_MOVE(AllocatedExternString);
 
@@ -1319,7 +1319,10 @@ v8::Local<v8::String> copyToExternalString(Lock& js, kj::ArrayPtr<const Data> bu
 
   auto& allocator = IsolateBase::from(js.v8Isolate).getExternalStringAllocator();
   auto* chars = static_cast<Data*>(allocator.allocate(buf.size() * sizeof(Data)));
-  JSG_REQUIRE(chars != nullptr, RangeError, "String allocation failed");
+  if (chars == nullptr) {
+    // Not JSG_REQUIRE(chars != nullptr): a failed check prints its operands, a char* as a string.
+    JSG_FAIL_REQUIRE(RangeError, "String allocation failed");
+  }
   memcpy(chars, buf.begin(), buf.size() * sizeof(Data));
   // We are passing this to V8, which will `delete` it when the external string is garbage
   // collected, so we use a plain `new` here.

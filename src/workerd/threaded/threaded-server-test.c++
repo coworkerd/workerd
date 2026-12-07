@@ -5168,6 +5168,232 @@ KJ_TEST("an external string is not charged to the process twice") {
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
+// Loads `source` as a Worker's one module with a 128 MiB limit.
+kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::StringPtr source) {
+  JsonDoc descriptor(kj::str(R"({"workerId":"test/source","versionId":"v1",
+      "mainModule":"index.js","compatibilityDate":"2026-11-01","memoryLimitMiB":128,"contentHash":")",
+      digest(source.asBytes()).c_str(), "\"}"));
+  slot.reservation = std::make_shared<ResourceReservation>(server.resources, 128);
+  KJ_REQUIRE(slot.reservation->registerPreparation());
+  return kj::runCatchingExceptions(
+      [&] { slot.worker = server.compile(slot, descriptor.get(), source); });
+}
+
+// A Worker's isolate copies strings into its own memory through the budget's string allocator
+// (the new module registry copies module sources so): a string copied in a loaded Worker's
+// isolate is in the Worker's count, and in its process reservation, as soon as it is made.
+KJ_TEST("a string copied in a loaded Worker's isolate is charged to the Worker as it is made") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  Slot slot;
+  KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj) == kj::none);
+  auto& memory = *slot.limits->memory;
+  const auto before = memory.external.load();
+  const auto owned = slot.reservation->ownedExternal;
+  auto text = kj::heapArray<char>(8ull << 20);
+  memset(text.begin(), 'x', text.size());
+  auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
+  worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+    auto& js = static_cast<jsg::Lock&>(lock);
+    v8::HandleScope handles(lock.getIsolate());
+    v8::Context::Scope context(lock.getContext());
+    KJ_EXPECT(jsg::copyToExternalOneByteString(js, text.asPtr())->Length() == text.size());
+    KJ_EXPECT(memory.external.load() == before + text.size(), memory.external.load(), before);
+    KJ_EXPECT(slot.reservation->ownedExternal == owned + text.size(),
+        slot.reservation->ownedExternal, owned);
+  });
+}
+
+// The isolate's own start makes external strings too, the per-isolate bootstrap's sources among
+// them, over storage the process keeps. They are not the Worker's: after a Worker with an empty
+// module has loaded, nothing is charged to it.
+KJ_TEST("an empty Worker's load charges it no external string") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  Slot slot;
+  KJ_REQUIRE(loadModule(server, slot, ""_kj) == kj::none);
+  KJ_EXPECT(slot.limits->memory->external.load() == 0, slot.limits->memory->external.load());
+  KJ_EXPECT(slot.reservation->ownedExternal == 0, slot.reservation->ownedExternal);
+}
+
+// A copied string is charged for the bytes its characters take, two for each of a two-byte string,
+// and given back when V8 disposes of it, at a full collection that finds it dropped. V8 scans the
+// collecting thread's stack conservatively when it collects the C++ heap: a word left on that
+// stack that points at a string's wrapper keeps the string through that collection, and its charge
+// with it. So the test makes the strings on another thread and collects them on this one.
+KJ_TEST("a copied string is charged as it is made and given back once dropped and collected") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/copied-strings\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  auto oneByte = kj::heapArray<char>(16ull << 20);
+  memset(oneByte.begin(), 'x', oneByte.size());
+  auto twoByte = kj::heapArray<uint16_t>(8ull << 20);
+  for (auto& unit: twoByte) unit = 0x20ac;
+  const auto before = limits.memory->external.load();
+  const auto owned = reservation->ownedExternal;
+  // Read on the other thread, checked on this one, whose failures the test sees.
+  bool lengths = false;
+  uint64_t charged = 0, ownedThen = 0;
+  std::thread([&] {
+    isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+      limits.customizeIsolate(lock.v8Isolate);
+      v8::HandleScope handles(lock.v8Isolate);
+      auto context = v8::Context::New(lock.v8Isolate);
+      v8::Context::Scope inContext(context);
+      auto first = jsg::copyToExternalOneByteString(lock, oneByte.asPtr());
+      auto second = jsg::copyToExternalTwoByteString(lock, twoByte.asPtr());
+      lengths = first->Length() == oneByte.size() && second->Length() == twoByte.size();
+      charged = limits.memory->external.load();
+      ownedThen = reservation->ownedExternal;
+    });
+  }).join();
+  KJ_EXPECT(lengths);
+  KJ_EXPECT(charged == before + (32ull << 20), charged, before);
+  KJ_EXPECT(ownedThen == owned + (32ull << 20), ownedThen, owned);
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock&) {
+    limits.memory->settleObservation(limits.memory->external.load());
+  });
+  KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+}
+
+// A 40 MiB string beside a live 40 MiB ArrayBuffer under a 64 MiB limit: the budget refuses the
+// copy, which makes no string and charges nothing, and the isolate goes on.
+KJ_TEST("a copied string the budget refuses makes no string and is not charged") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/refused-string\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 40ull << 20));
+    auto text = kj::heapArray<char>(40ull << 20);
+    memset(text.begin(), 'x', text.size());
+    const auto before = limits.memory->external.load();
+    const auto owned = reservation->ownedExternal;
+    const auto refusals = limits.memory->allocationRefusals;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(limits.memory->allocationRefusals == refusals + 1, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    // The refusal reaches the caller as an exception it can catch, a RangeError in JavaScript. A
+    // copy that the limit could hold decides nothing; one larger than the whole limit decides
+    // MEMORY (a test below).
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(refused).getDescription() ==
+            "jsg.RangeError: String allocation failed",
+        KJ_REQUIRE_NONNULL(refused).getDescription());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    // A copy that fits is made and charged.
+    {
+      v8::HandleScope temporary(v8Isolate);
+      KJ_EXPECT(jsg::copyToExternalOneByteString(lock, text.first(1ull << 20))->Length() ==
+          (1ull << 20));
+      KJ_EXPECT(limits.memory->external.load() == before + (1ull << 20),
+          limits.memory->external.load(), before);
+    }
+  });
+}
+
+// The refused copy of the test above leaves nothing pending: nothing retries it, so neither the
+// full collections after it nor a settle decide with its size still wanted.
+KJ_TEST("a copied string the budget refuses leaves nothing pending") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/refused-string-pending\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 40ull << 20));
+    auto text = kj::heapArray<char>(40ull << 20);
+    memset(text.begin(), 'x', text.size());
+    const auto refusals = limits.memory->allocationRefusals;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(refused != kj::none);
+    KJ_EXPECT(limits.memory->allocationRefusals == refusals + 1, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->refusedSize.load() == 0, limits.memory->refusedSize.load());
+    // Full collections with no reservation between them. With the refused size still wanted, the
+    // second would decide MEMORY: 40 MiB live and 40 MiB wanted do not fit in 64.
+    const auto external = limits.memory->external.load();
+    unsigned full = 0;
+    v8::Isolate::GCCallbackWithData countFull =
+        [](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+      if (type == v8::kGCTypeMarkSweepCompact) ++*static_cast<unsigned*>(data);
+    };
+    v8Isolate->AddGCEpilogueCallback(countFull, &full);
+    v8Isolate->LowMemoryNotification();
+    v8Isolate->LowMemoryNotification();
+    v8Isolate->RemoveGCEpilogueCallback(countFull, &full);
+    KJ_EXPECT(full >= 2, full);
+    KJ_EXPECT(limits.memory->external.load() == external, limits.memory->external.load(), external);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    // A settle that a later collection asks for decides on what is live, which fits.
+    const auto settles = limits.memory->settles;
+    limits.memory->settleObservation(limits.memory->external.load());
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    v8Isolate->CancelTerminateExecution();
+  });
+}
+
+// A copy larger than the whole limit is refused as a store that large is: no collection can make it
+// fit, so the budget decides MEMORY at once. The copy makes no string and charges nothing.
+KJ_TEST("a copied string larger than the whole limit makes no string and decides MEMORY") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 16);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 16, kj::str("\"workerId\":\"a/oversized-string\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    auto text = kj::heapArray<char>((16ull << 20) + 1);
+    memset(text.begin(), 'x', text.size());
+    const auto before = limits.memory->external.load();
+    const auto owned = reservation->ownedExternal;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(refused != kj::none);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    v8Isolate->CancelTerminateExecution();
+  });
+}
+
 // A WebAssembly memory takes its pages from the budget's page allocator, as a resizable buffer
 // does: each commit is charged, and refused where an allocation of its bytes would be. A loop that
 // grows one past the limit ends at the commit that would pass it, whether it grows the memory
