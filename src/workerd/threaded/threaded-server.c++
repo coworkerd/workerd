@@ -1086,14 +1086,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   size_t MaxAllocationSize() const override {
     return server::sandboxMaxAllocationSize(inner->MaxAllocationSize());
   }
-  // V8 takes the pages of a buffer that JavaScript resizes in place from here (V8 patch 0059);
-  // WebAssembly memories keep V8's own page allocator and are charged through V8's estimate.
+  // V8 takes the pages of a buffer that JavaScript resizes in place (V8 patch 0059) and of a
+  // WebAssembly memory (V8 patch 0061) from here.
   v8::PageAllocator *GetPageAllocator() override {
     return &resizablePages;
   }
   // A buffer that JavaScript resizes in place reserves its largest size as inaccessible pages
-  // and commits a prefix of them as it grows, without Allocate(). Each commit is charged here
-  // like an allocation of the bytes it adds, and refused where that allocation would be refused;
+  // and commits a prefix of them as it grows, without Allocate(); so does a WebAssembly memory,
+  // whose guard regions, if it has any, stay inaccessible. Each commit is charged here like an
+  // allocation of the bytes it adds, and refused where that allocation would be refused;
   // decommitting or freeing the pages returns their charge. The pages come from the inner
   // allocator's page allocator, the one V8 uses otherwise.
   //
@@ -1102,8 +1103,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // after the pages are accessible. A commit that starts past the end of the prefix, or outside
   // any region, would make pages accessible that no charge describes, and is refused: V8 commits
   // a buffer's pages from its start (backing-store.cc: TryAllocateAndPartiallyCommitMemory,
-  // ResizeInPlace, GrowInPlace). SetPermissions and RecommitPages follow the same rule, and the
-  // commits and decommits of one region run one at a time.
+  // ResizeInPlace, GrowInPlace, GrowWasmMemoryInPlace). SetPermissions and RecommitPages follow
+  // the same rule, and the commits and decommits of one region run one at a time.
   //
   // Lifetime and threads. V8 frees such a buffer when its last reference goes, which can be on a
   // sweeper thread, or on any thread after the isolate is gone when the runtime holds the buffer.
@@ -1112,7 +1113,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // for Free(). So the budget, this object, the inner allocator and the isolate group whose
   // sandbox holds the pages all outlive the last buffer. A free touches only the region table
   // (under `mutex`) and releaseExternal() (atomics and the reservation's own lock), never the
-  // isolate; a commit happens only in a resize on the isolate's thread.
+  // isolate; a commit happens only in a resize or a growth on the isolate's thread.
   //
   // Every virtual function of v8::PageAllocator (V8 15.9) is defined here, so none falls back to
   // a default of the base class; ENTRY_POINTS lists them, and a test compares that list with
@@ -1327,8 +1328,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::shared_ptr<ResourceReservation> reservation;
   // The isolate's memory count is its V8 heap, `external` (what this allocator and its page
   // allocator hold) and the other external memory: what V8 reports besides the ArrayBuffers its
-  // collector sweeps (otherExternal()). `heapUsed` and `lastOther` are the heap and the other
-  // external memory as the last observation (an epilogue or observe()) read them, `heap` their sum.
+  // collector sweeps and its estimates of WebAssembly memories (otherExternal()). `heapUsed` and
+  // `lastOther` are the heap and the other external memory as the last observation (an epilogue
+  // or observe()) read them, `heap` their sum.
   std::atomic<uint64_t> external{0}, heap{0};
   std::atomic<uint64_t> heapUsed{0}, lastOther{0};
   std::atomic<uint64_t> peakUsedBytes{0};
@@ -1369,14 +1371,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   uint64_t settles = 0;
 #endif
   // The external memory V8 reports besides the backing stores of the ArrayBuffers its collector
-  // sweeps, which are in `external` when this allocator holds them: the embedder's own adjustments
-  // and, through V8's estimate, WebAssembly memories. V8's counters are read on the thread that
-  // holds the isolate's lock; any other thread gets the value the last observation read.
+  // sweeps and its estimates of WebAssembly memories, whose bytes are in `external` when this
+  // allocator and its page allocator hold them: the embedder's own adjustments, among others.
+  // V8's counters are read on the thread that holds the isolate's lock; any other thread gets the
+  // value the last observation read.
   uint64_t otherExternal() {
     if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) return lastOther.load();
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    auto swept = isolate->GetArrayBufferExternalMemory();
-    return total > swept ? total - swept : 0;
+    auto counted =
+        isolate->GetArrayBufferExternalMemory() + isolate->GetWasmMemoryExternalMemory();
+    return total > counted ? total - counted : 0;
   }
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
@@ -1564,9 +1568,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     // The collections of a settle only record: the settle decides after them.
     if (processPressure() || settlingObservation) return;
-    // Young collections must retain the heap-only limit even during a refusal.
+    // Young collections must retain the heap-only limit even during a refusal. Like the count, it
+    // leaves out V8's estimates of WebAssembly memories, whose pages `external` holds.
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    auto backing = stats.external_memory();
+    auto backing = stats.external_memory() + isolate->GetWasmMemoryExternalMemory();
     auto independent = total > backing ? total - backing : 0;
     auto floor = used + independent;
     if (maximum != 0 && floor >= maximum) {

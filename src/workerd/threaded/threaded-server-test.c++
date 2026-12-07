@@ -4527,8 +4527,9 @@ void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::V
 }
 
 // How a shape's call ends. TERMINATED: by a termination, which JavaScript cannot catch.
-// CATCHABLE: a refused commit of a resizable buffer's pages reaches JavaScript as a RangeError,
-// which it could catch and go on from, while the MEMORY decision follows (issue 337).
+// CATCHABLE: a refused commit of the pages of a resizable buffer or of a WebAssembly memory
+// reaches JavaScript as a RangeError, which it could catch and go on from, while the MEMORY
+// decision follows (issue 337).
 enum class Ending { TERMINATED, CATCHABLE };
 
 void synchronousGrowthComponent(kj::StringPtr code,
@@ -5167,16 +5168,262 @@ KJ_TEST("an external string is not charged to the process twice") {
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
-// WebAssembly memories keep V8's page allocator: V8 charges each by an estimate of its size,
-// rounded up to a power of two, which the tenant limit counts at the next collection or host
-// boundary. This test checks that counting: a memory grown past the limit in one turn sets the
-// isolate's limit state to MEMORY. It checks the counting only.
-KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn is counted against the limit") {
+// A WebAssembly memory takes its pages from the budget's page allocator, as a resizable buffer
+// does: each commit is charged, and refused where an allocation of its bytes would be. A loop that
+// grows one past the limit ends at the commit that would pass it, whether it grows the memory
+// through WebAssembly.Memory.prototype.grow, which throws a RangeError, or with memory.grow in
+// WebAssembly, which returns -1.
+KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn ends at the refused commit") {
   synchronousGrowthComponent(
       "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
       "for(let step=0;step<32;step++){ memory.grow(256); const view=new Uint8Array(memory.buffer);"
       " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
-      false, 32, ResourceBudget::ReclaimMode::NONE, false);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+}
+
+// A module that imports a memory as "m"."memory" (at least 1 page, at most 16384) and exports
+// grow(pages), which runs memory.grow and returns its result.
+#define WASM_GROW_MODULE                                                                         \
+  "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,"           \
+  " 2,16,1,1,109,6,109,101,109,111,114,121,2,1,1,128,128,1, 3,2,1,0, 7,8,1,4,103,114,111,119,0,0," \
+  " 10,8,1,6,0,32,0,64,0,11]))"
+
+KJ_TEST("memory.grow in WebAssembly past a 32 MiB limit in one turn ends at the refused commit") {
+  synchronousGrowthComponent(
+      "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
+      "const grow=new WebAssembly.Instance(" WASM_GROW_MODULE ",{m:{memory}}).exports.grow;"
+      "globalThis.refused=0;"
+      "for(let step=0;step<32;step++){ if(grow(256)<0){ refused++; continue; }"
+      " const view=new Uint8Array(memory.buffer);"
+      " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::TERMINATED);
+}
+
+// Runs `setup` outside any call, then hands `body` a call under a tenant limit of `limitMiB` with a
+// process reservation; `run` runs a script in the call and says whether it completed. The call
+// ends after `body`.
+template <typename Body>
+void wasmMemoryComponent(uint32_t limitMiB, kj::StringPtr setup, Body&& body) {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, limitMiB, kj::str("\"workerId\":\"a/wasm-memory\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto run = [&](kj::StringPtr code) {
+    v8::TryCatch caught(isolate);
+    auto source =
+        v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+            .ToLocalChecked();
+    return !v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty();
+  };
+  if (setup.size() > 0) KJ_ASSERT(run(setup));
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, limitMiB, limits.identity);
+  body(limits, *reservation, run);
+  execution.finish();
+}
+
+// V8 estimates a WebAssembly memory's size as the next power of two of its length after a
+// growth. The budget's own memory holds the memory's length instead, and the other external
+// memory leaves the estimate out: around 64 MiB, where the estimate doubles, the count follows
+// the length. The process reservation holds the pages when grow returns.
+KJ_TEST("a WebAssembly memory is charged its length around 64 MiB, not V8's estimate") {
+  wasmMemoryComponent(256, "", [](IsolateLimits& limits, ResourceReservation& reservation,
+                                   auto& run) {
+    KJ_ASSERT(run("globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"));
+    const uint64_t page = 64ull << 10;
+    const auto external = limits.memory->external.load() - page;
+    const auto owned = reservation.ownedExternal - page;
+    const auto other = limits.memory->otherExternal();
+    for (uint64_t pages: {1023, 1024, 1025}) {
+      KJ_ASSERT(run(kj::str("memory.grow(", pages, " - memory.buffer.byteLength / 65536);")));
+      KJ_EXPECT(limits.memory->external.load() == external + pages * page, pages,
+          limits.memory->external.load(), external);
+      KJ_EXPECT(reservation.ownedExternal == owned + pages * page, pages,
+          reservation.ownedExternal, owned);
+      KJ_EXPECT(limits.memory->otherExternal() == other, pages, limits.memory->otherExternal(),
+          other);
+    }
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  });
+}
+
+// A memory is charged its length, not V8's estimate, the next power of two of its length after a
+// growth (issue 363): memories of 63 MiB and of 65 MiB, grown to that length or created at it, fit
+// a 128 MiB limit, in the count and in the heap-only limit that a collection in the call applies.
+KJ_TEST("WebAssembly memories of 63 MiB and of 65 MiB, grown or created, fit a 128 MiB limit") {
+  for (uint64_t pages: {1008, 1040}) {
+    for (bool grown: {true, false}) {
+      wasmMemoryComponent(128, "", [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+        auto create = grown
+            ? kj::str("globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"
+                      "memory.grow(",
+                  pages - 1, ");")
+            : kj::str("globalThis.memory=new WebAssembly.Memory({initial:", pages,
+                  ",maximum:2048});");
+        KJ_EXPECT(
+            run(kj::str(create, "new Uint8Array(memory.buffer)[", pages * 65536 - 1, "]=1;")),
+            pages, grown);
+        KJ_EXPECT(limits.memory->external.load() >= pages << 16, pages, grown,
+            limits.memory->external.load());
+        v8::Isolate::GetCurrent()->LowMemoryNotification();
+        limits.memory->observe();
+        KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, pages, grown,
+            unsigned(limits.memoryState->load()));
+      });
+    }
+  }
+}
+
+// A refused commit of a WebAssembly memory's pages collects garbage and tries again, as the
+// allocation of a memory does: a memory dropped outside the call holds 80 MiB of a 128 MiB limit,
+// and a memory grown to 80 MiB in the call is refused, collects the dropped one and fits. Shared
+// or not, the memory grows in place.
+KJ_TEST("a refused WebAssembly memory growth collects a dropped memory and succeeds") {
+  for (bool shared: {false, true}) {
+    wasmMemoryComponent(128,
+        "globalThis.dropped=new WebAssembly.Memory({initial:1,maximum:2048});"
+        "dropped.grow(1279); dropped=null;",
+        [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+      KJ_ASSERT(limits.memory->external.load() >= (80ull << 20), limits.memory->external.load());
+      const auto refusals = limits.memory->allocationRefusals;
+      auto grow = kj::str("globalThis.kept=new WebAssembly.Memory({initial:1,maximum:2048,shared:",
+          shared ? "true" : "false",
+          "}); kept.grow(1279); new Uint8Array(kept.buffer)[80*1024*1024-1]=1;");
+      KJ_EXPECT(run(grow), shared);
+      KJ_EXPECT(limits.memory->allocationRefusals > refusals, shared,
+          limits.memory->allocationRefusals);
+      KJ_EXPECT(limits.memory->external.load() >= (80ull << 20), shared,
+          limits.memory->external.load());
+      KJ_EXPECT(limits.memory->external.load() < (96ull << 20), shared,
+          limits.memory->external.load());
+      limits.memory->observe();
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, shared,
+          unsigned(limits.memoryState->load()));
+    });
+  }
+}
+
+// Counts the rounds of garbage collection and retry that V8 runs for allocations the budget
+// refuses. A round ends with a last-resort collection, whose collections carry
+// kGCCallbackFlagCollectAllAvailableGarbage; a refusal between two such collections starts another
+// round.
+struct LastResortRounds {
+  explicit LastResortRounds(IsolateLimits& limits): limits(limits) {
+    v8::Isolate::GetCurrent()->AddGCEpilogueCallback(&epilogue, this);
+  }
+  ~LastResortRounds() noexcept(false) {
+    v8::Isolate::GetCurrent()->RemoveGCEpilogueCallback(&epilogue, this);
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(LastResortRounds);
+
+  static void epilogue(v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    auto& self = *static_cast<LastResortRounds*>(data);
+    if (type != v8::kGCTypeMarkSweepCompact) return;
+    if ((flags & v8::kGCCallbackFlagCollectAllAvailableGarbage) == 0) {
+      self.inRound = false;
+      return;
+    }
+    const auto refusals = self.limits.memory->allocationRefusals;
+    if (!self.inRound || refusals != self.refusalsInRound) ++self.count;
+    self.inRound = true;
+    self.refusalsInRound = refusals;
+  }
+
+  IsolateLimits& limits;
+  uint64_t count = 0;
+  bool inRound = false;
+  uint64_t refusalsInRound = 0;
+};
+
+// A commit of a WebAssembly memory's pages that the budget still refuses after one round of
+// garbage collection and retry fails the growth or the creation: a memory that is not shared
+// takes no copy to new pages, and a memory being created tries no smaller maximum. A live 40 MiB
+// buffer leaves less than 25 MiB of a 64 MiB limit.
+KJ_TEST("a refused WebAssembly memory commit gets one round of collection and retry") {
+  for (bool grown: {true, false}) {
+    wasmMemoryComponent(64, "globalThis.kept=new ArrayBuffer(40*1024*1024);",
+        [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+      const auto refusals = limits.memory->allocationRefusals;
+      LastResortRounds rounds(limits);
+      auto code = grown
+          ? "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"
+            "memory.grow(399);"_kj
+          : "globalThis.memory=new WebAssembly.Memory({initial:400,maximum:2048});"_kj;
+      KJ_EXPECT(!run(code), grown);
+      KJ_EXPECT(limits.memory->allocationRefusals > refusals, grown,
+          limits.memory->allocationRefusals);
+      KJ_EXPECT(rounds.count == 1, grown, rounds.count);
+    });
+  }
+}
+
+// A shared memory's pages come from the same page allocator: a shared and an ordinary memory,
+// each created and then grown, are charged their lengths together.
+KJ_TEST("a shared and an ordinary WebAssembly memory are charged their lengths together") {
+  wasmMemoryComponent(128, "", [](IsolateLimits& limits, ResourceReservation& reservation,
+                                   auto& run) {
+    const auto external = limits.memory->external.load();
+    const auto owned = reservation.ownedExternal;
+    const auto other = limits.memory->otherExternal();
+    KJ_ASSERT(run(
+        "globalThis.shared=new WebAssembly.Memory({initial:256,maximum:1024,shared:true});"
+        "globalThis.plain=new WebAssembly.Memory({initial:128,maximum:1024});"
+        "shared.grow(128); plain.grow(64);"));
+    KJ_EXPECT(limits.memory->external.load() == external + (36ull << 20),
+        limits.memory->external.load(), external);
+    KJ_EXPECT(reservation.ownedExternal == owned + (36ull << 20), reservation.ownedExternal, owned);
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
+  });
+}
+
+// The runtime can hold a WebAssembly memory's pages past its isolate, as it can a buffer's: they
+// are freed when the last reference goes, on any thread, and the charge returns to the process
+// reservation then.
+KJ_TEST("a WebAssembly memory kept past its isolate returns its charge when freed on another thread") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  std::shared_ptr<v8::BackingStore> kept;
+  std::weak_ptr<MemoryBudget> memory;
+  {
+    IsolateLimits limits(
+        10000, 32, kj::str("\"workerId\":\"a/kept-wasm-memory\","), reservation, newGroup());
+    memory = limits.memory;
+    auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+    customizeEntered(limits, isolate);
+    {
+      v8::Locker locker(isolate);
+      v8::Isolate::Scope entered(isolate);
+      v8::HandleScope handles(isolate);
+      auto context = v8::Context::New(isolate);
+      v8::Context::Scope inContext(context);
+      auto source = v8::String::NewFromUtf8Literal(isolate,
+          "const kept = new WebAssembly.Memory({initial: 1, maximum: 1024});"
+          "kept.grow(127); kept.buffer");
+      auto result =
+          v8::Script::Compile(context, source).ToLocalChecked()->Run(context).ToLocalChecked();
+      kept = result.As<v8::ArrayBuffer>()->GetBackingStore();
+      KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+    }
+    isolate->Dispose();
+  }
+  KJ_EXPECT(!memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+  std::thread([&] { kept.reset(); }).join();
+  KJ_EXPECT(memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
 }
 
 // Runs `body` with an isolate under a tenant limit of `limitMiB` (no process reservation), entered,

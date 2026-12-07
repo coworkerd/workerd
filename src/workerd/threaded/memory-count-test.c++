@@ -142,16 +142,21 @@ KJ_TEST("a held 100 MiB buffer and a loop that retains heap end near a 128 MiB l
   KJ_EXPECT(end.count <= (128ull << 20) + YOUNG_GENERATION_BYTES, end.count);
 }
 
-KJ_TEST("shared, growable and WebAssembly memory together pass a 192 MiB limit") {
-  // A SharedArrayBuffer of 64 MiB from the budget's allocator, a growable one of 64 MiB from its
-  // page allocator, and a WebAssembly memory of 100 MiB, which V8 reports as external memory:
-  // each is under the limit, the count is their sum.
+KJ_TEST("shared, growable and WebAssembly memory together are refused at a 192 MiB limit") {
+  // A SharedArrayBuffer of 64 MiB from the budget's allocator, then a growable one of 64 MiB and a
+  // WebAssembly memory of 100 MiB, whose pages come from its page allocator: each is under the
+  // limit, and the commit of the memory's pages, which would pass it, is refused. The count never
+  // passes the limit, and the call ends as MEMORY. The refusal reaches JavaScript as a RangeError
+  // that it could catch, while the MEMORY decision follows (issue 337).
   auto end = runCall("parts", 192, "",
       "globalThis.shared = new SharedArrayBuffer(64 * 1024 * 1024);"
       "globalThis.growable = new SharedArrayBuffer(64 * 1024 * 1024,"
       " {maxByteLength: 64 * 1024 * 1024});"
       "globalThis.memory = new WebAssembly.Memory({initial: 1600, maximum: 1600});");
+  KJ_EXPECT(end.refusals > 0, end.refusals);
+  KJ_EXPECT(!end.completed && !end.terminated, end.completed, end.terminated);
   KJ_EXPECT(end.memory == LimitCause::MEMORY, unsigned(end.memory));
+  KJ_EXPECT(end.peak <= (192ull << 20), end.peak);
 }
 
 KJ_TEST("dead buffers that bring the count to the limit do not end a call whose live bytes fit") {

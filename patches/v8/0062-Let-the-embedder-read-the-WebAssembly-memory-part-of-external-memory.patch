@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Let the embedder read the WebAssembly memory part of external
+ memory
+
+V8 accounts each WebAssembly memory in the external memory it reports,
+GetExternalMemory(), by an estimate of its size (after a growth, the next
+power of two of its length), held by the Managed object through which the
+WebAssembly.Memory object holds its backing store. An embedder whose page
+allocator holds the pages of those memories counts them itself; it needs
+the rest of the external memory without the estimates, or it counts the
+memories twice.
+
+Isolate::GetWasmMemoryExternalMemory() returns the sum of the estimates.
+The heap keeps the sum next to the external memory total, and the Managed
+object updates the two together when it is created, when its estimate
+changes and when it is destroyed. The sum rises before the total and falls
+after it: raising the total can start a garbage collection, whose callbacks
+may read both.
+---
+ include/v8-isolate.h                          |  8 ++++++
+ src/api/api.cc                                |  6 +++++
+ src/heap/heap.h                               | 11 ++++++++
+ src/objects/managed.cc                        | 25 +++++++++++++------
+ src/objects/managed.h                         | 10 ++++++--
+ .../unittests/api/v8-array-buffer-unittest.cc | 24 ++++++++++++++++++
+ 6 files changed, 75 insertions(+), 9 deletions(-)
+
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+index c9cef02..ba909b3 100644
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -1158,6 +1158,14 @@ class V8_EXPORT Isolate {
+    */
+   uint64_t GetArrayBufferExternalMemory();
+ 
++  /**
++   * Gets the part of the external memory that V8 accounts for the memories of
++   * WebAssembly.Memory objects: for each, an estimate of its size, which V8
++   * also uses to schedule garbage collections. Must be called on the thread
++   * that holds the isolate.
++   */
++  uint64_t GetWasmMemoryExternalMemory();
++
+   /**
+    * Gets the current total size of the heap (internal memory).
+    */
+diff --git a/src/api/api.cc b/src/api/api.cc
+index ccf730e..28ff55b 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -10764,6 +10764,12 @@ uint64_t Isolate::GetArrayBufferExternalMemory() {
+       ->GetBytes();
+ }
+ 
++uint64_t Isolate::GetWasmMemoryExternalMemory() {
++  return reinterpret_cast<i::Isolate*>(this)
++      ->heap()
++      ->wasm_memory_external_memory();
++}
++
+ size_t Isolate::GetHeapSize() {
+   return reinterpret_cast<i::Isolate*>(this)->heap()->CommittedMemory();
+ }
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index 65798fe..992a577 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -670,6 +670,15 @@ class Heap final {
+   V8_EXPORT_PRIVATE uint64_t external_memory_hard_limit();
+ 
+   V8_INLINE uint64_t external_memory() const;
++  // The part of external_memory() that the Managed objects holding the backing
++  // stores of Wasm memories estimate (see CppGCManagedWrapper).
++  uint64_t wasm_memory_external_memory() const {
++    return wasm_memory_external_memory_.load(std::memory_order_relaxed);
++  }
++  void UpdateWasmMemoryExternalMemory(int64_t delta) {
++    wasm_memory_external_memory_.fetch_add(static_cast<uint64_t>(delta),
++                                           std::memory_order_relaxed);
++  }
+   V8_EXPORT_PRIVATE uint64_t external_memory_limit_for_interrupt();
+   V8_EXPORT_PRIVATE uint64_t external_memory_soft_limit();
+   V8_EXPORT_PRIVATE uint64_t UpdateExternalMemory(int64_t delta);
+@@ -2125,6 +2134,8 @@ class Heap final {
+ 
+   // The amount of external memory registered through the API.
+   std::atomic<uint64_t> external_memory_total_{0};
++  // The part of {external_memory_total_} estimated for Wasm memories.
++  std::atomic<uint64_t> wasm_memory_external_memory_{0};
+ 
+   // This can be calculated directly from a pointer to the heap; however, it is
+   // more expedient to get at the isolate directly from within Heap methods.
+diff --git a/src/objects/managed.cc b/src/objects/managed.cc
+index 6791d25..d8ffb07 100644
+--- a/src/objects/managed.cc
++++ b/src/objects/managed.cc
+@@ -59,15 +59,26 @@ void CppGCManagedWrapper::UpdateEstimatedSize(size_t new_estimated_size,
+                                               Isolate* isolate) {
+   if (estimated_size_ == new_estimated_size) return;
+ 
+-  v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
+-  if (estimated_size_ < new_estimated_size) {
+-    external_memory_accounter_.Increase(v8_isolate,
+-                                        new_estimated_size - estimated_size_);
++  AccountEstimate(reinterpret_cast<v8::Isolate*>(isolate),
++                  static_cast<int64_t>(new_estimated_size) -
++                      static_cast<int64_t>(estimated_size_));
++  estimated_size_ = new_estimated_size;
++}
++
++void CppGCManagedWrapper::AccountEstimate(v8::Isolate* isolate, int64_t delta) {
++  // Only the WasmMemoryObject holds its BackingStore through a CppGCManaged.
++  const bool wasm_memory = type_id_ == ManagedTypeId::kBackingStore;
++  Heap* heap = reinterpret_cast<Isolate*>(isolate)->heap();
++  // The Wasm memory part rises before the external memory it is part of and
++  // falls after it: raising external memory can start a garbage collection,
++  // whose callbacks may read both.
++  if (delta > 0) {
++    if (wasm_memory) heap->UpdateWasmMemoryExternalMemory(delta);
++    external_memory_accounter_.Increase(isolate, static_cast<size_t>(delta));
+   } else {
+-    external_memory_accounter_.Decrease(v8_isolate,
+-                                        estimated_size_ - new_estimated_size);
++    external_memory_accounter_.Decrease(isolate, static_cast<size_t>(-delta));
++    if (wasm_memory) heap->UpdateWasmMemoryExternalMemory(delta);
+   }
+-  estimated_size_ = new_estimated_size;
+ }
+ 
+ }  // namespace v8::internal
+diff --git a/src/objects/managed.h b/src/objects/managed.h
+index a2975d9..1b8171b 100644
+--- a/src/objects/managed.h
++++ b/src/objects/managed.h
+@@ -65,13 +65,13 @@ class CppGCManagedWrapper final
+         isolate_(isolate),
+         isolate_alive_token_(std::move(isolate_alive_token)) {
+     if (estimated_size_ > 0 && isolate_) {
+-      external_memory_accounter_.Increase(isolate_, estimated_size_);
++      AccountEstimate(isolate_, static_cast<int64_t>(estimated_size_));
+     }
+   }
+ 
+   ~CppGCManagedWrapper() {
+     if (estimated_size_ > 0 && *isolate_alive_token_) {
+-      external_memory_accounter_.Decrease(isolate_, estimated_size_);
++      AccountEstimate(isolate_, -static_cast<int64_t>(estimated_size_));
+     }
+     if (destructor_) destructor_(shared_ptr_ptr_);
+   }
+@@ -88,6 +88,12 @@ class CppGCManagedWrapper final
+   void* shared_ptr_ptr() const { return shared_ptr_ptr_; }
+ 
+  private:
++  // Counts a change of the estimate in the isolate's external memory and, for
++  // a Managed BackingStore, which holds the memory of a WebAssembly.Memory
++  // object, also in its Wasm memory part
++  // (Isolate::GetWasmMemoryExternalMemory()).
++  V8_EXPORT_PRIVATE void AccountEstimate(v8::Isolate* isolate, int64_t delta);
++
+   ManagedTypeId type_id_;
+   size_t estimated_size_ = 0;
+   void* shared_ptr_ptr_ = nullptr;
+diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
+index 82e1fea..5309c19 100644
+--- a/test/unittests/api/v8-array-buffer-unittest.cc
++++ b/test/unittests/api/v8-array-buffer-unittest.cc
+@@ -26,6 +26,30 @@ namespace {
+ 
+ using ArrayBufferTest = TestWithContext;
+ 
++#if V8_ENABLE_WEBASSEMBLY
++TEST_F(ArrayBufferTest, WasmMemoryExternalMemoryIsTheEstimateOfEachMemory) {
++  constexpr uint64_t kWasmPage = 64 * 1024;
++  const uint64_t before = isolate()->GetWasmMemoryExternalMemory();
++  RunJS("globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 8});"
++        "undefined;");
++  EXPECT_EQ(before + kWasmPage, isolate()->GetWasmMemoryExternalMemory());
++  // V8 estimates a grown memory by the next power of two of its length.
++  RunJS("memory.grow(2);");
++  EXPECT_EQ(before + 4 * kWasmPage, isolate()->GetWasmMemoryExternalMemory());
++  // Other Managed objects count in external memory only: a compiled module
++  // raises external memory and leaves the Wasm memory part as it is.
++  const int64_t external = isolate()->GetExternalMemory();
++  RunJS("globalThis.module = new WebAssembly.Module("
++        "    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));");
++  EXPECT_LT(external, isolate()->GetExternalMemory());
++  EXPECT_EQ(before + 4 * kWasmPage, isolate()->GetWasmMemoryExternalMemory());
++  // A memory whose Managed object is destroyed leaves the Wasm memory part.
++  RunJS("memory = undefined;");
++  isolate()->LowMemoryNotification();
++  EXPECT_EQ(before, isolate()->GetWasmMemoryExternalMemory());
++}
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ TEST_F(ArrayBufferTest, TransferWithDetachKey) {
+   Local<ArrayBuffer> ab = ArrayBuffer::New(isolate(), 1);
+   Local<Value> key = Symbol::New(isolate());
