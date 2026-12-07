@@ -4537,11 +4537,17 @@ void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::V
                 .FromJust());
 }
 
+// How a shape's call ends. TERMINATED: by a termination, which JavaScript cannot catch.
+// CATCHABLE: a refused commit of a resizable buffer's pages reaches JavaScript as a RangeError,
+// which it could catch and go on from, while the MEMORY decision follows (issue 337).
+enum class Ending { TERMINATED, CATCHABLE };
+
 void synchronousGrowthComponent(kj::StringPtr code,
     bool ownedGrowth,
     uint32_t limitMiB = 32,
     ResourceBudget::ReclaimMode mode = ResourceBudget::ReclaimMode::NONE,
-    bool boundHolds = true) {
+    bool boundHolds = true,
+    Ending ending = Ending::TERMINATED) {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, mode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
@@ -4579,6 +4585,16 @@ void synchronousGrowthComponent(kj::StringPtr code,
   auto result = script->Run(context);
   KJ_EXPECT(collections > 0);
   KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  // The call was ended by termination, which JavaScript cannot catch, not by an exception that
+  // it could have caught and gone on from. The shapes marked CATCHABLE end with such an exception
+  // today and are checked to, so the fix of issue 337 has to mark them TERMINATED.
+  if (ending == Ending::TERMINATED) {
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught(), unsigned(cause.load()),
+        unsigned(limits.memoryState->load()));
+  } else {
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
+        caught.HasCaught());
+  }
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
       unsigned(cause.load()), isolate->GetExternalMemory());
   fprintf(stdout, "SYNCHRONOUS_GROWTH limitMiB=%u peak=%llu bound=%llu collections=%u full=%u\n",
@@ -5036,14 +5052,14 @@ KJ_TEST("page commits and frees from several threads keep the charge exact") {
 KJ_TEST("a loop that only resizes a buffer ends at a 32 MiB limit") {
   synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
                              "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("a builtin-only loop of resizes and allocations ends at a 32 MiB limit") {
   synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
                              "for(let i=1;i<=256;i++) {"
                              " kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit") {
@@ -5051,14 +5067,14 @@ KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit")
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024});"
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=64;i++) step(i);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("a growable SharedArrayBuffer is charged as it grows") {
   synchronousGrowthComponent(
       "globalThis.kept=new SharedArrayBuffer(0,{maxByteLength:256*1024*1024});"
       "for(let i=1;i<=256;i++) kept.grow(i*1024*1024);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 // The process reservation sees a resizable buffer's bytes as soon as the call returns, exactly
