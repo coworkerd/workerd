@@ -4382,9 +4382,8 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   limits.memory->observe();
-  // Charge the remaining process capacity without allocating physical memory.
-  // The small buffer fits the tenant budget but its process reservation fails.
-  KJ_ASSERT(neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  v8::HeapStatistics initialStats;
+  isolate->GetHeapStatistics(&initialStats);
   struct Collections {
     unsigned full = 0;
     unsigned lastResort = 0;
@@ -4396,29 +4395,42 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   };
   isolate->AddGCEpilogueCallback(collection, &collections);
   KJ_DEFER(isolate->RemoveGCEpilogueCallback(collection, &collections));
-  std::atomic<LimitCause> cause{LimitCause::NONE};
-  CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
-  v8::TryCatch caught(isolate);
-  KJ_EXPECT(script->Run(context).IsEmpty());
-  // Check before finish(), which performs its own process-pressure collection.
-  KJ_EXPECT(collections.full >= 2, collections.full);
-  KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
-  KJ_EXPECT(limits.memory->ceilingRaised.load() > 0);
-  KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(limits.memory->external.load() == 0);
-  KJ_EXPECT(resources->pressureTerminations.load() == 1);
-  caught.Reset();
-  execution.finish();
-  KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(!isolate->IsExecutionTerminating());
-  auto error = limitException(cause.load());
-  auto detail = KJ_REQUIRE_NONNULL(error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID));
-  const kj::StringPtr expected = "PROCESS_MEMORY_PRESSURE";
-  KJ_EXPECT(detail.size() == expected.size() &&
-      memcmp(detail.begin(), expected.begin(), expected.size()) == 0);
+  for (unsigned call = 1; call <= 2; ++call) {
+    // Charge only the ledger, including any capacity freed by the preceding
+    // call's collection. The small buffer fits the tenant budget.
+    KJ_ASSERT(
+        neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+    collections = {};
+    const auto raisesBefore = limits.memory->ceilingRaised.load();
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+    v8::TryCatch caught(isolate);
+    KJ_EXPECT(script->Run(context).IsEmpty());
+    // Check before finish(), which performs its own process-pressure collection.
+    KJ_EXPECT(collections.full >= 2, collections.full);
+    KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
+    KJ_EXPECT(limits.memory->ceilingRaised.load() > raisesBefore);
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(limits.memory->external.load() == 0);
+    KJ_EXPECT(resources->pressureTerminations.load() == call);
+    caught.Reset();
+    execution.finish();
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(!isolate->IsExecutionTerminating());
+    auto error = limitException(cause.load());
+    auto detail = KJ_REQUIRE_NONNULL(error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID));
+    const kj::StringPtr expected = "PROCESS_MEMORY_PRESSURE";
+    KJ_EXPECT(detail.size() == expected.size() &&
+        memcmp(detail.begin(), expected.begin(), expected.size()) == 0);
+    v8::HeapStatistics restoredStats;
+    isolate->GetHeapStatistics(&restoredStats);
+    KJ_EXPECT(restoredStats.heap_size_limit() == initialStats.heap_size_limit(),
+        restoredStats.heap_size_limit(), initialStats.heap_size_limit());
+    KJ_EXPECT(!limits.memory->raisedThisCall);
+  }
 }
 
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {

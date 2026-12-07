@@ -1292,6 +1292,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<bool> durableProcessPressure{false};
   // How many times this isolate's ceiling was raised (install()).
   std::atomic<uint32_t> ceilingRaised{0};
+  size_t initialHeapLimit = 0;
+  bool raisedThisCall = false;                      // isolate-lock protected
   std::atomic<LimitCause> *currentCause = nullptr;  // isolate-lock protected
   void pressure() {
     if (reservation && reservation->budget->reclaimMode == ResourceBudget::ReclaimMode::NONE)
@@ -1504,6 +1506,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // MEMORY_LIMIT_EXCEEDED and the isolate is retired, as any isolate over
     // its limit. An allocator retry under process pressure can also reach this
     // callback through V8's last-resort collection; it keeps the process cause.
+    // That isolate survives: finish() restores its ceiling and first-raise
+    // allowance after the process-pressure collection.
     //
     // The termination takes effect at V8's next interrupt check. Code that
     // reaches none keeps allocating meanwhile: straight-line code making one
@@ -1511,12 +1515,22 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // String.prototype.split check interrupts with patch 0056). So while it is
     // pending the ceiling may rise again (raise()), within what the process
     // can still give; only past that does V8's OOM end the process.
-    value->AddNearHeapLimitCallback([](void *opaque, size_t current, size_t) -> size_t {
-      auto &budget = *static_cast<MemoryBudget *>(opaque);
-      if (!budget.processPressure()) budget.cause->store(LimitCause::MEMORY);
-      budget.isolate->TerminateExecution();
-      return budget.raise(current);
-    }, this);
+    value->AddNearHeapLimitCallback(nearHeapLimit, this);
+  }
+  static size_t nearHeapLimit(void *opaque, size_t current, size_t initial) {
+    auto &budget = *static_cast<MemoryBudget *>(opaque);
+    budget.initialHeapLimit = initial;
+    if (!budget.processPressure()) budget.cause->store(LimitCause::MEMORY);
+    budget.isolate->TerminateExecution();
+    return budget.raise(current);
+  }
+  void restoreHeapLimit() {
+    if (!raisedThisCall) return;
+    // V8 keeps the restored limit above the live heap if collection could not
+    // bring it below the configured ceiling.
+    isolate->RemoveNearHeapLimitCallback(nearHeapLimit, initialHeapLimit);
+    isolate->AddNearHeapLimitCallback(nearHeapLimit, this);
+    raisedThisCall = false;
   }
   // The new ceiling. The heap can already be past the old one: young large
   // objects are promoted without a limit check (for example, a structured
@@ -1540,10 +1554,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // bounds every raise whatever the process budget has left (with one shared cage its remainder
     // over all isolates does, as checked below).
     const uint64_t wanted = ownCageCeiling(kj::max(uint64_t(current), used) + MAX_SINGLE_HEAP_OBJECT);
-    const bool first = ceilingRaised.load() == 0;
+    const bool first = !raisedThisCall;
     if (!first && !reservation) return current;
     if (!reservation) {
       ceilingRaised.fetch_add(1);
+      raisedThisCall = true;
       return wanted;
     }
     auto &resources = *reservation->budget;
@@ -1563,6 +1578,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     lentHere = ceiling - used;
     resources.lent = others + lentHere;
     ceilingRaised.fetch_add(1);
+    raisedThisCall = true;
     return ceiling;
   }
   static uint64_t ownCageCeiling(uint64_t ceiling) {
@@ -1740,6 +1756,7 @@ struct CpuExecution {
       if (cause.load() == LimitCause::PROCESS_MEMORY) {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();
+        memory->restoreHeapLimit();
       }
       // The termination (or the call) has taken effect: what a raise lent is
       // given back.
