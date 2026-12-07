@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Take the pages of resizable ArrayBuffers from the embedder's
+ page allocator
+
+A resizable ArrayBuffer or a growable SharedArrayBuffer reserves its
+maximum length as inaccessible pages and makes pages accessible as
+JavaScript grows it. V8 took these pages from its own page allocator, so
+the embedder's ArrayBuffer::Allocator saw none of them. An embedder that
+limits the memory of an isolate through its allocator could neither count
+the bytes such a buffer holds nor refuse a commit: a loop that only calls
+resize() grew a buffer to its maximum length without the embedder seeing a
+byte of it.
+
+When ArrayBuffer::Allocator::GetPageAllocator() returns a page allocator
+that is neither null nor the one V8 would use, a buffer that JavaScript
+resizes in place, and that is not a Wasm memory, now reserves, commits,
+decommits and frees its pages through it. The backing store records the
+allocator, which finds the page allocator again for later commits and for
+the release of the pages; a shared allocator is kept alive until then. A
+commit the embedder's page allocator refuses is retried after garbage
+collection, as an allocation is, and otherwise fails the resize with a
+RangeError, as any failed commit does. With the sandbox, the pages must lie
+inside the sandbox of the isolate group. With V8's own allocators nothing
+changes, and Wasm memories keep V8's page allocator.
+---
+ include/v8-array-buffer.h                     |   9 ++
+ src/objects/backing-store.cc                  |  88 ++++++++++-
+ src/objects/backing-store.h                   |   4 +
+ .../unittests/api/v8-array-buffer-unittest.cc | 137 ++++++++++++++++++
+ 4 files changed, 231 insertions(+), 7 deletions(-)
+
+diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
+index a945ffa..4a2ebf7 100644
+--- a/include/v8-array-buffer.h
++++ b/include/v8-array-buffer.h
+@@ -302,6 +302,15 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
+      * When the sandbox used by Allocator it is expected that this returns
+      * sandbox's page allocator.
+      * Otherwise, it should return system page allocator.
++     *
++     * An Allocator may instead return a page allocator of its own, for example
++     * to account for the memory of an isolate. ArrayBuffers that JavaScript
++     * resizes in place (resizable ArrayBuffers and growable
++     * SharedArrayBuffers, not WebAssembly memories) then reserve, commit and
++     * free their pages through it, so it sees each commit as JavaScript grows
++     * such a buffer, and may refuse it: the resize then fails with a
++     * RangeError. With the sandbox, its pages must lie inside the sandbox of
++     * the isolate group.
+      */
+     virtual PageAllocator* GetPageAllocator() { return nullptr; }
+ 
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+index b732df8..e898bb0 100644
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -172,6 +172,15 @@ BackingStore::~BackingStore() {
+     DCHECK(is_resizable_by_js() || is_wasm_memory());
+     auto region = GetReservedRegion(has_guard_regions(), wasm_memory_flag(),
+                                     buffer_start_, byte_capacity_);
++    if (PageAllocator* page_allocator = GetEmbedderPageAllocator()) {
++      // The embedder's allocator outlives this backing store, as it does for
++      // a buffer allocated through it.
++      if (!region.is_empty()) {
++        FreePages(page_allocator, reinterpret_cast<void*>(region.begin()),
++                  region.size());
++      }
++      return;
++    }
+ #ifdef V8_ENABLE_SANDBOX
+     if (!region.is_empty() && !page_allocator_.expired()) {
+       auto page_allocator = page_allocator_.lock();
+@@ -363,6 +372,21 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+ #else
+   PageAllocator* page_allocator = GetPlatformPageAllocator();
+ #endif
++  // A buffer that JavaScript resizes in place takes its pages from the page
++  // allocator of the embedder's ArrayBuffer::Allocator when that is not the
++  // one V8 would use. The embedder then sees each commit and release of the
++  // buffer's pages, and can refuse a commit, which fails like any failed
++  // commit. Wasm memories keep V8's page allocator.
++  PageAllocator* embedder_page_allocator = nullptr;
++  if (!is_wasm_memory && isolate != nullptr) {
++    embedder_page_allocator =
++        isolate->array_buffer_allocator()->GetPageAllocator();
++    if (embedder_page_allocator == page_allocator) {
++      embedder_page_allocator = nullptr;
++    } else if (embedder_page_allocator != nullptr) {
++      page_allocator = embedder_page_allocator;
++    }
++  }
+   auto allocate_pages = [&] {
+     allocation_base = AllocatePages(page_allocator, reservation_size, page_size,
+                                     PageAllocator::kNoAccess);
+@@ -376,6 +400,16 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     TRACE_BS("BSw:try   failed to allocate pages\n");
+     return {};
+   }
++#ifdef V8_ENABLE_SANDBOX
++  // Check to catch use of a non-sandbox-compatible page allocator.
++  CHECK_WITH_MSG(
++      embedder_page_allocator == nullptr ||
++          (group->sandbox()->Contains(allocation_base) &&
++           group->sandbox()->Contains(static_cast<uint8_t*>(allocation_base) +
++                                      reservation_size - 1)),
++      "When the V8 Sandbox is enabled, the page allocator of the "
++      "ArrayBuffer::Allocator must allocate inside the sandbox address space.");
++#endif
+ 
+   uint8_t* buffer_start = reinterpret_cast<uint8_t*>(allocation_base);
+ 
+@@ -414,6 +448,11 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     result->set_page_allocator(page_allocator_shared_ptr);
+   }
+ #endif
++  // Through the allocator, GetEmbedderPageAllocator() finds the page
++  // allocator for later commits and for the release of the pages.
++  if (embedder_page_allocator != nullptr) {
++    result->SetAllocatorFromIsolate(isolate);
++  }
+ 
+   TRACE_BS(
+       "BSw:alloc bs=%p mem=%p (length=%zu, capacity=%zu, reservation=%zu)\n",
+@@ -622,6 +661,10 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+   // an in-sandbox corruption from bypassing bounds checks.
+   SBXCHECK_LE(new_byte_length, max_byte_length_);
+ 
++  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  PageAllocator* page_allocator = embedder_page_allocator != nullptr
++                                      ? embedder_page_allocator
++                                      : GetPlatformPageAllocator();
+   if (new_byte_length < byte_length_) {
+     // Zero the memory so that in case the buffer is grown later, we have
+     // zeroed the contents already. This is especially needed for the portion of
+@@ -643,7 +686,7 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+     if (new_committed_pages < old_committed_pages) {
+       size_t old_committed_length = old_committed_pages * page_size;
+       if (!i::SetPermissions(
+-              GetPlatformPageAllocator(),
++              page_allocator,
+               reinterpret_cast<uint8_t*>(buffer_start_) + new_committed_length,
+               old_committed_length - new_committed_length,
+               PageAllocator::kNoAccess)) {
+@@ -663,9 +706,18 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+     return kSuccess;
+   }
+ 
+-  // Try to adjust the permissions on the memory.
+-  if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
+-                         new_committed_length, PageAllocator::kReadWrite)) {
++  // Try to adjust the permissions on the memory. The embedder's page
++  // allocator may refuse the commit while garbage holds what it allows:
++  // collect garbage and retry, as when the backing store was allocated.
++  auto commit = [&] {
++    return i::SetPermissions(page_allocator, buffer_start_,
++                             new_committed_length, PageAllocator::kReadWrite);
++  };
++  if (!commit() &&
++      (embedder_page_allocator == nullptr || isolate == nullptr ||
++       !isolate->heap()->allocator()->RetryCustomAllocate(
++           commit, AllocationType::kOld,
++           GarbageCollectionReason::kAllocationFailure))) {
+     return kFailure;
+   }
+ 
+@@ -698,6 +750,14 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+   // implementation below doesn't throw in that case - instead, it retries and
+   // succeeds. If the larger grow finishes first though, the smaller grow must
+   // throw.
++  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  PageAllocator* page_allocator = embedder_page_allocator != nullptr
++                                      ? embedder_page_allocator
++                                      : GetPlatformPageAllocator();
++  auto commit = [&] {
++    return i::SetPermissions(page_allocator, buffer_start_,
++                             new_committed_length, PageAllocator::kReadWrite);
++  };
+   size_t old_byte_length = byte_length_.load(std::memory_order_seq_cst);
+   while (true) {
+     if (new_byte_length < old_byte_length) {
+@@ -712,9 +772,12 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+       return kSuccess;
+     }
+ 
+-    // Try to adjust the permissions on the memory.
+-    if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
+-                           new_committed_length, PageAllocator::kReadWrite)) {
++    // Try to adjust the permissions on the memory (see ResizeInPlace()).
++    if (!commit() &&
++        (embedder_page_allocator == nullptr || isolate == nullptr ||
++         !isolate->heap()->allocator()->RetryCustomAllocate(
++             commit, AllocationType::kOld,
++             GarbageCollectionReason::kAllocationFailure))) {
+       return kFailure;
+     }
+ 
+@@ -771,6 +834,17 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
+   return array_buffer_allocator;
+ }
+ 
++PageAllocator* BackingStore::GetEmbedderPageAllocator() {
++  // Only a buffer whose pages the embedder's page allocator holds records the
++  // embedder's allocator (see TryAllocateAndPartiallyCommitMemory()).
++  if (!is_resizable_by_js() || is_wasm_memory()) return nullptr;
++  v8::ArrayBuffer::Allocator* allocator =
++      holds_shared_ptr_to_allocator()
++          ? type_specific_data_.v8_api_array_buffer_allocator_shared.get()
++          : type_specific_data_.v8_api_array_buffer_allocator;
++  return allocator == nullptr ? nullptr : allocator->GetPageAllocator();
++}
++
+ SharedWasmMemoryData* BackingStore::get_shared_wasm_memory_data() const {
+   CHECK(is_wasm_memory() && is_shared());
+   auto shared_wasm_memory_data = type_specific_data_.shared_wasm_memory_data;
+diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
+index 28655a1..dea553c 100644
+--- a/src/objects/backing-store.h
++++ b/src/objects/backing-store.h
+@@ -259,6 +259,10 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+ 
+   // Accessors for type-specific data.
+   v8::ArrayBuffer::Allocator* get_v8_api_array_buffer_allocator();
++  // The page allocator of the embedder's ArrayBuffer::Allocator if it holds
++  // the pages of this buffer, which JavaScript resizes; nullptr if V8's own
++  // page allocator holds them.
++  v8::PageAllocator* GetEmbedderPageAllocator();
+   SharedWasmMemoryData* get_shared_wasm_memory_data() const;
+ 
+   bool has_flag(Flag flag) const {
+diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
+index 3cc0da1..6e22bc1 100644
+--- a/test/unittests/api/v8-array-buffer-unittest.cc
++++ b/test/unittests/api/v8-array-buffer-unittest.cc
+@@ -9,7 +9,12 @@
+ #include <limits>
+ #include <memory>
+ #include <span>
++#include <string>
+ 
++#include "include/v8-context.h"
++#include "include/v8-isolate.h"
++#include "include/v8-platform.h"
++#include "include/v8-script.h"
+ #include "src/objects/backing-store.h"
+ #include "src/utils/allocation.h"
+ #include "test/unittests/test-utils.h"
+@@ -74,5 +79,137 @@ TEST_F(ArrayBufferTest, TryAllocateAndPartiallyCommitMemoryNullIsolate) {
+   EXPECT_EQ(backing_store, nullptr);
+ }
+ 
++// Forwards to another page allocator and counts the bytes it holds: those
++// reserved, and those made accessible, of which it refuses more than a limit.
++// The tests below make one resizable buffer at a time, whose accessible bytes
++// are a prefix of its reservation.
++class CommitLimitingPageAllocator final : public PageAllocator {
++ public:
++  explicit CommitLimitingPageAllocator(PageAllocator* inner) : inner_(inner) {}
++
++  size_t reserved() const { return reserved_; }
++  size_t committed() const { return committed_; }
++  void set_commit_limit(size_t limit) { commit_limit_ = limit; }
++
++  size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
++  size_t CommitPageSize() override { return inner_->CommitPageSize(); }
++  void SetRandomMmapSeed(int64_t seed) override {
++    inner_->SetRandomMmapSeed(seed);
++  }
++  void* GetRandomMmapAddr() override { return inner_->GetRandomMmapAddr(); }
++  void* AllocatePages(void* address, size_t length, size_t alignment,
++                      Permission permissions) override {
++    EXPECT_EQ(kNoAccess, permissions);
++    void* result =
++        inner_->AllocatePages(address, length, alignment, permissions);
++    if (result != nullptr) reserved_ += length;
++    return result;
++  }
++  bool FreePages(void* address, size_t length) override {
++    reserved_ -= length;
++    committed_ = 0;
++    return inner_->FreePages(address, length);
++  }
++  bool ReleasePages(void* address, size_t length, size_t new_length) override {
++    return inner_->ReleasePages(address, length, new_length);
++  }
++  bool SetPermissions(void* address, size_t length,
++                      Permission permissions) override {
++    if (permissions == kNoAccess) {
++      committed_ -= length;
++    } else {
++      if (length > commit_limit_) return false;
++      committed_ = length;
++    }
++    return inner_->SetPermissions(address, length, permissions);
++  }
++  bool DecommitPages(void* address, size_t size) override {
++    return inner_->DecommitPages(address, size);
++  }
++
++ private:
++  PageAllocator* const inner_;
++  size_t reserved_ = 0;
++  size_t committed_ = 0;
++  size_t commit_limit_ = std::numeric_limits<size_t>::max();
++};
++
++// The default allocator, with a page allocator of its own.
++class PageLimitingAllocator final : public ArrayBuffer::Allocator {
++ public:
++  PageLimitingAllocator()
++      : inner_(ArrayBuffer::Allocator::NewDefaultAllocator()),
++        pages_(inner_->GetPageAllocator()) {}
++
++  void* Allocate(size_t length) override { return inner_->Allocate(length); }
++  void* AllocateUninitialized(size_t length) override {
++    return inner_->AllocateUninitialized(length);
++  }
++  void Free(void* data, size_t length) override { inner_->Free(data, length); }
++  PageAllocator* GetPageAllocator() override { return &pages_; }
++
++  CommitLimitingPageAllocator& pages() { return pages_; }
++
++ private:
++  std::unique_ptr<ArrayBuffer::Allocator> inner_;
++  CommitLimitingPageAllocator pages_;
++};
++
++using ResizableArrayBufferPagesTest = TestWithPlatform;
++
++TEST_F(ResizableArrayBufferPagesTest, TakesPagesFromTheEmbedderPageAllocator) {
++  PageLimitingAllocator allocator;
++  CommitLimitingPageAllocator& pages = allocator.pages();
++  Isolate::CreateParams create_params;
++  create_params.array_buffer_allocator = &allocator;
++  Isolate* isolate = Isolate::New(create_params);
++  const size_t page = i::AllocatePageSize();
++  {
++    Isolate::Scope isolate_scope(isolate);
++    HandleScope handle_scope(isolate);
++    Local<Context> context = Context::New(isolate);
++    Context::Scope context_scope(context);
++    auto run = [&](const std::string& source) {
++      return Script::Compile(context,
++                             String::NewFromUtf8(isolate, source.c_str())
++                                 .ToLocalChecked())
++          .ToLocalChecked()
++          ->Run(context)
++          .ToLocalChecked();
++    };
++    const std::string p = std::to_string(page);
++
++    run("globalThis.rab = new ArrayBuffer(" + p + ", {maxByteLength: 16 * " +
++        p + "});");
++    EXPECT_EQ(16 * page, pages.reserved());
++    EXPECT_EQ(page, pages.committed());
++
++    run("rab.resize(4 * " + p + ");");
++    EXPECT_EQ(4 * page, pages.committed());
++
++    // A refused commit is a RangeError; the buffer keeps its length.
++    pages.set_commit_limit(4 * page);
++    EXPECT_TRUE(run("try { rab.resize(8 * " + p +
++                    "); false; } catch (e) { e instanceof RangeError; }")
++                    ->IsTrue());
++    EXPECT_EQ(4 * page, pages.committed());
++    EXPECT_TRUE(run("rab.byteLength === 4 * " + p)->IsTrue());
++
++    // Shrinking returns the pages past the new length.
++    pages.set_commit_limit(std::numeric_limits<size_t>::max());
++    run("rab.resize(" + p + " + 1);");
++    EXPECT_EQ(2 * page, pages.committed());
++
++#if V8_ENABLE_WEBASSEMBLY
++    // A Wasm memory keeps V8's page allocator.
++    run("globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 2});");
++    EXPECT_EQ(16 * page, pages.reserved());
++#endif  // V8_ENABLE_WEBASSEMBLY
++  }
++  // The pages are freed through the embedder's page allocator.
++  isolate->Dispose();
++  EXPECT_EQ(0u, pages.reserved());
++}
++
+ }  // namespace
+ }  // namespace v8

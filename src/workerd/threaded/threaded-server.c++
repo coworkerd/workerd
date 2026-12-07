@@ -1086,9 +1086,199 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   size_t MaxAllocationSize() const override {
     return server::sandboxMaxAllocationSize(inner->MaxAllocationSize());
   }
+  // V8 takes the pages of a buffer that JavaScript resizes in place from here (V8 patch 0059);
+  // WebAssembly memories keep V8's own page allocator and are charged through V8's estimate.
   v8::PageAllocator *GetPageAllocator() override {
-    return inner->GetPageAllocator();
+    return &resizablePages;
   }
+  // A buffer that JavaScript resizes in place reserves its largest size as inaccessible pages
+  // and commits a prefix of them as it grows, without Allocate(). Each commit is charged here
+  // like an allocation of the bytes it adds, and refused where that allocation would be refused;
+  // decommitting or freeing the pages returns their charge. The pages come from the inner
+  // allocator's page allocator, the one V8 uses otherwise.
+  //
+  // Lifetime and threads. V8 frees such a buffer when its last reference goes, which can be on a
+  // sweeper thread, or on any thread after the isolate is gone when the runtime holds the buffer.
+  // The backing store holds this MemoryBudget through the shared_ptr the isolate was created
+  // with (array_buffer_allocator_shared), and releases it only after it has freed the pages, as
+  // for Free(). So the budget, this object, the inner allocator and the isolate group whose
+  // sandbox holds the pages all outlive the last buffer. A free touches only the region table
+  // (under `mutex`) and releaseExternal() (atomics and the reservation's own lock), never the
+  // isolate; a commit happens only in a resize on the isolate's thread.
+  //
+  // Every virtual function of v8::PageAllocator (V8 15.9) is defined here, so none falls back to
+  // a default of the base class; ENTRY_POINTS lists them, and a test compares that list with
+  // V8's header. ResizeAllocationAt, ReserveForSharedMemoryMapping, AllocateSharedPages and
+  // CanAllocateSharedPages answer "not supported", as the base class does: V8 calls them only
+  // on its code and shared-heap page allocators, and a success would map memory that no charge
+  // covers. The others forward to the inner page allocator.
+  struct ResizablePages final: v8::PageAllocator {
+    static constexpr const char *ENTRY_POINTS[] = {"AllocatePageSize", "CommitPageSize",
+      "SetRandomMmapSeed", "GetRandomMmapAddr", "AllocatePages", "AllocatePages",
+      "ResizeAllocationAt", "FreePages", "ReleasePages", "SetPermissions", "RecommitPages",
+      "DiscardSystemPages", "DecommitPages", "SealPages", "ReserveForSharedMemoryMapping",
+      "AllocateSharedPages", "CanAllocateSharedPages"};
+    explicit ResizablePages(MemoryBudget &budget): budget(budget) {}
+    size_t AllocatePageSize() override {
+      return pages().AllocatePageSize();
+    }
+    size_t CommitPageSize() override {
+      return pages().CommitPageSize();
+    }
+    void SetRandomMmapSeed(int64_t seed) override {
+      pages().SetRandomMmapSeed(seed);
+    }
+    void *GetRandomMmapAddr() override {
+      return pages().GetRandomMmapAddr();
+    }
+    void *AllocatePages(void *address, size_t length, size_t alignment, Permission access) override {
+      return track(length, access, [&] {
+        return pages().AllocatePages(address, length, alignment, access);
+      });
+    }
+    void *AllocatePages(
+        size_t length, size_t alignment, Permission access, AllocationHint hint) override {
+      return track(length, access, [&] {
+        return pages().AllocatePages(length, alignment, access, hint);
+      });
+    }
+    bool ResizeAllocationAt(void *, size_t, size_t, Permission) override {
+      return false;
+    }
+    bool FreePages(void *address, size_t length) override {
+      uint64_t released = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto found = regions.find(reinterpret_cast<uintptr_t>(address));
+        if (found != regions.end()) {
+          released = found->second.committed;
+          regions.erase(found);
+        }
+      }
+      auto freed = pages().FreePages(address, length);
+      budget.releaseExternal(released);
+      return freed;
+    }
+    bool ReleasePages(void *address, size_t length, size_t newLength) override {
+      if (!pages().ReleasePages(address, length, newLength)) return false;
+      uint64_t released = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto found = regions.find(reinterpret_cast<uintptr_t>(address));
+        if (found != regions.end()) {
+          found->second.length = newLength;
+          released = shorten(found->second, newLength);
+        }
+      }
+      budget.releaseExternal(released);
+      return true;
+    }
+    bool SetPermissions(void *address, size_t length, Permission access) override {
+      if (access == kNoAccess) {
+        return decommit(address, length, [&] {
+          return pages().SetPermissions(address, length, access);
+        });
+      }
+      // Pages made accessible at the end of the committed prefix extend it.
+      uint64_t grown = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto [region, from] = find(address);
+        if (region != nullptr && from <= region->committed && from + length > region->committed) {
+          grown = from + length - region->committed;
+          region->committed = from + length;
+        }
+      }
+      if (grown == 0) return pages().SetPermissions(address, length, access);
+      if (budget.reserve(grown)) {
+        if (pages().SetPermissions(address, length, access)) return true;
+        budget.releaseExternal(grown);
+      }
+      std::lock_guard lock(mutex);
+      if (auto region = find(address).first) region->committed -= grown;
+      return false;
+    }
+    bool DecommitPages(void *address, size_t length) override {
+      return decommit(address, length, [&] {
+        return pages().DecommitPages(address, length);
+      });
+    }
+    bool RecommitPages(void *address, size_t length, Permission access) override {
+      return pages().RecommitPages(address, length, access);
+    }
+    bool DiscardSystemPages(void *address, size_t length) override {
+      return pages().DiscardSystemPages(address, length);
+    }
+    bool SealPages(void *address, size_t length) override {
+      return pages().SealPages(address, length);
+    }
+    bool ReserveForSharedMemoryMapping(void *, size_t) override {
+      return false;
+    }
+    std::unique_ptr<SharedMemory> AllocateSharedPages(size_t, const void *) override {
+      return {};
+    }
+    bool CanAllocateSharedPages() override {
+      return false;
+    }
+
+   private:
+    struct Region {
+      uint64_t length;
+      uint64_t committed;  // the accessible prefix
+    };
+    MemoryBudget &budget;
+    std::mutex mutex;
+    std::map<uintptr_t, Region> regions;  // by start address
+    v8::PageAllocator &pages() {
+      return *budget.inner->GetPageAllocator();
+    }
+    // The region holding `address`, and the offset of `address` in it.
+    std::pair<Region *, uint64_t> find(void *address) {
+      auto at = reinterpret_cast<uintptr_t>(address);
+      auto found = regions.upper_bound(at);
+      if (found == regions.begin()) return {nullptr, 0};
+      --found;
+      if (at - found->first >= found->second.length) return {nullptr, 0};
+      return {&found->second, at - found->first};
+    }
+    // Shortens the committed prefix to `length` bytes; returns the bytes it lost.
+    static uint64_t shorten(Region &region, uint64_t length) {
+      if (region.committed <= length) return 0;
+      auto released = region.committed - length;
+      region.committed = length;
+      return released;
+    }
+    template <typename Allocate>
+    void *track(size_t length, Permission access, Allocate &&allocate) {
+      const uint64_t committed =
+          access == kNoAccess || access == kNoAccessWillJitLater ? 0 : length;
+      if (committed != 0 && !budget.reserve(committed)) return nullptr;
+      void *address = allocate();
+      if (address == nullptr) {
+        budget.releaseExternal(committed);
+        return nullptr;
+      }
+      std::lock_guard lock(mutex);
+      regions[reinterpret_cast<uintptr_t>(address)] = {length, committed};
+      return address;
+    }
+    // Pages made inaccessible through the end of the committed prefix shorten it.
+    template <typename Decommit>
+    bool decommit(void *address, size_t length, Decommit &&decommitPages) {
+      if (!decommitPages()) return false;
+      uint64_t released = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto [region, from] = find(address);
+        if (region != nullptr && from + length >= region->committed) {
+          released = shorten(*region, from);
+        }
+      }
+      budget.releaseExternal(released);
+      return true;
+    }
+  };
   const uint64_t maximum;
   LimitState cause;
   std::shared_ptr<ResourceReservation> reservation;
@@ -1096,6 +1286,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> peakUsedBytes{0};
   v8::IsolateGroup group;
   v8::ArrayBuffer::Allocator *inner;
+  ResizablePages resizablePages{*this};
   v8::Isolate *isolate = nullptr;
   std::atomic<bool> pendingPressure{false};
   std::atomic<bool> durableProcessPressure{false};
@@ -1160,28 +1351,27 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     }
     return true;
   }
+  // Returns what reserve() charged (any thread: V8 frees buffers on its sweeper threads).
+  void releaseExternal(uint64_t size) {
+    if (size == 0) return;
+    external.fetch_sub(size);
+    if (reservation) reservation->freeExternal(size);
+  }
   void *Allocate(size_t size) override {
     if (!reserve(size)) return nullptr;
     auto result = inner->Allocate(size);
-    if (result == nullptr) {
-      external.fetch_sub(size);
-      if (reservation) reservation->freeExternal(size);
-    }
+    if (result == nullptr) releaseExternal(size);
     return result;
   }
   void *AllocateUninitialized(size_t size) override {
     if (!reserve(size)) return nullptr;
     auto result = inner->AllocateUninitialized(size);
-    if (result == nullptr) {
-      external.fetch_sub(size);
-      if (reservation) reservation->freeExternal(size);
-    }
+    if (result == nullptr) releaseExternal(size);
     return result;
   }
   void Free(void *pointer, size_t size) override {
     inner->Free(pointer, size);
-    external.fetch_sub(size);
-    if (reservation) reservation->freeExternal(size);
+    releaseExternal(size);
   }
   void clearRefusal() {
     refusedSize.store(0);
@@ -1219,6 +1409,16 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     settlingObservation = false;
     observe(true);
   }
+  // The bytes besides the heap and the owned buffers that the process reservation charges.
+  // `backing` counts external strings, which `total` does not (the reservation charges module
+  // sources separately, through `source`), and `carried` holds them once a settle has seen them.
+  // The signed sum lets the two cancel. Example: 2 MiB of module source, a 16 MiB buffer from
+  // Allocate(), 1 MiB of other external memory: total = 17, backing = 18, owned = 16, so after a
+  // settle carried = 2. Clamping total - backing at zero gave 0 + 2 = 2 MiB, the module source a
+  // second time and the 1 MiB not at all; the signed sum gives 17 - 18 + 2 = 1 MiB.
+  static uint64_t processOther(uint64_t total, uint64_t backing, uint64_t carried) {
+    return uint64_t(kj::max(int64_t(0), int64_t(total) - int64_t(backing) + int64_t(carried)));
+  }
   void observe(bool settled = false) {
     // A host boundary ends an allocator retry episode even if no subsequent
     // allocation succeeded (direct calls and V8 always_allocate are examples).
@@ -1244,7 +1444,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto other = independent + carried;
     heap.store(stats.used_heap_size() + other);
     recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
-    updateReservation(stats, other);
+    updateReservation(stats, processOther(total, backing, carried));
     if (processPressure()) return;
     auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
     auto pending = settled ? refusedSize.load() : 0;
@@ -1272,7 +1472,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // Every real collection updates process figures. The separately maintained
     // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
     // added to it until the sweep is known to have settled.
-    updateReservation(stats, independent + carried,
+    updateReservation(stats, processOther(total, backing, carried),
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     if (processPressure() || settlingObservation) return;
     // Young collections must retain the heap-only limit even during a refusal.
