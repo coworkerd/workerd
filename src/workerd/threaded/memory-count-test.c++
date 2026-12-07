@@ -26,6 +26,13 @@ constexpr kj::StringPtr DEAD_BUFFERS = "globalThis.buffers = [];"
     " for (let i = 0; i < 124; i++) buffers.push(new ArrayBuffer(1024 * 1024));"
     " collectForTest(); collectForTest(); buffers = null;"_kj;
 
+// Dropped arrays of 120 MiB in the old generation: V8 moved them there before they were dropped,
+// and only a full collection frees them.
+constexpr kj::StringPtr OLD_GARBAGE = "globalThis.old = [];"
+    " const oldTemplate = new Array(4096).fill(7);"
+    " for (let i = 0; i < 7680; i++) old.push(oldTemplate.slice());"
+    " collectForTest(); collectForTest(); old = null;"_kj;
+
 // How far a call that allocates heap without returning to the host can get past the limit: what
 // it allocated since the collection before the one that finds the limit passed, at most V8's
 // young generation (a semi-space of 32 MiB and a new large object space of the same size).
@@ -46,6 +53,11 @@ struct CallEnd {
   unsigned full = 0;
   // Settles that ran during the call, before its host boundary.
   uint64_t settles = 0;
+  // Young collections after the first settle of the call.
+  unsigned youngAfterSettle = 0;
+  // Read by countCollection() when set: the budget, and its settles when the call began.
+  const MemoryBudget* budget = nullptr;
+  uint64_t settlesAtStart = 0;
 };
 
 void defineCollectForTest(v8::Isolate* isolate, v8::Local<v8::Context> context) {
@@ -67,27 +79,38 @@ v8::Local<v8::Script> compileForTest(
 
 void countCollection(v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
   auto& end = *static_cast<CallEnd*>(data);
-  if (type & (v8::kGCTypeScavenge | v8::kGCTypeMinorMarkSweep)) ++end.young;
+  if (type & (v8::kGCTypeScavenge | v8::kGCTypeMinorMarkSweep)) {
+    ++end.young;
+    if (end.budget != nullptr && end.budget->settles > end.settlesAtStart) {
+      ++end.youngAfterSettle;
+    }
+  }
   if (type & v8::kGCTypeMarkSweepCompact) ++end.full;
 }
 
 void printCallEnd(kj::StringPtr label, uint32_t limitMiB, const CallEnd& end) {
   fprintf(stdout,
       "MEMORY_COUNT %s limitMiB=%u completed=%d terminated=%d memory=%u count=%llu peak=%llu"
-      " refusals=%llu young=%u full=%u settles=%llu\n",
+      " refusals=%llu young=%u full=%u settles=%llu youngAfterSettle=%u\n",
       label.cStr(), limitMiB, end.completed, end.terminated, unsigned(end.memory),
       static_cast<unsigned long long>(end.count), static_cast<unsigned long long>(end.peak),
       static_cast<unsigned long long>(end.refusals), end.young, end.full,
-      static_cast<unsigned long long>(end.settles));
+      static_cast<unsigned long long>(end.settles), end.youngAfterSettle);
   fflush(stdout);
 }
 
 // Runs `setup` as a script outside any call, then `code` as one call under a tenant limit of
 // `limitMiB`, as the server runs one: inside a CpuExecution, whose finish() is the host boundary.
-// `collectForTest()` collects all garbage.
-CallEnd runCall(kj::StringPtr label, uint32_t limitMiB, kj::StringPtr setup, kj::StringPtr code) {
+// `collectForTest()` collects all garbage. `reclaimMode` is the process budget's: with NONE, a call
+// that outgrows the process budget ends there instead of waiting for a maintenance pass, which the
+// test does not run.
+CallEnd runCall(kj::StringPtr label,
+    uint32_t limitMiB,
+    kj::StringPtr setup,
+    kj::StringPtr code,
+    ResourceBudget::ReclaimMode reclaimMode = ResourceBudget::ReclaimMode::BACKGROUND) {
   initializeV8();
-  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, reclaimMode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
   IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/memory-count\","), reservation,
@@ -109,6 +132,8 @@ CallEnd runCall(kj::StringPtr label, uint32_t limitMiB, kj::StringPtr setup, kj:
   KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
   auto script = compileForTest(isolate, context, code);
   CallEnd end;
+  end.budget = limits.memory.get();
+  end.settlesAtStart = limits.memory->settles;
   isolate->AddGCEpilogueCallback(countCollection, &end);
   const auto refusals = limits.memory->allocationRefusals;
   const auto settles = limits.memory->settles;
@@ -175,6 +200,43 @@ KJ_TEST("dead buffers that bring the count to the limit do not end a call whose 
   // settle it asked for ran in the call, before the host boundary.
   KJ_EXPECT(end.peak >= (128ull << 20), end.peak);
   KJ_EXPECT(end.settles >= 1, end.settles);
+}
+
+KJ_TEST("old garbage that brings the heap to the limit does not end a call whose live bytes fit") {
+  // Dropped arrays stay in the heap until a full collection frees them; a young collection does
+  // not. The setup drops 120 MiB of arrays after V8 has moved them to the old generation; the call
+  // retains 16 MiB of young heap, then replaces it four times over. The young collection that
+  // finds the heap at the limit asks for a settle and does not decide; the check that follows runs
+  // the settle, which frees the arrays, and the young collections after it do not decide either.
+  auto end = runCall("old-garbage", 128, OLD_GARBAGE,
+      "const template = new Array(4096).fill(7); globalThis.young = [];"
+      " for (let i = 0; i < 1024; i++) young.push(template.slice());"
+      " for (let i = 0; i < 4096; i++) young[i % 1024] = template.slice();");
+  KJ_EXPECT(end.completed && !end.terminated);
+  KJ_EXPECT(end.memory == LimitCause::NONE, unsigned(end.memory));
+  // A young collection in the call found the heap at the limit (the setup stays under it), the
+  // settle it asked for ran in the call, and young collections came after the settle.
+  KJ_EXPECT(end.peak >= (128ull << 20), end.peak);
+  KJ_EXPECT(end.settles >= 1, end.settles);
+  KJ_EXPECT(end.young >= 2, end.young);
+  KJ_EXPECT(end.youngAfterSettle >= 1, end.youngAfterSettle);
+}
+
+KJ_TEST("a loop that retains heap one call at a time ends at the settle the limit asks for") {
+  // Each step is a JavaScript call, and V8 checks for interrupts at each. The collection that
+  // finds the count at the limit asks for a settle; the check that follows runs it, and the
+  // settle, which frees nothing the call still holds, ends the call: past the limit by at most a
+  // young generation and two steps. A step allocates an array of 4096 small integers, 16 KiB, and
+  // now and then a larger store for `kept`: 64 KiB bounds it. A call that no settle ends stops at
+  // the process budget, far past that bound.
+  auto end = runCall("retaining-steps", 128, "",
+      "globalThis.kept = []; function step() { kept.push(new Array(4096).fill(7)); }"
+      " while (true) step();",
+      ResourceBudget::ReclaimMode::NONE);
+  KJ_EXPECT(end.terminated && !end.completed);
+  KJ_EXPECT(end.memory == LimitCause::MEMORY, unsigned(end.memory));
+  KJ_EXPECT(end.settles >= 1, end.settles);
+  KJ_EXPECT(end.peak <= (128ull << 20) + YOUNG_GENERATION_BYTES + 2 * (64ull << 10), end.peak);
 }
 
 KJ_TEST("a settle asked for outside a call does not keep the next call on another thread from settling") {
@@ -268,6 +330,52 @@ KJ_TEST("a settle asked for outside a call does not keep the next call on anothe
   KJ_EXPECT(end.memory == LimitCause::NONE, unsigned(end.memory));
   KJ_EXPECT(end.young + end.full > 0, end.young, end.full);
   KJ_EXPECT(end.settles >= 1, end.settles);
+}
+
+KJ_TEST("collections outside a call that find a settle unanswered decide nothing; the host's observation does") {
+  // Host code outside any call retains heap past the limit, then collects as an idle maintenance
+  // pass does. Collections at the limit ask for a settle, and nothing between them answers it: no
+  // JavaScript runs there. They decide nothing; the host's observation that follows settles and
+  // decides.
+  initializeV8();
+  constexpr uint32_t LIMIT_MIB = 32;
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, LIMIT_MIB);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(10000, LIMIT_MIB, kj::str("\"workerId\":\"a/memory-count\","), reservation,
+      KJ_ASSERT_NONNULL(server::tryNewIsolateGroup()));
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  limits.customizeIsolate(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  CallEnd end;
+  isolate->AddGCEpilogueCallback(countCollection, &end);
+  auto retained = v8::Array::New(isolate);
+  // Arrays of 16 KiB until the heap alone is 4 MiB past the limit.
+  for (uint32_t i = 0;; ++i) {
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    if (stats.used_heap_size() >= limits.memory->maximum + (4ull << 20)) break;
+    KJ_ASSERT(i < 16384, "the retained heap did not pass the limit");
+    v8::HandleScope step(isolate);
+    KJ_ASSERT(retained->Set(context, i, v8::Array::New(isolate, 4096)).FromJust());
+  }
+  isolate->LowMemoryNotification();
+  isolate->RemoveGCEpilogueCallback(countCollection, &end);
+  KJ_EXPECT(end.young + end.full >= 3, end.young, end.full);
+  KJ_EXPECT(limits.memory->settleRequested);
+  KJ_EXPECT(limits.memory->memoryDecisions == 0, limits.memory->memoryDecisions);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  const auto settles = limits.memory->settles;
+  limits.memory->observe();
+  KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+  KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()));
+  isolate->CancelTerminateExecution();
 }
 
 KJ_TEST("V8's own collections free dropped buffers before the limit refuses one") {

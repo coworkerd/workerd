@@ -1362,8 +1362,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
   // An epilogue found the count at or above the limit and asked for a settle at V8's next
-  // interrupt check (requestSettle()). Used with the isolate's lock held; the scope of a call
-  // clears one asked for before the call began (CpuExecution).
+  // interrupt check (requestSettle()); a later epilogue that finds it still asked for reads it as
+  // unanswered (afterCollection()). Used with the isolate's lock held; the scope of a call clears
+  // one asked for before the call began (CpuExecution).
   bool settleRequested = false;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
   uint64_t allocationRefusals = 0;
@@ -1556,6 +1557,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (type != v8::kGCTypeMarkSweepCompact && type != v8::kGCTypeScavenge &&
         type != v8::kGCTypeMinorMarkSweep)
       return;
+    // A settle an earlier collection asked for, which no interrupt check and no host boundary has
+    // answered since: the code that ran between the two collections reached neither.
+    const bool unanswered = settleRequested;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto used = stats.used_heap_size();
@@ -1568,24 +1572,25 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     // The collections of a settle only record: the settle decides after them.
     if (processPressure() || settlingObservation) return;
-    // Young collections must retain the heap-only limit even during a refusal. Like the count, it
-    // leaves out V8's estimates of WebAssembly memories, whose pages `external` holds.
-    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    auto backing = stats.external_memory() + isolate->GetWasmMemoryExternalMemory();
-    auto independent = total > backing ? total - backing : 0;
-    auto floor = used + independent;
-    if (maximum != 0 && floor >= maximum) {
+    // At the limit counting every part, a collection asks for a settle and does not decide: the
+    // heap can hold old garbage that only a full collection frees, and `external` stores of
+    // ArrayBuffers that this collection found dead, which only a settle releases. An epilogue
+    // cannot collect; the settle runs at V8's next interrupt check and decides.
+    if (maximum != 0 && count >= maximum) requestSettle();
+    // Code that reaches no interrupt check, one long builtin or straight-line code, does not answer
+    // that settle. A collection that finds it unanswered ends the call when the heap figure is at
+    // the limit, even while an allocator refusal is pending: the heap and the other external memory
+    // of the count, which no settle releases. Outside any call's scope a collection asks and does
+    // not decide.
+    auto floor = used + other;
+    if (maximum != 0 && unanswered && currentCause != nullptr && floor >= maximum) {
       terminateMemory();
       return;
     }
     if (refusedSize.load() != 0) {
       if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
         observe(true);
-      return;
     }
-    // At the limit counting every part: `external` can still hold stores of ArrayBuffers this
-    // collection found dead, which only a settle releases, and an epilogue cannot collect.
-    if (maximum != 0 && count >= maximum) requestSettle();
   }
   void install(v8::Isolate *value) {
     isolate = value;
