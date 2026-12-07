@@ -1,0 +1,40 @@
+# Each call through which the code built into coworkerd-threaded makes an ArrayBuffer backing
+# store: the file, a space, and the call as backing-store-sites.awk prints it (no whitespace, no
+# comments). The tests of this package do not build when the calls in the sources differ from
+# these lines, so a new call (or a call in another form) is listed here, under where its memory
+# comes from.
+#
+# The isolate's memory count is V8's heap, the budget's external memory (its ArrayBuffer
+# allocator, and its page allocator for resizable buffers) and the external memory V8 reports
+# besides the ArrayBuffers it sweeps. A store whose bytes come from anywhere else is in none.
+
+# From the isolate's ArrayBuffer allocator, which is the budget's: a length, no data.
+src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(isolate,length*sizeof(elem_type))
+src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(isolate,length)
+src/workerd/jsg/jsg.c++ v8::ArrayBuffer::NewBackingStore(v8Isolate,size,v8_mode,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::SharedArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/workerd/jsg/jsvalue.c++ v8::SharedArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+
+# V8's own pages, in no part of the count: NewResizableBackingStore takes no isolate, so V8
+# commits the pages with its platform page allocator (it gives a store the budget's page allocator
+# only through an isolate). Only the definition, declarations and glue: the Rust function
+# new_resizable, its declarations and the C++ that cxx generates for it in v8.rs.cc. No code built
+# into the binary calls it (tests do); with a call, the tests of this package do not build.
+src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewResizableBackingStore(byte_length,max_byte_length)
+src/rust/jsg/ffi.c++ backing_store_new_resizable(size_t byte_length,size_t max_byte_length)
+src/rust/jsg/ffi.h backing_store_new_resizable(size_t byte_length,size_t max_byte_length)
+src/rust/jsg/v8.rs backing_store_new_resizable(byte_length:usize,max_byte_length:usize,)
+src/rust/jsg/v8.rs ffi::backing_store_new_resizable(byte_length,max_byte_length)
+src/rust/jsg/v8.rs new_resizable(byte_length:usize,max_byte_length:usize)
+src/rust/jsg/v8.rs.cc ::workerd::rust::jsg::backing_store_new_resizable(byte_length,max_byte_length)
+src/rust/jsg/v8.rs.cc ::workerd::rust::jsg::backing_store_new_resizable
+src/rust/jsg/v8.rs.cc backing_store_new_resizable(::std::size_t byte_length,::std::size_t max_byte_length,::std::size_t*return$)
+
+# The caller's memory, freed by a deleter: an array wrapped for JavaScript. Only memory from the
+# isolate's ArrayBuffer allocator reaches this call: in a build with the V8 sandbox, the memory
+# inside the sandbox; a build without it copies every array into the allocator (value.h).
+src/workerd/jsg/value.h v8::ArrayBuffer::NewBackingStore(begin,size,[](void*begin,size_t size,void*ownerPtr){delete reinterpret_cast<kj::Array<byte>*>(ownerPtr);},ownerPtr)

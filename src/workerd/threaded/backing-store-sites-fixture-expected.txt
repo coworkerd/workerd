@@ -1,0 +1,11 @@
+# The calls backing-store-sites.awk finds in backing-store-sites-fixture-c++.txt and
+# backing-store-sites-fixture-rs.txt.
+fixture.c++ v8::ArrayBuffer::NewBackingStore(isolate,1<<20)
+fixture.c++ v8::ArrayBuffer::NewBackingStore(data,length,[](void*data,size_t length,void*owner){release(owner,);},owner)
+fixture.c++ v8::SharedArrayBuffer::NewBackingStore(isolate,n)
+fixture.c++ v8::ArrayBuffer::NewBackingStore
+fixture.c++ v8::ArrayBuffer::NewBackingStore(isolate,n)
+fixture.c++ v8::ArrayBuffer::NewResizableBackingStore(n,max)
+fixture.rs ffi::backing_store_new_resizable(byte_length,max_byte_length)
+fixture.rs new_resizable(byte_length:usize,max_byte_length:usize)
+fixture.rs v8::BackingStore::new_resizable(1024,4096,)

@@ -4952,6 +4952,31 @@ KJ_TEST("page-allocator-virtuals.awk reads each form of declaration") {
   KJ_EXPECT(read == expected, text.c_str());
 }
 
+// Each call that makes an ArrayBuffer backing store in the code built into coworkerd-threaded is
+// one that backing-store-sites.txt lists under where its memory comes from: the isolate's memory
+// count leaves out memory a store takes from anywhere but the budget's allocators. The list is
+// compared at build time, with every C, C++ and Rust file of the binary (V8's aside) read by
+// backing-store-sites.awk; this would not build if the calls differed, if the script misread a
+// form of call in its fixture, or if it accepted an input of backing-store-sites-refused.txt.
+#include "workerd/threaded/backing-store-sites-refused.inc"
+KJ_TEST("each call that makes a backing store is one the list names") {
+  constexpr const char* SITES[] = {
+#include "workerd/threaded/backing-store-sites.inc"
+  };
+  constexpr const char* FIXTURE[] = {
+#include "workerd/threaded/backing-store-sites-fixture.inc"
+  };
+  // The wrap of an array for JavaScript: the call that takes memory it did not allocate.
+  size_t wraps = 0;
+  for (auto site: SITES) {
+    if (std::string(site).starts_with("src/workerd/jsg/value.h v8::ArrayBuffer::NewBackingStore(begin,")) {
+      wraps++;
+    }
+  }
+  KJ_EXPECT(wraps == 1, wraps);
+  KJ_EXPECT(std::size(FIXTURE) == 9, std::size(FIXTURE));
+}
+
 // The runtime can hold a buffer past its isolate (a backing store kept by native code). Its pages
 // are freed when the last reference goes, on any thread; the budget and the isolate group's
 // sandbox stay alive until then, and the charge returns to the process reservation.

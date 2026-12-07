@@ -2,6 +2,7 @@ load("//:build/kj_test.bzl", "kj_test")
 load("//:build/wd_capnp_library.bzl", "wd_capnp_library")
 load("//:build/wd_cc_binary.bzl", "wd_cc_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
+load(":backing-store-sites.bzl", "backing_store_sites")
 
 THREADED_DEPS = [
     ":session-read-boundary",
@@ -230,6 +231,76 @@ wd_cc_library(
     ],
 )
 
+# Where the code built into coworkerd-threaded makes an ArrayBuffer backing store. The isolate's
+# memory count leaves out memory a store takes from anywhere but the budget's allocators, so each
+# call is listed in backing-store-sites.txt under where its memory comes from. The rule fails when
+# the calls in the binary's sources differ from the list, or when the binary links code the rule
+# does not read (backing-store-sites.bzl). The tests of this package depend on it, through
+# backing-store-sites-check, so they do not build then; a build of the binary alone does not run it.
+backing_store_sites(
+    name = "backing-store-sites",
+    testonly = True,
+    allowlist = "backing-store-sites.txt",
+    binaries = [":coworkerd-threaded"],
+    names = [
+        "NewBackingStore",
+        "NewResizableBackingStore",
+        "backing_store_new_resizable",
+        "new_resizable",
+    ],
+    script = "backing-store-sites.awk",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The calls the script finds in a fixture with each form of call it must read, and text it must
+# not take for a call; this fails to build if they are not the expected ones.
+genrule(
+    name = "backing-store-sites-fixture-gen",
+    testonly = True,
+    srcs = [
+        "backing-store-sites.awk",
+        "backing-store-sites-fixture-c++.txt",
+        "backing-store-sites-fixture-rs.txt",
+        "backing-store-sites-fixture-expected.txt",
+    ],
+    outs = ["backing-store-sites-fixture.inc"],
+    cmd = "cp $(location backing-store-sites-fixture-c++.txt) $(@D)/fixture.c++ && " +
+          "cp $(location backing-store-sites-fixture-rs.txt) $(@D)/fixture.rs && " +
+          "printf '%s\\tfixture.c++\\n%s\\tfixture.rs\\n' $(@D)/fixture.c++ $(@D)/fixture.rs > $(@D)/fixture.files && " +
+          "awk -v names='NewBackingStore NewResizableBackingStore backing_store_new_resizable new_resizable' " +
+          "-v allowlist=$(location backing-store-sites-fixture-expected.txt) " +
+          "-f $(location backing-store-sites.awk) $(@D)/fixture.files > $@ && " +
+          "rm $(@D)/fixture.c++ $(@D)/fixture.rs $(@D)/fixture.files",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The script must refuse each input it cannot read completely, and each difference from the list,
+# for the reason the case names; this fails to build if it accepts one.
+genrule(
+    name = "backing-store-sites-refused-gen",
+    testonly = True,
+    srcs = [
+        "backing-store-sites.awk",
+        "backing-store-sites-refused.sh",
+        "backing-store-sites-refused.txt",
+    ],
+    outs = ["backing-store-sites-refused.inc"],
+    cmd = "sh $(location backing-store-sites-refused.sh) $(location backing-store-sites.awk) " +
+          "$(location backing-store-sites-refused.txt) $(@D) > $@",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+wd_cc_library(
+    name = "backing-store-sites-check",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:linux"],
+    textual_hdrs = [
+        ":backing-store-sites",
+        ":backing-store-sites-fixture-gen",
+        ":backing-store-sites-refused-gen",
+    ],
+)
+
 kj_test(
     # A run with seven child processes making near-GiB allocations took about
     # 20 seconds, past the 15-second timeout for a medium test.
@@ -238,6 +309,7 @@ kj_test(
     malloc = "//src/workerd/server:malloc",
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
+        ":backing-store-sites-check",
         ":isolate-thread-metadata-for-test",
         ":page-allocator-virtuals",
         ":server-source",

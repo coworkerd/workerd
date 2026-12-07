@@ -1,0 +1,51 @@
+# Inputs backing-store-sites.awk must refuse, each for the reason its "====" line names (a part
+# of what the script prints). A "---- NAME" line starts a file of the case, ending at the next
+# marker line: a source file, or with NAME "list" the list to compare with. A source file marked
+# "(missing)" is named to the script but not written; a case without source files names none.
+==== ends inside a comment
+---- unclosed.c++
+/* NewBackingStore(isolate, 1)
+==== a string literal does not end on its line
+---- string.c++
+const char* text = "NewBackingStore(isolate, 1)
+NewBackingStore(isolate, 2)";
+==== ends inside a raw string
+---- raw.c++
+const char* raw = R"js(NewBackingStore(isolate, 1)
+==== ends inside a comment
+---- nested.rs
+/* outer /* inner */ new_resizable(1, 2) still inside the outer comment
+==== ends inside a string
+---- string.rs
+const TEXT: &str = "new_resizable(1, 2)
+==== cannot read
+---- unread.c++ (missing)
+==== no source files
+==== not in the list
+---- unlisted.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+auto b = v8::ArrayBuffer::NewBackingStore(isolate, 2);
+---- list
+unlisted.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+==== listed, not found
+---- gone.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+---- list
+gone.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+gone.c++ v8::ArrayBuffer::NewResizableBackingStore(1,2)
+==== not in the list: other-form.c++ v8::ArrayBuffer::NewBackingStore(data,length,deleter,nullptr)
+---- other-form.c++
+auto a = v8::ArrayBuffer::NewBackingStore(data, length, deleter, nullptr);
+---- list
+other-form.c++ v8::ArrayBuffer::NewBackingStore(isolate,length)
+==== 2 found, 1 listed
+---- twice.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+auto b = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+---- list
+twice.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+==== not a call
+---- listed.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+---- list
+listed.c++v8::ArrayBuffer::NewBackingStore(isolate,1)
