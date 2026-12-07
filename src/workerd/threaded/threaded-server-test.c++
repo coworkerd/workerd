@@ -4491,14 +4491,40 @@ KJ_TEST("a direct refused allocation does not survive a host boundary") {
   next.finish();
 }
 
-void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
+// How far above the tenant limit a call that keeps allocating heap without returning to the host
+// can get: the collection that finds the limit passed has seen at most what was allocated since the
+// collection before it, which is the young generation's new space (one semi-space) and its new large
+// object space (V8 sizes that like a semi-space); the termination then ends the loop at its next
+// iteration. With the heap limit that IsolateLimits gives V8 (above 1 GiB), V8 sizes a semi-space
+// at 32 MiB. "the young generation is the size the growth bound assumes" fails if a V8 change sizes
+// it differently.
+constexpr uint64_t SEMI_SPACE_BYTES = 32ull << 20;
+constexpr uint64_t SYNCHRONOUS_GROWTH_BOUND = 2 * SEMI_SPACE_BYTES;
+
+KJ_TEST("the young generation is the size the growth bound assumes") {
   initializeV8();
-  auto budget =
-      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
-  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  for (uint32_t limitMiB: {32u, 128u}) {
+    auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+    auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
+    IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/young\","), reservation, newGroup());
+    // Two semi-spaces and a new large object space of the same size.
+    KJ_EXPECT(limits.getCreateParams().constraints.max_young_generation_size_in_bytes() ==
+            3 * SEMI_SPACE_BYTES,
+        limitMiB, limits.getCreateParams().constraints.max_young_generation_size_in_bytes());
+  }
+}
+
+void synchronousGrowthComponent(kj::StringPtr code,
+    bool externalGrowth,
+    uint32_t limitMiB = 32,
+    ResourceBudget::ReclaimMode mode = ResourceBudget::ReclaimMode::NONE,
+    bool boundHolds = true) {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, mode);
+  auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
   IsolateLimits limits(
-      10000, 32, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
+      10000, limitMiB, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4511,15 +4537,21 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
       v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
           .ToLocalChecked();
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
-  unsigned collections = 0;
-  auto countCollection = +[](v8::Isolate*, v8::GCType, v8::GCCallbackFlags, void* data) {
-    ++*static_cast<unsigned*>(data);
+  struct Collections {
+    unsigned all = 0;
+    unsigned full = 0;
+  } counted;
+  auto countCollection = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+    auto& counted = *static_cast<Collections*>(data);
+    ++counted.all;
+    if (type & v8::kGCTypeMarkSweepCompact) ++counted.full;
   };
-  isolate->AddGCEpilogueCallback(countCollection, &collections);
-  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &collections));
+  isolate->AddGCEpilogueCallback(countCollection, &counted);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(countCollection, &counted));
+  auto& collections = counted.all;
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, limitMiB, limits.identity);
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
   KJ_EXPECT(collections > 0);
@@ -4533,7 +4565,15 @@ void synchronousGrowthComponent(kj::StringPtr code, bool externalGrowth) {
   }
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
       unsigned(cause.load()), isolate->GetExternalMemory());
-  KJ_EXPECT(limits.memory->peakUsedBytes.load() <= (96ull << 20));
+  fprintf(stdout, "SYNCHRONOUS_GROWTH limitMiB=%u peak=%llu bound=%llu collections=%u full=%u\n",
+      limitMiB, static_cast<unsigned long long>(limits.memory->peakUsedBytes.load()),
+      static_cast<unsigned long long>((uint64_t(limitMiB) << 20) + SYNCHRONOUS_GROWTH_BOUND),
+      counted.all, counted.full);
+  if (boundHolds) {
+    KJ_EXPECT(limits.memory->peakUsedBytes.load() <=
+            (uint64_t(limitMiB) << 20) + SYNCHRONOUS_GROWTH_BOUND,
+        limitMiB, limits.memory->peakUsedBytes.load());
+  }
   KJ_EXPECT(reservation->heap > 0, reservation->heap, reservation->otherExternal);
   if (externalGrowth) {
     // This fixture only retains a resizable backing store. The tenant ceiling
@@ -4550,6 +4590,123 @@ KJ_TEST("retained heap growth ends near the tenant limit before a host boundary"
   synchronousGrowthComponent(
       "globalThis.kept=[]; function step() { kept.push(new Array(4096).fill(7)); } while(true) step();",
       false);
+}
+
+// A loop that retains heap through builtins only and calls no JavaScript function, in a function
+// and at the top level of a script, in a durable (NONE) and an ordinary (BACKGROUND) process. V8
+// optimizes it on the stack; the optimized loop must still end at the memory limit's termination.
+// 32,768 arrays of 4,096 elements are about 512 MiB, past every bound below.
+constexpr kj::StringPtr RETAINING_FUNCTION =
+    "(function() { const kept = [];"
+    " for (let i = 0; i < 32768; i++) kept.push(new Array(4096).fill(7));"
+    " return kept.length; })()"_kj;
+constexpr kj::StringPtr RETAINING_TOP_LEVEL =
+    "globalThis.kept = []; for (let i = 0; i < 32768; i++) kept.push(new Array(4096).fill(7));"_kj;
+
+KJ_TEST("a builtin-only retaining loop in a function ends near a 32 MiB limit") {
+  synchronousGrowthComponent(RETAINING_FUNCTION, false, 32, ResourceBudget::ReclaimMode::NONE);
+}
+
+KJ_TEST("a builtin-only retaining loop at the top level ends near a 32 MiB limit") {
+  synchronousGrowthComponent(RETAINING_TOP_LEVEL, false, 32, ResourceBudget::ReclaimMode::BACKGROUND);
+}
+
+KJ_TEST("a builtin-only retaining loop in a function ends near a 128 MiB limit") {
+  synchronousGrowthComponent(RETAINING_FUNCTION, false, 128, ResourceBudget::ReclaimMode::BACKGROUND);
+}
+
+KJ_TEST("a builtin-only retaining loop at the top level ends near a 128 MiB limit") {
+  synchronousGrowthComponent(RETAINING_TOP_LEVEL, false, 128, ResourceBudget::ReclaimMode::NONE);
+}
+
+// The bound above assumes that what a loop allocates passes through the young generation. Objects
+// whose allocation site V8 has pretenured are allocated in the old generation, which a scavenge
+// does not need to examine; when a loop allocates nothing else, only V8's own old-generation
+// limit brings the next collection. This case measures how far such loops get past the limit
+// today (SYNCHRONOUS_GROWTH lines); it asserts only that the call ends as MEMORY. The first loop
+// also grows its array (young allocation), the second stores into an array allocated up front.
+KJ_TEST("a retaining loop of pretenured objects ends as MEMORY (old-generation overshoot reading)") {
+  for (uint32_t limitMiB: {32u, 128u}) {
+    synchronousGrowthComponent("(function() { const kept = [];"
+                               " for (let i = 0; i < 100000000; i++) kept.push({a: i, b: [i, i, i, i]});"
+                               " return kept.length; })()",
+        false, limitMiB, ResourceBudget::ReclaimMode::NONE, false);
+    synchronousGrowthComponent("(function() { const kept = new Array(4000000).fill(0);"
+                               " for (let i = 0; i < kept.length; i++)"
+                               " kept[i] = {a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i};"
+                               " return kept.length; })()",
+        false, limitMiB, ResourceBudget::ReclaimMode::NONE, false);
+  }
+}
+
+// Runs `code` under a CPU limit of `cpuMs` and expects the limit's termination to end it.
+void expectCpuLimitEnds(kj::StringPtr label, kj::StringPtr code, uint32_t cpuMs) {
+  initializeV8();
+  IsolateLimits limits(
+      cpuMs, 128, kj::str("\"workerId\":\"a/optimized-loop\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source =
+      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+          .ToLocalChecked();
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, cpuMs, 128, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto started = std::chrono::steady_clock::now();
+  auto result = script->Run(context);
+  auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started)
+                       .count();
+  fprintf(stdout, "OPTIMIZED_LOOP_CPU case=%s elapsedMs=%lld\n", label.cStr(),
+      static_cast<long long>(elapsedMs));
+  KJ_EXPECT(result.IsEmpty() && caught.HasTerminated(), label, elapsedMs);
+  KJ_EXPECT(cause.load() == LimitCause::CPU, label, unsigned(cause.load()), elapsedMs);
+  caught.Reset();
+  execution.finish();
+}
+
+// A loop that calls no JavaScript function and retains nothing, under a CPU limit long enough for
+// V8 to optimize it on the stack: the limit's termination must end the optimized loop, long before
+// the loop's own end (seconds).
+KJ_TEST("a CPU limit ends an optimized loop that allocates arrays without keeping them") {
+  expectCpuLimitEnds("allocating"_kj,
+      "(function() { let last; for (let i = 0; i < 4000000; i++) last = new Array(4096).fill(7);"
+      " return last.length; })()"_kj,
+      500);
+}
+
+// Three loops with a small constant iteration count inside each other, with a cheap body, run as
+// optimized code after 2,000 short calls: the CPU limit's termination must end the nest, which
+// runs for about 20 seconds without it. (The warm-up counts calls: outside a request,
+// Date.now() is always 0.)
+KJ_TEST("a CPU limit ends an optimized nest of short loops") {
+  expectCpuLimitEnds("smallNest"_kj, R"(
+    function smallNest(lim) {
+      let sum = 0;
+      for (let i = 0; i < 4999; i++) {
+        if (i > lim) break;
+        for (let j = 0; j < 4999; j++) {
+          if (j > lim) break;
+          for (let k = 0; k < 4999; k++) {
+            if (k > lim) break;
+            sum = (sum + k) | 0;
+          }
+        }
+      }
+      return sum;
+    }
+    for (let n = 0; n < 2000; n++) smallNest(20);
+    smallNest(2600);
+  )"_kj,
+      1000);
 }
 
 KJ_TEST("resizable growth is charged at a settled host boundary") {
