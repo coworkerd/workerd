@@ -1097,6 +1097,14 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // decommitting or freeing the pages returns their charge. The pages come from the inner
   // allocator's page allocator, the one V8 uses otherwise.
   //
+  // The charge of a region is its accessible prefix. A commit inside the prefix charges nothing;
+  // one that reaches past its end is charged for the bytes it adds, and the prefix grows only
+  // after the pages are accessible. A commit that starts past the end of the prefix, or outside
+  // any region, would make pages accessible that no charge describes, and is refused: V8 commits
+  // a buffer's pages from its start (backing-store.cc: TryAllocateAndPartiallyCommitMemory,
+  // ResizeInPlace, GrowInPlace). SetPermissions and RecommitPages follow the same rule, and the
+  // commits and decommits of one region run one at a time.
+  //
   // Lifetime and threads. V8 frees such a buffer when its last reference goes, which can be on a
   // sweeper thread, or on any thread after the isolate is gone when the runtime holds the buffer.
   // The backing store holds this MemoryBudget through the shared_ptr the isolate was created
@@ -1179,24 +1187,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
           return pages().SetPermissions(address, length, access);
         });
       }
-      // Pages made accessible at the end of the committed prefix extend it.
-      uint64_t grown = 0;
-      {
-        std::lock_guard lock(mutex);
-        auto [region, from] = find(address);
-        if (region != nullptr && from <= region->committed && from + length > region->committed) {
-          grown = from + length - region->committed;
-          region->committed = from + length;
-        }
-      }
-      if (grown == 0) return pages().SetPermissions(address, length, access);
-      if (budget.reserve(grown)) {
-        if (pages().SetPermissions(address, length, access)) return true;
-        budget.releaseExternal(grown);
-      }
-      std::lock_guard lock(mutex);
-      if (auto region = find(address).first) region->committed -= grown;
-      return false;
+      return commit(address, length, [&] {
+        return pages().SetPermissions(address, length, access);
+      });
     }
     bool DecommitPages(void *address, size_t length) override {
       return decommit(address, length, [&] {
@@ -1204,8 +1197,18 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       });
     }
     bool RecommitPages(void *address, size_t length, Permission access) override {
-      return pages().RecommitPages(address, length, access);
+      if (access == kNoAccess) {
+        return decommit(address, length, [&] {
+          return pages().RecommitPages(address, length, access);
+        });
+      }
+      return commit(address, length, [&] {
+        return pages().RecommitPages(address, length, access);
+      });
     }
+    // Called by a commit that adds bytes, before it charges them, with the region's commits held
+    // (tests use it to run a second commit of the region at that moment).
+    static inline std::function<void()> beforeChargeForTest;
     bool DiscardSystemPages(void *address, size_t length) override {
       return pages().DiscardSystemPages(address, length);
     }
@@ -1226,6 +1229,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     struct Region {
       uint64_t length;
       uint64_t committed;  // the accessible prefix
+      // Serializes the region's commits and decommits. Shared so that a commit can hold it
+      // without holding `mutex`, which frees on other threads take.
+      std::shared_ptr<std::mutex> serial = std::make_shared<std::mutex>();
     };
     MemoryBudget &budget;
     std::mutex mutex;
@@ -1260,12 +1266,49 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         return nullptr;
       }
       std::lock_guard lock(mutex);
-      regions[reinterpret_cast<uintptr_t>(address)] = {length, committed};
+      regions[reinterpret_cast<uintptr_t>(address)] = {.length = length, .committed = committed};
       return address;
+    }
+    // The lock of the region holding `address`, or null outside any region.
+    std::shared_ptr<std::mutex> serialOf(void *address) {
+      std::lock_guard lock(mutex);
+      auto region = find(address).first;
+      return region == nullptr ? nullptr : region->serial;
+    }
+    // Pages made accessible: see the class comment.
+    template <typename Commit>
+    bool commit(void *address, size_t length, Commit &&commitPages) {
+      auto serial = serialOf(address);
+      if (serial == nullptr) return false;
+      std::lock_guard serialized(*serial);
+      uint64_t grown = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto [region, from] = find(address);
+        if (region == nullptr || from > region->committed) return false;
+        if (from + length > region->committed) grown = from + length - region->committed;
+      }
+      if (grown == 0) return commitPages();
+      if (beforeChargeForTest) beforeChargeForTest();
+      if (!budget.reserve(grown)) return false;
+      if (!commitPages()) {
+        budget.releaseExternal(grown);
+        return false;
+      }
+      std::lock_guard lock(mutex);
+      if (auto region = find(address).first) {
+        region->committed += grown;
+      } else {
+        budget.releaseExternal(grown);  // freed meanwhile, which V8 does not do
+      }
+      return true;
     }
     // Pages made inaccessible through the end of the committed prefix shorten it.
     template <typename Decommit>
     bool decommit(void *address, size_t length, Decommit &&decommitPages) {
+      auto serial = serialOf(address);
+      std::unique_lock<std::mutex> serialized;
+      if (serial != nullptr) serialized = std::unique_lock(*serial);
       if (!decommitPages()) return false;
       uint64_t released = 0;
       {

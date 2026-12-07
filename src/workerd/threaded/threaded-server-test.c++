@@ -4765,6 +4765,145 @@ KJ_TEST("the budget's page allocator charges committed pages and returns them") 
   KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
 }
 
+// A commit is charged for what it adds to the accessible prefix whichever call makes it, and a
+// commit that starts past the end of the prefix is refused: it would make pages accessible that
+// no charge describes.
+KJ_TEST("the budget's page allocator charges a recommit and refuses a commit past the prefix") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  auto* region = static_cast<uint8_t*>(pages.AllocatePages(
+      nullptr, 64 * MiB, pages.AllocatePageSize(), v8::PageAllocator::kNoAccess));
+  KJ_ASSERT(region != nullptr);
+  KJ_EXPECT(pages.SetPermissions(region, 8 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(pages.DecommitPages(region + 4 * MiB, 4 * MiB));
+  KJ_EXPECT(memory.external.load() == 4 * MiB, memory.external.load());
+  // RecommitPages at the end of the prefix is charged as SetPermissions is. V8's contract lets it
+  // make pages accessible (v8-platform.h; on Windows it commits them), though on Linux it only
+  // undoes a discard and leaves these pages inaccessible, so the test does not touch them.
+  KJ_EXPECT(pages.RecommitPages(region + 4 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  // Past the end of the prefix, through either call: refused, nothing charged, nothing waits
+  // for a collection.
+  KJ_EXPECT(!pages.SetPermissions(region + 16 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(!pages.RecommitPages(region + 16 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  KJ_EXPECT(memory.refusedSize.load() == 0, memory.refusedSize.load());
+  // Inside the prefix nothing more is charged.
+  KJ_EXPECT(pages.SetPermissions(region, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  KJ_EXPECT(pages.FreePages(region, 64 * MiB));
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// Two commits of one region at once, the first refused by the limit: the region's charge is
+// still its accessible prefix. The first commit is held after it has decided what it adds and
+// before it charges it; the second runs meanwhile, or waits for the first if commits of a region
+// are serialized. Before they were, the first extended the prefix ahead of its charge, the
+// second found its pages inside that prefix and committed them uncharged, and the first's
+// refusal then shortened the prefix again.
+KJ_TEST("two commits of one region at once leave its charge equal to its accessible prefix") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  const size_t page = pages.AllocatePageSize();
+  // 20 MiB of another region leave 12 MiB under the limit: the first commit's 24 MiB do not fit,
+  // the second's 8 MiB do.
+  auto* other = static_cast<uint8_t*>(
+      pages.AllocatePages(nullptr, 20 * MiB, page, v8::PageAllocator::kReadWrite));
+  KJ_ASSERT(other != nullptr);
+  auto* region = static_cast<uint8_t*>(
+      pages.AllocatePages(nullptr, 64 * MiB, page, v8::PageAllocator::kNoAccess));
+  KJ_ASSERT(region != nullptr);
+  std::atomic<std::thread::id> firstThread;
+  std::atomic<bool> firstHeld{false}, secondDone{false};
+  MemoryBudget::ResizablePages::beforeChargeForTest = [&] {
+    if (std::this_thread::get_id() != firstThread.load()) return;
+    firstHeld = true;
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (!secondDone && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  KJ_DEFER(MemoryBudget::ResizablePages::beforeChargeForTest = nullptr);
+  bool firstCommitted = true, secondCommitted = false;
+  std::thread first([&] {
+    firstThread = std::this_thread::get_id();
+    firstCommitted = pages.SetPermissions(region, 24 * MiB, v8::PageAllocator::kReadWrite);
+  });
+  while (!firstHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  std::thread second([&] {
+    secondCommitted = pages.SetPermissions(region, 8 * MiB, v8::PageAllocator::kReadWrite);
+    secondDone = true;
+  });
+  first.join();
+  second.join();
+  KJ_EXPECT(!firstCommitted);
+  KJ_EXPECT(secondCommitted);
+  KJ_EXPECT(memory.external.load() == 28 * MiB, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 28 * MiB, reservation->ownedExternal);
+  region[8 * MiB - 1] = 1;
+  KJ_EXPECT(pages.FreePages(region, 64 * MiB));
+  KJ_EXPECT(pages.FreePages(other, 20 * MiB));
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// A region is charged for its accessible prefix, not for the calls that made it accessible: two
+// commits of the same pages, by SetPermissions or RecommitPages in either order, charge them once,
+// at the start of a region and again after the end of its prefix was decommitted.
+KJ_TEST("pages committed twice by SetPermissions and RecommitPages in any order are charged once") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  using Commit = bool (*)(v8::PageAllocator&, uint8_t*, size_t);
+  Commit set = [](v8::PageAllocator& pages, uint8_t* at, size_t length) {
+    return pages.SetPermissions(at, length, v8::PageAllocator::kReadWrite);
+  };
+  Commit recommit = [](v8::PageAllocator& pages, uint8_t* at, size_t length) {
+    return pages.RecommitPages(at, length, v8::PageAllocator::kReadWrite);
+  };
+  struct Order {
+    const char* name;
+    Commit first;
+    Commit second;
+  };
+  for (auto order: {Order{"set, set", set, set}, Order{"set, recommit", set, recommit},
+           Order{"recommit, set", recommit, set}, Order{"recommit, recommit", recommit, recommit}}) {
+    auto* region = static_cast<uint8_t*>(pages.AllocatePages(
+        nullptr, 16 * MiB, pages.AllocatePageSize(), v8::PageAllocator::kNoAccess));
+    KJ_ASSERT(region != nullptr);
+    KJ_EXPECT(order.first(pages, region, 8 * MiB), order.name);
+    KJ_EXPECT(order.second(pages, region, 8 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 8 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(pages.DecommitPages(region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 4 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(order.first(pages, region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(order.second(pages, region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 8 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(reservation->ownedExternal == 8 * MiB, order.name, reservation->ownedExternal);
+    KJ_EXPECT(pages.FreePages(region, 16 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 0, order.name, memory.external.load());
+  }
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
 // ResizablePages defines every virtual function of V8's PageAllocator, so none falls back to a
 // default of the base class that bypasses the charge. page-allocator-virtuals.inc lists the
 // virtual functions V8's header declares (generated from it by page-allocator-virtuals.awk); a
