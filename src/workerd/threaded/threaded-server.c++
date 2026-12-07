@@ -1502,7 +1502,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // The callback requests termination and raises the ceiling by one maximum
     // object so the allocation in progress can finish. Its call ends with
     // MEMORY_LIMIT_EXCEEDED and the isolate is retired, as any isolate over
-    // its limit.
+    // its limit. An allocator retry under process pressure can also reach this
+    // callback through V8's last-resort collection; it keeps the process cause.
     //
     // The termination takes effect at V8's next interrupt check. Code that
     // reaches none keeps allocating meanwhile: straight-line code making one
@@ -1512,7 +1513,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // can still give; only past that does V8's OOM end the process.
     value->AddNearHeapLimitCallback([](void *opaque, size_t current, size_t) -> size_t {
       auto &budget = *static_cast<MemoryBudget *>(opaque);
-      budget.cause->store(LimitCause::MEMORY);
+      if (!budget.processPressure()) budget.cause->store(LimitCause::MEMORY);
       budget.isolate->TerminateExecution();
       return budget.raise(current);
     }, this);

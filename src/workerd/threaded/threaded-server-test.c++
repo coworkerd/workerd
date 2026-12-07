@@ -4361,6 +4361,66 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
   KJ_EXPECT(budget.external.load() == 0);
 }
 
+KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/process-refusal\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  limits.memory->observe();
+  // Charge the remaining process capacity without allocating physical memory.
+  // The small buffer fits the tenant budget but its process reservation fails.
+  KJ_ASSERT(neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  struct Collections {
+    unsigned full = 0;
+    unsigned lastResort = 0;
+  } collections;
+  auto collection = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    auto& counts = *static_cast<Collections*>(data);
+    if (type == v8::kGCTypeMarkSweepCompact) ++counts.full;
+    if (flags & v8::kGCCallbackFlagLastResort) ++counts.lastResort;
+  };
+  isolate->AddGCEpilogueCallback(collection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(collection, &collections));
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  v8::TryCatch caught(isolate);
+  KJ_EXPECT(script->Run(context).IsEmpty());
+  // Check before finish(), which performs its own process-pressure collection.
+  KJ_EXPECT(collections.full >= 2, collections.full);
+  KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
+  KJ_EXPECT(limits.memory->ceilingRaised.load() > 0);
+  KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(limits.memory->external.load() == 0);
+  KJ_EXPECT(resources->pressureTerminations.load() == 1);
+  caught.Reset();
+  execution.finish();
+  KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_EXPECT(!isolate->IsExecutionTerminating());
+  auto error = limitException(cause.load());
+  auto detail = KJ_REQUIRE_NONNULL(error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID));
+  const kj::StringPtr expected = "PROCESS_MEMORY_PRESSURE";
+  KJ_EXPECT(detail.size() == expected.size() &&
+      memcmp(detail.begin(), expected.begin(), expected.size()) == 0);
+}
+
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
   collectibleBufferComponent("globalThis.completed=0; const ring=new Array(256);"
                              "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
