@@ -244,6 +244,17 @@ kj_test(
     ],
 )
 
+# The memory count with allocations on the order of 100 MiB per case, apart from the target above
+# so that each stays well within its time limit. It sets no autogates, so it has one variant.
+kj_test(
+    size = "large",
+    src = "memory-count-test.c++",
+    generate_all_autogates_variant = False,
+    malloc = "//src/workerd/server:malloc",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":server-source"],
+)
+
 wd_cc_library(
     name = "execution-deadline",
     hdrs = ["execution-deadline.h"],

@@ -4433,7 +4433,7 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
   });
 }
 
-KJ_TEST("settled external accounter includes ordinary and resizable backing stores") {
+KJ_TEST("ordinary and resizable buffers count in the budget's own memory, not in other external memory") {
   initializeV8();
   IsolateLimits limits(
       10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
@@ -4446,6 +4446,7 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
   uint64_t expectedOwned = 0;
+  const auto other = limits.memory->otherExternal();
   for (auto code:
       {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
         "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
@@ -4459,6 +4460,8 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
     auto total = isolate->GetExternalMemory();
     KJ_EXPECT(total >= static_cast<int64_t>(stats.external_memory()));
     KJ_EXPECT(owned == expectedOwned, owned);
+    // V8 accounts the buffer while its collector sweeps it, so it is not other external memory.
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   }
   KJ_EXPECT(isolate->GetExternalMemory() >= (32ll << 20));
@@ -4514,20 +4517,6 @@ KJ_TEST("the young generation is the size the growth bound assumes") {
             3 * SEMI_SPACE_BYTES,
         limitMiB, limits.getCreateParams().constraints.max_young_generation_size_in_bytes());
   }
-}
-
-// An ArrayBuffer whose memory the tenant's allocator did not allocate (as the runtime's own
-// buffers): V8 counts it as external backing memory, the budget does not own it.
-v8::Local<v8::ArrayBuffer> nonOwnedBuffer(
-    v8::Isolate* isolate, MemoryBudget& memory, size_t length) {
-  auto* inner = memory.inner;
-  auto* data = inner->Allocate(length);
-  KJ_ASSERT(data != nullptr);
-  auto store = v8::ArrayBuffer::NewBackingStore(data, length,
-      [](void* data, size_t length, void* inner) {
-    static_cast<v8::ArrayBuffer::Allocator*>(inner)->Free(data, length);
-  }, inner);
-  return v8::ArrayBuffer::New(isolate, std::move(store));
 }
 
 void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::Value> value) {
@@ -5103,16 +5092,15 @@ KJ_TEST("a 16 MiB resizable buffer under a 128 MiB limit is charged exactly at t
   KJ_ASSERT(!script->Run(context).IsEmpty());
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(limits.memory->settledNonOwnedBacking == 0, limits.memory->settledNonOwnedBacking);
   KJ_EXPECT(limits.memory->external.load() == (16ull << 20), limits.memory->external.load());
   KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
   KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
 }
 
-// External strings (a module's source is one) count in V8's backing-store bytes, not in its
-// external memory, and the process reservation charges module source separately. The process
-// figure for other external memory is total - backing + carried: the string's bytes cancel, and
-// other external memory still counts (the worked example at MemoryBudget::processOther()).
+// External strings (a module's source is one) are not in V8's external memory, and the process
+// reservation charges module source separately. The other external memory is V8's external memory
+// less the ArrayBuffers its collector sweeps: here the embedder's 1 MiB, neither the string nor
+// the 16 MiB buffer, which `external` holds.
 KJ_TEST("an external string is not charged to the process twice") {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
@@ -5143,11 +5131,13 @@ KJ_TEST("an external string is not charged to the process twice") {
   v8::ExternalMemoryAccounter accounter;
   accounter.Increase(isolate, 1ull << 20);
   KJ_DEFER(accounter.Decrease(isolate, 1ull << 20));
-  limits.memory->settleObservation();
+  limits.memory->observe();
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
   KJ_EXPECT(stats.external_memory() >= (18ull << 20), stats.external_memory());
   KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
+  KJ_EXPECT(reservation->otherExternal == limits.memory->otherExternal(),
+      reservation->otherExternal, limits.memory->otherExternal());
   KJ_EXPECT(reservation->otherExternal >= (1ull << 20), reservation->otherExternal);
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
@@ -5164,14 +5154,19 @@ KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn is counted a
       false, 32, ResourceBudget::ReclaimMode::NONE, false);
 }
 
-KJ_TEST("settled non-owned backing remains charged through the next epilogue") {
+// Runs `body` with an isolate under a tenant limit of `limitMiB` (no process reservation), entered,
+// with a context, and counts its full collections: all of them, and those a settle made.
+struct Collections {
+  MemoryBudget* memory = nullptr;
+  unsigned full = 0;
+  unsigned settling = 0;
+  // Called in the epilogue of each collection a settle makes.
+  std::function<void()> duringSettle;
+};
+template <typename Body>
+void settleComponent(uint32_t limitMiB, Body&& body) {
   initializeV8();
-  auto budget =
-      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
-  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
-  KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
-      10000, 32, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
+  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/settle\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5180,67 +5175,357 @@ KJ_TEST("settled non-owned backing remains charged through the next epilogue") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 32ull << 20));
-  auto source = v8::String::NewFromUtf8Literal(isolate, "kept.byteLength");
-  auto script = v8::Script::Compile(context, source).ToLocalChecked();
-  std::atomic<LimitCause> cause{LimitCause::NONE};
-  CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
-  KJ_ASSERT(!script->Run(context).IsEmpty());
-  execution.finish();
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
-  KJ_EXPECT(limits.memory->external.load() == 0);
-  KJ_EXPECT(isolate->GetExternalMemory() == (32ll << 20));
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
-  limits.memory->afterCollection(v8::kGCTypeScavenge);
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
-  limits.memory->observe();
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
+  Collections counted{.memory = limits.memory.get()};
+  auto count = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+    auto& counted = *static_cast<Collections*>(data);
+    if (!(type & v8::kGCTypeMarkSweepCompact)) return;
+    ++counted.full;
+    if (!counted.memory->settlingObservation) return;
+    ++counted.settling;
+    if (counted.duringSettle) counted.duringSettle();
+  };
+  isolate->AddGCEpilogueCallback(count, &counted);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(count, &counted));
+  body(limits, isolate, context, counted);
+  counted.duringSettle = nullptr;
+  isolate->CancelTerminateExecution();
 }
 
-KJ_TEST("released settled backing lowers the carry without another settle") {
-  initializeV8();
-  auto budget =
-      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
-  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
-  KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
-      10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
-  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
-  KJ_DEFER(isolate->Dispose());
-  customizeEntered(limits, isolate);
-  v8::Locker locker(isolate);
-  v8::Isolate::Scope entered(isolate);
-  v8::HandleScope handles(isolate);
-  auto context = v8::Context::New(isolate);
-  v8::Context::Scope inContext(context);
-  auto run = [&](const char* code) {
-    v8::HandleScope temporary(isolate);
-    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
-    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
-  };
-  {
-    v8::HandleScope temporary(isolate);
-    setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 20ull << 20));
-  }
-  limits.memory->settleObservation();
-  KJ_ASSERT(reservation->otherExternal == (20ull << 20));
-  run("kept=null;");
-  isolate->LowMemoryNotification();
-  // Sweeping has completed, but no settled observation refreshes the carry.
-  KJ_ASSERT(limits.memory->settledNonOwnedBacking == (20ull << 20));
-  limits.memory->afterCollection(v8::kGCTypeScavenge);
-  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
-  run("globalThis.heapKept=new Array(4*1024*1024).fill(7);");
+KJ_TEST("a settle that brings the count under the limit lets the call go on after one collection") {
+  // A dead ArrayBuffer of 24 MiB and 10 MiB of other external memory put the count past 32 MiB;
+  // the settle's collection releases the buffer.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    {
+      v8::HandleScope temporary(isolate);
+      KJ_ASSERT(v8::ArrayBuffer::New(isolate, 24ull << 20)->ByteLength() == (24ull << 20));
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    KJ_ASSERT(limits.memory->external.load() == (24ull << 20), limits.memory->external.load());
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 1, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(limits.memory->external.load() == 0, limits.memory->external.load());
+  });
+}
+
+KJ_TEST("a settle whose collections free nothing decides MEMORY after two collections") {
+  // A live ArrayBuffer of 24 MiB and 10 MiB of other external memory, in a heap that V8 has
+  // already collected: the settle's collections do not lower the count.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    isolate->LowMemoryNotification();
+    KJ_ASSERT(counted.settling == 0);
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 2, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(kept->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("a settle whose first collection only lets go of a store frees it with the second") {
+  // An ArrayBuffer of 24 MiB held only through a handle, and 10 MiB of other external memory, in
+  // a heap that V8 has already collected: the settle's first collection frees nothing the count
+  // sees. After it the handle is reset, as a native object's finalizer resets the handles it
+  // holds, and the second collection frees the buffer: the call goes on.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    const auto before = limits.memory->external.load();
+    v8::Global<v8::ArrayBuffer> held;
+    {
+      v8::HandleScope temporary(isolate);
+      held.Reset(isolate, v8::ArrayBuffer::New(isolate, 24ull << 20));
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    isolate->LowMemoryNotification();
+    KJ_ASSERT(counted.settling == 0);
+    KJ_ASSERT(limits.memory->external.load() == before + (24ull << 20),
+        limits.memory->external.load(), before);
+    counted.duringSettle = [&] { held.Reset(); };
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 2, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+    KJ_EXPECT(held.IsEmpty());
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("a settle whose count keeps falling but stays at the limit stops after seven collections") {
+  // 20 MiB that the budget holds and 20 MiB of other external memory; each collection of the
+  // settle releases 1 MiB of the budget's: the count falls each time, and is still past 32 MiB
+  // after seven, V8's own cap for the collections of a LowMemoryNotification().
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    constexpr size_t BLOCK = 1 << 20;
+    kj::Vector<void*> blocks;
+    for (int i = 0; i < 20; ++i) {
+      auto* block = limits.memory->Allocate(BLOCK);
+      KJ_ASSERT(block != nullptr);
+      blocks.add(block);
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 20ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 20ull << 20));
+    counted.duringSettle = [&] {
+      limits.memory->Free(blocks.back(), BLOCK);
+      blocks.removeLast();
+    };
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 7, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    counted.duringSettle = nullptr;
+    for (auto* block: blocks) limits.memory->Free(block, BLOCK);
+  });
+}
+
+KJ_TEST("a settle goes on while each collection frees a holder the one before let go") {
+  // Three holders, each held only by a weak handle. The native part of the first two holds the
+  // next holder strongly and lets go of it when its own holder is collected, as a runtime wrapper
+  // holds JavaScript objects: each collection can free one holder only. The first two hold an
+  // ArrayBuffer of 1 MiB each, the last one of 24 MiB; with other external memory the count is
+  // 3 MiB past the 32 MiB limit. The count falls with each collection and is under the limit
+  // after the third: the call goes on.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    struct Holder {
+      v8::Global<v8::Object> self;
+      v8::Global<v8::Object> next;
+    };
+    Holder holders[3];
+    isolate->LowMemoryNotification();
+    const auto before = limits.memory->external.load();
+    {
+      v8::HandleScope temporary(isolate);
+      auto make = [&](kj::StringPtr code) {
+        auto source = v8::String::NewFromUtf8(
+            isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+                          .ToLocalChecked();
+        return v8::Script::Compile(context, source)
+            .ToLocalChecked()
+            ->Run(context)
+            .ToLocalChecked()
+            .As<v8::Object>();
+      };
+      v8::Local<v8::Object> objects[3];
+      objects[2] = make("({buffer: new ArrayBuffer(24 * 1024 * 1024)})");
+      objects[1] = make("({buffer: new ArrayBuffer(1024 * 1024)})");
+      objects[0] = make("({buffer: new ArrayBuffer(1024 * 1024)})");
+      for (int i = 0; i < 3; ++i) {
+        holders[i].self.Reset(isolate, objects[i]);
+        holders[i].self.SetWeak(&holders[i], [](const v8::WeakCallbackInfo<Holder>& data) {
+          data.GetParameter()->self.Reset();
+          data.GetParameter()->next.Reset();
+        }, v8::WeakCallbackType::kParameter);
+        if (i < 2) holders[i].next.Reset(isolate, objects[i + 1]);
+      }
+    }
+    KJ_ASSERT(limits.memory->external.load() == before + (26ull << 20),
+        limits.memory->external.load(), before);
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    const uint64_t target = (32ull << 20) + (3ull << 20);
+    const auto now =
+        stats.used_heap_size() + limits.memory->external.load() + limits.memory->otherExternal();
+    KJ_ASSERT(now < target, now);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, target - now);
+    KJ_DEFER(accounter.Decrease(isolate, target - now));
+    // No collection has run since the holders were made.
+    KJ_ASSERT(!holders[0].self.IsEmpty());
+    KJ_ASSERT(counted.settling == 0);
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 3, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(holders[2].self.IsEmpty());
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("other external memory read without the isolate's lock is the value last observed") {
+  // V8's counters are read on the thread that holds the isolate; any other thread gets the value
+  // the last observation stored.
+  settleComponent(128, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                           Collections&) {
+    limits.memory->observe();
+    const auto observed = limits.memory->otherExternal();
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 8ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 8ull << 20));
+    KJ_EXPECT(limits.memory->otherExternal() == observed + (8ull << 20),
+        limits.memory->otherExternal(), observed);
+    uint64_t elsewhere = 0;
+    std::thread([&] { elsewhere = limits.memory->otherExternal(); }).join();
+    KJ_EXPECT(elsewhere == observed, elsewhere, observed);
+  });
+}
+
+// A count past a 32 MiB limit with nothing to collect: an array of about 16 MiB of heap, which
+// alone is under the limit, so an epilogue does not decide, then a live ArrayBuffer of 24 MiB.
+v8::Local<v8::ArrayBuffer> liveCountAtLimit(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.heapKept = new Array(4 * 1024 * 1024).fill(7);");
+  KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  auto buffer = v8::ArrayBuffer::New(isolate, 24ull << 20);
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
-  KJ_ASSERT(stats.used_heap_size() > (13ull << 20));
-  KJ_ASSERT(stats.used_heap_size() < (32ull << 20));
-  limits.memory->observe();
+  KJ_ASSERT(stats.used_heap_size() > (13ull << 20), stats.used_heap_size());
+  KJ_ASSERT(stats.used_heap_size() < (28ull << 20), stats.used_heap_size());
+  return buffer;
+}
+
+// The decision is cleared here (the server retires such an isolate) only to look for an interrupt
+// still asked for: JavaScript that reaches V8's interrupt checks, and allocates almost nothing,
+// must run without a collection or a decision.
+void expectNoSettleInJavaScript(
+    IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context, Collections& counted) {
+  isolate->CancelTerminateExecution();
+  limits.memoryState->store(LimitCause::NONE);
+  const auto decisions = limits.memory->memoryDecisions;
+  const auto settles = limits.memory->settles;
+  counted.full = 0;
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum");
+  v8::TryCatch caught(isolate);
+  auto result = v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  KJ_EXPECT(!result.IsEmpty() && !caught.HasTerminated(), caught.HasTerminated());
+  KJ_EXPECT(counted.full == 0, counted.full);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
-  KJ_EXPECT(limits.memory->heap.load() < (32ull << 20));
-  KJ_EXPECT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+  KJ_EXPECT(limits.memory->memoryDecisions == decisions, limits.memory->memoryDecisions, decisions);
+  KJ_EXPECT(limits.memory->settles == settles, limits.memory->settles, settles);
+  caught.Reset();
+}
+
+KJ_TEST("a host boundary before the interrupt check answers the settle an epilogue asked for") {
+  // An epilogue that finds the count at the limit asks for a settle at V8's next interrupt check,
+  // which comes only while JavaScript runs. A host boundary that comes first settles and decides;
+  // the interrupt then finds nothing asked.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    auto buffer = liveCountAtLimit(isolate, context);
+    isolate->LowMemoryNotification();
+    KJ_EXPECT(limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    const auto settles = limits.memory->settles;
+    limits.memory->observe();
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("the collections of a settle only record, and the settle decides once") {
+  // A settle's own collections reach the epilogue too. There it records what it reads, asks for no
+  // settle and decides nothing; the settle decides after its collections.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    auto buffer = liveCountAtLimit(isolate, context);
+    KJ_ASSERT(!limits.memory->settleRequested);
+    const auto settles = limits.memory->settles;
+    limits.memory->observe();
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+    KJ_EXPECT(counted.settling >= 1, counted.settling);
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("bytes the runtime wraps as an ArrayBuffer count in the budget's own memory") {
+  // Without the V8 sandbox they are copied into a store from the isolate's allocator; with it,
+  // only bytes that already lie in the isolate's sandbox are taken over, and these do not.
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/wrapped-bytes\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    limits.customizeIsolate(lock.v8Isolate);
+    v8::HandleScope handles(lock.v8Isolate);
+    auto context = v8::Context::New(lock.v8Isolate);
+    v8::Context::Scope inContext(context);
+    const auto before = limits.memory->external.load();
+    const auto other = limits.memory->otherExternal();
+    v8::Global<v8::ArrayBuffer> wrapped;
+    {
+      v8::HandleScope temporary(lock.v8Isolate);
+      wrapped.Reset(lock.v8Isolate, lock.wrapBytes(kj::heapArray<kj::byte>(8ull << 20)));
+    }
+    KJ_EXPECT(limits.memory->external.load() == before + (8ull << 20),
+        limits.memory->external.load(), before);
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
+    wrapped.Reset();
+    lock.v8Isolate->CollectAllGarbageAndSweepArrayBuffers();
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are not counted") {
+  // A live ArrayBuffer of 32 MiB under a 64 MiB limit, then bytes of 48 MiB to wrap: the budget
+  // refuses the copy's store. V8's collections on the refusal free nothing, and the budget
+  // decides MEMORY; the store is not made, and the count is what it was.
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/wrapped-bytes-refused\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 32ull << 20));
+    auto wrap = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      jsg::liftKj(info, [&] {
+        return jsg::Lock::from(info.GetIsolate()).wrapBytes(kj::heapArray<kj::byte>(48ull << 20));
+      });
+    }).ToLocalChecked();
+    KJ_ASSERT(context->Global()
+                  ->Set(context, v8::String::NewFromUtf8Literal(v8Isolate, "wrap"), wrap)
+                  .FromJust());
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    const auto before = limits.memory->external.load();
+    const auto refusals = limits.memory->allocationRefusals;
+    v8::TryCatch caught(v8Isolate);
+    auto result = v8::Script::Compile(context, v8::String::NewFromUtf8Literal(v8Isolate, "wrap();"))
+                      .ToLocalChecked()
+                      ->Run(context);
+    KJ_EXPECT(result.IsEmpty());
+    // The refusal reaches JavaScript as a RangeError, which it could catch, while the MEMORY
+    // decision is already in force (issue 337: its fix has to make this a termination).
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
+        caught.HasCaught());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->allocationRefusals > refusals, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    // JavaScript after the RangeError runs only to V8's next interrupt check.
+    caught.Reset();
+    auto after = v8::Script::Compile(context,
+        v8::String::NewFromUtf8Literal(
+            v8Isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum"))
+                     .ToLocalChecked()
+                     ->Run(context);
+    KJ_EXPECT(after.IsEmpty() && caught.HasTerminated(), caught.HasTerminated());
+    caught.Reset();
+    v8Isolate->CancelTerminateExecution();
+    KJ_EXPECT(v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20));
+    kept.Reset();
+  });
 }
 
 KJ_TEST("each collection refreshes process heap during a turn") {

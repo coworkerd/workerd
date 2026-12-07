@@ -1325,7 +1325,12 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   const uint64_t maximum;
   LimitState cause;
   std::shared_ptr<ResourceReservation> reservation;
+  // The isolate's memory count is its V8 heap, `external` (what this allocator and its page
+  // allocator hold) and the other external memory: what V8 reports besides the ArrayBuffers its
+  // collector sweeps (otherExternal()). `heapUsed` and `lastOther` are the heap and the other
+  // external memory as the last observation (an epilogue or observe()) read them, `heap` their sum.
   std::atomic<uint64_t> external{0}, heap{0};
+  std::atomic<uint64_t> heapUsed{0}, lastOther{0};
   std::atomic<uint64_t> peakUsedBytes{0};
   v8::IsolateGroup group;
   v8::ArrayBuffer::Allocator *inner;
@@ -1354,15 +1359,31 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
-  uint64_t settledNonOwnedBacking = 0;
+  // An epilogue found the count at or above the limit and asked for a settle at V8's next
+  // interrupt check (requestSettle()). Used with the isolate's lock held; the scope of a call
+  // clears one asked for before the call began (CpuExecution).
+  bool settleRequested = false;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
   uint64_t allocationRefusals = 0;
+  uint64_t memoryDecisions = 0;
+  uint64_t settles = 0;
 #endif
+  // The external memory V8 reports besides the backing stores of the ArrayBuffers its collector
+  // sweeps, which are in `external` when this allocator holds them: the embedder's own adjustments
+  // and, through V8's estimate, WebAssembly memories. V8's counters are read on the thread that
+  // holds the isolate's lock; any other thread gets the value the last observation read.
+  uint64_t otherExternal() {
+    if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) return lastOther.load();
+    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
+    auto swept = isolate->GetArrayBufferExternalMemory();
+    return total > swept ? total - swept : 0;
+  }
   bool reserve(size_t size) {
     if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
+    // The heap as last observed and the other external memory now.
+    const auto base = heapUsed.load() + otherExternal();
     for (;;) {
-      auto base = heap.load();
       if (size > maximum) {
         // No collection can make a single store larger than the limit fit.
         cause->store(LimitCause::MEMORY);
@@ -1443,59 +1464,89 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   }
   void terminateMemory() {
     if (processPressure()) return;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    ++memoryDecisions;
+#endif
     cause->store(LimitCause::MEMORY);
     isolate->TerminateExecution();
   }
-  void settleObservation() {
+  // V8's own minimum and cap on the collections of one LowMemoryNotification().
+  static constexpr int SETTLE_MINIMUM_COLLECTIONS = 2;
+  static constexpr int SETTLE_COLLECTIONS = 7;
+  // A count at or above the limit can hold garbage: dead ArrayBuffers keep their stores until V8
+  // sweeps them. Collect, with those stores released, and count again: under the limit, the call
+  // goes on; a count that has not fallen after at least SETTLE_MINIMUM_COLLECTIONS collections, or
+  // that is still at the limit after SETTLE_COLLECTIONS, is the call's own (observe(true)
+  // decides). A collection can let go of a store it does not free: a native object it finalizes
+  // resets the handle that held the store, which only the next collection frees. `before` is the
+  // count that asked for the settle. The epilogues of these collections only record what they read.
+  void settleObservation(uint64_t before) {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    ++settles;
+#endif
     settlingObservation = true;
-    isolate->LowMemoryNotification();
+    for (int collections = 1; collections <= SETTLE_COLLECTIONS; ++collections) {
+      isolate->CollectAllGarbageAndSweepArrayBuffers();
+      v8::HeapStatistics stats;
+      isolate->GetHeapStatistics(&stats);
+      auto count = stats.used_heap_size() + external.load() + otherExternal();
+      if (count < maximum) break;
+      if (collections >= SETTLE_MINIMUM_COLLECTIONS && count >= before) break;
+      before = count;
+    }
     settlingObservation = false;
-    observe(true);
+    observeAt(true, false);
   }
-  // The bytes besides the heap and the owned buffers that the process reservation charges.
-  // `backing` counts external strings, which `total` does not (the reservation charges module
-  // sources separately, through `source`), and `carried` holds them once a settle has seen them.
-  // The signed sum lets the two cancel. Example: 2 MiB of module source, a 16 MiB buffer from
-  // Allocate(), 1 MiB of other external memory: total = 17, backing = 18, owned = 16, so after a
-  // settle carried = 2. Clamping total - backing at zero gave 0 + 2 = 2 MiB, the module source a
-  // second time and the 1 MiB not at all; the signed sum gives 17 - 18 + 2 = 1 MiB.
-  static uint64_t processOther(uint64_t total, uint64_t backing, uint64_t carried) {
-    return uint64_t(kj::max(int64_t(0), int64_t(total) - int64_t(backing) + int64_t(carried)));
+  void storeObservation(uint64_t used, uint64_t other) {
+    heapUsed.store(used);
+    lastOther.store(other);
+    heap.store(used + other);
   }
   void observe(bool settled = false) {
-    // A host boundary ends an allocator retry episode even if no subsequent
-    // allocation succeeded (direct calls and V8 always_allocate are examples).
-    if (!settled) clearRefusal();
+    observeAt(settled, true);
+  }
+  // `fromHost`: called by the host, not by a settle an epilogue asked for (requestSettle()) or by
+  // the end of a settle. An unsettled one is a host boundary, which ends an allocator retry
+  // episode even if no subsequent allocation succeeded (direct calls and V8 always_allocate are
+  // examples). Each observation but the end of a settle decides, after settling if it must, and so
+  // answers a settle an epilogue asked for; a settle's own collections ask for none.
+  void observeAt(bool settled, bool fromHost) {
+    if (fromHost && !settled) clearRefusal();
+    if (fromHost || !settled) settleRequested = false;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
-    auto owned = external.load();
-    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    // Buffer frees can precede the main-thread V8 counter update. Both V8
-    // counters retain that charge until sweep finalization, so their difference
-    // excludes it. External strings reduce this lower bound; their separate
-    // process source reservation remains in force.
-    auto backing = stats.external_memory();
-    auto independent = total > backing ? total - backing : 0;
-    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
-    auto upper = stats.used_heap_size() + kj::max(total, owned);
-    if (!settled && maximum != 0 && upper >= maximum) {
-      settleObservation();
+    auto used = stats.used_heap_size();
+    auto other = otherExternal();
+    auto count = used + external.load() + other;
+    if (!settled && maximum != 0 && count >= maximum) {
+      settleObservation(count);
       return;
     }
-    if (settled) settledNonOwnedBacking = nonOwnedBacking;
-    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
-    auto other = independent + carried;
-    heap.store(stats.used_heap_size() + other);
-    recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
-    updateReservation(stats, processOther(total, backing, carried));
+    storeObservation(used, other);
+    recordPeak(count);
+    updateReservation(stats, other);
     if (processPressure()) return;
-    auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
     auto pending = settled ? refusedSize.load() : 0;
-    if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
+    if (maximum != 0 && (count >= maximum || pending > maximum - count)) {
       terminateMemory();
     } else if (settled) {
       clearRefusal();
     }
+  }
+  // Asks for a settle at V8's next interrupt check, which comes only while JavaScript runs; a host
+  // boundary that comes first observes, settles and decides instead, and the interrupt then finds
+  // nothing asked. V8 keeps the callback queued until an interrupt runs it, but not the interrupt:
+  // the thread that next takes the isolate's lock starts with none pending. A request made outside
+  // a call can so outlive its interrupt; the next call's scope clears it (CpuExecution), and the
+  // call's own collections ask again. A callback left queued runs with a later interrupt, and
+  // settles only if a settle is asked for then.
+  void requestSettle() {
+    if (settleRequested || cause->load() == LimitCause::MEMORY) return;
+    settleRequested = true;
+    isolate->RequestInterrupt([](v8::Isolate *, void *opaque) {
+      auto &budget = *static_cast<MemoryBudget *>(opaque);
+      if (budget.settleRequested) budget.observeAt(false, false);
+    }, this);
   }
   void afterCollection(v8::GCType type) {
     if (type != v8::kGCTypeMarkSweepCompact && type != v8::kGCTypeScavenge &&
@@ -1503,22 +1554,21 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       return;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
+    auto used = stats.used_heap_size();
+    auto other = otherExternal();
+    auto count = used + external.load() + other;
+    storeObservation(used, other);
+    recordPeak(count);
+    // Every real collection updates process figures.
+    updateReservation(stats, other,
+        settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
+    // The collections of a settle only record: the settle decides after them.
+    if (processPressure() || settlingObservation) return;
+    // Young collections must retain the heap-only limit even during a refusal.
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
     auto backing = stats.external_memory();
     auto independent = total > backing ? total - backing : 0;
-    auto owned = external.load();
-    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
-    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
-    auto floor = stats.used_heap_size() + independent;
-    heap.store(floor + carried);
-    recordPeak(floor + carried + owned);
-    // Every real collection updates process figures. The separately maintained
-    // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
-    // added to it until the sweep is known to have settled.
-    updateReservation(stats, processOther(total, backing, carried),
-        settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
-    if (processPressure() || settlingObservation) return;
-    // Young collections must retain the heap-only limit even during a refusal.
+    auto floor = used + independent;
     if (maximum != 0 && floor >= maximum) {
       terminateMemory();
       return;
@@ -1528,6 +1578,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         observe(true);
       return;
     }
+    // At the limit counting every part: `external` can still hold stores of ArrayBuffers this
+    // collection found dead, which only a settle releases, and an epilogue cannot collect.
+    if (maximum != 0 && count >= maximum) requestSettle();
   }
   void install(v8::Isolate *value) {
     isolate = value;
@@ -1758,6 +1811,10 @@ struct CpuExecution {
     entry.due = nowNs() + (entry.allowance == UINT64_MAX ? 1000000 : entry.allowance);
     if (registered) CpuWatchdog::instance().add(entry);
     if (this->memory) {
+      // A settle asked for outside any call may have lost its interrupt (requestSettle()); left
+      // asked for, it would keep this call's collections from asking. A nested scope runs within
+      // its outer call, under the same lock, where an interrupt asked for is still pending.
+      if (previousCause == nullptr) this->memory->settleRequested = false;
       this->memory->currentCause = &cause;
       if (this->memory->pendingPressure.exchange(false)) {
         auto expected = LimitCause::NONE;
