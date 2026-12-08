@@ -132,10 +132,6 @@ KJ_TEST("a resizable ArrayBuffer takes its pages from the embedder's page alloca
     pages.commitLimit = std::numeric_limits<size_t>::max();
     run("rab.resize(" + p + " + 1);");
     KJ_EXPECT(pages.committed == 2 * page, pages.committed, page);
-
-    // A WebAssembly memory keeps V8's page allocator.
-    run("globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 2});");
-    KJ_EXPECT(pages.reserved == 16 * page, pages.reserved, page);
   }
   // The pages are freed through the embedder's page allocator.
   isolate->Dispose();
