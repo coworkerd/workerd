@@ -1610,10 +1610,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // The callback requests termination and raises the ceiling by one maximum
     // object so the allocation in progress can finish. Its call ends with
     // MEMORY_LIMIT_EXCEEDED and the isolate is retired, as any isolate over
-    // its limit. An allocator retry under process pressure can also reach this
-    // callback through V8's last-resort collection; it keeps the process cause.
-    // That isolate survives: finish() restores its ceiling and first-raise
-    // allowance after the process-pressure collection.
+    // its limit.
+    //
+    // V8 also calls the callback at the start of every last-resort collection,
+    // whatever the heap holds: an allocator retry reaches one when a store was
+    // refused, for example because the process is short of memory. That says
+    // nothing about the Worker, so a call that is already ending for another
+    // cause keeps its cause while the Worker is within its limit
+    // (endingWithinLimit()). That isolate lives on: finish() puts its ceiling
+    // back.
     //
     // The termination takes effect at V8's next interrupt check. Code that
     // reaches none keeps allocating meanwhile: straight-line code making one
@@ -1623,10 +1628,26 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // can still give; only past that does V8's OOM end the process.
     value->AddNearHeapLimitCallback(nearHeapLimit, this);
   }
+  // Whether the callback leaves the cause as it is: the call is already ending for a cause that is
+  // not the Worker's memory (process pressure, also pending for the next call, or CPU), and the
+  // Worker's heap and other external memory, the part of its count that releasing stores does
+  // not lower, are under its limit. At or over the limit the cause is the Worker's memory, under
+  // process pressure too: the collections and boundaries of a call under pressure only record, so
+  // nothing else decides it there. A heap at V8's ceiling has more than twice the limit in pages
+  // (getCreateParams()); should those pages hold less than the limit in objects, the call keeps
+  // its cause and the ceiling rises as at any first raise.
+  bool endingWithinLimit() {
+    const auto ending = currentCause ? currentCause->load() : LimitCause::NONE;
+    if (!pendingPressure.load() && (ending == LimitCause::NONE || ending == LimitCause::MEMORY))
+      return false;
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    return stats.used_heap_size() + otherExternal() < maximum;
+  }
   static size_t nearHeapLimit(void *opaque, size_t current, size_t initial) {
     auto &budget = *static_cast<MemoryBudget *>(opaque);
     budget.initialHeapLimit = initial;
-    if (!budget.processPressure()) budget.cause->store(LimitCause::MEMORY);
+    if (!budget.endingWithinLimit()) budget.cause->store(LimitCause::MEMORY);
     budget.isolate->TerminateExecution();
     return budget.raise(current);
   }
@@ -1863,15 +1884,28 @@ struct CpuExecution {
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
       memory->clearRefusal();
-      if (cause.load() == LimitCause::PROCESS_MEMORY) {
+      // An isolate whose call ended for a cause that is not its own memory stays in use. The call
+      // collects when process pressure ended it, and when it ended for another such cause with the
+      // ceiling raised (a call that CPU ended can have been through a last-resort collection too).
+      // A scope that ended for no cause leaves a raise to the scope around it, whose termination
+      // is still pending.
+      const auto ended = cause.load();
+      const auto survives = [&] {
+        return ended != LimitCause::NONE && entry.memory->load() != LimitCause::MEMORY;
+      };
+      if (ended == LimitCause::PROCESS_MEMORY || (memory->raisedThisCall && survives())) {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();
-        memory->restoreHeapLimit();
       }
       // The termination (or the call) has taken effect: what a raise lent is
       // given back.
       memory->returnLent();
       memory->observe();
+      // The ceiling goes back last: no collection of this call follows, so none meets the restored
+      // ceiling while this call's raise still counts as made. Until here the collections above run
+      // under the raised ceiling; what a raise during them lent is given back as well.
+      if (survives()) memory->restoreHeapLimit();
+      memory->returnLent();
       memory->currentCause = previousCause;
     }
     if (entry.terminatedAt != 0 || cause.load() != LimitCause::NONE ||
