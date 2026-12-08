@@ -4439,14 +4439,17 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   }
 }
 
-// What the Worker's count holds when V8 calls the near-heap-limit callback (nearLimitDecision()).
-enum class NearLimitFigure { UNDER, HEAP_OVER, OTHER_OVER };
+// What the Worker's count holds (nearLimitComponent()).
+enum class NearLimitFigure { UNDER, HEAP_OVER, OTHER_OVER, STORES_OVER };
 
-// Calls the near-heap-limit callback as V8 does, with the isolate's configured ceiling, in a call
-// whose cause is `ending`, and returns the memory state it leaves. The Worker's heap (a string)
-// or its other external memory (V8's external-memory accounting) is brought over its limit from
-// C++ before the call, where collections do not decide.
-LimitCause nearLimitDecision(LimitCause ending, NearLimitFigure figure) {
+// A fresh isolate whose Worker, with a 64 MiB limit, has its count brought from C++ to `figure`:
+// past the limit by its heap (a string) or by its other external memory (V8's external-memory
+// accounting), or to the limit by a live store charged through its budget with 1 MiB of other
+// external memory past it, which no collection releases. That is done outside any call, where
+// collections do not decide. `body` runs with the isolate's lock held and gets the isolate's
+// configured ceiling.
+template <typename Body>
+void nearLimitComponent(NearLimitFigure figure, Body&& body) {
   initializeV8();
   auto resources =
       std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
@@ -4474,35 +4477,67 @@ LimitCause nearLimitDecision(LimitCause ending, NearLimitFigure figure) {
                .ToLocalChecked();
     KJ_ASSERT(uint64_t(held->Length()) == over);
   }
-  const uint64_t other = figure == NearLimitFigure::OTHER_OVER ? over : 0;
+  void* stored = nullptr;
+  uint64_t storedSize = 0;
+  if (figure == NearLimitFigure::STORES_OVER) {
+    storedSize = memory.maximum - memory.heapUsed.load() - memory.otherExternal() -
+        memory.external.load();
+    stored = memory.Allocate(storedSize);
+    KJ_ASSERT(stored != nullptr, storedSize);
+  }
+  KJ_DEFER(if (stored != nullptr) memory.Free(stored, storedSize));
+  uint64_t other = 0;
+  if (figure == NearLimitFigure::OTHER_OVER) other = over;
+  if (figure == NearLimitFigure::STORES_OVER) other = 1ull << 20;
   v8::ExternalMemoryAccounter accounter;
   if (other != 0) accounter.Increase(isolate, other);
   KJ_DEFER(if (other != 0) accounter.Decrease(isolate, other));
-  v8::HeapStatistics before;
-  isolate->GetHeapStatistics(&before);
-  const uint64_t count = before.used_heap_size() + memory.otherExternal();
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  const uint64_t count = stats.used_heap_size() + memory.external.load() + memory.otherExternal();
   KJ_ASSERT((count >= memory.maximum) == (figure != NearLimitFigure::UNDER), count);
   KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
   KJ_ASSERT(!memory.pendingPressure.load());
+  body(limits, isolate, *resources, ceiling);
+  isolate->CancelTerminateExecution();
+}
 
-  std::atomic<LimitCause> cause{LimitCause::NONE};
-  CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
-  cause.store(ending);
-  MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
-  const auto decided = limits.memoryState->load();
-  KJ_EXPECT(resources->lent > 0);
-  if (decided == LimitCause::NONE) KJ_EXPECT(cause.load() == ending, unsigned(cause.load()));
-  execution.finish();
-  KJ_EXPECT(!isolate->IsExecutionTerminating());
-  KJ_EXPECT(resources->lent == 0, resources->lent);
-  if (decided == LimitCause::NONE) {
-    v8::HeapStatistics after;
-    isolate->GetHeapStatistics(&after);
-    KJ_EXPECT(after.heap_size_limit() == before.heap_size_limit(), after.heap_size_limit(),
-        before.heap_size_limit());
-    KJ_EXPECT(!memory.raisedThisCall);
-  }
+// Calls the near-heap-limit callback as V8 does, with the isolate's configured ceiling, in a call
+// whose cause is `ending` or, with no `ending`, outside any call while process pressure is
+// pending, and returns the memory state it leaves. The ceiling the callback returns is V8's to
+// apply, which a direct call does not do; the last-resort collection tests check that route.
+LimitCause nearLimitDecision(kj::Maybe<LimitCause> ending, NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget& resources, size_t ceiling) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    KJ_IF_SOME(callCause, ending) {
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+      cause.store(callCause);
+      MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
+      decided = limits.memoryState->load();
+      KJ_EXPECT(resources.lent > 0);
+      if (decided == LimitCause::NONE) {
+        KJ_EXPECT(cause.load() == callCause, unsigned(cause.load()));
+      }
+      execution.finish();
+    } else {
+      memory.pendingPressure.store(true);
+      MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
+      decided = limits.memoryState->load();
+      KJ_EXPECT(resources.lent > 0);
+      // The next call begins ending for the pressure; its finish() gives back what the raise lent.
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+      execution.finish();
+    }
+    KJ_EXPECT(!isolate->IsExecutionTerminating());
+    KJ_EXPECT(resources.lent == 0, resources.lent);
+    if (decided == LimitCause::NONE) KJ_EXPECT(!memory.raisedThisCall);
+  });
   return decided;
 }
 
@@ -4517,6 +4552,12 @@ KJ_TEST("the near-heap-limit callback keeps a process or CPU cause only while th
   }
   // A call ending for no other cause: the Worker's memory.
   KJ_EXPECT(nearLimitDecision(LimitCause::NONE, NearLimitFigure::UNDER) == LimitCause::MEMORY);
+}
+
+KJ_TEST("outside any call, with process pressure pending, the near-heap-limit callback decides the Worker's memory only when its heap or other external memory is at or over its limit") {
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::UNDER) == LimitCause::NONE);
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::HEAP_OVER) == LimitCause::MEMORY);
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::OTHER_OVER) == LimitCause::MEMORY);
 }
 
 KJ_TEST("a store the process refuses after CPU ended the call keeps the CPU cause and the isolate's ceiling") {
@@ -4565,6 +4606,146 @@ KJ_TEST("a store the process refuses after CPU ended the call keeps the CPU caus
   KJ_EXPECT(afterFinish.heap_size_limit() == beforeRun.heap_size_limit(),
       afterFinish.heap_size_limit(), beforeRun.heap_size_limit());
   KJ_EXPECT(!limits.memory->raisedThisCall);
+}
+
+// Observes from the host in a call that process pressure ended, and returns the memory state.
+LimitCause observedUnderPressure(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(
+      figure, [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    limits.memory->pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    limits.memory->observe();
+    decided = limits.memoryState->load();
+    if (decided == LimitCause::NONE) {
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    }
+    execution.finish();
+  });
+  return decided;
+}
+
+KJ_TEST("in a call that process pressure ended, an observation decides the Worker's memory when its count is at or over its limit, and under it leaves the call's cause") {
+  KJ_EXPECT(observedUnderPressure(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(observedUnderPressure(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+// Finishes a call that process pressure ended after the ceiling was raised in it (raise(), as the
+// near-heap-limit callback raises it, without the callback's decision), and returns the memory
+// state.
+LimitCause finishedUnderPressure(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget& resources, size_t ceiling) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    memory.pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    (void)memory.raise(ceiling);
+    KJ_ASSERT(memory.raisedThisCall);
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    execution.finish();
+    decided = limits.memoryState->load();
+    KJ_EXPECT(resources.lent == 0, resources.lent);
+    if (decided == LimitCause::NONE) {
+      KJ_EXPECT(!memory.raisedThisCall);
+      KJ_EXPECT(!isolate->IsExecutionTerminating());
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    } else {
+      // The ceiling is not put back.
+      KJ_EXPECT(memory.raisedThisCall);
+    }
+  });
+  return decided;
+}
+
+KJ_TEST("the end of a call that process pressure ended decides the Worker's memory when its count is at or over its limit, and puts the ceiling back only under it") {
+  KJ_EXPECT(finishedUnderPressure(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(finishedUnderPressure(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+// Observes from the host outside any call while process pressure is pending, and returns the
+// memory state.
+LimitCause observedWithPressurePending(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure, [&](IsolateLimits& limits, v8::Isolate*, ResourceBudget&, size_t) {
+    limits.memory->pendingPressure.store(true);
+    limits.memory->observe();
+    decided = limits.memoryState->load();
+  });
+  return decided;
+}
+
+KJ_TEST("outside any call, with process pressure pending, an observation decides the Worker's memory when its count is at or over its limit") {
+  KJ_EXPECT(observedWithPressurePending(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(observedWithPressurePending(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+KJ_TEST("in a call that process pressure ended, a collection at the limit asks for a settle, and one that finds it unanswered with heap and other external memory at the limit decides the Worker's memory") {
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER}) {
+    nearLimitComponent(
+        figure, [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+      auto& memory = *limits.memory;
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+      memory.pressure();
+      KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+      KJ_ASSERT(!memory.settleRequested);
+      memory.afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(memory.settleRequested, unsigned(figure));
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(figure));
+      memory.afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(figure),
+          unsigned(limits.memoryState->load()));
+      execution.finish();
+    });
+  }
+}
+
+KJ_TEST("in a call that process pressure ended, a pending refusal decides nothing and stays pending") {
+  nearLimitComponent(NearLimitFigure::UNDER,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A live store of 40 MiB; the refused 32 MiB is more than the limit has left.
+    auto* kept = memory.Allocate(40ull << 20);
+    KJ_ASSERT(kept != nullptr);
+    KJ_DEFER(memory.Free(kept, 40ull << 20));
+    KJ_ASSERT(memory.Allocate(32ull << 20) == nullptr);
+    KJ_ASSERT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    memory.pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    memory.observe(true);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    const auto rounds = memory.refusedFullCollections.load();
+    memory.afterCollection(v8::kGCTypeMarkSweepCompact);
+    memory.afterCollection(v8::kGCTypeMarkSweepCompact);
+    KJ_EXPECT(memory.refusedFullCollections.load() == rounds,
+        memory.refusedFullCollections.load(), rounds);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    execution.finish();
+  });
 }
 
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
@@ -6602,6 +6783,57 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
   KJ_EXPECT(!loadFailureRetryable(loaded, true, false) && loaded == kj::none);
   KJ_EXPECT(loadFailureRetryable(loaded, true, true));
   KJ_EXPECT(isCapacityError(KJ_ASSERT_NONNULL(loaded)));
+}
+
+// Whether a startup ended for the process's memory and not for the Worker's own
+// (IsolateLimits::startupEndedForProcess()), and what the load path makes of it through
+// loadFailureRetryable(), for a fetched source within its deadline. Each row's error is the one
+// the startup scope gives for that state: the limit error of the Worker's memory when its state is
+// MEMORY, the process-pressure error when only the startup cause is PROCESS_MEMORY, none otherwise.
+KJ_TEST("a startup that put the Worker over its own limit stays the Worker's failure under process pressure; one that ended for the process is retried as a capacity error") {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/startup-cause\","), nullptr, newGroup());
+  struct Row {
+    LimitCause state;
+    LimitCause startup;
+    bool pending;
+    kj::Maybe<LimitCause> error;
+    bool forProcess;
+  };
+  const Row rows[] = {
+    {LimitCause::MEMORY, LimitCause::PROCESS_MEMORY, false, LimitCause::MEMORY, false},
+    {LimitCause::NONE, LimitCause::PROCESS_MEMORY, false, LimitCause::PROCESS_MEMORY, true},
+    {LimitCause::NONE, LimitCause::NONE, true, kj::none, true},
+    {LimitCause::MEMORY, LimitCause::NONE, true, LimitCause::MEMORY, false},
+    {LimitCause::NONE, LimitCause::NONE, false, kj::none, false},
+  };
+  for (const auto& row: rows) {
+    const auto name = kj::str(unsigned(row.state), "/", unsigned(row.startup), "/", row.pending);
+    limits.memoryState->store(row.state);
+    limits.startupCause.store(row.startup);
+    limits.memory->pendingPressure.store(row.pending);
+    const bool forProcess = limits.startupEndedForProcess();
+    KJ_EXPECT(forProcess == row.forProcess, name, forProcess);
+    kj::Maybe<kj::Exception> error =
+        row.error.map([](LimitCause cause) { return limitException(cause); });
+    const auto before = error.map([](kj::Exception& e) { return kj::str(e.getDescription()); });
+    const bool retryable = loadFailureRetryable(error, true, forProcess, false);
+    KJ_EXPECT(retryable == row.forProcess, name, retryable);
+    if (row.forProcess) {
+      KJ_EXPECT(error != kj::none && isCapacityError(KJ_ASSERT_NONNULL(error)), name);
+    } else {
+      KJ_EXPECT((error == kj::none) == (before == kj::none), name);
+      KJ_IF_SOME(failure, error) {
+        KJ_EXPECT(!isCapacityError(failure), name);
+        KJ_EXPECT(failure.getDescription() == KJ_ASSERT_NONNULL(before), name,
+            failure.getDescription());
+      }
+    }
+  }
+  limits.memoryState->store(LimitCause::NONE);
+  limits.startupCause.store(LimitCause::NONE);
+  limits.memory->pendingPressure.store(false);
 }
 
 KJ_TEST("a refused isolate group lowers the process's resident limit to its residents") {
