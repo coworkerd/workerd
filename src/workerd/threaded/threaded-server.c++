@@ -7579,6 +7579,42 @@ struct ThreadedServer {
       const auto refusal = exceeded ? OpenRefusal::LOAD_LIMIT_EXCEEDED
           : slot->loadStage == threaded::LoadStage::PACKAGE ? OpenRefusal::LOAD_PACKAGE_UNAVAILABLE
           : OpenRefusal::LOAD_EVALUATION_FAILED;
+      // Redact complete values before taking the prefix, including values
+      // that cross the diagnostic's truncation boundary.
+      std::vector<std::string_view> sensitive;
+      for (auto section: {"secrets", "variables"}) {
+        auto values = field(input, section);
+        if (!values.isArray()) continue;
+        for (auto item: values.getArray()) {
+          auto value = field(item, "value");
+          if (value.isString() && value.getString().size() > 0) {
+            auto secret = value.getString();
+            sensitive.emplace_back(secret.begin(), secret.size());
+          }
+        }
+      }
+      const auto description = error.getDescription();
+      std::string_view remaining(description.begin(), description.size());
+      std::string diagnostic;
+      constexpr size_t MAX_DIAGNOSTIC = 512;
+      while (!remaining.empty() && diagnostic.size() < MAX_DIAGNOSTIC) {
+        size_t matched = 0;
+        for (auto value: sensitive) {
+          if (remaining.starts_with(value)) matched = std::max(matched, value.size());
+        }
+        if (matched == 0) {
+          auto ch = remaining.front();
+          diagnostic += static_cast<unsigned char>(ch) < 0x20 ? ' ' : ch;
+          remaining.remove_prefix(1);
+        } else {
+          constexpr std::string_view replacement = "[redacted]";
+          if (diagnostic.size() + replacement.size() > MAX_DIAGNOSTIC) break;
+          diagnostic += replacement;
+          remaining.remove_prefix(matched);
+        }
+      }
+      KJ_LOG(WARNING, "Durable Object Worker load failed",
+          slot->workerId.c_str(), slot->versionId.c_str(), diagnostic.c_str());
       kj::throwRecoverableException(durableOpenRefusal(kj::mv(error), refusal));
     }
     slot->complete = true;
@@ -10812,6 +10848,8 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
       }
     }
   }
+  // The copy can fail while awaiting WAL or socket adoption. A published
+  // root stays owned by this copy and the memory reset clears it.
   requireLiveCopy();
   auto &root = found->second;
   kj::Own<WorkerInterface> entry;
