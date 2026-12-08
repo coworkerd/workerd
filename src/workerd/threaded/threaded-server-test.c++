@@ -7481,6 +7481,119 @@ KJ_TEST("a throw inside try/catch while a CPU termination is pending ends the ca
   neighbor.check();
 }
 
+// A scope nested in a call (the scope of a dynamic import, of logging or of the inspector) that
+// ends while the Worker's memory state is MEMORY, or while the call has a cause, leaves the
+// pending termination in place: the call's next JavaScript does not run. In a call without a
+// cause, a nested scope that ended for a cause of its own cancels its termination, and the call
+// goes on.
+KJ_TEST("a nested scope leaves a call's pending termination in place") {
+  auto& system = initializeV8();
+  enum class Case { MEMORY_STATE, CALL_CAUSE, OWN_CAUSE_ONLY };
+  for (auto which: {Case::MEMORY_STATE, Case::CALL_CAUSE, Case::OWN_CAUSE_ONLY}) {
+    KJ_CONTEXT(unsigned(which));
+    IsolateLimits limits(
+        10000, 32, kj::str("\"workerId\":\"a/nested-scope\","), nullptr, newGroup());
+    StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+        jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+    isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+      auto* v8Isolate = lock.v8Isolate;
+      limits.customizeIsolate(v8Isolate);
+      v8::HandleScope handles(v8Isolate);
+      auto context = v8::Context::New(v8Isolate);
+      v8::Context::Scope inContext(context);
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      if (which == Case::MEMORY_STATE) {
+        // The budget has decided MEMORY and requested termination.
+        limits.memoryState->store(LimitCause::MEMORY);
+        v8Isolate->TerminateExecution();
+        kj::OneOf<kj::Exception, kj::Duration> result;
+        { auto scope = limits.enterLoggingJs(lock, result); }
+        KJ_EXPECT(result.is<kj::Exception>());
+      } else {
+        if (which == Case::CALL_CAUSE) {
+          cause.store(LimitCause::CPU);
+          v8Isolate->TerminateExecution();
+        }
+        // The scope every nested scope holds, ended for a cause of its own.
+        std::atomic<LimitCause> innerCause{LimitCause::NONE};
+        CpuExecution inner(v8Isolate, innerCause, limits.memoryState, limits.memory, 0, 10000, 32,
+            limits.identity);
+        innerCause.store(LimitCause::CPU);
+        v8Isolate->TerminateExecution();
+        inner.finish();
+      }
+      v8::TryCatch caught(v8Isolate);
+      auto next = compileForCall(context, "6 * 7")->Run(context);
+      if (which == Case::OWN_CAUSE_ONLY) {
+        KJ_EXPECT(!caught.HasCaught());
+        KJ_EXPECT(!next.IsEmpty());
+      } else {
+        KJ_EXPECT(next.IsEmpty());
+        KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+      }
+      caught.Reset();
+      execution.finish();
+      KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
+    });
+  }
+}
+
+// The watchdog can decide a cause for the call while a scope nested in it ends: between the
+// scope's reading of the call's cause and its cancelling of its own termination, for example
+// during the collection that a scope ended by process pressure runs. The call's next JavaScript
+// still ends by termination.
+KJ_TEST("a cause decided for the call while a nested scope ends still ends the call") {
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/nested-scope-race\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+    // As the watchdog decides: the cause first, then the request.
+    struct Decision {
+      std::atomic<LimitCause>* cause;
+      bool made = false;
+    } decision{&cause};
+    auto decide = [](v8::Isolate* isolate, v8::GCType, v8::GCCallbackFlags, void* data) {
+      auto& decision = *static_cast<Decision*>(data);
+      if (decision.made) return;
+      decision.made = true;
+      decision.cause->store(LimitCause::CPU);
+      isolate->TerminateExecution();
+    };
+    {
+      // A nested scope that process pressure ended: its finish() collects.
+      std::atomic<LimitCause> innerCause{LimitCause::NONE};
+      CpuExecution inner(
+          v8Isolate, innerCause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      innerCause.store(LimitCause::PROCESS_MEMORY);
+      v8Isolate->TerminateExecution();
+      v8Isolate->AddGCEpilogueCallback(decide, &decision);
+      inner.finish();
+      v8Isolate->RemoveGCEpilogueCallback(decide, &decision);
+    }
+    KJ_EXPECT(decision.made);
+    v8::TryCatch caught(v8Isolate);
+    auto next = compileForCall(context, "6 * 7")->Run(context);
+    KJ_EXPECT(next.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    KJ_EXPECT(cause.load() == LimitCause::CPU);
+    caught.Reset();
+    execution.finish();
+    KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
+  });
+}
+
 KJ_TEST("each collection refreshes process heap during a turn") {
   initializeV8();
   auto budget =

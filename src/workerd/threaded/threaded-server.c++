@@ -1933,8 +1933,8 @@ struct CpuExecution {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();
       }
-      // The termination (or the call) has taken effect: what a raise lent is
-      // given back.
+      // What a raise lent is given back. When this scope leaves the termination to the call, it is
+      // given back here as well, and the call unwinds under the restored ceiling.
       memory->returnLent();
       memory->observe();
       // The ceiling goes back last: no collection of this call follows, so none meets the restored
@@ -1947,6 +1947,15 @@ struct CpuExecution {
     if (entry.terminatedAt != 0 || cause.load() != LimitCause::NONE ||
         entry.memory->load() != LimitCause::NONE)
       entry.isolate->CancelTerminateExecution();
+    // A scope nested in a call (previousCause) leaves the termination to the call when the call
+    // has a cause or the Worker's memory state is MEMORY: the termination ends the call too. The
+    // cancels above clear the isolate's one request, which the call shares, so it is requested
+    // again as the last step. The watchdog stores a call's cause before it requests termination,
+    // and requests once per call: a cause it decides for the call while this scope ends is read
+    // here as well.
+    if (previousCause != nullptr &&
+        (previousCause->load() != LimitCause::NONE || entry.memory->load() == LimitCause::MEMORY))
+      entry.isolate->TerminateExecution();
   }
   ~CpuExecution() noexcept(false) {
     finish();
