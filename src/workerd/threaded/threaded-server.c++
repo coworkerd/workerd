@@ -680,6 +680,13 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     ownedExternal -= size;
     return false;
   }
+  // Charges a store the allocator grants whatever the process holds (MemoryBudget::reserve()):
+  // recorded as an observation is, over the maximum too.
+  void chargeExternal(uint64_t size) {
+    std::lock_guard lock(mutex);
+    ownedExternal += size;
+    (void)resize(false, true);
+  }
   void freeExternal(uint64_t size) {
     std::lock_guard lock(mutex);
     KJ_ASSERT(size <= ownedExternal);
@@ -1383,19 +1390,34 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         isolate->GetArrayBufferExternalMemory() + isolate->GetWasmMemoryExternalMemory();
     return total > counted ? total - counted : 0;
   }
-  bool reserve(size_t size) {
-    if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
+  // V8 keeps a typed array of at most this many bytes on its own heap
+  // (V8_TYPED_ARRAY_MAX_SIZE_IN_HEAP, 64 in this build) and gives it a store only when its
+  // buffer is first asked for, in a step that cannot report a refusal. The allocator therefore
+  // grants every store of at most this size (Allocate(), AllocateUninitialized()). Such a store
+  // is counted like any other.
+  static constexpr size_t ON_HEAP_VIEW_BYTES = 64;
+  // `always`: the store is granted whatever the count and the process hold. Granted at the limit,
+  // it leaves a pending refusal as it is and asks for a settle, as a collection that finds the
+  // count there does: the limit decides at V8's next interrupt check (requestSettle()). Off the
+  // isolate's thread the next collection or boundary finds the count. When the process has no
+  // room for it either, the store is charged to the Worker's reservation all the same and process
+  // pressure is raised as at a refusal (pressure()): it ends the current call, or the next one
+  // when there is none. A call already ending for the process waits for no reclaim.
+  bool reserve(size_t size, bool always = false) {
+    if (!always && currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     // The heap as last observed and the other external memory now.
     const auto base = heapUsed.load() + otherExternal();
+    bool atLimit = false;
     for (;;) {
-      if (size > maximum) {
+      if (size > maximum && !always) {
         // No collection can make a single store larger than the limit fit.
         cause->store(LimitCause::MEMORY);
         if (isolate) isolate->TerminateExecution();
         return false;
       }
-      if (base > maximum - size || used > maximum - size - base) {
+      atLimit = size > maximum || base > maximum - size || used > maximum - size - base;
+      if (atLimit && !always) {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
         ++allocationRefusals;
 #endif
@@ -1404,14 +1426,25 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
-    refusedSize.store(0);
-    refusedFullCollections.store(0);
+    if (atLimit) {
+      if (isolate && v8::Locker::IsLocked(isolate)) requestSettle();
+    } else {
+      refusedSize.store(0);
+      refusedFullCollections.store(0);
+    }
     if (reservation) {
       while (!reservation->allocateExternal(size)) {
         // The reservation lock has been released before waiting. Only the
         // maintenance loop disposes idle Workers, including during a GC callback.
-        if (!reservation->budget->reclaim(size)) {
+        const bool ending =
+            always && currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY;
+        if (ending || !reservation->budget->reclaim(size)) {
           if (reservation->allocateExternal(size)) break;
+          if (always) {
+            reservation->chargeExternal(size);
+            pressure();
+            return true;
+          }
           external.fetch_sub(size);
           pressure();
           return false;
@@ -1427,13 +1460,13 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (reservation) reservation->freeExternal(size);
   }
   void *Allocate(size_t size) override {
-    if (!reserve(size)) return nullptr;
+    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
     auto result = inner->Allocate(size);
     if (result == nullptr) releaseExternal(size);
     return result;
   }
   void *AllocateUninitialized(size_t size) override {
-    if (!reserve(size)) return nullptr;
+    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
     auto result = inner->AllocateUninitialized(size);
     if (result == nullptr) releaseExternal(size);
     return result;
