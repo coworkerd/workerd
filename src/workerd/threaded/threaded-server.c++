@@ -15,6 +15,7 @@
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/actor-sqlite.h>
 #include <workerd/io/compatibility-date.h>
+#include <workerd/io/features.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/io-thread-context.h>
@@ -7062,6 +7063,30 @@ struct ThreadedServer {
     co_return text(source->get(), "source");
   }
 
+  // The new module registry, when the Worker's compatibility flags select it as upstream's server
+  // selects it (isNewModuleRegistryEnabled(): the date, new_module_registry and
+  // legacy_module_registry; a Python Worker never), built as upstream's server builds it, with no
+  // extensions and no fallback service. Each load builds its own, so each isolate copy of a Worker
+  // has its own registry. Its text, data, JSON, CommonJS and WebAssembly modules point into
+  // `source`, which points into the slot's config arena; the slot destroys its Worker before that
+  // arena. Its ES modules are copied once into storage the registry keeps.
+  //
+  // A registry that cannot be built from the package (two modules with one name, for example) is
+  // the package's own load failure, at the package stage.
+  static kj::Maybe<kj::Arc<jsg::modules::ModuleRegistry>> buildModuleRegistry(Slot &slot,
+      const Worker::Script::Source &source, CompatibilityFlags::Reader flags,
+      const api::pyodide::PythonConfig &python, const jsg::Url &bundleBase) {
+    if (!isNewModuleRegistryEnabled(flags)) return kj::none;
+    const auto stage = slot.loadStage;
+    slot.loadStage = threaded::LoadStage::PACKAGE;
+    auto registry = server::WorkerdApi::newWorkerdModuleRegistry(
+        source.variant.tryGet<Worker::Script::ModulesSource>(), flags, python, bundleBase,
+        capnp::List<server::config::Extension>::Reader(), kj::none,
+        api::pyodide::ArtifactBundler::makeDisabledBundler());
+    slot.loadStage = stage;
+    return kj::mv(registry);
+  }
+
   kj::Own<Worker> compile(Slot &slot, Json::Reader descriptor, kj::StringPtr source,
       kj::Maybe<CompilerAllocation&> allocation = kj::none) {
     // The slot keeps these arenas after the synchronous compiler releases its load state.
@@ -7187,9 +7212,12 @@ struct ThreadedServer {
     slot.loadStage = threaded::LoadStage::EVALUATION;
     auto extracted = server::WorkerdApi::extractSource(name, config, flags.asReader(), reporter);
     reporter.requireValid();
+    auto files = newWorkerFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl());
+    auto registry =
+        buildModuleRegistry(slot, extracted, flags.asReader(), python, files->getBundleRoot());
     auto compiled = kj::atomicRefcounted<Worker::Script>(kj::mv(isolate), name, extracted,
-        IsolateObserver::StartType::COLD, reporter, kj::none, SpanParent(nullptr),
-        newWorkerFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl()), kj::none);
+        IsolateObserver::StartType::COLD, reporter, kj::none, SpanParent(nullptr), kj::mv(files),
+        kj::mv(registry));
     reporter.requireValid();
     kj::Maybe<jsg::V8Ref<v8::Object>> exportsHandle;
     slot.loadStage = threaded::LoadStage::EVALUATION;
