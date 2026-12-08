@@ -424,9 +424,22 @@ impl Guarded {
     #[jsg_method]
     fn terminate_then_detach(&self, lock: &mut jsg::Lock) -> Result<(), jsg::Error> {
         crate::Harness::terminate_and_deliver(lock);
-        let buffer = jsg::v8::ArrayBuffer::new(lock, &[1u8]);
+        let buffer = jsg::v8::ArrayBuffer::new(lock, &[1u8])?;
         let result = buffer.detach(lock);
         assert!(!buffer.was_detached());
+        self.record(&result);
+        result
+    }
+
+    /// Is terminated and then creates an `ArrayBuffer` longer than V8 allows, which gets no
+    /// store. The bindings' helper leaves the termination pending in place of its `RangeError`.
+    #[jsg_method]
+    fn terminate_then_create_too_long_array_buffer(
+        &self,
+        lock: &mut jsg::Lock,
+    ) -> Result<(), jsg::Error> {
+        crate::Harness::terminate_and_deliver(lock);
+        let result = jsg::v8::ArrayBuffer::new_zeroed(lock, usize::MAX).map(drop);
         self.record(&result);
         result
     }
@@ -466,6 +479,11 @@ fn getting_a_constructor_while_terminating_keeps_the_termination() {
 #[test]
 fn detaching_while_terminating_keeps_the_termination() {
     guarded_termination_survives("terminateThenDetach()", |_, _| {});
+}
+
+#[test]
+fn creating_a_too_long_array_buffer_while_terminating_keeps_the_termination() {
+    guarded_termination_survives("terminateThenCreateTooLongArrayBuffer()", |_, _| {});
 }
 
 #[test]

@@ -9,9 +9,9 @@ use jsg::ToJsTypedArray;
 use jsg::v8;
 
 pub fn t<'s>(lock: &mut jsg::Lock<'s>) {
-    let _: v8::Local<'s, v8::ArrayBuffer> = [1u8, 2].to_js_array_buffer(lock);
-    let _: v8::Local<'s, v8::ArrayBuffer> = vec![1u8, 2].to_js_array_buffer(lock);
-    let _: v8::Local<'s, v8::Uint32Array> = [1u32, 2].to_js_typed_array(lock);
+    let _: jsg::Result<v8::Local<'s, v8::ArrayBuffer>> = [1u8, 2].to_js_array_buffer(lock);
+    let _: jsg::Result<v8::Local<'s, v8::ArrayBuffer>> = vec![1u8, 2].to_js_array_buffer(lock);
+    let _: jsg::Result<v8::Local<'s, v8::Uint32Array>> = [1u32, 2].to_js_typed_array(lock);
     let _ = [1u32, 2].to_js_array_buffer(lock); //~ ERROR E0599
     let _ = vec![1i8].to_js_array_buffer(lock); //~ ERROR E0599
     let _ = [1.0f64].to_js_array_buffer(lock); //~ ERROR E0599

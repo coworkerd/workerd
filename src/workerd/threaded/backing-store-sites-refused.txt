@@ -23,29 +23,69 @@ const TEXT: &str = "new_resizable(1, 2)
 ==== no source files
 ==== not in the list
 ---- unlisted.c++
-auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
-auto b = v8::ArrayBuffer::NewBackingStore(isolate, 2);
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1, mode, v8::BackingStoreOnFailureMode::kReturnNull);
+auto b = v8::ArrayBuffer::NewBackingStore(isolate, 2, mode, v8::BackingStoreOnFailureMode::kReturnNull);
 ---- list
-unlisted.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+unlisted.c++ v8::ArrayBuffer::NewBackingStore(isolate,1,mode,v8::BackingStoreOnFailureMode::kReturnNull)
 ==== listed, not found
 ---- gone.c++
-auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1, mode, v8::BackingStoreOnFailureMode::kReturnNull);
 ---- list
-gone.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+gone.c++ v8::ArrayBuffer::NewBackingStore(isolate,1,mode,v8::BackingStoreOnFailureMode::kReturnNull)
 gone.c++ v8::ArrayBuffer::NewResizableBackingStore(1,2)
-==== not in the list: other-form.c++ v8::ArrayBuffer::NewBackingStore(data,length,deleter,nullptr)
+==== not in the list: other-form.c++ v8::ArrayBuffer::NewBackingStore(data,length,[](void*,size_t,void*){},nullptr)
 ---- other-form.c++
-auto a = v8::ArrayBuffer::NewBackingStore(data, length, deleter, nullptr);
+auto a = v8::ArrayBuffer::NewBackingStore(data, length, [](void*, size_t, void*) {}, nullptr);
 ---- list
-other-form.c++ v8::ArrayBuffer::NewBackingStore(isolate,length)
+other-form.c++ v8::ArrayBuffer::NewBackingStore(isolate,length,mode,v8::BackingStoreOnFailureMode::kReturnNull)
 ==== 2 found, 1 listed
 ---- twice.c++
-auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
-auto b = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1, mode, v8::BackingStoreOnFailureMode::kReturnNull);
+auto b = v8::ArrayBuffer::NewBackingStore(isolate, 1, mode, v8::BackingStoreOnFailureMode::kReturnNull);
 ---- list
-twice.c++ v8::ArrayBuffer::NewBackingStore(isolate,1)
+twice.c++ v8::ArrayBuffer::NewBackingStore(isolate,1,mode,v8::BackingStoreOnFailureMode::kReturnNull)
 ==== not a call
 ---- listed.c++
-auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1);
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1, mode, v8::BackingStoreOnFailureMode::kReturnNull);
 ---- list
-listed.c++v8::ArrayBuffer::NewBackingStore(isolate,1)
+listed.c++v8::ArrayBuffer::NewBackingStore(isolate,1,mode,v8::BackingStoreOnFailureMode::kReturnNull)
+==== two.c++ v8::ArrayBuffer::NewBackingStore(isolate,n): NewBackingStore without BackingStoreOnFailureMode::kReturnNull
+---- two.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, n);
+==== three.c++ v8::SharedArrayBuffer::NewBackingStore(isolate,n,v8::BackingStoreInitializationMode::kUninitialized): NewBackingStore without
+---- three.c++
+auto a = v8::SharedArrayBuffer::NewBackingStore(isolate, n,
+    v8::BackingStoreInitializationMode::kUninitialized);
+==== oom.c++ v8::ArrayBuffer::NewBackingStore(isolate,n,mode,v8::BackingStoreOnFailureMode::kOutOfMemory): NewBackingStore without
+---- oom.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, n, mode, v8::BackingStoreOnFailureMode::kOutOfMemory);
+==== variable.c++ v8::ArrayBuffer::NewBackingStore(isolate,n,mode,onFailure): NewBackingStore without
+---- variable.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, n, mode, onFailure);
+==== deleter.c++ v8::ArrayBuffer::NewBackingStore(data,length,deleter,nullptr): NewBackingStore without
+---- deleter.c++
+auto a = v8::ArrayBuffer::NewBackingStore(data, length, deleter, nullptr);
+==== noargs.c++ v8::ArrayBuffer::NewBackingStore: NewBackingStore without
+---- noargs.c++
+auto e = &v8::ArrayBuffer::NewBackingStore;
+==== unclosed.c++ v8::ArrayBuffer::NewBackingStore(isolate,n,mode,v8::BackingStoreOnFailureMode::kReturnNull: NewBackingStore without
+---- unclosed.c++
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, n, mode, v8::BackingStoreOnFailureMode::kReturnNull
+==== length.c++ v8::ArrayBuffer::New(isolate,n): ArrayBuffer::New with a length, or a store not moved in
+---- length.c++
+auto a = v8::ArrayBuffer::New(isolate, n);
+==== shared.c++ v8::SharedArrayBuffer::New(isolate,1<<20): SharedArrayBuffer::New with a length
+---- shared.c++
+auto a = v8::SharedArrayBuffer::New(isolate, 1 << 20);
+==== mode.c++ v8::ArrayBuffer::New(isolate,n,v8::BackingStoreInitializationMode::kUninitialized): ArrayBuffer::New with
+---- mode.c++
+auto a = v8::ArrayBuffer::New(isolate, n, v8::BackingStoreInitializationMode::kUninitialized);
+==== copied.c++ v8::SharedArrayBuffer::New(isolate,stores[id]): SharedArrayBuffer::New with
+---- copied.c++
+auto a = v8::SharedArrayBuffer::New(isolate, stores[id]);
+==== more.c++ v8::ArrayBuffer::New(isolate,kj::mv(a)+size(b)): ArrayBuffer::New with
+---- more.c++
+auto a = v8::ArrayBuffer::New(isolate, kj::mv(a) + size(b));
+==== bare.c++ v8::ArrayBuffer::New: ArrayBuffer::New with
+---- bare.c++
+auto f = &v8::ArrayBuffer::New;

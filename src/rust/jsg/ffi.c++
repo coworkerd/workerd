@@ -33,15 +33,32 @@ using namespace kj_rs;
 
 namespace workerd::rust::jsg {
 
+// A zero-initialized backing store of `length` bytes from the isolate's ArrayBuffer allocator. A
+// store the allocator refuses fails with a RangeError, as jsg::Lock::allocBackingStore fails: the
+// result is null, with the RangeError pending, or with the exception or termination that was
+// already pending, which no RangeError replaces.
+static std::unique_ptr<v8::BackingStore> newBackingStore(Isolate* isolate, size_t length) {
+  auto store = v8::ArrayBuffer::NewBackingStore(isolate, length,
+      v8::BackingStoreInitializationMode::kZeroInitialized,
+      v8::BackingStoreOnFailureMode::kReturnNull);
+  if (store == nullptr && !exceptionPending(isolate)) {
+    isolate->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8Literal(isolate, "Failed to allocate ArrayBuffer backing store")));
+  }
+  return store;
+}
+
 #define DEFINE_TYPED_ARRAY_NEW(name, v8_type, elem_type)                                           \
-  Local local_new_##name(Isolate* isolate, const elem_type* data, size_t length) {                 \
-    auto backingStore = v8::ArrayBuffer::NewBackingStore(isolate, length * sizeof(elem_type));     \
+  MaybeLocal local_new_##name(Isolate* isolate, const elem_type* data, size_t length) {            \
+    auto backingStore = newBackingStore(isolate, length * sizeof(elem_type));                      \
+    if (backingStore == nullptr) return maybe_local_to_ffi(v8::MaybeLocal<v8::v8_type>());         \
     /* A zero-length backing store has a null Data(), which memcpy must not receive. */            \
     if (length > 0) {                                                                              \
       memcpy(backingStore->Data(), data, length * sizeof(elem_type));                              \
     }                                                                                              \
     auto arrayBuffer = v8::ArrayBuffer::New(isolate, std::move(backingStore));                     \
-    return to_ffi(v8::v8_type::New(arrayBuffer, 0, length));                                       \
+    return maybe_local_to_ffi(                                                                     \
+        v8::MaybeLocal<v8::v8_type>(v8::v8_type::New(arrayBuffer, 0, length)));                    \
   }
 
 // The memory that `view` covers. V8 reads a view's offset and length from the V8 heap and does
@@ -930,18 +947,23 @@ MaybeLocal local_array_get(Isolate* isolate, const Local& array, uint32_t index)
 }
 
 // Local<ArrayBuffer>
-Local local_new_array_buffer(Isolate* isolate, const uint8_t* data, size_t length) {
-  auto backingStore = v8::ArrayBuffer::NewBackingStore(isolate, length);
+MaybeLocal local_new_array_buffer(Isolate* isolate, const uint8_t* data, size_t length) {
+  auto backingStore = newBackingStore(isolate, length);
+  if (backingStore == nullptr) return maybe_local_to_ffi(v8::MaybeLocal<v8::ArrayBuffer>());
   if (length > 0) {
     memcpy(backingStore->Data(), data, length);
   }
-  return to_ffi(v8::ArrayBuffer::New(isolate, std::move(backingStore)));
+  return maybe_local_to_ffi(
+      v8::MaybeLocal<v8::ArrayBuffer>(v8::ArrayBuffer::New(isolate, std::move(backingStore))));
 }
 
 // "empty" means zero-initialized with no source data to copy from, as opposed to
 // local_new_array_buffer which copies caller-supplied bytes into the buffer.
-Local local_new_array_buffer_empty(Isolate* isolate, size_t byte_length) {
-  return to_ffi(v8::ArrayBuffer::New(isolate, byte_length));
+MaybeLocal local_new_array_buffer_empty(Isolate* isolate, size_t byte_length) {
+  auto backingStore = newBackingStore(isolate, byte_length);
+  if (backingStore == nullptr) return maybe_local_to_ffi(v8::MaybeLocal<v8::ArrayBuffer>());
+  return maybe_local_to_ffi(
+      v8::MaybeLocal<v8::ArrayBuffer>(v8::ArrayBuffer::New(isolate, std::move(backingStore))));
 }
 
 MaybeLocal array_buffer_new_with_mode(
@@ -951,8 +973,9 @@ MaybeLocal array_buffer_new_with_mode(
 }
 
 Local array_buffer_from_backing_store(Isolate* isolate, size_t ptr) {
-  return to_ffi(
-      v8::ArrayBuffer::New(isolate, *reinterpret_cast<std::shared_ptr<v8::BackingStore>*>(ptr)));
+  // A reference of its own: the Rust BackingStore keeps its reference.
+  auto store = *reinterpret_cast<std::shared_ptr<v8::BackingStore>*>(ptr);
+  return to_ffi(v8::ArrayBuffer::New(isolate, std::move(store)));
 }
 
 size_t local_array_buffer_byte_length(const Local& buffer) {

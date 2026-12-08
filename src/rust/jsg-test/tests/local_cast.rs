@@ -18,7 +18,7 @@ use jsg::v8;
 fn float32_array_into_value() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.0f32, 2.0, 3.0].to_js_typed_array(lock);
+        let typed = [1.0f32, 2.0, 3.0].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_float32_array());
@@ -33,7 +33,7 @@ fn float32_array_into_value() {
 fn float64_array_into_value() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.0f64, 2.0, 3.0].to_js_typed_array(lock);
+        let typed = [1.0f64, 2.0, 3.0].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_float64_array());
@@ -48,7 +48,7 @@ fn float64_array_into_value() {
 fn bigint64_array_into_value() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1i64, 2, 3].to_js_typed_array(lock);
+        let typed = [1i64, 2, 3].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_bigint64_array());
@@ -63,7 +63,7 @@ fn bigint64_array_into_value() {
 fn biguint64_array_into_value() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1u64, 2, 3].to_js_typed_array(lock);
+        let typed = [1u64, 2, 3].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_biguint64_array());
@@ -82,7 +82,7 @@ fn biguint64_array_into_value() {
 fn float32_array_into_typed_array() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.5f32, 2.5].to_js_typed_array(lock);
+        let typed = [1.5f32, 2.5].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 2);
         let ta: v8::Local<v8::TypedArray> = typed.into();
         assert_eq!(ta.len(), 2);
@@ -100,7 +100,7 @@ fn float32_array_into_typed_array() {
 fn float64_array_into_typed_array() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.5f64, 2.5].to_js_typed_array(lock);
+        let typed = [1.5f64, 2.5].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 2);
         let ta: v8::Local<v8::TypedArray> = typed.into();
         assert_eq!(ta.len(), 2);
@@ -118,7 +118,7 @@ fn float64_array_into_typed_array() {
 fn bigint64_array_into_typed_array() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [10i64, -20].to_js_typed_array(lock);
+        let typed = [10i64, -20].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 2);
         let ta: v8::Local<v8::TypedArray> = typed.into();
         assert_eq!(ta.len(), 2);
@@ -136,7 +136,7 @@ fn bigint64_array_into_typed_array() {
 fn biguint64_array_into_typed_array() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [10u64, 20].to_js_typed_array(lock);
+        let typed = [10u64, 20].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 2);
         let ta: v8::Local<v8::TypedArray> = typed.into();
         assert_eq!(ta.len(), 2);
@@ -193,7 +193,7 @@ fn array_into_object() {
 fn typed_array_into_object() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1u8, 2, 3].to_js_typed_array(lock);
+        let typed = [1u8, 2, 3].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         // Uint8Array -> TypedArray -> Object
         let ta: v8::Local<v8::TypedArray> = typed.into();
@@ -251,7 +251,7 @@ fn array_as_object_property_access() {
 fn typed_array_as_object_property_access() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1u8, 2, 3, 4, 5].to_js_typed_array(lock);
+        let typed = [1u8, 2, 3, 4, 5].to_js_typed_array(lock)?;
         let ta: v8::Local<v8::TypedArray> = typed.into();
         let obj: v8::Local<v8::Object> = ta.into();
 
@@ -274,7 +274,7 @@ fn typed_array_as_object_property_access() {
 fn float32_array_value_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.5f32, 2.5, 3.5].to_js_typed_array(lock);
+        let typed = [1.5f32, 2.5, 3.5].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_float32_array());
@@ -292,7 +292,7 @@ fn float32_array_value_roundtrip() {
 fn float64_array_value_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1.1f64, 2.2, 3.3].to_js_typed_array(lock);
+        let typed = [1.1f64, 2.2, 3.3].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_float64_array());
@@ -310,7 +310,7 @@ fn float64_array_value_roundtrip() {
 fn bigint64_array_value_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [-100i64, 0, 100].to_js_typed_array(lock);
+        let typed = [-100i64, 0, 100].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_bigint64_array());
@@ -328,7 +328,7 @@ fn bigint64_array_value_roundtrip() {
 fn biguint64_array_value_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [0u64, 42, 999].to_js_typed_array(lock);
+        let typed = [0u64, 42, 999].to_js_typed_array(lock)?;
         assert_eq!(typed.len(), 3);
         let value: v8::Local<v8::Value> = typed.into();
         assert!(value.is_biguint64_array());

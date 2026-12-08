@@ -18,7 +18,7 @@ fn array_buffer_new_copies_data() {
         // Create from a mutable source, then mutate the source afterwards.
         // The ArrayBuffer must retain the original values (copy semantics).
         let mut src = [10u8, 20, 30, 40];
-        let buf = v8::ArrayBuffer::new(lock, &src);
+        let buf = v8::ArrayBuffer::new(lock, &src)?;
 
         // Mutate the source after creation — must not affect the ArrayBuffer.
         src.fill(0xFF);
@@ -42,7 +42,7 @@ fn array_buffer_new_copies_data() {
 fn array_buffer_new_zeroed_is_zeroed() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
-        let buf = v8::ArrayBuffer::new_zeroed(lock, 8);
+        let buf = v8::ArrayBuffer::new_zeroed(lock, 8)?;
         ctx.set_global(lock, "buf", buf);
 
         assert_eq!(ctx.eval::<u32>(lock, "buf.byteLength").unwrap(), 8);
@@ -102,11 +102,43 @@ fn array_buffer_new_zeroed_with_allocation_failure_skips_fill() {
     });
 }
 
+/// A length longer than V8 allows an `ArrayBuffer`, such as `usize::MAX`, gets no store: V8
+/// returns none without asking the allocator, and the call fails with a `RangeError`, pending for
+/// the caller. The isolate goes on.
+#[test]
+fn array_buffer_new_zeroed_longer_than_v8_allows_is_a_range_error() {
+    let harness = crate::Harness::new();
+    harness.run_in_context(|lock, ctx| {
+        let mut pending = false;
+        let caught = lock.try_catch(|lock| {
+            let result = v8::ArrayBuffer::new_zeroed(lock, usize::MAX);
+            pending = result.as_ref().is_err_and(jsg::Error::is_pending);
+            result.map(|_| ())
+        })?;
+        assert!(pending);
+        let Err(exception) = caught else {
+            panic!("an ArrayBuffer of usize::MAX bytes was made");
+        };
+        ctx.set_global(lock, "caught", exception);
+        let description: String = ctx
+            .eval(lock, "`${caught instanceof RangeError}:${caught.message}`")
+            .unwrap();
+        assert_eq!(
+            description,
+            "true:Failed to allocate ArrayBuffer backing store"
+        );
+
+        let buf = v8::ArrayBuffer::new(lock, &[7u8])?;
+        assert_eq!(buf.as_slice(lock), &[7u8]);
+        Ok(())
+    });
+}
+
 #[test]
 fn uint8_array_from_buffer_views_a_range() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1, 2, 3, 4]);
+        let buf = v8::ArrayBuffer::new(lock, &[1, 2, 3, 4])?;
         let view = v8::Uint8Array::from_buffer(lock, &buf, 1, 2).unwrap();
         assert_eq!(view.as_slice(lock), &[2, 3]);
         let whole = v8::Uint8Array::from_buffer(lock, &buf, 0, 4).unwrap();
@@ -121,7 +153,7 @@ fn uint8_array_from_buffer_views_a_range() {
 fn uint8_array_from_buffer_out_of_bounds_is_an_error() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1, 2, 3, 4]);
+        let buf = v8::ArrayBuffer::new(lock, &[1, 2, 3, 4])?;
         assert!(v8::Uint8Array::from_buffer(lock, &buf, 0, 5).is_err());
         assert!(v8::Uint8Array::from_buffer(lock, &buf, 5, 0).is_err());
         assert!(v8::Uint8Array::from_buffer(lock, &buf, 3, 2).is_err());
@@ -134,7 +166,7 @@ fn uint8_array_from_buffer_out_of_bounds_is_an_error() {
 fn array_buffer_is_empty() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new_zeroed(lock, 0);
+        let buf = v8::ArrayBuffer::new_zeroed(lock, 0)?;
         assert!(buf.is_empty());
         assert_eq!(buf.byte_length(), 0);
         Ok(())
@@ -145,7 +177,7 @@ fn array_buffer_is_empty() {
 fn array_buffer_byte_length() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3])?;
         assert_eq!(buf.byte_length(), 3);
         assert!(!buf.is_empty());
         Ok(())
@@ -160,7 +192,7 @@ fn array_buffer_byte_length() {
 fn array_buffer_as_slice_reads_data() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3, 4]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3, 4])?;
         assert_eq!(buf.as_slice(lock), &[1u8, 2, 3, 4]);
         Ok(())
     });
@@ -170,7 +202,7 @@ fn array_buffer_as_slice_reads_data() {
 fn array_buffer_as_slice_empty() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new_zeroed(lock, 0);
+        let buf = v8::ArrayBuffer::new_zeroed(lock, 0)?;
         assert_eq!(buf.as_slice(lock), &[] as &[u8]);
         Ok(())
     });
@@ -180,7 +212,7 @@ fn array_buffer_as_slice_empty() {
 fn array_buffer_as_mut_slice_mutations_visible_in_js() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
-        let mut buf = v8::ArrayBuffer::new(lock, &[0u8, 0, 0]);
+        let mut buf = v8::ArrayBuffer::new(lock, &[0u8, 0, 0])?;
         // SAFETY: no other reference into this buffer is live during this call.
         unsafe { buf.as_mut_slice(lock) }.copy_from_slice(&[10, 20, 30]);
         ctx.set_global(lock, "buf", buf);
@@ -195,7 +227,7 @@ fn array_buffer_as_mut_slice_mutations_visible_in_js() {
 fn array_buffer_to_vec() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[5u8, 6, 7]);
+        let buf = v8::ArrayBuffer::new(lock, &[5u8, 6, 7])?;
         assert_eq!(buf.to_vec(), vec![5u8, 6, 7]);
         Ok(())
     });
@@ -209,7 +241,7 @@ fn array_buffer_to_vec() {
 fn array_buffer_detach() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3])?;
         assert!(buf.is_detachable());
         assert!(!buf.was_detached());
         assert_eq!(buf.byte_length(), 3);
@@ -226,7 +258,7 @@ fn array_buffer_detach() {
 fn array_buffer_is_shared() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8])?;
         assert!(!buf.is_shared());
         Ok(())
     });
@@ -240,7 +272,7 @@ fn array_buffer_is_shared() {
 fn array_buffer_into_value_and_back() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2])?;
         let val: v8::Local<v8::Value> = buf.into();
         assert!(val.is_array_buffer());
         assert!(!val.is_array_buffer_view());
@@ -277,7 +309,7 @@ fn array_buffer_try_from_fails_for_typed_array() {
 fn array_buffer_into_object() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[42u8]);
+        let buf = v8::ArrayBuffer::new(lock, &[42u8])?;
         let obj: v8::Local<v8::Object> = buf.into();
         // ArrayBuffer is an Object — verify we can read byteLength as a property
         let bl = obj.get(lock, "byteLength").unwrap();
@@ -331,7 +363,7 @@ fn array_buffer_from_js_rejects_typed_array() {
 fn backing_store_data_and_byte_length() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[11u8, 22, 33]);
+        let buf = v8::ArrayBuffer::new(lock, &[11u8, 22, 33])?;
         let bs = buf.backing_store();
         assert_eq!(bs.byte_length(), 3);
         assert!(!bs.is_empty());
@@ -345,7 +377,7 @@ fn backing_store_data_and_byte_length() {
 fn backing_store_max_byte_length_equals_byte_length_for_fixed() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[0u8; 16]);
+        let buf = v8::ArrayBuffer::new(lock, &[0u8; 16])?;
         let bs = buf.backing_store();
         assert_eq!(bs.max_byte_length(), bs.byte_length());
         Ok(())
@@ -356,7 +388,7 @@ fn backing_store_max_byte_length_equals_byte_length_for_fixed() {
 fn backing_store_is_not_resizable_for_regular_buffer() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2])?;
         let bs = buf.backing_store();
         assert!(!bs.is_resizable_by_user_javascript());
         Ok(())
@@ -367,7 +399,7 @@ fn backing_store_is_not_resizable_for_regular_buffer() {
 fn backing_store_empty() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new_zeroed(lock, 0);
+        let buf = v8::ArrayBuffer::new_zeroed(lock, 0)?;
         let bs = buf.backing_store();
         assert_eq!(bs.byte_length(), 0);
         assert!(bs.is_empty());
@@ -381,7 +413,7 @@ fn backing_store_empty() {
 fn backing_store_as_mut_slice_mutations_visible_via_local() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[0u8, 0, 0]);
+        let buf = v8::ArrayBuffer::new(lock, &[0u8, 0, 0])?;
         let mut bs = buf.backing_store();
         // SAFETY: single-threaded test; no concurrent access to this non-shared backing store.
         unsafe { bs.as_mut_slice(lock) }.copy_from_slice(&[7, 8, 9]);
@@ -398,7 +430,7 @@ fn backing_store_outlives_local() {
     harness.run_in_context(|lock, _ctx| {
         // BackingStore keeps backing memory alive even after the Local is dropped
         let bs = {
-            let buf = v8::ArrayBuffer::new(lock, &[42u8, 43, 44]);
+            let buf = v8::ArrayBuffer::new(lock, &[42u8, 43, 44])?;
             buf.backing_store()
             // buf (Local<ArrayBuffer>) dropped here
         };
@@ -721,7 +753,7 @@ fn array_buffer_view_element_size_data_view() {
 fn array_buffer_detach_zeroes_slices() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3]);
+        let buf = v8::ArrayBuffer::new(lock, &[1u8, 2, 3])?;
         assert_eq!(buf.as_slice(lock), &[1, 2, 3]);
         buf.detach(lock)?;
         assert!(buf.as_slice(lock).is_empty());
@@ -775,12 +807,12 @@ fn typed_arrays_cast_to_array_buffer_view() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
         // Uint8Array -> ArrayBufferView
-        let typed = [1u8, 2, 3].to_js_typed_array(lock);
+        let typed = [1u8, 2, 3].to_js_typed_array(lock)?;
         let view: v8::Local<v8::ArrayBufferView> = typed.into();
         assert_eq!(view.byte_length(), 3);
 
         // Float64Array -> ArrayBufferView
-        let typed2 = [1.0f64, 2.0].to_js_typed_array(lock);
+        let typed2 = [1.0f64, 2.0].to_js_typed_array(lock)?;
         let view2: v8::Local<v8::ArrayBufferView> = typed2.into();
         assert_eq!(view2.byte_length(), 16); // 2 × 8 bytes
 
@@ -792,7 +824,7 @@ fn typed_arrays_cast_to_array_buffer_view() {
 fn array_buffer_view_back_to_typed_array() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [10u8, 20, 30].to_js_typed_array(lock);
+        let typed = [10u8, 20, 30].to_js_typed_array(lock)?;
         let view: v8::Local<v8::ArrayBufferView> = typed.into();
         // Cast back to Uint8Array
         let back: v8::Local<v8::Uint8Array> = view.try_into().unwrap();

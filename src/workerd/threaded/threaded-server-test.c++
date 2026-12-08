@@ -9,6 +9,7 @@
 
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/type-wrapper.h>
+#include <workerd/rust/jsg/ffi-inl.h>
 #include <workerd/server/factory/coworkerd-wal-wire.h>
 
 #include <poll.h>
@@ -5638,8 +5639,9 @@ KJ_TEST("page-allocator-virtuals.awk reads each form of declaration") {
 // one that backing-store-sites.txt lists under where its memory comes from: the isolate's memory
 // count leaves out memory a store takes from anywhere but the budget's allocators. The list is
 // compared at build time, with every C, C++ and Rust file of the binary (V8's aside) read by
-// backing-store-sites.awk; this would not build if the calls differed, if the script misread a
-// form of call in its fixture, or if it accepted an input of backing-store-sites-refused.txt.
+// backing-store-sites.awk; this would not build if the calls differed, if a call made a store from
+// a length in a form that does not return the allocator's refusal, if the script misread a form of
+// call in its fixture, or if it accepted an input of backing-store-sites-refused.txt.
 #include "workerd/threaded/backing-store-sites-refused.inc"
 KJ_TEST("each call that makes a backing store is one the list names") {
   constexpr const char* SITES[] = {
@@ -5656,7 +5658,7 @@ KJ_TEST("each call that makes a backing store is one the list names") {
     }
   }
   KJ_EXPECT(wraps == 1, wraps);
-  KJ_EXPECT(std::size(FIXTURE) == 9, std::size(FIXTURE));
+  KJ_EXPECT(std::size(FIXTURE) == 10, std::size(FIXTURE));
 }
 
 // The runtime can hold a buffer past its isolate (a backing store kept by native code). Its pages
@@ -6963,6 +6965,79 @@ KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are
     v8Isolate->CancelTerminateExecution();
     KJ_EXPECT(v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20));
     kept.Reset();
+  });
+}
+
+// One of the functions through which the Rust bindings make ArrayBuffers and typed arrays from Rust
+// data, under a 64 MiB limit with a live ArrayBuffer of 32 MiB, asked for 48 MiB: the budget
+// refuses the store, and decides MEMORY as for bytes the runtime wraps. The function returns an
+// empty handle with a RangeError pending, and the count is what it was.
+void expectRustBindingStoreRefused(kj::StringPtr name,
+    kj::FunctionParam<::workerd::rust::jsg::MaybeLocal(v8::Isolate*, size_t)> make) {
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/rust-binding-refused\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 32ull << 20));
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE, name);
+    const auto before = limits.memory->external.load();
+    const auto refusals = limits.memory->allocationRefusals;
+    v8::TryCatch caught(v8Isolate);
+    auto made = make(v8Isolate, 48ull << 20);
+    KJ_EXPECT(made.ptr == 0, name);
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), name, caught.HasTerminated(),
+        caught.HasCaught());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, name,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->allocationRefusals > refusals, name,
+        limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, name, limits.memory->external.load(),
+        before);
+    auto exception = caught.Exception();
+    // JavaScript after the RangeError runs only to V8's next interrupt check.
+    caught.Reset();
+    auto after = v8::Script::Compile(context,
+        v8::String::NewFromUtf8Literal(
+            v8Isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum"))
+                     .ToLocalChecked()
+                     ->Run(context);
+    KJ_EXPECT(after.IsEmpty() && caught.HasTerminated(), name, caught.HasTerminated());
+    caught.Reset();
+    v8Isolate->CancelTerminateExecution();
+    v8::String::Utf8Value text(v8Isolate, exception);
+    kj::StringPtr thrown = *text == nullptr ? "(none)"_kj : kj::StringPtr(*text);
+    KJ_EXPECT(thrown == "RangeError: Failed to allocate ArrayBuffer backing store", name, thrown);
+    KJ_EXPECT(
+        v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20), name);
+    kept.Reset();
+  });
+}
+
+KJ_TEST("a store the budget refuses fails a Rust binding's call with a RangeError, uncounted") {
+  constexpr size_t ASKED = 48ull << 20;
+  auto bytes = kj::heapArray<kj::byte>(ASKED);
+  auto doubles = kj::heapArray<double>(ASKED / sizeof(double));
+  expectRustBindingStoreRefused("local_new_array_buffer", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_array_buffer(isolate, bytes.begin(), length);
+  });
+  expectRustBindingStoreRefused(
+      "local_new_array_buffer_empty", [](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_array_buffer_empty(isolate, length);
+  });
+  expectRustBindingStoreRefused("local_new_uint8_array", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_uint8_array(isolate, bytes.begin(), length);
+  });
+  expectRustBindingStoreRefused(
+      "local_new_float64_array", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_float64_array(
+        isolate, doubles.begin(), length / sizeof(double));
   });
 }
 

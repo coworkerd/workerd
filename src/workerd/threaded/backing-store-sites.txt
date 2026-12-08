@@ -8,9 +8,13 @@
 # allocator, and its page allocator for resizable buffers) and the external memory V8 reports
 # besides the ArrayBuffers it sweeps. A store whose bytes come from anywhere else is in none.
 
-# From the isolate's ArrayBuffer allocator, which is the budget's: a length, no data.
-src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(isolate,length*sizeof(elem_type))
-src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(isolate,length)
+# From the isolate's ArrayBuffer allocator, which is the budget's: a length, no data. Each comes
+# back null (NewBackingStore with BackingStoreOnFailureMode::kReturnNull) or empty (MaybeNew) when
+# the allocator refuses the store, so that the operation fails; backing-store-sites.awk fails on
+# another form.
+src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
+src/rust/jsg/ffi.c++ v8::ArrayBuffer::MaybeNew(isolate,byte_length,static_cast<v8::BackingStoreInitializationMode>(mode))
+src/workerd/api/capnp.c++ v8::ArrayBuffer::MaybeNew(js.v8Isolate,data.size())
 src/workerd/jsg/jsg.c++ v8::ArrayBuffer::NewBackingStore(v8Isolate,size,v8_mode,v8::BackingStoreOnFailureMode::kReturnNull)
 src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)
 src/workerd/jsg/jsvalue.c++ v8::ArrayBuffer::NewBackingStore(js.v8Isolate,length,v8::BackingStoreInitializationMode::kZeroInitialized,v8::BackingStoreOnFailureMode::kReturnNull)

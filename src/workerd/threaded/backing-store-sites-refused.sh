@@ -35,12 +35,14 @@ awk -v dir="$dir" '
   }
   out != "" { print > out }
 ' "$cases"
+names="NewBackingStore NewResizableBackingStore new_resizable"
+names="$names ArrayBuffer::New SharedArrayBuffer::New"
 n=0
 while IFS= read -r reason; do
   n=$((n + 1))
   list=
   if [ -e "$dir/$n.list" ]; then list=$dir/$n.list; fi
-  if awk -v names="NewBackingStore NewResizableBackingStore new_resizable" -v allowlist="$list" \
+  if awk -v names="$names" -v allowlist="$list" \
       -f "$script" "$dir/$n.files" > /dev/null 2> "$dir/$n.err"; then
     echo "backing-store-sites.awk accepted case $n ($reason)" >&2
     exit 1

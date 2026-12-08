@@ -58,7 +58,7 @@ impl WasmModules {
 /// Defines the global `bytes`, a `Uint8Array` of `ANSWER_MODULE`, and allows compiling it.
 fn define_bytes(lock: &mut jsg::Lock<'_>, ctx: &crate::EvalContext<'_>) {
     Harness::set_allow_eval(lock, true);
-    let bytes = ANSWER_MODULE.to_js_typed_array(lock);
+    let bytes = ANSWER_MODULE.to_js_typed_array(lock).unwrap();
     ctx.set_global(lock, "bytes", bytes);
 }
 

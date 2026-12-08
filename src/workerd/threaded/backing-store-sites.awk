@@ -10,6 +10,20 @@
 # between two words), cut at 200 characters. So a call in another form (other arguments) is
 # another call, while moving or reformatting one changes nothing.
 #
+# Two kinds of call have rules, so that a store the isolate's ArrayBuffer allocator refuses fails
+# the operation: the script fails on a call that breaks one, and names it. It reads the form of a
+# call, not the types of its arguments.
+# - NewBackingStore has four arguments, and either the last is
+#   BackingStoreOnFailureMode::kReturnNull (a store of a length, null when refused) or the third,
+#   the deleter, is a lambda (the form that takes the caller's memory). Fewer arguments,
+#   kOutOfMemory or another last argument, a named deleter, or the name without an argument list
+#   fail.
+# - ArrayBuffer::New and SharedArrayBuffer::New have two arguments, the second a store moved in
+#   (kj::mv(...) or std::move(...) and nothing more) or 0 (an empty buffer, for which V8 allocates
+#   nothing). Such a call makes no store, and is not printed. A length, a store not moved in, a
+#   third argument, or the name without an argument list fail: a buffer of a length is MaybeNew's,
+#   which is empty when refused.
+#
 # Without `allowlist` the calls are printed, one per line. With it they are compared with the
 # lines of that file (blank lines and lines starting with # aside), each line one call, a call
 # made twice listed twice; on a difference the script fails and names it, otherwise it prints the
@@ -33,6 +47,11 @@ BEGIN {
 END {
   if (failed) exit 1
   if (files == 0) fail("no source files")
+  if (refused) {
+    print "A store made from a length must come back null, or its buffer empty, when the allocator" > "/dev/stderr"
+    print "refuses it, so that the operation fails; backing-store-sites.awk names the forms it reads." > "/dev/stderr"
+    exit 1
+  }
   if (allowlist == "") {
     for (k = 1; k <= calls; k++) print call[k]
     exit 0
@@ -71,6 +90,10 @@ function fail(message) {
 function differ(message) {
   print "backing-store-sites.awk: " message > "/dev/stderr"
   differs = 1
+}
+function refuse(message) {
+  print "backing-store-sites.awk: " message > "/dev/stderr"
+  refused = 1
 }
 # Whether a line of the file has one of the names anywhere (comments and literals included).
 function mentions(path,   line, status, any) {
@@ -112,7 +135,8 @@ function scan(path, shown,   line, status, lineNumber, code, i, p, at, rest) {
 function word(s, p) {
   return p >= 1 && substr(s, p, 1) ~ /[A-Za-z0-9_]/
 }
-# Records the call whose function name starts at `at` in `code`.
+# Records the call whose function name starts at `at` in `code`, or refuses it under the rules for
+# its name.
 function record(shown, code, at, fn,   start, end, q, c, open, text) {
   start = at
   while (start > 1 && substr(code, start - 1, 1) ~ /[A-Za-z0-9_:]/) start--
@@ -129,10 +153,71 @@ function record(shown, code, at, fn,   start, end, q, c, open, text) {
     }
   }
   text = squeeze(substr(code, start, end - start + 1))
-  if (length(text) > MAX) text = substr(text, 1, MAX) "..."
+  if (fn == "NewBackingStore" && !returnsRefusal(text)) {
+    refuse(shown " " cut(text) ": NewBackingStore without BackingStoreOnFailureMode::kReturnNull")
+    return
+  }
+  if (fn == "ArrayBuffer::New" || fn == "SharedArrayBuffer::New") {
+    if (!makesNoStore(text)) {
+      refuse(shown " " cut(text) ": " fn " with a length, or a store not moved in")
+    }
+    return
+  }
+  text = cut(text)
   calls++
   call[calls] = shown " " text
   found[shown " " text]++
+}
+# `text`, cut at MAX characters.
+function cut(text) {
+  return length(text) > MAX ? substr(text, 1, MAX) "..." : text
+}
+# Whether the NewBackingStore call `text` returns a store the allocator refuses as null, or takes
+# the caller's memory: the first rule at the top.
+function returnsRefusal(text,   count) {
+  count = arguments(text)
+  if (count != 4) return 0
+  if (argument[4] ~ /(^|:)BackingStoreOnFailureMode::kReturnNull$/) return 1
+  return substr(argument[3], 1, 1) == "["
+}
+# Whether the ArrayBuffer::New or SharedArrayBuffer::New call `text` wraps a store moved in, or
+# makes an empty buffer: the second rule at the top.
+function makesNoStore(text,   count, s, i, c, open) {
+  count = arguments(text)
+  if (count != 2) return 0
+  s = argument[2]
+  if (s == "0") return 1
+  if (substr(s, 1, 7) != "kj::mv(" && substr(s, 1, 10) != "std::move(") return 0
+  open = 0
+  for (i = index(s, "("); i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "(") open++
+    else if (c == ")" && --open == 0) return i == length(s)
+  }
+  return 0
+}
+# Splits the arguments of the call `text` at its commas outside brackets into argument[1..], and
+# returns how many there are: -1 if `text` has no argument list or does not end where it closes.
+function arguments(text,   p, i, c, depth, current, count) {
+  split("", argument)
+  p = index(text, "(")
+  if (p == 0) return -1
+  count = 0
+  depth = 0
+  current = ""
+  for (i = p + 1; i <= length(text); i++) {
+    c = substr(text, i, 1)
+    if (depth == 0 && (c == "," || c == ")")) {
+      if (c == "," || current != "" || count > 0) argument[++count] = current
+      if (c == ")") return i == length(text) ? count : -1
+      current = ""
+      continue
+    }
+    if (c == "(" || c == "[" || c == "{") depth++
+    else if (c == ")" || c == "]" || c == "}") depth--
+    current = current c
+  }
+  return -1
 }
 # `s` without whitespace and line continuations, but for one space between two words.
 function squeeze(s,   out) {
