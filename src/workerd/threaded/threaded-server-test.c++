@@ -4883,6 +4883,300 @@ KJ_TEST("a direct refused allocation does not survive a host boundary") {
   next.finish();
 }
 
+// An isolate made as the server makes one, entered with its lock held and a context.
+template <typename Body>
+void onHeapViewComponent(
+    uint32_t limitMiB, std::shared_ptr<ResourceReservation> reservation, Body&& body) {
+  initializeV8();
+  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/on-heap-view\","),
+      kj::mv(reservation), newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  body(limits, isolate, context);
+  isolate->CancelTerminateExecution();
+}
+
+// Runs `code`, which makes a typed array, and returns the array.
+v8::Local<v8::Uint8Array> newView(
+    v8::Isolate* isolate, v8::Local<v8::Context> context, kj::StringPtr code) {
+  auto source = v8::String::NewFromUtf8(isolate, code.cStr()).ToLocalChecked();
+  auto result =
+      v8::Script::Compile(context, source).ToLocalChecked()->Run(context).ToLocalChecked();
+  KJ_ASSERT(result->IsUint8Array());
+  return result.As<v8::Uint8Array>();
+}
+
+// What the count leaves under the limit, as reserve() reads it.
+uint64_t roomUnderLimit(MemoryBudget& memory) {
+  const uint64_t counted =
+      memory.heapUsed.load() + memory.otherExternal() + memory.external.load();
+  KJ_ASSERT(counted + (1ull << 20) < memory.maximum, counted, memory.maximum);
+  return memory.maximum - counted;
+}
+
+KJ_TEST("a typed array of the allocator's on-heap view size has no buffer until one is asked for; one byte longer has one") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits&, v8::Isolate* isolate, v8::Local<v8::Context> context) {
+    auto onHeap = newView(isolate, context, "new Uint8Array(64)");
+    auto stored = newView(isolate, context, "new Uint8Array(65)");
+    KJ_ASSERT(onHeap->ByteLength() == MemoryBudget::ON_HEAP_VIEW_BYTES, onHeap->ByteLength());
+    KJ_ASSERT(
+        stored->ByteLength() == MemoryBudget::ON_HEAP_VIEW_BYTES + 1, stored->ByteLength());
+    KJ_EXPECT(!onHeap->HasBuffer());
+    KJ_EXPECT(stored->HasBuffer());
+  });
+}
+
+KJ_TEST("at the limit the allocator grants a store of the on-heap view size, counts it, asks for a settle and leaves a pending refusal pending") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A store charged through the budget leaves 32 bytes under the limit.
+    const uint64_t heldSize = roomUnderLimit(memory) - 32;
+    auto* held = memory.Allocate(heldSize);
+    KJ_ASSERT(held != nullptr);
+    KJ_ASSERT(memory.Allocate(4096) == nullptr);
+    KJ_ASSERT(memory.refusedSize.load() == 4096, memory.refusedSize.load());
+    KJ_ASSERT(!memory.settleRequested);
+    const auto before = memory.external.load();
+    auto* zeroed = memory.Allocate(VIEW);
+    KJ_EXPECT(zeroed != nullptr);
+    KJ_EXPECT(memory.external.load() == before + VIEW, memory.external.load(), before);
+    KJ_EXPECT(memory.settleRequested);
+    auto* uninitialized = memory.AllocateUninitialized(VIEW);
+    KJ_EXPECT(uninitialized != nullptr);
+    KJ_EXPECT(memory.external.load() == before + 2 * VIEW, memory.external.load(), before);
+    KJ_EXPECT(memory.refusedSize.load() == 4096, memory.refusedSize.load());
+    KJ_EXPECT(memory.Allocate(VIEW + 1) == nullptr);
+    if (zeroed != nullptr) memory.Free(zeroed, VIEW);
+    if (uninitialized != nullptr) memory.Free(uninitialized, VIEW);
+    KJ_EXPECT(memory.external.load() == before, memory.external.load(), before);
+    memory.Free(held, heldSize);
+    execution.finish();
+  });
+}
+
+KJ_TEST("the buffer of an on-heap typed array asked for at the limit holds the array's bytes, and the next interrupt check decides MEMORY") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    auto view = newView(isolate, context, "new Uint8Array(64)");
+    KJ_ASSERT(view->ByteLength() == VIEW, view->ByteLength());
+    KJ_ASSERT(!view->HasBuffer());
+    for (uint32_t i = 0; i < VIEW; ++i) {
+      KJ_ASSERT(view->Set(context, i, v8::Integer::New(isolate, int32_t(i + 1))).FromJust());
+    }
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A live store charged through the budget brings the count to the limit; 1 MiB of other
+    // external memory, which no collection releases, puts it past the limit.
+    const uint64_t heldSize = roomUnderLimit(memory);
+    auto* held = memory.Allocate(heldSize);
+    KJ_ASSERT(held != nullptr);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 1ull << 20);
+    KJ_ASSERT(!memory.settleRequested);
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    {
+      v8::HandleScope temporary(isolate);
+      auto buffer = view->Buffer();
+      KJ_EXPECT(view->HasBuffer());
+      KJ_EXPECT(buffer->ByteLength() == VIEW, buffer->ByteLength());
+      auto* bytes = static_cast<const uint8_t*>(buffer->Data());
+      for (uint32_t i = 0; i < VIEW; ++i) KJ_EXPECT(bytes[i] == i + 1, i, bytes[i]);
+    }
+    // Script reaches V8's interrupt check on entry.
+    {
+      v8::TryCatch caught(isolate);
+      auto source = v8::String::NewFromUtf8Literal(isolate, "new Uint8Array(64)");
+      (void)v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+    }
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
+        unsigned(limits.memoryState->load()));
+    execution.finish();
+    accounter.Decrease(isolate, 1ull << 20);
+    memory.Free(held, heldSize);
+  });
+}
+
+KJ_TEST("a store of the on-heap view size the process has no room for is granted and charged to the process reservation, and the call ends for process pressure") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  onHeapViewComponent(
+      128, reservation, [&](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    memory.observe();
+    // Charge only the ledger: the process has nothing left.
+    KJ_ASSERT(
+        neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+    const auto reserved = resources->memoryReserved.load();
+    const auto owned = reservation->ownedExternal;
+    const auto external = memory.external.load();
+    auto* granted = memory.Allocate(VIEW);
+    KJ_EXPECT(granted != nullptr);
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    KJ_EXPECT(memory.external.load() == external + VIEW, memory.external.load(), external);
+    KJ_EXPECT(reservation->ownedExternal == owned + VIEW, reservation->ownedExternal, owned);
+    KJ_EXPECT(memory.Allocate(VIEW + 1) == nullptr);
+    if (granted != nullptr) memory.Free(granted, VIEW);
+    KJ_EXPECT(memory.external.load() == external, memory.external.load(), external);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    KJ_EXPECT(resources->memoryReserved.load() == reserved, resources->memoryReserved.load(),
+        reserved);
+    execution.finish();
+  });
+}
+
+KJ_TEST("the allocator grants a store of the on-heap view size to a call already ending for process pressure") {
+  initializeV8();
+  constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, nullptr, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  auto* granted = budget.Allocate(VIEW);
+  KJ_EXPECT(granted != nullptr);
+  KJ_EXPECT(budget.external.load() == VIEW, budget.external.load());
+  KJ_EXPECT(budget.Allocate(VIEW + 1) == nullptr);
+  if (granted != nullptr) budget.Free(granted, VIEW);
+  KJ_EXPECT(budget.external.load() == 0, budget.external.load());
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+}
+
+// A store of the on-heap view size on a call already ending for the process is charged to the
+// Worker's reservation at once, with no maintenance pass: reserve() does not wait for a reclaim
+// there. The allocation runs on a second thread and the wait for it is bounded; maintenance passes
+// that find no idle Worker then release an allocation still waiting.
+KJ_TEST("a call already ending for the process gets a store of the on-heap view size without waiting for a reclaim") {
+  initializeV8();
+  constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+  auto resources = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  KJ_ASSERT(resources->reclaimMode == ResourceBudget::ReclaimMode::BACKGROUND);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  // Charge only the ledger: the process has nothing left.
+  KJ_ASSERT(
+      neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, reservation, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  const auto owned = reservation->ownedExternal;
+  const auto reserved = resources->memoryReserved.load();
+  const auto epoch = [&] {
+    std::lock_guard lock(resources->mutex);
+    return resources->reclaimEpoch;
+  };
+  const auto passes = epoch();
+  auto allocation = std::async(std::launch::async, [&] { return budget.Allocate(VIEW); });
+  const bool returned =
+      allocation.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const auto passesBefore = epoch();
+  while (allocation.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+    resources->finishReclaim(true);
+  }
+  auto* granted = allocation.get();
+  KJ_EXPECT(returned, "the store waited for a maintenance pass");
+  KJ_EXPECT(passesBefore == passes, passesBefore, passes);
+  KJ_EXPECT(granted != nullptr);
+  KJ_EXPECT(budget.external.load() == VIEW, budget.external.load());
+  KJ_EXPECT(reservation->ownedExternal == owned + VIEW, reservation->ownedExternal, owned);
+  if (granted != nullptr) budget.Free(granted, VIEW);
+  KJ_EXPECT(budget.external.load() == 0, budget.external.load());
+  KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+  KJ_EXPECT(resources->memoryReserved.load() == reserved, resources->memoryReserved.load(),
+      reserved);
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+}
+
+// V8 restores its built-in snapshot into a new isolate and context without asking the allocator
+// for a store. The process has no room from before the isolate exists: a store above the on-heap
+// view size is refused for process room, which records process pressure (pressure(); pending
+// outside a call), and a granted store is counted in `external`. allocationRefusals counts the
+// refusals at the Worker's limit. The ArrayBuffer at the end is refused in the same setup and
+// records the pressure.
+KJ_TEST("a new isolate, its context and a script that makes no buffer ask the allocator for no store") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  // Charge only the ledger: the process has nothing left.
+  KJ_ASSERT(
+      neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/no-store\","), reservation, newGroup());
+  auto& memory = *limits.memory;
+  const auto refusals = memory.allocationRefusals;
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  KJ_ASSERT(!context.IsEmpty());
+  v8::Context::Scope inContext(context);
+  auto run = [&](const char* code) {
+    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
+    return v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  };
+  v8::Local<v8::Value> sum;
+  KJ_ASSERT(run("1 + 1").ToLocal(&sum));
+  KJ_EXPECT(sum->IsInt32() && sum.As<v8::Int32>()->Value() == 2);
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+  KJ_EXPECT(memory.allocationRefusals == refusals, memory.allocationRefusals, refusals);
+  KJ_EXPECT(!memory.pendingPressure.load(), memory.heapUsed.load());
+  {
+    v8::TryCatch caught(isolate);
+    (void)run("new ArrayBuffer(1024)");
+  }
+  KJ_EXPECT(memory.pendingPressure.load(), memory.heapUsed.load());
+}
+
+// A Worker's top level is evaluated in its own isolate, where the budget's allocator counts its
+// stores: the server restores no Worker from a startup snapshot, whatever the environment asks.
+KJ_TEST("with WORKERD_ALL_AUTOGATES set, the server's autogates leave the startup snapshot off") {
+  const char* before = getenv("WORKERD_ALL_AUTOGATES");
+  const std::optional<std::string> previous =
+      before == nullptr ? std::nullopt : std::optional<std::string>(before);
+  KJ_ASSERT(setenv("WORKERD_ALL_AUTOGATES", "1", 1) == 0);
+  initializeServerAutogates();
+  KJ_EXPECT(!util::Autogate::isEnabled(util::AutogateKey::STARTUP_SNAPSHOT));
+  if (previous) {
+    setenv("WORKERD_ALL_AUTOGATES", previous->c_str(), 1);
+  } else {
+    unsetenv("WORKERD_ALL_AUTOGATES");
+  }
+  util::Autogate::deinitAutogate();
+}
+
 // How far above the tenant limit a call that keeps allocating heap without returning to the host
 // can get: the collection that finds the limit passed has seen at most what was allocated since the
 // collection before it, which is the young generation's new space (one semi-space) and its new large
