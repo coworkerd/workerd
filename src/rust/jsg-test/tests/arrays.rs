@@ -71,7 +71,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         bytes: v8::Local<'s, v8::Uint8Array>,
-    ) -> v8::Local<'s, v8::Uint8Array> {
+    ) -> jsg::Result<v8::Local<'s, v8::Uint8Array>> {
         let mut reversed = bytes.as_slice(lock).to_vec();
         reversed.reverse();
         reversed.to_js_typed_array(lock)
@@ -82,7 +82,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         bytes: v8::Local<'s, v8::Uint8Array>,
-    ) -> v8::Local<'s, v8::ArrayBuffer> {
+    ) -> jsg::Result<v8::Local<'s, v8::ArrayBuffer>> {
         let mut reversed = bytes.as_slice(lock).to_vec();
         reversed.reverse();
         reversed.to_js_array_buffer(lock)
@@ -107,7 +107,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         numbers: v8::Local<'s, v8::Float32Array>,
-    ) -> v8::Local<'s, v8::Float32Array> {
+    ) -> jsg::Result<v8::Local<'s, v8::Float32Array>> {
         let doubled: Vec<f32> = numbers.as_slice(lock).iter().map(|n| n * 2.0).collect();
         doubled.to_js_typed_array(lock)
     }
@@ -117,7 +117,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         numbers: v8::Local<'s, v8::Float64Array>,
-    ) -> v8::Local<'s, v8::Float64Array> {
+    ) -> jsg::Result<v8::Local<'s, v8::Float64Array>> {
         let doubled: Vec<f64> = numbers.as_slice(lock).iter().map(|n| n * 2.0).collect();
         doubled.to_js_typed_array(lock)
     }
@@ -127,7 +127,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         numbers: v8::Local<'s, v8::BigInt64Array>,
-    ) -> v8::Local<'s, v8::BigInt64Array> {
+    ) -> jsg::Result<v8::Local<'s, v8::BigInt64Array>> {
         let doubled: Vec<i64> = numbers.as_slice(lock).iter().map(|n| n * 2).collect();
         doubled.to_js_typed_array(lock)
     }
@@ -137,7 +137,7 @@ impl ArrayResource {
         &self,
         lock: &mut jsg::Lock<'s>,
         numbers: v8::Local<'s, v8::BigUint64Array>,
-    ) -> v8::Local<'s, v8::BigUint64Array> {
+    ) -> jsg::Result<v8::Local<'s, v8::BigUint64Array>> {
         let doubled: Vec<u64> = numbers.as_slice(lock).iter().map(|n| n * 2).collect();
         doubled.to_js_typed_array(lock)
     }
@@ -694,7 +694,7 @@ fn to_js_typed_array_creates_each_typed_array() {
         macro_rules! check {
             ($name:literal, [$($elem:expr),*]) => {{
                 let data = [$($elem),*];
-                let typed = data.to_js_typed_array(lock);
+                let typed = data.to_js_typed_array(lock)?;
                 assert_eq!(typed.as_slice(lock), &data);
                 ctx.set_global(lock, "typed", typed);
                 let is_instance: bool = ctx
@@ -721,7 +721,7 @@ fn to_js_typed_array_creates_each_typed_array() {
         // The elements are what JavaScript sees.
         let val: u8 = ctx.eval(lock, "new Uint8Array([1, 2, 255])[2]").unwrap();
         assert_eq!(val, 255);
-        let typed = [100i64, -200].to_js_typed_array(lock);
+        let typed = [100i64, -200].to_js_typed_array(lock)?;
         ctx.set_global(lock, "typed", typed);
         let val: String = ctx.eval(lock, "String(typed[1])").unwrap();
         assert_eq!(val, "-200");
@@ -742,7 +742,7 @@ fn to_js_array_buffer_creates_array_buffer() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
         let data = [10u8, 20, 0, 255];
-        let buffer = data.to_js_array_buffer(lock);
+        let buffer = data.to_js_array_buffer(lock)?;
         assert_eq!(buffer.byte_length(), 4);
         assert_eq!(buffer.as_slice(lock), &data);
         ctx.set_global(lock, "buffer", buffer);
@@ -751,7 +751,7 @@ fn to_js_array_buffer_creates_array_buffer() {
             .unwrap();
         assert_eq!(description, "true:false:4:10,20,0,255");
 
-        let empty = [0u8; 0].to_js_array_buffer(lock);
+        let empty = [0u8; 0].to_js_array_buffer(lock)?;
         assert!(empty.is_empty());
         ctx.set_global(lock, "empty", empty);
         let description: String = ctx
@@ -846,7 +846,7 @@ fn typed_array_from_js() {
 fn typed_array_empty_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
-        let typed = [0u8; 0].to_js_typed_array(lock);
+        let typed = [0u8; 0].to_js_typed_array(lock)?;
         assert!(typed.is_empty());
         ctx.set_global(lock, "arr", typed);
 
@@ -893,7 +893,7 @@ fn large_typed_array_roundtrip() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
         let data: Vec<u8> = (0_u32..65536).map(|i| (i % 256) as u8).collect();
-        let typed = data.to_js_typed_array(lock);
+        let typed = data.to_js_typed_array(lock)?;
         ctx.set_global(lock, "arr", typed);
 
         assert_eq!(ctx.eval::<u32>(lock, "arr.length").unwrap(), 65536);
@@ -908,7 +908,7 @@ fn large_typed_array_roundtrip() {
 fn typed_array_iter_uint8() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [10u8, 20, 30].to_js_typed_array(lock);
+        let typed = [10u8, 20, 30].to_js_typed_array(lock)?;
 
         assert_eq!(typed.len(), 3);
         assert!(!typed.is_empty());
@@ -931,7 +931,7 @@ fn typed_array_iter_uint8() {
 fn typed_array_into_iter_uint8() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1u8, 2, 3, 4, 5].to_js_typed_array(lock);
+        let typed = [1u8, 2, 3, 4, 5].to_js_typed_array(lock)?;
 
         let sum: u8 = typed.into_iter().sum();
         assert_eq!(sum, 15);
@@ -944,7 +944,7 @@ fn typed_array_into_iter_uint8() {
 fn typed_array_iter_int32() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [-100i32, 0, 100].to_js_typed_array(lock);
+        let typed = [-100i32, 0, 100].to_js_typed_array(lock)?;
 
         assert_eq!(typed.len(), 3);
         assert_eq!(typed.get(0), -100);
@@ -962,7 +962,7 @@ fn typed_array_iter_int32() {
 fn typed_array_iter_reverse() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [1u8, 2, 3, 4].to_js_typed_array(lock);
+        let typed = [1u8, 2, 3, 4].to_js_typed_array(lock)?;
 
         let reversed: Vec<u8> = typed.iter().rev().collect();
         assert_eq!(reversed, vec![4, 3, 2, 1]);
@@ -975,7 +975,7 @@ fn typed_array_iter_reverse() {
 fn typed_array_empty() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [0u8; 0].to_js_typed_array(lock);
+        let typed = [0u8; 0].to_js_typed_array(lock)?;
 
         assert_eq!(typed.len(), 0);
         assert!(typed.is_empty());
@@ -1213,7 +1213,7 @@ fn typed_array_as_slice_zero_copy_sum() {
 fn typed_array_as_slice_empty() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [0u8; 0].to_js_typed_array(lock);
+        let typed = [0u8; 0].to_js_typed_array(lock)?;
 
         assert_eq!(typed.as_slice(lock), &[] as &[u8]);
         Ok(())
@@ -1311,7 +1311,7 @@ fn typed_array_as_slice_with_byte_offset() {
 fn typed_array_data_pointer_and_byte_offset() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
-        let typed = [10u8, 20, 30, 40].to_js_typed_array(lock);
+        let typed = [10u8, 20, 30, 40].to_js_typed_array(lock)?;
 
         // A freshly created TypedArray has byte_offset == 0.
         assert_eq!(typed.byte_offset(), 0);
@@ -1360,22 +1360,22 @@ fn typed_array_element_size_and_is_integer_type() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, _ctx| {
         // u8 / Uint8Array: 1 byte per element, integer type.
-        let arr = [0u8, 0].to_js_typed_array(lock);
+        let arr = [0u8, 0].to_js_typed_array(lock)?;
         assert_eq!(arr.element_size(), 1);
         assert!(arr.is_integer_type());
 
         // u32 / Uint32Array: 4 bytes per element, integer type.
-        let arr = [0u32, 0].to_js_typed_array(lock);
+        let arr = [0u32, 0].to_js_typed_array(lock)?;
         assert_eq!(arr.element_size(), 4);
         assert!(arr.is_integer_type());
 
         // f32 / Float32Array: 4 bytes per element, NOT an integer type.
-        let arr = [0.0f32, 0.0].to_js_typed_array(lock);
+        let arr = [0.0f32, 0.0].to_js_typed_array(lock)?;
         assert_eq!(arr.element_size(), 4);
         assert!(!arr.is_integer_type());
 
         // f64 / Float64Array: 8 bytes per element, NOT an integer type.
-        let arr = [0.0f64, 0.0].to_js_typed_array(lock);
+        let arr = [0.0f64, 0.0].to_js_typed_array(lock)?;
         assert_eq!(arr.element_size(), 8);
         assert!(!arr.is_integer_type());
 

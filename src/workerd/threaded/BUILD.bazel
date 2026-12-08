@@ -234,9 +234,11 @@ wd_cc_library(
 # Where the code built into coworkerd-threaded makes an ArrayBuffer backing store. The isolate's
 # memory count leaves out memory a store takes from anywhere but the budget's allocators, so each
 # call is listed in backing-store-sites.txt under where its memory comes from. The rule fails when
-# the calls in the binary's sources differ from the list, or when the binary links code the rule
-# does not read (backing-store-sites.bzl). The tests of this package depend on it, through
-# backing-store-sites-check, so they do not build then; a build of the binary alone does not run it.
+# the calls in the binary's sources differ from the list, when a call makes a store from a length
+# in a form that does not return the allocator's refusal (backing-store-sites.awk names the forms),
+# or when the binary links code the rule does not read (backing-store-sites.bzl). The tests of this
+# package depend on it, through backing-store-sites-check, so they do not build then; a build of
+# the binary alone does not run it.
 backing_store_sites(
     name = "backing-store-sites",
     testonly = True,
@@ -247,6 +249,10 @@ backing_store_sites(
         "NewResizableBackingStore",
         "backing_store_new_resizable",
         "new_resizable",
+        "ArrayBuffer::New",
+        "SharedArrayBuffer::New",
+        "ArrayBuffer::MaybeNew",
+        "SharedArrayBuffer::MaybeNew",
     ],
     script = "backing-store-sites.awk",
     target_compatible_with = ["@platforms//os:linux"],
@@ -267,7 +273,8 @@ genrule(
     cmd = "cp $(location backing-store-sites-fixture-c++.txt) $(@D)/fixture.c++ && " +
           "cp $(location backing-store-sites-fixture-rs.txt) $(@D)/fixture.rs && " +
           "printf '%s\\tfixture.c++\\n%s\\tfixture.rs\\n' $(@D)/fixture.c++ $(@D)/fixture.rs > $(@D)/fixture.files && " +
-          "awk -v names='NewBackingStore NewResizableBackingStore backing_store_new_resizable new_resizable' " +
+          "awk -v names='NewBackingStore NewResizableBackingStore backing_store_new_resizable new_resizable " +
+          "ArrayBuffer::New SharedArrayBuffer::New ArrayBuffer::MaybeNew SharedArrayBuffer::MaybeNew' " +
           "-v allowlist=$(location backing-store-sites-fixture-expected.txt) " +
           "-f $(location backing-store-sites.awk) $(@D)/fixture.files > $@ && " +
           "rm $(@D)/fixture.c++ $(@D)/fixture.rs $(@D)/fixture.files",
@@ -313,6 +320,7 @@ kj_test(
         ":isolate-thread-metadata-for-test",
         ":page-allocator-virtuals",
         ":server-source",
+        "//src/rust/jsg:ffi",
     ],
 )
 

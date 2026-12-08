@@ -29,15 +29,23 @@ use crate::v8;
 ///
 /// ```ignore
 /// let bytes: Vec<u8> = encode(input);
-/// let typed: v8::Local<v8::Uint8Array> = bytes.to_js_typed_array(lock);
+/// let typed: v8::Local<v8::Uint8Array> = bytes.to_js_typed_array(lock)?;
 /// ```
 pub trait ToJsTypedArray {
     /// The typed array type of the element type, such as [`v8::Uint8Array`] for `u8`.
     type TypedArray;
 
     /// Creates the typed array holding the elements of `self`.
-    #[must_use]
-    fn to_js_typed_array<'s>(&self, lock: &mut Lock<'s>) -> v8::Local<'s, Self::TypedArray>;
+    ///
+    /// # Errors
+    ///
+    /// A pending error ([`Error::is_pending`](crate::Error::is_pending)) when the isolate's
+    /// `ArrayBuffer` allocator refuses the memory: a `RangeError` is pending in V8, or what
+    /// already was.
+    fn to_js_typed_array<'s>(
+        &self,
+        lock: &mut Lock<'s>,
+    ) -> crate::Result<v8::Local<'s, Self::TypedArray>>;
 }
 
 macro_rules! impl_to_js_typed_array {
@@ -46,19 +54,24 @@ macro_rules! impl_to_js_typed_array {
             impl ToJsTypedArray for [$elem] {
                 type TypedArray = v8::$marker;
 
-                fn to_js_typed_array<'s>(&self, lock: &mut Lock<'s>) -> v8::Local<'s, v8::$marker> {
+                fn to_js_typed_array<'s>(
+                    &self,
+                    lock: &mut Lock<'s>,
+                ) -> crate::Result<v8::Local<'s, v8::$marker>> {
                     let isolate = lock.isolate();
                     // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active.
                     // The C++ side reads `self.len()` elements from `self.as_ptr()` before it
                     // returns, keeps no pointer into `self`, and returns a handle to a new
-                    // typed array of the marker's type.
+                    // typed array of the marker's type, or an empty one with an exception
+                    // pending.
                     unsafe {
-                        v8::Local::from_ffi(v8::ffi::$new_fn(
+                        v8::Local::from_ffi_maybe(v8::ffi::$new_fn(
                             isolate.as_ffi(),
                             self.as_ptr(),
                             self.len(),
                         ))
                     }
+                    .ok_or_else(crate::Error::pending)
                 }
             }
         )*
@@ -90,16 +103,26 @@ impl_to_js_typed_array! {
 ///
 /// ```ignore
 /// let bytes: Vec<u8> = encode(input);
-/// let buffer: v8::Local<v8::ArrayBuffer> = bytes.to_js_array_buffer(lock);
+/// let buffer: v8::Local<v8::ArrayBuffer> = bytes.to_js_array_buffer(lock)?;
 /// ```
 pub trait ToJsArrayBuffer {
     /// Creates an `ArrayBuffer` holding the bytes of `self`.
-    #[must_use]
-    fn to_js_array_buffer<'s>(&self, lock: &mut Lock<'s>) -> v8::Local<'s, v8::ArrayBuffer>;
+    ///
+    /// # Errors
+    ///
+    /// As [`to_js_typed_array`](ToJsTypedArray::to_js_typed_array): a pending `RangeError` when
+    /// the allocator refuses the memory.
+    fn to_js_array_buffer<'s>(
+        &self,
+        lock: &mut Lock<'s>,
+    ) -> crate::Result<v8::Local<'s, v8::ArrayBuffer>>;
 }
 
 impl ToJsArrayBuffer for [u8] {
-    fn to_js_array_buffer<'s>(&self, lock: &mut Lock<'s>) -> v8::Local<'s, v8::ArrayBuffer> {
+    fn to_js_array_buffer<'s>(
+        &self,
+        lock: &mut Lock<'s>,
+    ) -> crate::Result<v8::Local<'s, v8::ArrayBuffer>> {
         v8::ArrayBuffer::new(lock, self)
     }
 }

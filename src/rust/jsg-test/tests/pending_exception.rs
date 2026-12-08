@@ -143,7 +143,7 @@ impl Thrower {
         first: v8::Local<'s, v8::Value>,
     ) -> jsg::Result<()> {
         self.throw_then(lock, first, |lock| {
-            let buffer = v8::ArrayBuffer::new(lock, &[1u8]);
+            let buffer = v8::ArrayBuffer::new(lock, &[1u8])?;
             let result = buffer.detach(lock);
             assert!(!buffer.was_detached());
             result

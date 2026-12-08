@@ -1369,15 +1369,17 @@ use jsg::ToJsArrayBuffer;
 use jsg::ToJsTypedArray;
 
 let bytes: Vec<u8> = encode(input);
-let typed: v8::Local<v8::Uint8Array> = bytes.to_js_typed_array(lock); // Uint8Array
-let buffer: v8::Local<v8::ArrayBuffer> = bytes.to_js_array_buffer(lock); // ArrayBuffer
+let typed: v8::Local<v8::Uint8Array> = bytes.to_js_typed_array(lock)?; // Uint8Array
+let buffer: v8::Local<v8::ArrayBuffer> = bytes.to_js_array_buffer(lock)?; // ArrayBuffer
 let array: v8::Local<v8::Value> = bytes.to_js(lock)?; // Array of numbers
 ```
 
 `to_js_typed_array` makes the typed array of the element type, from `Uint8Array` for `[u8]` to
 `BigUint64Array` for `[u64]`. `to_js_array_buffer` makes an `ArrayBuffer` holding the bytes, which
-is what C++ JSG returns for a `kj::Array<kj::byte>`; only `[u8]` has it. A method returns the
-handle, and so takes `lock: &mut Lock<'s>` and names the scope:
+is what C++ JSG returns for a `kj::Array<kj::byte>`; only `[u8]` has it. Both fail with a pending
+`RangeError` when the isolate's `ArrayBuffer` allocator refuses the memory, as `ArrayBuffer::new`
+and `ArrayBuffer::new_zeroed` do. A method returns the result, and so takes `lock: &mut Lock<'s>`
+and names the scope:
 
 ```rust
 #[jsg_method]
@@ -1385,7 +1387,7 @@ pub fn digest<'s>(
     &self,
     lock: &mut jsg::Lock<'s>,
     data: v8::Local<'s, v8::Uint8Array>,
-) -> v8::Local<'s, v8::Uint8Array> {
+) -> jsg::Result<v8::Local<'s, v8::Uint8Array>> {
     hash(data.as_slice(lock)).to_js_typed_array(lock)
 }
 ```
@@ -1401,10 +1403,10 @@ To port a C++ JSG signature:
 
 | C++ JSG | Rust JSG |
 | --- | --- |
-| `kj::Array<kj::byte>` returned | `v8::Local<'s, v8::ArrayBuffer>`, from `to_js_array_buffer` |
+| `kj::Array<kj::byte>` returned | `jsg::Result<v8::Local<'s, v8::ArrayBuffer>>`, from `to_js_array_buffer` |
 | `kj::Array<kj::byte>` parameter | `v8::Local<'s, v8::ArrayBufferView>`; C++ JSG also accepts a bare `ArrayBuffer`, for which take a `v8::Local<'s, v8::Value>` and `try_into()` each |
 | `jsg::BufferSource` | `v8::Local<'s, v8::Value>`; check `is_array_buffer()` / `is_array_buffer_view()` and `try_into()` each |
-| `v8::Local<v8::Uint8Array>` returned | `v8::Local<'s, v8::Uint8Array>`, from `to_js_typed_array` |
+| `v8::Local<v8::Uint8Array>` returned | `jsg::Result<v8::Local<'s, v8::Uint8Array>>`, from `to_js_typed_array` |
 | `kj::Array<T>` of other numbers returned | `Vec<T>`, an `Array` |
 | `kj::Array<T>` of integers parameter | `Vec<T>` |
 | `kj::Array<double>` parameter | `Vec<f64>` |

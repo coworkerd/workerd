@@ -424,7 +424,7 @@ impl Guarded {
     #[jsg_method]
     fn terminate_then_detach(&self, lock: &mut jsg::Lock) -> Result<(), jsg::Error> {
         crate::Harness::terminate_and_deliver(lock);
-        let buffer = jsg::v8::ArrayBuffer::new(lock, &[1u8]);
+        let buffer = jsg::v8::ArrayBuffer::new(lock, &[1u8])?;
         let result = buffer.detach(lock);
         assert!(!buffer.was_detached());
         self.record(&result);
