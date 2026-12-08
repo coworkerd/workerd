@@ -4365,6 +4365,9 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   initializeV8();
   auto resources =
       std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  // A raise after the first of its call lends at most what the process has left, which is less
+  // than one maximum object in this process; the first lends one maximum object.
+  KJ_ASSERT(resources->memoryMaximum < MAX_SINGLE_HEAP_OBJECT);
   auto reservation = std::make_shared<ResourceReservation>(resources, 128);
   ResourceReservation neighbor(resources, 128);
   KJ_ASSERT(reservation->registerPreparation());
@@ -4382,8 +4385,6 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   limits.memory->observe();
-  v8::HeapStatistics initialStats;
-  isolate->GetHeapStatistics(&initialStats);
   struct Collections {
     unsigned full = 0;
     unsigned lastResort = 0;
@@ -4402,6 +4403,8 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
         neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
     collections = {};
     const auto raisesBefore = limits.memory->ceilingRaised.load();
+    v8::HeapStatistics beforeRun;
+    isolate->GetHeapStatistics(&beforeRun);
     std::atomic<LimitCause> cause{LimitCause::NONE};
     CpuExecution execution(
         isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
@@ -4411,6 +4414,8 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
     KJ_EXPECT(collections.full >= 2, collections.full);
     KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
     KJ_EXPECT(limits.memory->ceilingRaised.load() > raisesBefore);
+    // Each call's raise is the first of that call.
+    KJ_EXPECT(resources->lent >= MAX_SINGLE_HEAP_OBJECT, call, resources->lent);
     KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
     KJ_EXPECT(limits.memory->external.load() == 0);
@@ -4427,10 +4432,139 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
         memcmp(detail.begin(), expected.begin(), expected.size()) == 0);
     v8::HeapStatistics restoredStats;
     isolate->GetHeapStatistics(&restoredStats);
-    KJ_EXPECT(restoredStats.heap_size_limit() == initialStats.heap_size_limit(),
-        restoredStats.heap_size_limit(), initialStats.heap_size_limit());
+    KJ_EXPECT(restoredStats.heap_size_limit() == beforeRun.heap_size_limit(), call,
+        restoredStats.heap_size_limit(), beforeRun.heap_size_limit());
     KJ_EXPECT(!limits.memory->raisedThisCall);
+    KJ_EXPECT(resources->lent == 0, call, resources->lent);
   }
+}
+
+// What the Worker's count holds when V8 calls the near-heap-limit callback (nearLimitDecision()).
+enum class NearLimitFigure { UNDER, HEAP_OVER, OTHER_OVER };
+
+// Calls the near-heap-limit callback as V8 does, with the isolate's configured ceiling, in a call
+// whose cause is `ending`, and returns the memory state it leaves. The Worker's heap (a string)
+// or its other external memory (V8's external-memory accounting) is brought over its limit from
+// C++ before the call, where collections do not decide.
+LimitCause nearLimitDecision(LimitCause ending, NearLimitFigure figure) {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/near-limit\","), reservation, newGroup());
+  const size_t ceiling = limits.getCreateParams().constraints.max_old_generation_size_in_bytes();
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto& memory = *limits.memory;
+  const uint64_t over = memory.maximum + (8ull << 20);
+  v8::Local<v8::String> held;
+  if (figure == NearLimitFigure::HEAP_OVER) {
+    auto bytes = kj::heapArray<kj::byte>(over);
+    memset(bytes.begin(), 'a', bytes.size());
+    held = v8::String::NewFromOneByte(
+        isolate, bytes.begin(), v8::NewStringType::kNormal, int(bytes.size()))
+               .ToLocalChecked();
+    KJ_ASSERT(uint64_t(held->Length()) == over);
+  }
+  const uint64_t other = figure == NearLimitFigure::OTHER_OVER ? over : 0;
+  v8::ExternalMemoryAccounter accounter;
+  if (other != 0) accounter.Increase(isolate, other);
+  KJ_DEFER(if (other != 0) accounter.Decrease(isolate, other));
+  v8::HeapStatistics before;
+  isolate->GetHeapStatistics(&before);
+  const uint64_t count = before.used_heap_size() + memory.otherExternal();
+  KJ_ASSERT((count >= memory.maximum) == (figure != NearLimitFigure::UNDER), count);
+  KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_ASSERT(!memory.pendingPressure.load());
+
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+  cause.store(ending);
+  MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
+  const auto decided = limits.memoryState->load();
+  KJ_EXPECT(resources->lent > 0);
+  if (decided == LimitCause::NONE) KJ_EXPECT(cause.load() == ending, unsigned(cause.load()));
+  execution.finish();
+  KJ_EXPECT(!isolate->IsExecutionTerminating());
+  KJ_EXPECT(resources->lent == 0, resources->lent);
+  if (decided == LimitCause::NONE) {
+    v8::HeapStatistics after;
+    isolate->GetHeapStatistics(&after);
+    KJ_EXPECT(after.heap_size_limit() == before.heap_size_limit(), after.heap_size_limit(),
+        before.heap_size_limit());
+    KJ_EXPECT(!memory.raisedThisCall);
+  }
+  return decided;
+}
+
+KJ_TEST("the near-heap-limit callback keeps a process or CPU cause only while the Worker's heap and other external memory are under its limit") {
+  for (auto ending: {LimitCause::PROCESS_MEMORY, LimitCause::CPU}) {
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::UNDER) == LimitCause::NONE,
+        unsigned(ending));
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::HEAP_OVER) == LimitCause::MEMORY,
+        unsigned(ending));
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::OTHER_OVER) == LimitCause::MEMORY,
+        unsigned(ending));
+  }
+  // A call ending for no other cause: the Worker's memory.
+  KJ_EXPECT(nearLimitDecision(LimitCause::NONE, NearLimitFigure::UNDER) == LimitCause::MEMORY);
+}
+
+KJ_TEST("a store the process refuses after CPU ended the call keeps the CPU cause and the isolate's ceiling") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/cpu-refusal\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  limits.memory->observe();
+  // Charge only the ledger: the process has nothing left for the small buffer.
+  KJ_ASSERT(neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  v8::HeapStatistics beforeRun;
+  isolate->GetHeapStatistics(&beforeRun);
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  cause.store(LimitCause::CPU);
+  v8::TryCatch caught(isolate);
+  KJ_EXPECT(script->Run(context).IsEmpty());
+  KJ_EXPECT(limits.memory->ceilingRaised.load() > 0);
+  KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()));
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  KJ_EXPECT(resources->pressureTerminations.load() == 0);
+  caught.Reset();
+  execution.finish();
+  KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()));
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  KJ_EXPECT(!isolate->IsExecutionTerminating());
+  KJ_EXPECT(resources->lent == 0, resources->lent);
+  v8::HeapStatistics afterFinish;
+  isolate->GetHeapStatistics(&afterFinish);
+  KJ_EXPECT(afterFinish.heap_size_limit() == beforeRun.heap_size_limit(),
+      afterFinish.heap_size_limit(), beforeRun.heap_size_limit());
+  KJ_EXPECT(!limits.memory->raisedThisCall);
 }
 
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
