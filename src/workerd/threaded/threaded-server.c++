@@ -1470,7 +1470,6 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
   }
   void terminateMemory() {
-    if (processPressure()) return;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
     ++memoryDecisions;
 #endif
@@ -1532,11 +1531,14 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     storeObservation(used, other);
     recordPeak(count);
     updateReservation(stats, other);
-    if (processPressure()) return;
-    auto pending = settled ? refusedSize.load() : 0;
+    // Under process pressure a pending refusal decides nothing and stays as it is: a retry of the
+    // store would be refused for the process. The count decides as it does without pressure: at
+    // or over the limit after a settle, the cause is the Worker's memory.
+    const bool pressure = processPressure();
+    auto pending = settled && !pressure ? refusedSize.load() : 0;
     if (maximum != 0 && (count >= maximum || pending > maximum - count)) {
       terminateMemory();
-    } else if (settled) {
+    } else if (settled && !pressure) {
       clearRefusal();
     }
   }
@@ -1573,7 +1575,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     updateReservation(stats, other,
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
     // The collections of a settle only record: the settle decides after them.
-    if (processPressure() || settlingObservation) return;
+    if (settlingObservation) return;
     // At the limit counting every part, a collection asks for a settle and does not decide: the
     // heap can hold old garbage that only a full collection frees, and `external` stores of
     // ArrayBuffers that this collection found dead, which only a settle releases. An epilogue
@@ -1589,7 +1591,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       terminateMemory();
       return;
     }
-    if (refusedSize.load() != 0) {
+    // Under process pressure a pending refusal decides nothing (observeAt()).
+    if (refusedSize.load() != 0 && !processPressure()) {
       if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
         observe(true);
     }
@@ -1632,10 +1635,10 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // not the Worker's memory (process pressure, also pending for the next call, or CPU), and the
   // Worker's heap and other external memory, the part of its count that releasing stores does
   // not lower, are under its limit. At or over the limit the cause is the Worker's memory, under
-  // process pressure too: the collections and boundaries of a call under pressure only record, so
-  // nothing else decides it there. A heap at V8's ceiling has more than twice the limit in pages
-  // (getCreateParams()); should those pages hold less than the limit in objects, the call keeps
-  // its cause and the ceiling rises as at any first raise.
+  // process pressure too. V8 reaches its ceiling, which getCreateParams() puts above twice the
+  // limit, with the pages of its heap or, where its global limit is enforced, with external
+  // memory as well; should heap and other external memory hold less than the limit then, the
+  // call keeps its cause and the ceiling rises as at any first raise.
   bool endingWithinLimit() {
     const auto ending = currentCause ? currentCause->load() : LimitCause::NONE;
     if (!pendingPressure.load() && (ending == LimitCause::NONE || ending == LimitCause::MEMORY))
@@ -1887,8 +1890,7 @@ struct CpuExecution {
       // An isolate whose call ended for a cause that is not its own memory stays in use. The call
       // collects when process pressure ended it, and when it ended for another such cause with the
       // ceiling raised (a call that CPU ended can have been through a last-resort collection too).
-      // A scope that ended for no cause leaves a raise to the scope around it, whose termination
-      // is still pending.
+      // A scope that ended for no cause leaves a raise to the scope around it.
       const auto ended = cause.load();
       const auto survives = [&] {
         return ended != LimitCause::NONE && entry.memory->load() != LimitCause::MEMORY;
@@ -1971,6 +1973,13 @@ struct IsolateLimits final: IsolateLimitEnforcer {
   std::shared_ptr<MemoryBudget> memory;
   mutable std::atomic<LimitCause> startupCause{LimitCause::NONE};
   mutable uint64_t startupCpu = 0;
+  // Whether startup ended for the process's memory and not for the Worker's own: process
+  // pressure was raised, also for the next call, and the Worker's count did not put it over its
+  // limit.
+  bool startupEndedForProcess() const {
+    return memoryState->load() != LimitCause::MEMORY &&
+        (startupCause.load() == LimitCause::PROCESS_MEMORY || memory->pendingPressure.load());
+  }
   // Set before this isolate compiles tenant source.
   v8::Isolate *isolate = nullptr;
   v8::Isolate::CreateParams getCreateParams() override {
@@ -7671,10 +7680,10 @@ struct ThreadedServer {
           failure.setDetail(LOAD_STAGE_DETAIL, kj::mv(stage));
           slot->error.emplace(kj::mv(failure));
         }
-        // An allocator-origin refusal already carries process capacity and a load stage.
+        // An allocator-origin refusal already carries process capacity and a load stage. A startup
+        // that put the Worker over its own limit stays the Worker's failure.
         const bool pressure = !compilerAllocationRefused && slot->limits &&
-            (slot->limits->startupCause.load() == LimitCause::PROCESS_MEMORY ||
-                slot->limits->memory->pendingPressure.load());
+            slot->limits->startupEndedForProcess();
         const bool deadlineExpired = slot->error != kj::none && nowNs() >= loadBy;
         if (loadFailureRetryable(slot->error, fetched, pressure, deadlineExpired)) {
           slot->retryableLoad.store(true);
