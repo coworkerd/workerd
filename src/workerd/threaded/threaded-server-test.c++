@@ -6576,9 +6576,12 @@ KJ_TEST("a settle goes on while each collection frees a holder the one before le
       objects[0] = make("({buffer: new ArrayBuffer(1024 * 1024)})");
       for (int i = 0; i < 3; ++i) {
         holders[i].self.Reset(isolate, objects[i]);
-        holders[i].self.SetWeak(&holders[i], [](const v8::WeakCallbackInfo<Holder>& data) {
-          data.GetParameter()->self.Reset();
-          data.GetParameter()->next.Reset();
+        // V8 calls a weak callback as a function of WeakCallbackInfo<void>.
+        holders[i].self.SetWeak(static_cast<void*>(&holders[i]),
+            [](const v8::WeakCallbackInfo<void>& data) {
+          auto* holder = static_cast<Holder*>(data.GetParameter());
+          holder->self.Reset();
+          holder->next.Reset();
         }, v8::WeakCallbackType::kParameter);
         if (i < 2) holders[i].next.Reset(isolate, objects[i + 1]);
       }
@@ -8565,8 +8568,9 @@ KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations"
       v8::Context::Scope context(lock.getContext());
       auto object = v8::Object::New(isolate);
       marker.weak.Reset(isolate, object);
-      marker.weak.SetWeak(&marker, [](const v8::WeakCallbackInfo<Marker>& info) {
-        auto& marker = *info.GetParameter();
+      // V8 calls a weak callback as a function of WeakCallbackInfo<void>.
+      marker.weak.SetWeak(static_cast<void*>(&marker), [](const v8::WeakCallbackInfo<void>& info) {
+        auto& marker = *static_cast<Marker*>(info.GetParameter());
         marker.weak.Reset();
         marker.collected = true;
       }, v8::WeakCallbackType::kParameter);
