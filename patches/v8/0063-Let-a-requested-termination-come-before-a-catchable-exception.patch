@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Let a requested termination come before a catchable exception
+
+An embedder that refuses an allocation on a limit requests termination
+(Isolate::TerminateExecution()) and lets the refusal fail as specified,
+often with a RangeError.
+
+Isolate::UnwindAndFindHandler() consumes a pending termination request
+before it looks up a handler for an exception that JavaScript or
+WebAssembly could catch, and unwinds the termination exception in its
+place: no catch or finally block runs, and nothing after the throw. This
+covers exceptions thrown by builtins, by the runtime and by the embedder
+alike. The check allocates nothing and does not throw. An external
+TryCatch that holds the exception's message drops it when the
+termination takes its place.
+
+In ThreadTerminationTest.TerminateAndTryCall, a ReferenceError thrown
+while the request is pending ends the call with the termination.
+---
+ src/execution/isolate.cc                      | 16 ++++
+ .../execution/thread-termination-unittest.cc  | 96 ++++++++++++++++---
+ 2 files changed, 101 insertions(+), 11 deletions(-)
+
+diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
+index 97c0eb0..576ce5e 100644
+--- a/src/execution/isolate.cc
++++ b/src/execution/isolate.cc
+@@ -2911,6 +2911,18 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
+ 
+   Tagged<Object> exception = this->exception();
+ 
++  // A termination that was requested and has not taken effect yet comes
++  // before an exception that JavaScript or WebAssembly could catch: the
++  // exception gives way to the termination exception here, before any handler
++  // is looked up, so that no catch or finally block runs once termination has
++  // been requested, whatever threw the exception. The request is consumed as
++  // an interrupt check consumes it; nothing is allocated.
++  if (is_catchable_by_javascript(exception) &&
++      stack_guard()->HasTerminationRequest()) {
++    exception = ReadOnlyRoots(this).termination_exception();
++    set_exception(exception);
++  }
++
+   auto FoundHandler = [&](StackFrameIterator& iter, Tagged<Context> context,
+                           Address instruction_start, intptr_t handler_offset,
+                           Address constant_pool_address, Address handler_sp,
+@@ -5518,6 +5530,10 @@ void Isolate::SetTerminationOnExternalTryCatch() {
+   try_catch_handler()->set_can_continue(false);
+   try_catch_handler()->exception_ = reinterpret_cast<void*>(
+       ReadOnlyRoots(heap()).termination_exception().ptr());
++  // A termination carries no message, also when it takes the place of an
++  // exception whose message the handler had been given.
++  try_catch_handler()->message_obj_ =
++      reinterpret_cast<void*>(ReadOnlyRoots(heap()).the_hole_value().ptr());
+ }
+ 
+ bool Isolate::PropagateExceptionToExternalTryCatch(
+diff --git a/test/unittests/execution/thread-termination-unittest.cc b/test/unittests/execution/thread-termination-unittest.cc
+index f9591e6..19a3521 100644
+--- a/test/unittests/execution/thread-termination-unittest.cc
++++ b/test/unittests/execution/thread-termination-unittest.cc
+@@ -714,6 +714,87 @@ TEST_F(ThreadTerminationTest, TerminationInInnerTryCall) {
+   CHECK(!isolate()->IsExecutionTerminating());
+ }
+ 
++void RequestTermination(const FunctionCallbackInfo<Value>& info) {
++  CHECK(i::ValidateCallbackInfo(info));
++  info.GetIsolate()->TerminateExecution();
++}
++
++void RequestTerminationAndThrow(const FunctionCallbackInfo<Value>& info) {
++  CHECK(i::ValidateCallbackInfo(info));
++  info.GetIsolate()->TerminateExecution();
++  info.GetIsolate()->ThrowError(
++      String::NewFromUtf8Literal(info.GetIsolate(), "refused"));
++}
++
++// An exception that JavaScript could catch, thrown while a termination is
++// requested and has not taken effect yet, gives way to the termination: no
++// catch or finally block runs and nothing after the throw, whether JavaScript
++// or the embedder throws it, and the embedder's TryCatch reports the
++// termination, with a JavaScript handler or without one. Without a request,
++// the same exceptions are caught as usual.
++TEST_F(ThreadTerminationTest, RequestedTerminationComesBeforeCatchableException) {
++  HandleScope scope(isolate());
++  Local<ObjectTemplate> global = ObjectTemplate::New(isolate());
++  global->Set(NewString("requestTermination"),
++              FunctionTemplate::New(isolate(), RequestTermination));
++  global->Set(NewString("requestTerminationAndThrow"),
++              FunctionTemplate::New(isolate(), RequestTerminationAndThrow));
++  global->Set(NewString("throwOnly"),
++              FunctionTemplate::New(
++                  isolate(), [](const FunctionCallbackInfo<Value>& info) {
++                    info.GetIsolate()->ThrowError(String::NewFromUtf8Literal(
++                        info.GetIsolate(), "refused"));
++                  }));
++  Local<Context> context = Context::New(isolate(), nullptr, global);
++  Context::Scope context_scope(context);
++  struct Shape {
++    const char* source;
++    const char* without_request;
++  };
++  const Shape shapes[] = {
++      {"try { requestTermination(); throw new Error('e'); }"
++       " catch (e) { marks += 'c'; } finally { marks += 'f'; } marks += 'n';",
++       "try { throw new Error('e'); }"
++       " catch (e) { marks += 'c'; } finally { marks += 'f'; } marks += 'n';"},
++      {"try { requestTerminationAndThrow(); marks += 'x'; }"
++       " catch (e) { marks += 'c'; } finally { marks += 'f'; } marks += 'n';",
++       "try { throwOnly(); marks += 'x'; }"
++       " catch (e) { marks += 'c'; } finally { marks += 'f'; } marks += 'n';"},
++      {"(function() { try { requestTermination(); null.p; }"
++       " catch (e) { marks += 'c'; } })(); marks += 'n';",
++       "(function() { try { null.p; }"
++       " catch (e) { marks += 'c'; } })(); marks += 'n';"},
++      {"requestTerminationAndThrow(); marks += 'n';", nullptr},
++  };
++  for (const Shape& shape : shapes) {
++    RunJS("globalThis.marks = '';");
++    {
++      TryCatch try_catch(isolate());
++      CHECK(TryRunJS(shape.source).IsEmpty());
++      CHECK(try_catch.HasCaught());
++      CHECK(try_catch.HasTerminated());
++      CHECK(!try_catch.CanContinue());
++      CHECK(try_catch.Message().IsEmpty());
++      CHECK(isolate()->IsExecutionTerminating());
++    }
++    // Leaving the TryCatch cleared the termination; nothing ran after the
++    // throw, and no request is left.
++    CHECK(!isolate()->IsExecutionTerminating());
++    CHECK_EQ(0, RunJS("marks.length")
++                    ->Int32Value(context)
++                    .FromJust());
++    CHECK_EQ(3, RunJS("for (let i = 0; i < 1000; i++) {} 3")
++                    ->Int32Value(context)
++                    .FromJust());
++    if (shape.without_request == nullptr) continue;
++    RunJS("globalThis.marks = '';");
++    TryCatch try_catch(isolate());
++    CHECK(!TryRunJS(shape.without_request).IsEmpty());
++    CHECK(!try_catch.HasCaught());
++    CHECK_LE(2, RunJS("marks.length")->Int32Value(context).FromJust());
++  }
++}
++
+ TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
+   i::v8_flags.allow_natives_syntax.Set(true);
+   HandleScope scope(isolate());
+@@ -725,19 +806,12 @@ TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
+   {
+     TryCatch try_catch(isolate());
+     CHECK(!isolate()->IsExecutionTerminating());
+-    // Terminate execution has been triggered inside TryCall, but re-requested
+-    // to trigger later.
++    // terminate() requests termination from a callback, and the request is
++    // still pending when the callback returns. The ReferenceError thrown while
++    // it is pending gives way to the termination.
+     CHECK(TryRunJS("terminate(); reference_error();").IsEmpty());
+     CHECK(try_catch.HasCaught());
+-    CHECK(!isolate()->IsExecutionTerminating());
+-    Local<Value> value =
+-        context->Global()
+-            ->Get(isolate()->GetCurrentContext(), NewString("terminate"))
+-            .ToLocalChecked();
+-    CHECK(value->IsFunction());
+-    // Any further executions in this TryCatch scope fail.
+-    CHECK(!isolate()->IsExecutionTerminating());
+-    CHECK(TryRunJS("1 + 1").IsEmpty());
++    CHECK(try_catch.HasTerminated());
+     CHECK(isolate()->IsExecutionTerminating());
+   }
+   // Leaving the TryCatch cleared the termination exception.

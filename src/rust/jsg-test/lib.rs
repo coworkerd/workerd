@@ -478,6 +478,19 @@ impl<'s> EvalError<'s> {
             _ => panic!("Unexpected error"),
         }
     }
+
+    /// Asserts that the evaluation ended by termination: nothing it threw reached the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a termination.
+    pub fn assert_terminated(&self) {
+        match self {
+            EvalError::EvalFailed => {}
+            EvalError::Exception(value) if value.is_null() => {}
+            other => panic!("the evaluation did not end by termination: {other:?}"),
+        }
+    }
 }
 
 impl EvalContext<'_> {

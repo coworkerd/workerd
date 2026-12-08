@@ -1303,11 +1303,15 @@ v8::MaybeLocal<v8::Promise> dynamicImportCallback(v8::Local<v8::Context> context
       }
       return v8::Local<v8::Promise>();
     } catch (JsExceptionThrown&) {
-      if (!tryCatch.CanContinue() || tryCatch.Exception().IsEmpty()) {
+      // A termination that was requested and has not taken effect yet comes before the
+      // exception: it does not become a rejection.
+      if (!tryCatch.CanContinue() || tryCatch.Exception().IsEmpty() ||
+          js.v8Isolate->DeliverRequestedTermination()) {
         return v8::MaybeLocal<v8::Promise>();
       }
       return makeRejected(tryCatch.Exception());
     } catch (kj::Exception& ex) {
+      if (js.v8Isolate->DeliverRequestedTermination()) return v8::MaybeLocal<v8::Promise>();
       return makeRejected(js.exceptionToJs(kj::mv(ex)).getHandle(js));
     }
   }
@@ -1345,13 +1349,16 @@ v8::MaybeLocal<v8::Promise> dynamicImportCallback(v8::Local<v8::Context> context
     // If the tryCatch.Exception().IsEmpty() here is true, no JavaScript error
     // was scheduled which can happen in a few edge cases. Treat it as if
     // CanContinue() is false.
-    if (!tryCatch.CanContinue() || tryCatch.Exception().IsEmpty()) {
-      // There's nothing else we can reasonably do.
+    if (!tryCatch.CanContinue() || tryCatch.Exception().IsEmpty() ||
+        js.v8Isolate->DeliverRequestedTermination()) {
+      // There's nothing else we can reasonably do; a requested termination comes before the
+      // exception.
       return v8::MaybeLocal<v8::Promise>();
     }
 
     return makeRejected(tryCatch.Exception());
   } catch (kj::Exception& ex) {
+    if (js.v8Isolate->DeliverRequestedTermination()) return v8::MaybeLocal<v8::Promise>();
     return makeRejected(exceptionToJs(js.v8Isolate, kj::mv(ex)));
   }
   KJ_UNREACHABLE;

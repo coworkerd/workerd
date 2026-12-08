@@ -2029,10 +2029,12 @@ pub fn capture_throws_as_rejection<'s, A>(
 ///
 /// Rust code that C++ or V8 calls with a scope open runs through this, so that a Rust panic
 /// is handled the same way as `KJ_ASSERT(false)` in C++ JSG handlers: the internal panic
-/// message is logged via `KJ_LOG(ERROR)` (reaching Sentry) and the JS caller receives a
-/// generic `"Error: internal error; reference = <id>"` exception with a unique reference ID,
+/// message is logged via `KJ_LOG(ERROR)` (reaching Sentry) and a generic
+/// `"Error: internal error; reference = <id>"` exception with a unique reference ID is thrown,
 /// keeping the internal message out of JS-visible output. On `None`, that exception is
-/// pending, and the C++ caller should propagate it as `jsg::JsExceptionThrown`.
+/// pending, and the C++ caller should propagate it as `jsg::JsExceptionThrown`. The
+/// termination requested below comes before it: no JavaScript catches it, and the call ends by
+/// termination.
 ///
 /// After logging the error, `terminate_execution()` is called so that V8 raises
 /// an uncatchable termination exception and unwinds all JS call frames. This

@@ -554,7 +554,10 @@ PromiseForResult<Func, void, false> Lock::evalNow(Func&& func) {
       return resolvedPromise<Result>(func());
     }
   } catch (jsg::JsExceptionThrown&) {
-    if (tryCatch.HasCaught() && tryCatch.CanContinue()) {
+    // A termination that was requested and has not taken effect yet comes before the exception:
+    // it does not become a rejection.
+    if (tryCatch.HasCaught() && tryCatch.CanContinue() &&
+        !v8Isolate->DeliverRequestedTermination()) {
       return rejectedPromise<Result>(tryCatch.Exception());
     } else {
       // Probably TerminateExecution() called.
@@ -562,6 +565,10 @@ PromiseForResult<Func, void, false> Lock::evalNow(Func&& func) {
       throw;
     }
   } catch (kj::Exception& e) {
+    if (v8Isolate->DeliverRequestedTermination()) {
+      tryCatch.ReThrow();
+      throw jsg::JsExceptionThrown();
+    }
     return rejectedPromise<Result>(kj::mv(e));
   } catch (std::exception& exception) {
     return rejectedPromise<Result>(makeInternalError(v8Isolate, exception.what()));

@@ -2315,8 +2315,10 @@ bool starts_with_tunneled_error_type(::rust::Str description) {
 // TryCatch
 bool catch_exception(v8::TryCatch& tryCatch, MaybeLocal& exception) {
   // The rule of jsg::Lock::tryCatch(): nothing caught means a termination, which V8 may already
-  // have cleared once all JavaScript frames unwound.
-  if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty()) {
+  // have cleared once all JavaScript frames unwound. A termination that was requested and has not
+  // taken effect yet comes before the exception: the exception is not handed back as a value.
+  if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty() ||
+      v8::Isolate::GetCurrent()->DeliverRequestedTermination()) {
     tryCatch.ReThrow();
     return false;
   }
