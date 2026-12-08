@@ -5849,10 +5849,45 @@ KJ_TEST("an external string is not charged to the process twice") {
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
-// Loads `source` as a Worker's one module with a 128 MiB limit.
-kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::StringPtr source) {
+// The Worker's module registry: one of the two that its compatibility settings select.
+
+// One way a Worker's compatibility settings select its module registry: a date on each side of the
+// date the new registry is the default from, the new registry asked for on an earlier date, and
+// the legacy registry asked for on a later one.
+struct RegistrySelection {
+  kj::StringPtr date;
+  kj::StringPtr flag;
+  bool newRegistry;
+};
+constexpr RegistrySelection REGISTRY_SELECTIONS[] = {
+  {"2026-11-16"_kj, ""_kj, false},
+  {"2026-11-17"_kj, ""_kj, true},
+  {"2026-11-01"_kj, "new_module_registry"_kj, true},
+  {"2026-12-01"_kj, "legacy_module_registry"_kj, false},
+};
+
+// The descriptor fields of a selection, with `more` compatibility flags.
+kj::String compatibilityFields(
+    const RegistrySelection& selection, kj::ArrayPtr<const kj::StringPtr> more = nullptr) {
+  kj::Vector<kj::String> flags;
+  if (selection.flag.size() != 0) flags.add(kj::str("\"", selection.flag, "\""));
+  for (auto flag: more) flags.add(kj::str("\"", flag, "\""));
+  return kj::str(R"("compatibilityDate":")", selection.date, R"(","compatibilityFlags":[)",
+      kj::strArray(flags, ","), "],");
+}
+
+// The text the main modules below answer with first: which registry loaded them.
+constexpr auto REGISTRY_PROBE =
+    "const registry = import.meta.url === undefined ? 'legacy' : 'new';\n"_kj;
+kj::StringPtr registryName(const RegistrySelection& selection) {
+  return selection.newRegistry ? "new"_kj : "legacy"_kj;
+}
+
+// Loads `source` as a Worker's one module with a 128 MiB limit, on the registry `selection` selects.
+kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::StringPtr source,
+    const RegistrySelection& selection = REGISTRY_SELECTIONS[0]) {
   JsonDoc descriptor(kj::str(R"({"workerId":"test/source","versionId":"v1",
-      "mainModule":"index.js","compatibilityDate":"2026-11-01","memoryLimitMiB":128,"contentHash":")",
+      "mainModule":"index.js",)", compatibilityFields(selection), R"("memoryLimitMiB":128,"contentHash":")",
       digest(source.asBytes()).c_str(), "\"}"));
   slot.reservation = std::make_shared<ResourceReservation>(server.resources, 128);
   KJ_REQUIRE(slot.reservation->registerPreparation());
@@ -5864,35 +5899,41 @@ kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::Stri
 // (the new module registry copies module sources so): a string copied in a loaded Worker's
 // isolate is in the Worker's count, and in its process reservation, as soon as it is made.
 KJ_TEST("a string copied in a loaded Worker's isolate is charged to the Worker as it is made") {
-  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
-  Slot slot;
-  KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj) == kj::none);
-  auto& memory = *slot.limits->memory;
-  const auto before = memory.external.load();
-  const auto owned = slot.reservation->ownedExternal;
-  auto text = kj::heapArray<char>(8ull << 20);
-  memset(text.begin(), 'x', text.size());
-  auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
-  worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
-    auto& js = static_cast<jsg::Lock&>(lock);
-    v8::HandleScope handles(lock.getIsolate());
-    v8::Context::Scope context(lock.getContext());
-    KJ_EXPECT(jsg::copyToExternalOneByteString(js, text.asPtr())->Length() == text.size());
-    KJ_EXPECT(memory.external.load() == before + text.size(), memory.external.load(), before);
-    KJ_EXPECT(slot.reservation->ownedExternal == owned + text.size(),
-        slot.reservation->ownedExternal, owned);
-  });
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj, selection) == kj::none);
+    auto& memory = *slot.limits->memory;
+    const auto before = memory.external.load();
+    const auto owned = slot.reservation->ownedExternal;
+    auto text = kj::heapArray<char>(8ull << 20);
+    memset(text.begin(), 'x', text.size());
+    auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
+    worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+      auto& js = static_cast<jsg::Lock&>(lock);
+      v8::HandleScope handles(lock.getIsolate());
+      v8::Context::Scope context(lock.getContext());
+      KJ_EXPECT(jsg::copyToExternalOneByteString(js, text.asPtr())->Length() == text.size());
+      KJ_EXPECT(memory.external.load() == before + text.size(), memory.external.load(), before);
+      KJ_EXPECT(slot.reservation->ownedExternal == owned + text.size(),
+          slot.reservation->ownedExternal, owned);
+    });
+  }
 }
 
 // The isolate's own start makes external strings too, the per-isolate bootstrap's sources among
 // them, over storage the process keeps. They are not the Worker's: after a Worker with an empty
 // module has loaded, nothing is charged to it.
 KJ_TEST("an empty Worker's load charges it no external string") {
-  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
-  Slot slot;
-  KJ_REQUIRE(loadModule(server, slot, ""_kj) == kj::none);
-  KJ_EXPECT(slot.limits->memory->external.load() == 0, slot.limits->memory->external.load());
-  KJ_EXPECT(slot.reservation->ownedExternal == 0, slot.reservation->ownedExternal);
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, ""_kj, selection) == kj::none);
+    KJ_EXPECT(slot.limits->memory->external.load() == 0, slot.limits->memory->external.load());
+    KJ_EXPECT(slot.reservation->ownedExternal == 0, slot.reservation->ownedExternal);
+  }
 }
 
 // A copied string is charged for the bytes its characters take, two for each of a two-byte string,
@@ -8653,6 +8694,588 @@ KJ_TEST("HTTP entry evidence comes from delivered requests, not canceled probes"
   KJ_EXPECT(text(row.get(), "target") == "caller@v1");
   KJ_EXPECT(text(row.get(), "entrypoint") == "default");
   KJ_EXPECT(text(row.get(), "callId") == "probe-7");
+}
+
+struct PackageModule {
+  kj::StringPtr name;
+  kj::StringPtr type;
+  kj::ArrayPtr<const kj::byte> content;
+};
+PackageModule packageModule(kj::StringPtr name, kj::StringPtr type, kj::StringPtr content) {
+  return {name, type, content.asBytes()};
+}
+
+kj::String jsonText(kj::StringPtr value) {
+  capnp::MallocMessageBuilder arena;
+  auto json = arena.initRoot<Json>();
+  json.setString(value);
+  return encode(json.asReader());
+}
+
+// A format v2 package: its manifest's hash and the package's text.
+struct Package {
+  kj::String contentHash;
+  kj::String text;
+};
+Package makePackage(kj::ArrayPtr<const PackageModule> modules) {
+  kj::Vector<kj::String> declarations, bodies;
+  for (auto& module: modules) {
+    auto hash = digest(module.content);
+    declarations.add(kj::str(R"({"name":")", module.name, R"(","type":")", module.type,
+        R"(","sha256":")", hash.c_str(), R"(","bytes":)", module.content.size(), "}"));
+    bodies.add(kj::str("\"", hash.c_str(), "\":", jsonText(kj::encodeBase64(module.content))));
+  }
+  auto manifest = kj::str(R"({"modules":[)", kj::strArray(declarations, ","), "]}");
+  return {kj::str(digest(manifest.asBytes()).c_str()),
+    kj::str(R"({"manifest":)", jsonText(manifest), R"(,"modules":{)", kj::strArray(bodies, ","),
+        "}}")};
+}
+
+// The response to one call through an ordinary invocation, or the exception that ended the call.
+struct CallOutcome {
+  uint status = 0;
+  kj::String body;
+  kj::Maybe<kj::String> error;
+
+  bool endedBy(kj::StringPtr code) const {
+    KJ_IF_SOME(description, error) {
+      return description.contains(code);
+    }
+    return status == 503 && body.contains(code);
+  }
+};
+
+// A threaded server whose source service serves one package, called through ordinary invocations
+// (the trial load among them) of a Worker named test/registry.
+class PackageServer {
+ public:
+  // `fields` are further descriptor fields, each followed by a comma.
+  PackageServer(kj::ArrayPtr<const PackageModule> modules, kj::String fields,
+      kj::StringPtr rootPlan = R"({"kind":"tenant","namespaces":[]})"_kj)
+      : package(makePackage(modules)),
+        fields(kj::mv(fields)),
+        rootPlan(rootPlan),
+        sourceService(*state.headers,
+            kj::str(R"({"workerId":"test/registry","versionId":"v1","contentHash":")",
+                package.contentHash, R"(","source":)", jsonText(package.text), "}")),
+        listener(state.io.provider->getNetwork()
+                .parseAddress("127.0.0.1", 0)
+                .wait(state.io.waitScope)
+                ->listen()),
+        sourceServer(state.io.provider->getTimer(), *state.headers, sourceService),
+        listening(sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr)),
+        address(kj::str("127.0.0.1:", listener->getPort())),
+        server(1, address.cStr(), "", -1, {}, {}, &initializeV8()),
+        background(state.errors) {}
+
+  kj::String descriptor(bool trial = false) {
+    return kj::str(R"({"workerId":"test/registry","versionId":"v1","format":"v2",)",
+        R"("definitionHash":")", package.contentHash, R"(","invocationId":"call-)", ++calls,
+        R"(","processId":"process","processGeneration":1,"lease":null,)",
+        R"("dispatchReceipt":"0123456789abcdef0123456789abcdef","mainModule":"index.js",)", fields,
+        trial ? R"("trial":true,)" : "", R"("contentHash":")", package.contentHash,
+        R"(","rootPlan":)", rootPlan,
+        R"(,"rootSelection":{"kind":"plain","dispatchChecked":true}})");
+  }
+
+  CallOutcome call(kj::StringPtr url, bool trial = false) {
+    CallOutcome outcome;
+    KJ_IF_SOME(error, kj::runCatchingExceptions([&] {
+      Invocation invocation(server, state, background, descriptor(trial), Frankenvalue(), {},
+          kj::none);
+      auto client = kj::newHttpClient(invocation);
+      auto response = client->request(kj::HttpMethod::GET, url, kj::HttpHeaders(*state.headers))
+                          .response.wait(state.io.waitScope);
+      outcome.status = response.statusCode;
+      outcome.body = response.body->readAllText().wait(state.io.waitScope);
+    })) {
+      outcome.error = kj::str(error.getDescription());
+    }
+    return outcome;
+  }
+
+  // The trial load's report.
+  kj::String trial() {
+    auto outcome = call("http://test/trial"_kj, true);
+    KJ_REQUIRE(outcome.error == kj::none && outcome.status == 200, outcome.status, outcome.error);
+    return kj::mv(outcome.body);
+  }
+
+  // The body of a call that succeeds.
+  kj::String get(kj::StringPtr url = "http://test/"_kj) {
+    auto outcome = call(url);
+    KJ_REQUIRE(outcome.error == kj::none && outcome.status == 200, outcome.status, outcome.body,
+        outcome.error);
+    return kj::mv(outcome.body);
+  }
+
+  struct SourceService final: kj::HttpService {
+    SourceService(const kj::HttpHeaderTable& headers, kj::String reply)
+        : headers(headers),
+          reply(kj::mv(reply)) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      KJ_REQUIRE(method == kj::HttpMethod::GET && url.contains("/v1/source?"), url);
+      ++fetches;
+      auto output = response.send(200, "OK", kj::HttpHeaders(headers), reply.size());
+      co_await output->write(reply.asBytes());
+    }
+    const kj::HttpHeaderTable& headers;
+    kj::String reply;
+    uint fetches = 0;
+  };
+
+  ThreadState state;
+  Package package;
+  kj::String fields;
+  kj::StringPtr rootPlan;
+  SourceService sourceService;
+  kj::Own<kj::ConnectionReceiver> listener;
+  kj::HttpServer sourceServer;
+  kj::Promise<void> listening;
+  kj::String address;
+  ThreadedServer server;
+  kj::TaskSet background;
+  uint calls = 0;
+};
+
+// Loads `modules` on each selection, checks that the trial load accepts the Worker, and expects
+// the main module's answer to a GET to be the registry's name, a colon and `expected`.
+void expectServes(kj::ArrayPtr<const PackageModule> modules, kj::StringPtr expected,
+    kj::ArrayPtr<const kj::StringPtr> flags = nullptr) {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    auto report = worker.trial();
+    KJ_EXPECT(report.startsWith(R"({"ok":true,)"), report);
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":", expected));
+  }
+}
+
+KJ_TEST("an ES module Worker loads and serves on the registry its date and flags select") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "export default { fetch() { return new Response(registry + ':esm'); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  expectServes(modules, "esm");
+}
+
+KJ_TEST("a CommonJS module and its require() load on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import lib from './lib.cjs';\n",
+      "export default { fetch() { return new Response(registry + ':' + lib.kind + ':' + lib.inner); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("lib.cjs", "cjs", "module.exports = { kind: 'cjs', inner: require('./inner.cjs').value };"),
+    packageModule("inner.cjs", "cjs", "exports.value = 'inner';")};
+  expectServes(modules, "cjs:inner");
+}
+
+KJ_TEST("a text module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import note from './note.txt';\n",
+      "export default { fetch() { return new Response(registry + ':' + typeof note + ':' + note); } };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("note.txt", "text", "plain text")};
+  expectServes(modules, "string:plain text");
+}
+
+KJ_TEST("a data module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import blob from './blob.bin';\n",
+      "export default { fetch() {\n",
+      "  return new Response(registry + ':' + (blob instanceof ArrayBuffer) + ':' + new Uint8Array(blob).join(','));\n",
+      "} };");
+  const kj::byte blob[] = {1, 2, 3, 250};
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), {"blob.bin"_kj, "data"_kj, kj::arrayPtr(blob)}};
+  expectServes(modules, "true:1,2,3,250");
+}
+
+KJ_TEST("a JSON module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import conf from './conf.json';\n",
+      "export default { fetch() { return new Response(registry + ':' + JSON.stringify(conf)); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("conf.json", "json", R"({ "answer": 42, "list": [1, "two"] })")};
+  expectServes(modules, R"({"answer":42,"list":[1,"two"]})");
+}
+
+// A module of one function, add(a, b), that returns a + b.
+constexpr kj::byte ADD_WASM[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01,
+  0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64,
+  0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b};
+
+KJ_TEST("a WebAssembly module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import add from './add.wasm';\n",
+      "export default { fetch() {\n",
+      "  const instance = new WebAssembly.Instance(add);\n",
+      "  return new Response(registry + ':' + (add instanceof WebAssembly.Module) + ':' + instance.exports.add(2, 3));\n",
+      "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), {"add.wasm"_kj, "wasm"_kj, kj::arrayPtr(ADD_WASM)}};
+  expectServes(modules, "true:5");
+}
+
+KJ_TEST("a dynamic import() loads a module once on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  const late = await import('./late.js');\n",
+      "  return new Response(registry + ':' + late.value + ':' + late.count());\n", "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("late.js", "esm", "let calls = 0; export const value = 'late'; export function count() { return ++calls; }")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":late:1"));
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":late:2"));
+  }
+}
+
+// Module URLs under the new registry: the bundle's base is file:///bundle/, so a module's
+// import.meta.url is that base and its name. A Worker does not see its modules as files on either
+// registry.
+KJ_TEST("import.meta.url is the module's URL under file:///bundle/ on the new registry only") {
+  auto index = kj::str(REGISTRY_PROBE, "import fs from 'node:fs';\n",
+      "import { url as innerUrl } from './sub/inner.js';\n",
+      "export default { fetch() {\n",
+      "  const meta = import.meta;\n",
+      "  return new Response(registry + ':' + JSON.stringify({ url: meta.url, inner: innerUrl,\n",
+      "    main: meta.main, filename: meta.filename, dirname: meta.dirname,\n",
+      "    resolved: typeof meta.resolve === 'function' ? meta.resolve('./other.js') : null,\n",
+      "    file: fs.existsSync('/bundle/index.js'), innerFile: fs.existsSync('/bundle/sub/inner.js') }));\n",
+      "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("sub/inner.js", "esm", "export const url = import.meta.url;")};
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    auto body = worker.get();
+    if (selection.newRegistry) {
+      KJ_EXPECT(body == R"(new:{"url":"file:///bundle/index.js","inner":"file:///bundle/sub/inner.js",)"
+                        R"("main":true,"filename":"/bundle/index.js","dirname":"/bundle",)"
+                        R"("resolved":"file:///bundle/other.js","file":false,"innerFile":false})", body);
+    } else {
+      KJ_EXPECT(body == R"(legacy:{"resolved":null,"file":false,"innerFile":false})", body);
+    }
+  }
+}
+
+// What a Worker sees differently on the two registries besides import.meta: a query string makes
+// a separate instance of a module on the new registry, and a module that is not there fails with
+// different text.
+KJ_TEST("the registries differ in query specifiers and in the text of a missing module") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  const plain = await import('./late.js');\n",
+      "  let query;\n",
+      "  try { query = (await import('./late.js?copy')) === plain ? 'same' : 'separate'; }\n",
+      "  catch (e) { query = e.message; }\n",
+      "  let missing;\n",
+      "  try { await import('./missing.js'); missing = 'found'; } catch (e) { missing = e.message; }\n",
+      "  return new Response(registry + '|' + query + '|' + missing);\n", "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("late.js", "esm", "export const value = 'late';")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    auto body = worker.get();
+    if (selection.newRegistry) {
+      KJ_EXPECT(body == "new|separate|Module not found: file:///bundle/missing.js", body);
+    } else {
+      KJ_EXPECT(body == "legacy|No such module \"late.js?copy\".|No such module \"missing.js\".", body);
+    }
+  }
+}
+
+// A package that the new registry cannot be built from is the Worker's own load failure, at the
+// package stage, not retried. The legacy registry reports the same package at evaluation.
+KJ_TEST("two modules with one name fail the load at the package stage on the new registry") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default { fetch() { return new Response('unused'); } };"),
+    packageModule("dup.js", "esm", "export default 1;"),
+    packageModule("dup.js", "esm", "export default 2;")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    for (uint attempt = 0; attempt < 2; ++attempt) {
+      auto report = worker.trial();
+      if (selection.newRegistry) {
+        KJ_EXPECT(report == R"({"ok":false,"stage":"code","codeStage":"package","name":"Error",)"
+                            R"("message":"Module \"file:///bundle/dup.js\" already added to bundle"})",
+            report);
+      } else {
+        KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                            R"("message":"Uncaught Error: Module \"dup.js\" already added to bundle"})",
+            report);
+      }
+    }
+    KJ_EXPECT(worker.sourceService.fetches == 1);
+    KJ_EXPECT(worker.server.isolateCreationAttempts.load() == 1);
+  }
+}
+
+// Each isolate copy of a Worker loads separately: it builds its own registry and has its own
+// module state.
+KJ_TEST("two isolate copies of a Worker each build a registry and keep their own module state") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "let calls = 0;\n",
+      "export default { fetch() { return new Response(registry + ':' + ++calls); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    JsonDoc descriptor(worker.descriptor());
+    const auto route = ordinaryRouteKey(descriptor.get());
+    struct Copy {
+      std::string key;
+      std::shared_ptr<Slot> resident;
+      std::atomic<bool> loaded{false};
+    } copies[2];
+    copies[0].key = route + "/1";
+    copies[1].key = route + "/2";
+    auto use = [&](Copy& copy) {
+      worker.state.ordinaryCopy = copy.key;
+      worker.state.ordinaryResident = &copy.resident;
+      worker.state.ordinaryLoaded = &copy.loaded;
+    };
+    auto name = registryName(selection);
+    use(copies[0]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1"));
+    KJ_EXPECT(worker.get() == kj::str(name, ":2"));
+    use(copies[1]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1"));
+    use(copies[0]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":3"));
+    KJ_EXPECT(worker.server.compilations.load() == 2);
+    KJ_REQUIRE(copies[0].resident != nullptr && copies[1].resident != nullptr);
+    KJ_EXPECT(copies[0].resident != copies[1].resident);
+    worker.state.ordinaryResident = nullptr;
+    worker.state.ordinaryLoaded = nullptr;
+  }
+}
+
+// A Worker binds a D1 database through a wrapped binding whose module is a built-in one.
+KJ_TEST("a wrapped D1 binding loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { fetch(request, env) {\n",
+      "  return new Response(registry + ':' + typeof env.DB.prepare + ':' + typeof env.DB.batch);\n",
+      "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection),
+        R"({"kind":"tenant","namespaces":[],"durableObjects":[{"metadata":{"binding":"DB","database":"main"}}]})"_kj);
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":function:function"));
+  }
+}
+
+// About 1e9 additions: far more CPU than the limits below allow, and still a loop that ends, so
+// a top level that no limit stops finishes and the tests below see it finish.
+constexpr auto SPIN_TOP_LEVEL =
+    "let sum = 0;\n"
+    "for (let i = 0; i < 10000; i++) for (let j = 0; j < 100000; j++) sum = (sum + j) | 0;\n"
+    "export const spun = sum;\n"_kj;
+
+// On the new registry a dynamic import() runs the imported module's top level inside the calling
+// request, with no CPU scope of its own, so the request's CPU limit ends it and the request cannot
+// catch that. On the legacy registry the import has a CPU scope of its own, whose end the request
+// sees as a rejected import.
+KJ_TEST("on the new registry the request's CPU limit ends a dynamically imported top level") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  try { await import('./spin.js'); return new Response(registry + ':imported'); }\n",
+      "  catch (e) { return new Response(registry + ':caught'); }\n", "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("spin.js", "esm", SPIN_TOP_LEVEL)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    if (!selection.newRegistry) continue;
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("cpuLimitMs":100,)"));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    auto outcome = worker.call("http://test/"_kj);
+    KJ_EXPECT(outcome.endedBy("CPU_LIMIT_EXCEEDED"), outcome.status, outcome.body, outcome.error);
+    KJ_EXPECT(!outcome.body.contains("caught") && !outcome.body.contains("imported"), outcome.body);
+  }
+}
+
+// A statically imported module's top level runs at startup on both registries, under the startup
+// CPU limit: the load fails.
+KJ_TEST("the startup CPU limit ends a statically imported top level on both registries") {
+  auto index = kj::str("import { spun } from './spin.js';\n",
+      "export default { fetch() { return new Response('loaded:' + spun); } };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("spin.js", "esm", SPIN_TOP_LEVEL)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("cpuLimitMs":100,)"));
+    auto report = worker.trial();
+    KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                        R"("message":"Error: CPU_LIMIT_EXCEEDED"})", report);
+  }
+}
+
+// A package whose module source cannot fit in the Worker's whole memory limit fails its trial load
+// with a named load error.
+KJ_TEST("a module source larger than the Worker's memory limit fails the trial load by name") {
+  auto source = kj::heapString(40u << 20);
+  memset(source.begin(), ' ', source.size());
+  memcpy(source.begin(), "//", 2);
+  auto end = "\nexport default {};"_kj;
+  memcpy(source.end() - end.size(), end.begin(), end.size());
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("memoryLimitMiB":32,)"));
+    auto report = worker.trial();
+    KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                        R"("message":"Error: MEMORY_LIMIT_EXCEEDED"})", report);
+  }
+}
+
+// The server gives no isolate a code-cache store, and builds the new registry without bundle
+// code-cache keys: on either registry, a Worker's modules are compiled from source in each isolate.
+KJ_TEST("neither registry has a code cache for a Worker's modules") {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    Reporter reporter;
+    JsonDoc descriptor(kj::str("{", compatibilityFields(selection), R"("memoryLimitMiB":128})"));
+    auto flags = compileTenantFlags(slot, descriptor.get(), reporter);
+    capnp::MallocMessageBuilder message;
+    auto config = message.initRoot<server::config::Worker>();
+    auto module = config.initModules(1)[0];
+    module.setName("index.js");
+    module.setEsModule("export default {};");
+    auto source = server::WorkerdApi::extractSource("test", config, flags.asReader(), reporter);
+    reporter.requireValid();
+    static const api::pyodide::PythonConfig python{
+      .createSnapshot = false, .createBaselineSnapshot = false};
+    auto base = KJ_ASSERT_NONNULL(jsg::Url::tryParse("file:///bundle/"_kj));
+    auto registry =
+        ThreadedServer::buildModuleRegistry(slot, source, flags.asReader(), python, base);
+    KJ_IF_SOME(built, registry) {
+      KJ_EXPECT(selection.newRegistry);
+      KJ_EXPECT(built->getBundleCodeCacheKeys().size() == 0);
+    } else {
+      KJ_EXPECT(!selection.newRegistry);
+    }
+
+    Slot loaded;
+    KJ_REQUIRE(loadModule(server, loaded, "export default {};"_kj, selection) == kj::none);
+    auto& worker = *KJ_ASSERT_NONNULL(loaded.worker);
+    worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+      KJ_EXPECT(jsg::IsolateBase::from(lock.getIsolate()).tryGetCodeCache() == kj::none);
+    });
+  }
+}
+
+// On the new registry a module's source is copied into the isolate through the Worker's string
+// allocator when the module is compiled, so it is in the Worker's count, and in its process
+// reservation, once the Worker has loaded. The legacy registry compiles it from a string on the
+// isolate's heap.
+KJ_TEST("on the new registry a loaded module's source is charged to the Worker") {
+  auto source = kj::heapString(1u << 20);
+  memset(source.begin(), ' ', source.size());
+  memcpy(source.begin(), "//", 2);
+  auto end = "\nexport default {};"_kj;
+  memcpy(source.end() - end.size(), end.begin(), end.size());
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, source, selection) == kj::none);
+    const auto external = slot.limits->memory->external.load();
+    if (selection.newRegistry) {
+      KJ_EXPECT(external >= source.size(), external);
+      KJ_EXPECT(slot.reservation->ownedExternal >= source.size(), slot.reservation->ownedExternal);
+    } else {
+      KJ_EXPECT(external < source.size(), external);
+    }
+  }
+}
+
+// A durable process loads a Worker's Durable Object class through the same compiler: the class
+// loads and keeps its state on both registries.
+KJ_TEST("a Durable Object class loads in a durable home on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import { DurableObject } from 'cloudflare:workers';\n",
+      "import { label } from './label.js';\n",
+      "export class Store extends DurableObject {\n",
+      "  deliveries = 0;\n",
+      "  fetch() { return new Response(registry + ':' + label + ':' + ++this.deliveries); }\n",
+      "}\n",
+      "export default { fetch() { return new Response('unused'); } };\n");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("label.js", "esm", "export const label = 'store';")};
+  auto package = makePackage(modules);
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // server alive until that loop and all of its queued callbacks have been destroyed.
+    std::unique_ptr<ThreadedServer> serverStorage;
+    ThreadState state;
+    state.durableHome = 1;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    PackageServer::SourceService sourceService(*state.headers,
+        kj::str(R"({"workerId":"test/registry-durable","versionId":"v1","contentHash":")",
+            package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+    auto listener =
+        state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+      kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    auto home = std::make_unique<ThreadedServer::Thread>();
+    kj::AutoCloseFd homeWake(home->wake);
+    home->homeId = 1;
+    home->home.emplace();
+    server.durableHomes.emplace(1, std::move(home));
+
+    const auto namespaceId = digest("registry-namespace"_kj.asBytes());
+    const auto objectId = digest("registry-object"_kj.asBytes());
+    const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+    threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    auto compatibility = compatibilityFields(selection);
+    auto open = [&](uint64_t sequence) {
+      auto invocation = kj::str("registry-", sequence);
+      auto request = session.openRequest();
+      auto attempt = request.initAttempt();
+      endpoint.write(attempt.initEndpoint());
+      attempt.setInvocationId(invocation);
+      attempt.setSequence(sequence);
+      request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
+          R"(","workerId":"test/registry-durable","versionId":"v1","format":"v2","mainModule":"index.js",)",
+          compatibility, R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
+          package.contentHash, R"(","processId":"d0","processGeneration":1,"contentHash":")",
+          package.contentHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+          "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
+          R"(","objectId":")", objectId.c_str(), R"(","dataEpoch":"1"},
+          "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+          R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)",
+          namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+          "definition":"definition","className":"Store","invocationId":")", invocation,
+          R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    };
+    for (uint64_t sequence: {1, 2}) {
+      {
+        auto reply = open(sequence);
+        const auto result = reply.getResult();
+        KJ_REQUIRE(result.isPrepared());
+        auto dispatcher = result.getPrepared().getDispatcher();
+        auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+        auto http = state.http.capnpToKj(kj::mv(service));
+        auto client = kj::newHttpClient(*http);
+        auto call = client->request(
+            kj::HttpMethod::GET, "http://test/object", kj::HttpHeaders(*state.headers));
+        auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+        KJ_EXPECT(response.statusCode == 200);
+        KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) ==
+            kj::str(registryName(selection), ":store:", sequence));
+      }
+      wait.poll();
+    }
+    KJ_EXPECT(sourceService.fetches == 1);
+  }
 }
 
 }  // namespace
