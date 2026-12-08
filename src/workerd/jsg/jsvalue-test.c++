@@ -262,7 +262,7 @@ KJ_TEST("regression_AUTOVULN_CLOUDFLARE_WORKERD_143: deep proxy chain in getProt
 class LoggingExternalStringAllocator final: public ExternalStringAllocator {
  public:
   LoggingExternalStringAllocator(
-      kj::Vector<kj::ArrayPtr<const char>>& allocated, kj::Vector<const void*>& freed)
+      kj::Vector<kj::ArrayPtr<const char>>& allocated, kj::Vector<kj::ArrayPtr<const char>>& freed)
       : allocated(allocated),
         freed(freed) {}
 
@@ -272,19 +272,19 @@ class LoggingExternalStringAllocator final: public ExternalStringAllocator {
     allocated.add(kj::arrayPtr(static_cast<const char*>(ptr), size));
     return ptr;
   }
-  void deallocate(void* ptr) override {
-    freed.add(ptr);
+  void deallocate(void* ptr, size_t size) override {
+    freed.add(kj::arrayPtr(static_cast<const char*>(ptr), size));
     operator delete(ptr);
   }
 
  private:
   kj::Vector<kj::ArrayPtr<const char>>& allocated;
-  kj::Vector<const void*>& freed;
+  kj::Vector<kj::ArrayPtr<const char>>& freed;
 };
 
 KJ_TEST("copyToExternalString copies into the isolate's allocator and frees with the string") {
   kj::Vector<kj::ArrayPtr<const char>> allocated;
-  kj::Vector<const void*> freed;
+  kj::Vector<kj::ArrayPtr<const char>> freed;
   static constexpr char TEXT[] = "copied text";
   static constexpr uint16_t WIDE_TEXT[] = {u'w', u'i', u'd', u'e', 0x20ac};
   auto text = kj::arrayPtr(TEXT, sizeof(TEXT) - 1);
@@ -317,11 +317,41 @@ KJ_TEST("copyToExternalString copies into the isolate's allocator and frees with
       KJ_EXPECT(allocated.size() == 2);
     });
   }
-  // Disposing of the isolate disposes of the strings, and with them their buffers.
+  // Disposing of the isolate disposes of the strings, and with them their buffers, each given back
+  // with the size it was allocated with.
+  auto same = [](kj::ArrayPtr<const char> a, kj::ArrayPtr<const char> b) {
+    return a.begin() == b.begin() && a.size() == b.size();
+  };
   KJ_ASSERT(freed.size() == 2);
-  KJ_EXPECT(freed[0] == allocated[0].begin() || freed[0] == allocated[1].begin());
-  KJ_EXPECT(freed[1] == allocated[0].begin() || freed[1] == allocated[1].begin());
-  KJ_EXPECT(freed[0] != freed[1]);
+  KJ_EXPECT(same(freed[0], allocated[0]) || same(freed[0], allocated[1]));
+  KJ_EXPECT(same(freed[1], allocated[0]) || same(freed[1], allocated[1]));
+  KJ_EXPECT(freed[0].begin() != freed[1].begin());
+}
+
+// Refuses every buffer.
+class RefusingExternalStringAllocator final: public ExternalStringAllocator {
+ public:
+  void* allocate(size_t) override {
+    return nullptr;
+  }
+  void deallocate(void*, size_t) override {
+    KJ_FAIL_ASSERT("nothing was allocated");
+  }
+};
+
+KJ_TEST("copyToExternalString throws a RangeError when the allocator refuses the buffer") {
+  static constexpr char TEXT[] = "refused text";
+  static constexpr uint16_t WIDE_TEXT[] = {u'w', u'i', u'd', u'e', 0x20ac};
+  JsValueIsolate isolate(v8System, newIsolateGroup(), nullptr, kj::heap<IsolateObserver>(),
+      kj::heap<RefusingExternalStringAllocator>());
+  isolate.runInLockScope([&](JsValueIsolate::Lock& js) {
+    KJ_EXPECT_THROW_MESSAGE("jsg.RangeError: String allocation failed",
+        copyToExternalOneByteString(js, kj::arrayPtr(TEXT, sizeof(TEXT) - 1)));
+    KJ_EXPECT_THROW_MESSAGE("jsg.RangeError: String allocation failed",
+        copyToExternalTwoByteString(js, kj::arrayPtr(WIDE_TEXT)));
+    // Copying nothing asks for nothing.
+    KJ_EXPECT(copyToExternalOneByteString(js, kj::arrayPtr(TEXT, 0))->Length() == 0);
+  });
 }
 
 }  // namespace

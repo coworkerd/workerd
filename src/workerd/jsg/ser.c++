@@ -856,7 +856,9 @@ v8::MaybeLocal<v8::SharedArrayBuffer> Deserializer::GetSharedArrayBufferFromId(
   // V8 reports the data as malformed if this returns nothing, as for an id that names no buffer.
   KJ_IF_SOME(backingStores, sharedBackingStores) {
     if (clone_id < backingStores.size()) {
-      return v8::SharedArrayBuffer::New(isolate, backingStores[clone_id]);
+      // A reference of its own: the list keeps its reference for another read of the id.
+      auto store = backingStores[clone_id];
+      return v8::SharedArrayBuffer::New(isolate, kj::mv(store));
     }
   }
   return v8::MaybeLocal<v8::SharedArrayBuffer>();

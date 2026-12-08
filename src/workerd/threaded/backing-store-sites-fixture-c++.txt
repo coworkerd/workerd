@@ -1,0 +1,34 @@
+// Each form of call backing-store-sites.awk must read in C++, and text it must not take for a
+// call. A comment naming v8::ArrayBuffer::NewBackingStore(isolate, 1) is not a call.
+/* Nor is one in a block comment, NewBackingStore(isolate, 2),
+   over two lines: NewResizableBackingStore(3, 4) */
+const char* text = "NewBackingStore(isolate, 5)";
+const char* made = "v8::ArrayBuffer::New(isolate, 10)";
+const char* raw = R"js(NewBackingStore(isolate, 6) " a quote)js";
+const char* tagged = u8R"(NewBackingStore(isolate, 7))";
+char quote = '"';
+char apostrophe = '\'';
+int digits = 1'000'000;
+int NewBackingStoreCount = 0, myNewBackingStore = 0;
+auto a = v8::ArrayBuffer::NewBackingStore(isolate, 1 << 20,
+    v8::BackingStoreInitializationMode::kUninitialized, v8::BackingStoreOnFailureMode::kReturnNull);
+auto b = v8::ArrayBuffer::NewBackingStore(
+    data, length, [](void* data, size_t length, void* owner) {
+      release(owner, "NewBackingStore(");
+    },
+    owner);
+auto c = v8::SharedArrayBuffer::NewBackingStore(isolate, n, mode, BackingStoreOnFailureMode::kReturnNull);
+auto d = v8::ArrayBuffer::NewResizableBackingStore(n, max);
+auto e = v8::ArrayBuffer::New(isolate, kj::mv(store));
+auto f = v8::SharedArrayBuffer::New(isolate, std::move(stores[pick(a, b)]));
+auto g = v8::ArrayBuffer::New(isolate, 0);
+auto h = v8::ArrayBuffer::MaybeNew(isolate, n);
+auto i = v8::SharedArrayBuffer::MaybeNew(isolate, n, v8::BackingStoreInitializationMode::kUninitialized);
+#define MAKE(isolate, n)                                              \
+  v8::ArrayBuffer::NewBackingStore(isolate, n,                        \
+      v8::BackingStoreInitializationMode::kZeroInitialized, \
+      v8::BackingStoreOnFailureMode::kReturnNull)
+// A line comment that goes on \
+   NewBackingStore(isolate, 8) on the next line.
+const char* joined = "a string that goes on \
+NewBackingStore(isolate, 9) on the next line";

@@ -1022,6 +1022,7 @@ class ArrayBufferWrapper {
       return v8::ArrayBuffer::New(isolate, 0);
     }
     byte* begin = value.begin();
+#ifdef V8_ENABLE_SANDBOX
     if (isolate->GetGroup().SandboxContains(begin)) {
       // TODO(perf): We could avoid an allocation here, perhaps, by decomposing the
       //   kj::Array<byte> into its component pointer and disposer, and then pass the disposer
@@ -1039,17 +1040,19 @@ class ArrayBufferWrapper {
       KJ_REQUIRE(backing != nullptr, "Failed to create ArrayBuffer backing store");
 
       return v8::ArrayBuffer::New(isolate, kj::mv(backing));
-    } else {
-      // The Array is not already inside the sandbox.  We have to make a copy and move it in.
-      // For performance reasons we might want to throw here and fix all callers to allocate
-      // inside the sandbox.
-      auto& js = Lock::from(isolate);
-      auto in_sandbox = js.allocBackingStore(size, Lock::AllocOption::UNINITIALIZED);
-
-      memcpy(in_sandbox->Data(), value.begin(), size);
-
-      return v8::ArrayBuffer::New(isolate, kj::mv(in_sandbox));
     }
+#endif
+    // The Array is not inside the sandbox, or there is no sandbox: copy it into a backing store
+    // from the isolate's ArrayBuffer allocator. Without the sandbox, the Array's memory can come
+    // from anywhere, and a backing store that took it over would hold memory that the isolate's
+    // allocator never saw, so an embedder that limits an isolate's memory through that allocator
+    // would not count it.
+    auto& js = Lock::from(isolate);
+    auto copy = js.allocBackingStore(size, Lock::AllocOption::UNINITIALIZED);
+
+    memcpy(copy->Data(), value.begin(), size);
+
+    return v8::ArrayBuffer::New(isolate, kj::mv(copy));
   }
 
   kj::Maybe<kj::Array<byte>> tryUnwrap(Lock& js,

@@ -867,7 +867,7 @@ fn settle_group(
 ) -> jsg::Result<()> {
     let bytes = bench_core::encode_group(group)
         .map_err(|err| jsg::Error::new_internal_error(err.to_string()))?;
-    let buffer = v8::ArrayBuffer::new(lock, &bytes);
+    let buffer = v8::ArrayBuffer::new(lock, &bytes)?;
     settle(lock, this, Ok(buffer.into()))
 }
 

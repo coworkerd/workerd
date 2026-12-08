@@ -524,8 +524,15 @@ impl Histogram {
     }
 
     /// The histogram in Node.js's export format.
+    ///
+    /// # Errors
+    ///
+    /// A pending `RangeError` when the isolate's `ArrayBuffer` allocator refuses the memory.
     #[jsg_method]
-    pub fn export<'s>(&self, lock: &mut jsg::Lock<'s>) -> v8::Local<'s, v8::Uint8Array> {
+    pub fn export<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+    ) -> jsg::Result<v8::Local<'s, v8::Uint8Array>> {
         self.inner.borrow().export().to_js_typed_array(lock)
     }
 

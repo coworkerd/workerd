@@ -15,6 +15,7 @@
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/actor-sqlite.h>
 #include <workerd/io/compatibility-date.h>
+#include <workerd/io/features.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/io-thread-context.h>
@@ -680,6 +681,13 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     ownedExternal -= size;
     return false;
   }
+  // Charges a store the allocator grants whatever the process holds (MemoryBudget::reserve()):
+  // recorded as an observation is, over the maximum too.
+  void chargeExternal(uint64_t size) {
+    std::lock_guard lock(mutex);
+    ownedExternal += size;
+    (void)resize(false, true);
+  }
   void freeExternal(uint64_t size) {
     std::lock_guard lock(mutex);
     KJ_ASSERT(size <= ownedExternal);
@@ -1086,16 +1094,25 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   size_t MaxAllocationSize() const override {
     return server::sandboxMaxAllocationSize(inner->MaxAllocationSize());
   }
-  // V8 takes the pages of a buffer that JavaScript resizes in place from here (V8 patch 0059);
-  // WebAssembly memories keep V8's own page allocator and are charged through V8's estimate.
+  // V8 takes the pages of a buffer that JavaScript resizes in place (V8 patch 0059) and of a
+  // WebAssembly memory (V8 patch 0061) from here.
   v8::PageAllocator *GetPageAllocator() override {
     return &resizablePages;
   }
   // A buffer that JavaScript resizes in place reserves its largest size as inaccessible pages
-  // and commits a prefix of them as it grows, without Allocate(). Each commit is charged here
-  // like an allocation of the bytes it adds, and refused where that allocation would be refused;
+  // and commits a prefix of them as it grows, without Allocate(); so does a WebAssembly memory,
+  // whose guard regions, if it has any, stay inaccessible. Each commit is charged here like an
+  // allocation of the bytes it adds, and refused where that allocation would be refused;
   // decommitting or freeing the pages returns their charge. The pages come from the inner
   // allocator's page allocator, the one V8 uses otherwise.
+  //
+  // The charge of a region is its accessible prefix. A commit inside the prefix charges nothing;
+  // one that reaches past its end is charged for the bytes it adds, and the prefix grows only
+  // after the pages are accessible. A commit that starts past the end of the prefix, or outside
+  // any region, would make pages accessible that no charge describes, and is refused: V8 commits
+  // a buffer's pages from its start (backing-store.cc: TryAllocateAndPartiallyCommitMemory,
+  // ResizeInPlace, GrowInPlace, GrowWasmMemoryInPlace). SetPermissions and RecommitPages follow
+  // the same rule, and the commits and decommits of one region run one at a time.
   //
   // Lifetime and threads. V8 frees such a buffer when its last reference goes, which can be on a
   // sweeper thread, or on any thread after the isolate is gone when the runtime holds the buffer.
@@ -1104,7 +1121,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // for Free(). So the budget, this object, the inner allocator and the isolate group whose
   // sandbox holds the pages all outlive the last buffer. A free touches only the region table
   // (under `mutex`) and releaseExternal() (atomics and the reservation's own lock), never the
-  // isolate; a commit happens only in a resize on the isolate's thread.
+  // isolate; a commit happens only in a resize or a growth on the isolate's thread.
   //
   // Every virtual function of v8::PageAllocator (V8 15.9) is defined here, so none falls back to
   // a default of the base class; ENTRY_POINTS lists them, and a test compares that list with
@@ -1179,24 +1196,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
           return pages().SetPermissions(address, length, access);
         });
       }
-      // Pages made accessible at the end of the committed prefix extend it.
-      uint64_t grown = 0;
-      {
-        std::lock_guard lock(mutex);
-        auto [region, from] = find(address);
-        if (region != nullptr && from <= region->committed && from + length > region->committed) {
-          grown = from + length - region->committed;
-          region->committed = from + length;
-        }
-      }
-      if (grown == 0) return pages().SetPermissions(address, length, access);
-      if (budget.reserve(grown)) {
-        if (pages().SetPermissions(address, length, access)) return true;
-        budget.releaseExternal(grown);
-      }
-      std::lock_guard lock(mutex);
-      if (auto region = find(address).first) region->committed -= grown;
-      return false;
+      return commit(address, length, [&] {
+        return pages().SetPermissions(address, length, access);
+      });
     }
     bool DecommitPages(void *address, size_t length) override {
       return decommit(address, length, [&] {
@@ -1204,8 +1206,18 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       });
     }
     bool RecommitPages(void *address, size_t length, Permission access) override {
-      return pages().RecommitPages(address, length, access);
+      if (access == kNoAccess) {
+        return decommit(address, length, [&] {
+          return pages().RecommitPages(address, length, access);
+        });
+      }
+      return commit(address, length, [&] {
+        return pages().RecommitPages(address, length, access);
+      });
     }
+    // Called by a commit that adds bytes, before it charges them, with the region's commits held
+    // (tests use it to run a second commit of the region at that moment).
+    static inline std::function<void()> beforeChargeForTest;
     bool DiscardSystemPages(void *address, size_t length) override {
       return pages().DiscardSystemPages(address, length);
     }
@@ -1226,6 +1238,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     struct Region {
       uint64_t length;
       uint64_t committed;  // the accessible prefix
+      // Serializes the region's commits and decommits. Shared so that a commit can hold it
+      // without holding `mutex`, which frees on other threads take.
+      std::shared_ptr<std::mutex> serial = std::make_shared<std::mutex>();
     };
     MemoryBudget &budget;
     std::mutex mutex;
@@ -1260,12 +1275,49 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
         return nullptr;
       }
       std::lock_guard lock(mutex);
-      regions[reinterpret_cast<uintptr_t>(address)] = {length, committed};
+      regions[reinterpret_cast<uintptr_t>(address)] = {.length = length, .committed = committed};
       return address;
+    }
+    // The lock of the region holding `address`, or null outside any region.
+    std::shared_ptr<std::mutex> serialOf(void *address) {
+      std::lock_guard lock(mutex);
+      auto region = find(address).first;
+      return region == nullptr ? nullptr : region->serial;
+    }
+    // Pages made accessible: see the class comment.
+    template <typename Commit>
+    bool commit(void *address, size_t length, Commit &&commitPages) {
+      auto serial = serialOf(address);
+      if (serial == nullptr) return false;
+      std::lock_guard serialized(*serial);
+      uint64_t grown = 0;
+      {
+        std::lock_guard lock(mutex);
+        auto [region, from] = find(address);
+        if (region == nullptr || from > region->committed) return false;
+        if (from + length > region->committed) grown = from + length - region->committed;
+      }
+      if (grown == 0) return commitPages();
+      if (beforeChargeForTest) beforeChargeForTest();
+      if (!budget.reserve(grown)) return false;
+      if (!commitPages()) {
+        budget.releaseExternal(grown);
+        return false;
+      }
+      std::lock_guard lock(mutex);
+      if (auto region = find(address).first) {
+        region->committed += grown;
+      } else {
+        budget.releaseExternal(grown);  // freed meanwhile, which V8 does not do
+      }
+      return true;
     }
     // Pages made inaccessible through the end of the committed prefix shorten it.
     template <typename Decommit>
     bool decommit(void *address, size_t length, Decommit &&decommitPages) {
+      auto serial = serialOf(address);
+      std::unique_lock<std::mutex> serialized;
+      if (serial != nullptr) serialized = std::unique_lock(*serial);
       if (!decommitPages()) return false;
       uint64_t released = 0;
       {
@@ -1282,7 +1334,13 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   const uint64_t maximum;
   LimitState cause;
   std::shared_ptr<ResourceReservation> reservation;
+  // The isolate's memory count is its V8 heap, `external` (what this allocator and its page
+  // allocator hold) and the other external memory: what V8 reports besides the ArrayBuffers its
+  // collector sweeps and its estimates of WebAssembly memories (otherExternal()). `heapUsed` and
+  // `lastOther` are the heap and the other external memory as the last observation (an epilogue
+  // or observe()) read them, `heap` their sum.
   std::atomic<uint64_t> external{0}, heap{0};
+  std::atomic<uint64_t> heapUsed{0}, lastOther{0};
   std::atomic<uint64_t> peakUsedBytes{0};
   v8::IsolateGroup group;
   v8::ArrayBuffer::Allocator *inner;
@@ -1292,6 +1350,8 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<bool> durableProcessPressure{false};
   // How many times this isolate's ceiling was raised (install()).
   std::atomic<uint32_t> ceilingRaised{0};
+  size_t initialHeapLimit = 0;
+  bool raisedThisCall = false;                      // isolate-lock protected
   std::atomic<LimitCause> *currentCause = nullptr;  // isolate-lock protected
   void pressure() {
     if (reservation && reservation->budget->reclaimMode == ResourceBudget::ReclaimMode::NONE)
@@ -1311,22 +1371,56 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
   bool settlingObservation = false;
-  uint64_t settledNonOwnedBacking = 0;
+  // An epilogue found the count at or above the limit and asked for a settle at V8's next
+  // interrupt check (requestSettle()); a later epilogue that finds it still asked for reads it as
+  // unanswered (afterCollection()). Used with the isolate's lock held; the scope of a call clears
+  // one asked for before the call began (CpuExecution).
+  bool settleRequested = false;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
   uint64_t allocationRefusals = 0;
+  uint64_t memoryDecisions = 0;
+  uint64_t settles = 0;
 #endif
-  bool reserve(size_t size) {
-    if (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
+  // The external memory V8 reports besides the backing stores of the ArrayBuffers its collector
+  // sweeps and its estimates of WebAssembly memories, whose bytes are in `external` when this
+  // allocator and its page allocator hold them: the embedder's own adjustments, among others.
+  // V8's counters are read on the thread that holds the isolate's lock; any other thread gets the
+  // value the last observation read.
+  uint64_t otherExternal() {
+    if (isolate == nullptr || !v8::Locker::IsLocked(isolate)) return lastOther.load();
+    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
+    auto counted =
+        isolate->GetArrayBufferExternalMemory() + isolate->GetWasmMemoryExternalMemory();
+    return total > counted ? total - counted : 0;
+  }
+  // V8 keeps a typed array of at most this many bytes on its own heap
+  // (V8_TYPED_ARRAY_MAX_SIZE_IN_HEAP, 64 in this build) and gives it a store only when its
+  // buffer is first asked for, in a step that cannot report a refusal. The allocator therefore
+  // grants every store of at most this size (Allocate(), AllocateUninitialized()). Such a store
+  // is counted like any other.
+  static constexpr size_t ON_HEAP_VIEW_BYTES = 64;
+  // `always`: the store is granted whatever the count and the process hold. Granted at the limit,
+  // it leaves a pending refusal as it is and asks for a settle, as a collection that finds the
+  // count there does: the limit decides at V8's next interrupt check (requestSettle()). Off the
+  // isolate's thread the next collection or boundary finds the count. When the process has no
+  // room for it either, the store is charged to the Worker's reservation all the same and process
+  // pressure is raised as at a refusal (pressure()): it ends the current call, or the next one
+  // when there is none. A call already ending for the process waits for no reclaim.
+  bool reserve(size_t size, bool always = false) {
+    if (!always && currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
+    // The heap as last observed and the other external memory now.
+    const auto base = heapUsed.load() + otherExternal();
+    bool atLimit = false;
     for (;;) {
-      auto base = heap.load();
-      if (size > maximum) {
+      if (size > maximum && !always) {
         // No collection can make a single store larger than the limit fit.
         cause->store(LimitCause::MEMORY);
         if (isolate) isolate->TerminateExecution();
         return false;
       }
-      if (base > maximum - size || used > maximum - size - base) {
+      atLimit = size > maximum || base > maximum - size || used > maximum - size - base;
+      if (atLimit && !always) {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
         ++allocationRefusals;
 #endif
@@ -1335,14 +1429,25 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
-    refusedSize.store(0);
-    refusedFullCollections.store(0);
+    if (atLimit) {
+      if (isolate && v8::Locker::IsLocked(isolate)) requestSettle();
+    } else {
+      refusedSize.store(0);
+      refusedFullCollections.store(0);
+    }
     if (reservation) {
       while (!reservation->allocateExternal(size)) {
         // The reservation lock has been released before waiting. Only the
         // maintenance loop disposes idle Workers, including during a GC callback.
-        if (!reservation->budget->reclaim(size)) {
+        const bool ending =
+            always && currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY;
+        if (ending || !reservation->budget->reclaim(size)) {
           if (reservation->allocateExternal(size)) break;
+          if (always) {
+            reservation->chargeExternal(size);
+            pressure();
+            return true;
+          }
           external.fetch_sub(size);
           pressure();
           return false;
@@ -1358,13 +1463,13 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (reservation) reservation->freeExternal(size);
   }
   void *Allocate(size_t size) override {
-    if (!reserve(size)) return nullptr;
+    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
     auto result = inner->Allocate(size);
     if (result == nullptr) releaseExternal(size);
     return result;
   }
   void *AllocateUninitialized(size_t size) override {
-    if (!reserve(size)) return nullptr;
+    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
     auto result = inner->AllocateUninitialized(size);
     if (result == nullptr) releaseExternal(size);
     return result;
@@ -1399,91 +1504,131 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     while (peak < bytes && !peakUsedBytes.compare_exchange_weak(peak, bytes)) {}
   }
   void terminateMemory() {
-    if (processPressure()) return;
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    ++memoryDecisions;
+#endif
     cause->store(LimitCause::MEMORY);
     isolate->TerminateExecution();
   }
-  void settleObservation() {
+  // V8's own minimum and cap on the collections of one LowMemoryNotification().
+  static constexpr int SETTLE_MINIMUM_COLLECTIONS = 2;
+  static constexpr int SETTLE_COLLECTIONS = 7;
+  // A count at or above the limit can hold garbage: dead ArrayBuffers keep their stores until V8
+  // sweeps them. Collect, with those stores released, and count again: under the limit, the call
+  // goes on; a count that has not fallen after at least SETTLE_MINIMUM_COLLECTIONS collections, or
+  // that is still at the limit after SETTLE_COLLECTIONS, is the call's own (observe(true)
+  // decides). A collection can let go of a store it does not free: a native object it finalizes
+  // resets the handle that held the store, which only the next collection frees. `before` is the
+  // count that asked for the settle. The epilogues of these collections only record what they read.
+  void settleObservation(uint64_t before) {
+#ifdef COWORKERD_ORDINARY_TEST_BUILD
+    ++settles;
+#endif
     settlingObservation = true;
-    isolate->LowMemoryNotification();
+    for (int collections = 1; collections <= SETTLE_COLLECTIONS; ++collections) {
+      isolate->CollectAllGarbageAndSweepArrayBuffers();
+      v8::HeapStatistics stats;
+      isolate->GetHeapStatistics(&stats);
+      auto count = stats.used_heap_size() + external.load() + otherExternal();
+      if (count < maximum) break;
+      if (collections >= SETTLE_MINIMUM_COLLECTIONS && count >= before) break;
+      before = count;
+    }
     settlingObservation = false;
-    observe(true);
+    observeAt(true, false);
   }
-  // The bytes besides the heap and the owned buffers that the process reservation charges.
-  // `backing` counts external strings, which `total` does not (the reservation charges module
-  // sources separately, through `source`), and `carried` holds them once a settle has seen them.
-  // The signed sum lets the two cancel. Example: 2 MiB of module source, a 16 MiB buffer from
-  // Allocate(), 1 MiB of other external memory: total = 17, backing = 18, owned = 16, so after a
-  // settle carried = 2. Clamping total - backing at zero gave 0 + 2 = 2 MiB, the module source a
-  // second time and the 1 MiB not at all; the signed sum gives 17 - 18 + 2 = 1 MiB.
-  static uint64_t processOther(uint64_t total, uint64_t backing, uint64_t carried) {
-    return uint64_t(kj::max(int64_t(0), int64_t(total) - int64_t(backing) + int64_t(carried)));
+  void storeObservation(uint64_t used, uint64_t other) {
+    heapUsed.store(used);
+    lastOther.store(other);
+    heap.store(used + other);
   }
   void observe(bool settled = false) {
-    // A host boundary ends an allocator retry episode even if no subsequent
-    // allocation succeeded (direct calls and V8 always_allocate are examples).
-    if (!settled) clearRefusal();
+    observeAt(settled, true);
+  }
+  // `fromHost`: called by the host, not by a settle an epilogue asked for (requestSettle()) or by
+  // the end of a settle. An unsettled one is a host boundary, which ends an allocator retry
+  // episode even if no subsequent allocation succeeded (direct calls and V8 always_allocate are
+  // examples). Each observation but the end of a settle decides, after settling if it must, and so
+  // answers a settle an epilogue asked for; a settle's own collections ask for none.
+  void observeAt(bool settled, bool fromHost) {
+    if (fromHost && !settled) clearRefusal();
+    if (fromHost || !settled) settleRequested = false;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
-    auto owned = external.load();
-    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    // Buffer frees can precede the main-thread V8 counter update. Both V8
-    // counters retain that charge until sweep finalization, so their difference
-    // excludes it. External strings reduce this lower bound; their separate
-    // process source reservation remains in force.
-    auto backing = stats.external_memory();
-    auto independent = total > backing ? total - backing : 0;
-    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
-    auto upper = stats.used_heap_size() + kj::max(total, owned);
-    if (!settled && maximum != 0 && upper >= maximum) {
-      settleObservation();
+    auto used = stats.used_heap_size();
+    auto other = otherExternal();
+    auto count = used + external.load() + other;
+    if (!settled && maximum != 0 && count >= maximum) {
+      settleObservation(count);
       return;
     }
-    if (settled) settledNonOwnedBacking = nonOwnedBacking;
-    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
-    auto other = independent + carried;
-    heap.store(stats.used_heap_size() + other);
-    recordPeak(settled ? stats.used_heap_size() + other + owned : upper);
-    updateReservation(stats, processOther(total, backing, carried));
-    if (processPressure()) return;
-    auto bytes = stats.used_heap_size() + other + (settled ? owned : 0);
-    auto pending = settled ? refusedSize.load() : 0;
-    if (maximum != 0 && (bytes >= maximum || pending > maximum - bytes)) {
+    storeObservation(used, other);
+    recordPeak(count);
+    updateReservation(stats, other);
+    // Under process pressure a pending refusal decides nothing and stays as it is: a retry of the
+    // store would be refused for the process. The count decides as it does without pressure: at
+    // or over the limit after a settle, the cause is the Worker's memory.
+    const bool pressure = processPressure();
+    auto pending = settled && !pressure ? refusedSize.load() : 0;
+    if (maximum != 0 && (count >= maximum || pending > maximum - count)) {
       terminateMemory();
-    } else if (settled) {
+    } else if (settled && !pressure) {
       clearRefusal();
     }
+  }
+  // Asks for a settle at V8's next interrupt check, which comes only while JavaScript runs; a host
+  // boundary that comes first observes, settles and decides instead, and the interrupt then finds
+  // nothing asked. V8 keeps the callback queued until an interrupt runs it, but not the interrupt:
+  // the thread that next takes the isolate's lock starts with none pending. A request made outside
+  // a call can so outlive its interrupt; the next call's scope clears it (CpuExecution), and the
+  // call's own collections ask again. A callback left queued runs with a later interrupt, and
+  // settles only if a settle is asked for then.
+  void requestSettle() {
+    if (settleRequested || cause->load() == LimitCause::MEMORY) return;
+    settleRequested = true;
+    isolate->RequestInterrupt([](v8::Isolate *, void *opaque) {
+      auto &budget = *static_cast<MemoryBudget *>(opaque);
+      if (budget.settleRequested) budget.observeAt(false, false);
+    }, this);
   }
   void afterCollection(v8::GCType type) {
     if (type != v8::kGCTypeMarkSweepCompact && type != v8::kGCTypeScavenge &&
         type != v8::kGCTypeMinorMarkSweep)
       return;
+    // A settle an earlier collection asked for, which no interrupt check and no host boundary has
+    // answered since: the code that ran between the two collections reached neither.
+    const bool unanswered = settleRequested;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
-    auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
-    auto backing = stats.external_memory();
-    auto independent = total > backing ? total - backing : 0;
-    auto owned = external.load();
-    auto nonOwnedBacking = backing > owned ? backing - owned : 0;
-    auto carried = kj::min(settledNonOwnedBacking, nonOwnedBacking);
-    auto floor = stats.used_heap_size() + independent;
-    heap.store(floor + carried);
-    recordPeak(floor + carried + owned);
-    // Every real collection updates process figures. The separately maintained
-    // ownedExternal is actual allocator memory; no delayed V8 buffer charge is
-    // added to it until the sweep is known to have settled.
-    updateReservation(stats, processOther(total, backing, carried),
+    auto used = stats.used_heap_size();
+    auto other = otherExternal();
+    auto count = used + external.load() + other;
+    storeObservation(used, other);
+    recordPeak(count);
+    // Every real collection updates process figures.
+    updateReservation(stats, other,
         settlingObservation ? PressureDecision::DEFER : PressureDecision::ALLOW);
-    if (processPressure() || settlingObservation) return;
-    // Young collections must retain the heap-only limit even during a refusal.
-    if (maximum != 0 && floor >= maximum) {
+    // The collections of a settle only record: the settle decides after them.
+    if (settlingObservation) return;
+    // At the limit counting every part, a collection asks for a settle and does not decide: the
+    // heap can hold old garbage that only a full collection frees, and `external` stores of
+    // ArrayBuffers that this collection found dead, which only a settle releases. An epilogue
+    // cannot collect; the settle runs at V8's next interrupt check and decides.
+    if (maximum != 0 && count >= maximum) requestSettle();
+    // Code that reaches no interrupt check, one long builtin or straight-line code, does not answer
+    // that settle. A collection that finds it unanswered ends the call when the heap figure is at
+    // the limit, even while an allocator refusal is pending: the heap and the other external memory
+    // of the count, which no settle releases. Outside any call's scope a collection asks and does
+    // not decide.
+    auto floor = used + other;
+    if (maximum != 0 && unanswered && currentCause != nullptr && floor >= maximum) {
       terminateMemory();
       return;
     }
-    if (refusedSize.load() != 0) {
+    // Under process pressure a pending refusal decides nothing (observeAt()).
+    if (refusedSize.load() != 0 && !processPressure()) {
       if (type == v8::kGCTypeMarkSweepCompact && refusedFullCollections.fetch_add(1) + 1 >= 2)
         observe(true);
-      return;
     }
   }
   void install(v8::Isolate *value) {
@@ -1504,18 +1649,52 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // MEMORY_LIMIT_EXCEEDED and the isolate is retired, as any isolate over
     // its limit.
     //
+    // V8 also calls the callback at the start of every last-resort collection,
+    // whatever the heap holds: an allocator retry reaches one when a store was
+    // refused, for example because the process is short of memory. That says
+    // nothing about the Worker, so a call that is already ending for another
+    // cause keeps its cause while the Worker is within its limit
+    // (endingWithinLimit()). That isolate lives on: finish() puts its ceiling
+    // back.
+    //
     // The termination takes effect at V8's next interrupt check. Code that
     // reaches none keeps allocating meanwhile: straight-line code making one
     // large string after another, or one long builtin (V8's JSON.parse and
     // String.prototype.split check interrupts with patch 0056). So while it is
     // pending the ceiling may rise again (raise()), within what the process
     // can still give; only past that does V8's OOM end the process.
-    value->AddNearHeapLimitCallback([](void *opaque, size_t current, size_t) -> size_t {
-      auto &budget = *static_cast<MemoryBudget *>(opaque);
-      budget.cause->store(LimitCause::MEMORY);
-      budget.isolate->TerminateExecution();
-      return budget.raise(current);
-    }, this);
+    value->AddNearHeapLimitCallback(nearHeapLimit, this);
+  }
+  // Whether the callback leaves the cause as it is: the call is already ending for a cause that is
+  // not the Worker's memory (process pressure, also pending for the next call, or CPU), and the
+  // Worker's heap and other external memory, the part of its count that releasing stores does
+  // not lower, are under its limit. At or over the limit the cause is the Worker's memory, under
+  // process pressure too. V8 reaches its ceiling, which getCreateParams() puts above twice the
+  // limit, with the pages of its heap or, where its global limit is enforced, with external
+  // memory as well; should heap and other external memory hold less than the limit then, the
+  // call keeps its cause and the ceiling rises as at any first raise.
+  bool endingWithinLimit() {
+    const auto ending = currentCause ? currentCause->load() : LimitCause::NONE;
+    if (!pendingPressure.load() && (ending == LimitCause::NONE || ending == LimitCause::MEMORY))
+      return false;
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    return stats.used_heap_size() + otherExternal() < maximum;
+  }
+  static size_t nearHeapLimit(void *opaque, size_t current, size_t initial) {
+    auto &budget = *static_cast<MemoryBudget *>(opaque);
+    budget.initialHeapLimit = initial;
+    if (!budget.endingWithinLimit()) budget.cause->store(LimitCause::MEMORY);
+    budget.isolate->TerminateExecution();
+    return budget.raise(current);
+  }
+  void restoreHeapLimit() {
+    if (!raisedThisCall) return;
+    // V8 keeps the restored limit above the live heap if collection could not
+    // bring it below the configured ceiling.
+    isolate->RemoveNearHeapLimitCallback(nearHeapLimit, initialHeapLimit);
+    isolate->AddNearHeapLimitCallback(nearHeapLimit, this);
+    raisedThisCall = false;
   }
   // The new ceiling. The heap can already be past the old one: young large
   // objects are promoted without a limit check (for example, a structured
@@ -1539,10 +1718,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // bounds every raise whatever the process budget has left (with one shared cage its remainder
     // over all isolates does, as checked below).
     const uint64_t wanted = ownCageCeiling(kj::max(uint64_t(current), used) + MAX_SINGLE_HEAP_OBJECT);
-    const bool first = ceilingRaised.load() == 0;
+    const bool first = !raisedThisCall;
     if (!first && !reservation) return current;
     if (!reservation) {
       ceilingRaised.fetch_add(1);
+      raisedThisCall = true;
       return wanted;
     }
     auto &resources = *reservation->budget;
@@ -1562,6 +1742,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     lentHere = ceiling - used;
     resources.lent = others + lentHere;
     ceilingRaised.fetch_add(1);
+    raisedThisCall = true;
     return ceiling;
   }
   static uint64_t ownCageCeiling(uint64_t ceiling) {
@@ -1715,6 +1896,10 @@ struct CpuExecution {
     entry.due = nowNs() + (entry.allowance == UINT64_MAX ? 1000000 : entry.allowance);
     if (registered) CpuWatchdog::instance().add(entry);
     if (this->memory) {
+      // A settle asked for outside any call may have lost its interrupt (requestSettle()); left
+      // asked for, it would keep this call's collections from asking. A nested scope runs within
+      // its outer call, under the same lock, where an interrupt asked for is still pending.
+      if (previousCause == nullptr) this->memory->settleRequested = false;
       this->memory->currentCause = &cause;
       if (this->memory->pendingPressure.exchange(false)) {
         auto expected = LimitCause::NONE;
@@ -1736,7 +1921,15 @@ struct CpuExecution {
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
       memory->clearRefusal();
-      if (cause.load() == LimitCause::PROCESS_MEMORY) {
+      // An isolate whose call ended for a cause that is not its own memory stays in use. The call
+      // collects when process pressure ended it, and when it ended for another such cause with the
+      // ceiling raised (a call that CPU ended can have been through a last-resort collection too).
+      // A scope that ended for no cause leaves a raise to the scope around it.
+      const auto ended = cause.load();
+      const auto survives = [&] {
+        return ended != LimitCause::NONE && entry.memory->load() != LimitCause::MEMORY;
+      };
+      if (ended == LimitCause::PROCESS_MEMORY || (memory->raisedThisCall && survives())) {
         entry.isolate->CancelTerminateExecution();
         entry.isolate->LowMemoryNotification();
       }
@@ -1744,6 +1937,11 @@ struct CpuExecution {
       // given back.
       memory->returnLent();
       memory->observe();
+      // The ceiling goes back last: no collection of this call follows, so none meets the restored
+      // ceiling while this call's raise still counts as made. Until here the collections above run
+      // under the raised ceiling; what a raise during them lent is given back as well.
+      if (survives()) memory->restoreHeapLimit();
+      memory->returnLent();
       memory->currentCause = previousCause;
     }
     if (entry.terminatedAt != 0 || cause.load() != LimitCause::NONE ||
@@ -1753,6 +1951,37 @@ struct CpuExecution {
   ~CpuExecution() noexcept(false) {
     finish();
   }
+};
+
+// The characters of the strings an isolate copies for itself (jsg::copyToExternalOneByteString()
+// and its two-byte form: the new module registry's copy of each module's source). They are the
+// Worker's memory as an ArrayBuffer's store is: charged when they are allocated, refused where a
+// store of their size would be, and given back when V8 disposes of the string. The strings over
+// storage the process keeps (built-in sources, the per-isolate bootstrap's) take nothing from
+// here. V8 does not collect and retry after a refusal, as it does for a store: copyToExternal*
+// throws at once. A refused copy that the limit could hold decides nothing and leaves nothing
+// pending; one larger than the whole limit decides MEMORY at once, as a store that large does. V8
+// disposes of the strings as it disposes of the isolate, so the allocator keeps the budget.
+class BudgetStringAllocator final: public jsg::ExternalStringAllocator {
+ public:
+  explicit BudgetStringAllocator(std::shared_ptr<MemoryBudget> budget): budget(std::move(budget)) {}
+  void *allocate(size_t size) override {
+    if (!budget->reserve(size)) {
+      // Nothing retries a refused copy.
+      budget->clearRefusal();
+      return nullptr;
+    }
+    auto *result = ::operator new(size, std::nothrow);
+    if (result == nullptr) budget->releaseExternal(size);
+    return result;
+  }
+  void deallocate(void *pointer, size_t size) override {
+    ::operator delete(pointer);
+    budget->releaseExternal(size);
+  }
+
+ private:
+  std::shared_ptr<MemoryBudget> budget;
 };
 
 struct IsolateLimits final: IsolateLimitEnforcer {
@@ -1778,6 +2007,13 @@ struct IsolateLimits final: IsolateLimitEnforcer {
   std::shared_ptr<MemoryBudget> memory;
   mutable std::atomic<LimitCause> startupCause{LimitCause::NONE};
   mutable uint64_t startupCpu = 0;
+  // Whether startup ended for the process's memory and not for the Worker's own: process
+  // pressure was raised, also for the next call, and the Worker's count did not put it over its
+  // limit.
+  bool startupEndedForProcess() const {
+    return memoryState->load() != LimitCause::MEMORY &&
+        (startupCause.load() == LimitCause::PROCESS_MEMORY || memory->pendingPressure.load());
+  }
   // Set before this isolate compiles tenant source.
   v8::Isolate *isolate = nullptr;
   v8::Isolate::CreateParams getCreateParams() override {
@@ -1789,6 +2025,10 @@ struct IsolateLimits final: IsolateLimitEnforcer {
       params.array_buffer_allocator_shared = memory;
     }
     return params;
+  }
+  // For the strings the isolate copies for itself (BudgetStringAllocator).
+  kj::Own<jsg::ExternalStringAllocator> newExternalStringAllocator() {
+    return kj::heap<BudgetStringAllocator>(memory);
   }
   bool allowsV8LoadingMode() const override { return false; }
 
@@ -6917,6 +7157,30 @@ struct ThreadedServer {
     co_return text(source->get(), "source");
   }
 
+  // The new module registry, when the Worker's compatibility flags select it as upstream's server
+  // selects it (isNewModuleRegistryEnabled(): the date, new_module_registry and
+  // legacy_module_registry; a Python Worker never), built as upstream's server builds it, with no
+  // extensions and no fallback service. Each load builds its own, so each isolate copy of a Worker
+  // has its own registry. Its text, data, JSON, CommonJS and WebAssembly modules point into
+  // `source`, which points into the slot's config arena; the slot destroys its Worker before that
+  // arena. Its ES modules are copied once into storage the registry keeps.
+  //
+  // A registry that cannot be built from the package (two modules with one name, for example) is
+  // the package's own load failure, at the package stage.
+  static kj::Maybe<kj::Arc<jsg::modules::ModuleRegistry>> buildModuleRegistry(Slot &slot,
+      const Worker::Script::Source &source, CompatibilityFlags::Reader flags,
+      const api::pyodide::PythonConfig &python, const jsg::Url &bundleBase) {
+    if (!isNewModuleRegistryEnabled(flags)) return kj::none;
+    const auto stage = slot.loadStage;
+    slot.loadStage = threaded::LoadStage::PACKAGE;
+    auto registry = server::WorkerdApi::newWorkerdModuleRegistry(
+        source.variant.tryGet<Worker::Script::ModulesSource>(), flags, python, bundleBase,
+        capnp::List<server::config::Extension>::Reader(), kj::none,
+        api::pyodide::ArtifactBundler::makeDisabledBundler());
+    slot.loadStage = stage;
+    return kj::mv(registry);
+  }
+
   kj::Own<Worker> compile(Slot &slot, Json::Reader descriptor, kj::StringPtr source,
       kj::Maybe<CompilerAllocation&> allocation = kj::none) {
     // The slot keeps these arenas after the synchronous compiler releases its load state.
@@ -7029,7 +7293,8 @@ struct ThreadedServer {
     }
     auto api = kj::heap<server::WorkerdApi>(v8, flags.asReader(),
         capnp::List<server::config::Extension>::Reader(), limits->getCreateParams(), group,
-        kj::mv(jsgObserver), slot.cache, python);
+        kj::mv(jsgObserver), slot.cache, python, nullptr, kj::none, kj::none,
+        limits->newExternalStringAllocator());
     auto name = kj::str(text(descriptor, "workerId"), "@", text(descriptor, "versionId"));
     // Declared before the isolate so that a load that fails tears its Worker down in this scope.
     kj::Maybe<FatalInvocation> fatal;
@@ -7041,9 +7306,12 @@ struct ThreadedServer {
     slot.loadStage = threaded::LoadStage::EVALUATION;
     auto extracted = server::WorkerdApi::extractSource(name, config, flags.asReader(), reporter);
     reporter.requireValid();
+    auto files = newWorkerFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl());
+    auto registry =
+        buildModuleRegistry(slot, extracted, flags.asReader(), python, files->getBundleRoot());
     auto compiled = kj::atomicRefcounted<Worker::Script>(kj::mv(isolate), name, extracted,
-        IsolateObserver::StartType::COLD, reporter, kj::none, SpanParent(nullptr),
-        newWorkerFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl()), kj::none);
+        IsolateObserver::StartType::COLD, reporter, kj::none, SpanParent(nullptr), kj::mv(files),
+        kj::mv(registry));
     reporter.requireValid();
     kj::Maybe<jsg::V8Ref<v8::Object>> exportsHandle;
     slot.loadStage = threaded::LoadStage::EVALUATION;
@@ -7473,10 +7741,10 @@ struct ThreadedServer {
           failure.setDetail(LOAD_STAGE_DETAIL, kj::mv(stage));
           slot->error.emplace(kj::mv(failure));
         }
-        // An allocator-origin refusal already carries process capacity and a load stage.
+        // An allocator-origin refusal already carries process capacity and a load stage. A startup
+        // that put the Worker over its own limit stays the Worker's failure.
         const bool pressure = !compilerAllocationRefused && slot->limits &&
-            (slot->limits->startupCause.load() == LimitCause::PROCESS_MEMORY ||
-                slot->limits->memory->pendingPressure.load());
+            slot->limits->startupEndedForProcess();
         const bool deadlineExpired = slot->error != kj::none && nowNs() >= loadBy;
         if (loadFailureRetryable(slot->error, fetched, pressure, deadlineExpired)) {
           slot->retryableLoad.store(true);
@@ -12280,6 +12548,11 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
   }
 }
+
+// The autogates the server runs with: none, whether or not WORKERD_ALL_AUTOGATES is set.
+void initializeServerAutogates() {
+  util::Autogate::initAutogateNamesForTest({}, util::IgnoreAllAutogatesEnv(true));
+}
 }  // namespace
 }  // namespace workerd
 
@@ -12343,7 +12616,7 @@ int main(int argc, char **argv) {
     return 78;
   }
   signal(SIGPIPE, SIG_IGN);
-  util::Autogate::initAutogateNamesForTest({}, util::IgnoreAllAutogatesEnv(true));
+  initializeServerAutogates();
   setenv("COWORKERD_THREADED", "1", 1);
   const int listener = strtol(argv[1], nullptr, 10);
   const char *parentEnv = getenv("COWORKERD_PARENT_FD");

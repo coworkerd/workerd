@@ -1,0 +1,34 @@
+// Inputs that page-allocator-virtuals.awk must refuse, one per section; a line of four dashes
+// starts the next. Each is a class it cannot read completely. The first three also declare a
+// function the script reads, so that each is refused for its own reason, not for declaring none.
+class PageAllocator {
+ public:
+  virtual bool Readable() = 0;
+  virtual operator bool() const = 0;
+};
+----
+class PageAllocator {
+ public:
+  virtual bool Readable() = 0;
+  virtual int (*Callback)(int);
+};
+----
+class PageAllocator {
+ public:
+  virtual bool Readable() = 0;
+  virtual NO_PARAMETER_LIST;
+};
+----
+class PageAllocator {
+ public:
+  bool NothingVirtual();
+};
+----
+class PageAllocator {
+ public:
+  virtual bool NotClosed() = 0;
+----
+class SomethingElse {
+ public:
+  virtual bool NotThisClass() = 0;
+};

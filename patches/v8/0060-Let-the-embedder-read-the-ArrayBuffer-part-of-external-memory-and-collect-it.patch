@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Let the embedder read the ArrayBuffer part of external memory
+ and collect it
+
+An embedder that limits the memory of an isolate counts the backing
+stores of ArrayBuffers through its ArrayBuffer::Allocator. It needs the
+rest of the external memory V8 reports, GetExternalMemory(), without the
+bytes V8 accounts for those backing stores, or it counts them twice.
+Isolate::GetArrayBufferExternalMemory() returns that part: the bytes of
+the ArrayBuffers that V8's garbage collector sweeps.
+
+When its count is over the limit, such an embedder collects garbage and
+looks again. LowMemoryNotification() collects repeatedly, whatever each
+collection frees; a single full collection leaves the backing stores of
+the ArrayBuffers it found dead to a concurrent sweep. The embedder wants
+to look after each collection, with those backing stores released, and
+to stop as soon as its count is under the limit or a collection frees
+nothing. Isolate::CollectAllGarbageAndSweepArrayBuffers() performs one
+forced full collection and waits for the sweeping of ArrayBuffers that it
+starts, so that V8 has dropped its references to the backing stores of
+the dead ArrayBuffers when it returns.
+---
+ include/v8-isolate.h | 16 ++++++++++++++++
+ src/api/api.cc       | 16 ++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+index 057657b..c9cef02 100644
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -1151,6 +1151,13 @@ class V8_EXPORT Isolate {
+    */
+   int64_t GetExternalMemory();
+ 
++  /**
++   * Gets the part of GetExternalMemory() that stands for the backing stores
++   * of ArrayBuffers, which V8 accounts while its garbage collector sweeps
++   * them. Must be called on the thread that holds the isolate.
++   */
++  uint64_t GetArrayBufferExternalMemory();
++
+   /**
+    * Gets the current total size of the heap (internal memory).
+    */
+@@ -1577,6 +1584,15 @@ class V8_EXPORT Isolate {
+    */
+   void LowMemoryNotification();
+ 
++  /**
++   * Performs one forced full garbage collection and waits for the sweeping of
++   * ArrayBuffers that it starts, so that V8 has dropped its references to the
++   * backing stores of the ArrayBuffers found dead when this returns. Unlike
++   * LowMemoryNotification(), which collects repeatedly, it collects once and
++   * leaves it to the embedder whether to collect again.
++   */
++  void CollectAllGarbageAndSweepArrayBuffers();
++
+   /**
+    * Optional notification that a context has been disposed. V8 uses these
+    * notifications to guide the GC heuristic and cancel FinalizationRegistry
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 472d5e9..ccf730e 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -76,6 +76,7 @@
+ #include "src/handles/persistent-handles.h"
+ #include "src/handles/shared-object-conveyor-handles.h"
+ #include "src/handles/traced-handles-inl.h"
++#include "src/heap/array-buffer-sweeper.h"
+ #include "src/heap/heap-inl.h"
+ #include "src/heap/heap-layout-inl.h"
+ #include "src/heap/heap-write-barrier.h"
+@@ -10756,6 +10757,13 @@ int64_t Isolate::GetExternalMemory() {
+   return reinterpret_cast<i::Isolate*>(this)->heap()->external_memory();
+ }
+ 
++uint64_t Isolate::GetArrayBufferExternalMemory() {
++  return reinterpret_cast<i::Isolate*>(this)
++      ->heap()
++      ->array_buffer_sweeper()
++      ->GetBytes();
++}
++
+ size_t Isolate::GetHeapSize() {
+   return reinterpret_cast<i::Isolate*>(this)->heap()->CommittedMemory();
+ }
+@@ -11035,6 +11043,14 @@ void Isolate::LowMemoryNotification() {
+   }
+ }
+ 
++void Isolate::CollectAllGarbageAndSweepArrayBuffers() {
++  i::Heap* heap = reinterpret_cast<i::Isolate*>(this)->heap();
++  heap->PreciseCollectAllGarbage(
++      i::GCFlag::kForced, i::GarbageCollectionReason::kLowMemoryNotification,
++      kGCCallbackFlagForced);
++  heap->array_buffer_sweeper()->EnsureFinished();
++}
++
+ int Isolate::ContextDisposedNotification(bool dependant_context) {
+   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+   if (V8_UNLIKELY(i::v8_flags.trace_context_disposal)) {

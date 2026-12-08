@@ -319,61 +319,61 @@ pub mod ffi {
             isolate: *mut Isolate,
             data: *const u8,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_uint16_array(
             isolate: *mut Isolate,
             data: *const u16,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_uint32_array(
             isolate: *mut Isolate,
             data: *const u32,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_int8_array(
             isolate: *mut Isolate,
             data: *const i8,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_int16_array(
             isolate: *mut Isolate,
             data: *const i16,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_int32_array(
             isolate: *mut Isolate,
             data: *const i32,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_float32_array(
             isolate: *mut Isolate,
             data: *const f32,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_float64_array(
             isolate: *mut Isolate,
             data: *const f64,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_bigint64_array(
             isolate: *mut Isolate,
             data: *const i64,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_biguint64_array(
             isolate: *mut Isolate,
             data: *const u64,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_array_buffer(
             isolate: *mut Isolate,
             data: *const u8,
             length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         pub unsafe fn local_new_array_buffer_empty(
             isolate: *mut Isolate,
             byte_length: usize,
-        ) -> Local;
+        ) -> MaybeLocal;
         #[nothrow]
         pub unsafe fn array_buffer_new_with_mode(
             isolate: *mut Isolate,
@@ -2960,16 +2960,23 @@ pub struct ArrayElements<'s> {
 
 impl ArrayBuffer {
     /// Creates a new `ArrayBuffer` by copying `data`.
-    pub fn new<'s>(lock: &mut crate::Lock<'s>, data: &[u8]) -> Local<'s, Self> {
+    ///
+    /// # Errors
+    ///
+    /// A pending error ([`Error::is_pending`]) when the isolate's `ArrayBuffer` allocator refuses
+    /// the memory: a `RangeError` is pending in V8, or what already was.
+    pub fn new<'s>(lock: &mut crate::Lock<'s>, data: &[u8]) -> crate::Result<Local<'s, Self>> {
         let isolate = lock.isolate();
-        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active.
+        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active; a
+        // non-empty result is an `ArrayBuffer` V8 created in the lock's scope.
         unsafe {
-            Local::from_ffi(ffi::local_new_array_buffer(
+            Local::from_ffi_maybe(ffi::local_new_array_buffer(
                 isolate.as_ffi(),
                 data.as_ptr(),
                 data.len(),
             ))
         }
+        .ok_or_else(Error::pending)
     }
 
     /// Attempts to create a new `ArrayBuffer` with `byte_length` bytes using
@@ -3020,15 +3027,24 @@ impl ArrayBuffer {
     }
 
     /// Creates a new zero-initialized `ArrayBuffer` with the given byte length.
-    pub fn new_zeroed<'s>(lock: &mut crate::Lock<'s>, byte_length: usize) -> Local<'s, Self> {
+    ///
+    /// # Errors
+    ///
+    /// As [`ArrayBuffer::new`]: a pending `RangeError` when the allocator refuses the memory.
+    pub fn new_zeroed<'s>(
+        lock: &mut crate::Lock<'s>,
+        byte_length: usize,
+    ) -> crate::Result<Local<'s, Self>> {
         let isolate = lock.isolate();
-        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active.
+        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active; a
+        // non-empty result is an `ArrayBuffer` V8 created in the lock's scope.
         unsafe {
-            Local::from_ffi(ffi::local_new_array_buffer_empty(
+            Local::from_ffi_maybe(ffi::local_new_array_buffer_empty(
                 isolate.as_ffi(),
                 byte_length,
             ))
         }
+        .ok_or_else(Error::pending)
     }
 
     /// Attempts to create a new zero-initialized `ArrayBuffer` with

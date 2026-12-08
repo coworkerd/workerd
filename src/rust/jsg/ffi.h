@@ -495,16 +495,19 @@ bool local_array_iterate(Isolate* isolate,
     uint32_t& length);
 
 // Local<TypedArray>
-Local local_new_uint8_array(Isolate* isolate, const uint8_t* data, size_t length);
-Local local_new_uint16_array(Isolate* isolate, const uint16_t* data, size_t length);
-Local local_new_uint32_array(Isolate* isolate, const uint32_t* data, size_t length);
-Local local_new_int8_array(Isolate* isolate, const int8_t* data, size_t length);
-Local local_new_int16_array(Isolate* isolate, const int16_t* data, size_t length);
-Local local_new_int32_array(Isolate* isolate, const int32_t* data, size_t length);
-Local local_new_float32_array(Isolate* isolate, const float* data, size_t length);
-Local local_new_float64_array(Isolate* isolate, const double* data, size_t length);
-Local local_new_bigint64_array(Isolate* isolate, const int64_t* data, size_t length);
-Local local_new_biguint64_array(Isolate* isolate, const uint64_t* data, size_t length);
+// Each local_new_*_array makes a typed array over a new ArrayBuffer that holds a copy of `data`.
+// A store the isolate's ArrayBuffer allocator refuses fails with a RangeError: the result is
+// empty, with the RangeError pending (or the exception or termination that already was).
+MaybeLocal local_new_uint8_array(Isolate* isolate, const uint8_t* data, size_t length);
+MaybeLocal local_new_uint16_array(Isolate* isolate, const uint16_t* data, size_t length);
+MaybeLocal local_new_uint32_array(Isolate* isolate, const uint32_t* data, size_t length);
+MaybeLocal local_new_int8_array(Isolate* isolate, const int8_t* data, size_t length);
+MaybeLocal local_new_int16_array(Isolate* isolate, const int16_t* data, size_t length);
+MaybeLocal local_new_int32_array(Isolate* isolate, const int32_t* data, size_t length);
+MaybeLocal local_new_float32_array(Isolate* isolate, const float* data, size_t length);
+MaybeLocal local_new_float64_array(Isolate* isolate, const double* data, size_t length);
+MaybeLocal local_new_bigint64_array(Isolate* isolate, const int64_t* data, size_t length);
+MaybeLocal local_new_biguint64_array(Isolate* isolate, const uint64_t* data, size_t length);
 // Creates a Uint8Array view over an existing ArrayBuffer, without copying. Unlike
 // local_new_uint8_array, which allocates a backing store and memcpys into it, this
 // lets a caller allocate the buffer up front, write into it directly, and only then
@@ -533,8 +536,9 @@ uint64_t local_biguint64_array_get(const Local& array, size_t index);
 uint8_t local_uint8clamped_array_get(const Local& array, size_t index);
 
 // Local<ArrayBuffer>
-Local local_new_array_buffer(Isolate* isolate, const uint8_t* data, size_t length);
-Local local_new_array_buffer_empty(Isolate* isolate, size_t byte_length);
+// Both fail as local_new_*_array does when the allocator refuses the store.
+MaybeLocal local_new_array_buffer(Isolate* isolate, const uint8_t* data, size_t length);
+MaybeLocal local_new_array_buffer_empty(Isolate* isolate, size_t byte_length);
 MaybeLocal array_buffer_new_with_mode(
     Isolate* isolate, size_t byte_length, BackingStoreInitializationMode mode);
 Local array_buffer_from_backing_store(Isolate* isolate, size_t store);

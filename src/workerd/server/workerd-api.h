@@ -50,7 +50,9 @@ class WorkerdApi final: public Worker::Api {
       const PythonConfig& pythonConfig,
       kj::Array<Worker::Api::InboundListener> inboundListeners = nullptr,
       kj::Maybe<jsg::SnapshotConfig> snapshotConfig = kj::none,
-      kj::Maybe<const EmbedderBootstrap&> embedderBootstrap = kj::none);
+      kj::Maybe<const EmbedderBootstrap&> embedderBootstrap = kj::none,
+      kj::Own<jsg::ExternalStringAllocator> externalStringAllocator =
+          jsg::defaultExternalStringAllocator());
   ~WorkerdApi() noexcept(false);
 
   static const WorkerdApi& from(const Worker::Api&);

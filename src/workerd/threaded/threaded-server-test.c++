@@ -9,6 +9,7 @@
 
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/type-wrapper.h>
+#include <workerd/rust/jsg/ffi-inl.h>
 #include <workerd/server/factory/coworkerd-wal-wire.h>
 
 #include <poll.h>
@@ -4361,6 +4362,393 @@ KJ_TEST("buffer allocation retry preserves process memory pressure") {
   KJ_EXPECT(budget.external.load() == 0);
 }
 
+KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  // A raise after the first of its call lends at most what the process has left, which is less
+  // than one maximum object in this process; the first lends one maximum object.
+  KJ_ASSERT(resources->memoryMaximum < MAX_SINGLE_HEAP_OBJECT);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/process-refusal\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  limits.memory->observe();
+  struct Collections {
+    unsigned full = 0;
+    unsigned lastResort = 0;
+  } collections;
+  auto collection = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    auto& counts = *static_cast<Collections*>(data);
+    if (type == v8::kGCTypeMarkSweepCompact) ++counts.full;
+    if (flags & v8::kGCCallbackFlagLastResort) ++counts.lastResort;
+  };
+  isolate->AddGCEpilogueCallback(collection, &collections);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(collection, &collections));
+  for (unsigned call = 1; call <= 2; ++call) {
+    // Charge only the ledger, including any capacity freed by the preceding
+    // call's collection. The small buffer fits the tenant budget.
+    KJ_ASSERT(
+        neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+    collections = {};
+    const auto raisesBefore = limits.memory->ceilingRaised.load();
+    v8::HeapStatistics beforeRun;
+    isolate->GetHeapStatistics(&beforeRun);
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+    v8::TryCatch caught(isolate);
+    KJ_EXPECT(script->Run(context).IsEmpty());
+    // Check before finish(), which performs its own process-pressure collection.
+    KJ_EXPECT(collections.full >= 2, collections.full);
+    KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
+    KJ_EXPECT(limits.memory->ceilingRaised.load() > raisesBefore);
+    // Each call's raise is the first of that call.
+    KJ_EXPECT(resources->lent >= MAX_SINGLE_HEAP_OBJECT, call, resources->lent);
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(limits.memory->external.load() == 0);
+    KJ_EXPECT(resources->pressureTerminations.load() == call);
+    caught.Reset();
+    execution.finish();
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(!isolate->IsExecutionTerminating());
+    auto error = limitException(cause.load());
+    auto detail = KJ_REQUIRE_NONNULL(error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID));
+    const kj::StringPtr expected = "PROCESS_MEMORY_PRESSURE";
+    KJ_EXPECT(detail.size() == expected.size() &&
+        memcmp(detail.begin(), expected.begin(), expected.size()) == 0);
+    v8::HeapStatistics restoredStats;
+    isolate->GetHeapStatistics(&restoredStats);
+    KJ_EXPECT(restoredStats.heap_size_limit() == beforeRun.heap_size_limit(), call,
+        restoredStats.heap_size_limit(), beforeRun.heap_size_limit());
+    KJ_EXPECT(!limits.memory->raisedThisCall);
+    KJ_EXPECT(resources->lent == 0, call, resources->lent);
+  }
+}
+
+// What the Worker's count holds (nearLimitComponent()).
+enum class NearLimitFigure { UNDER, HEAP_OVER, OTHER_OVER, STORES_OVER };
+
+// A fresh isolate whose Worker, with a 64 MiB limit, has its count brought from C++ to `figure`:
+// past the limit by its heap (a string) or by its other external memory (V8's external-memory
+// accounting), or to the limit by a live store charged through its budget with 1 MiB of other
+// external memory past it, which no collection releases. That is done outside any call, where
+// collections do not decide. `body` runs with the isolate's lock held and gets the isolate's
+// configured ceiling.
+template <typename Body>
+void nearLimitComponent(NearLimitFigure figure, Body&& body) {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/near-limit\","), reservation, newGroup());
+  const size_t ceiling = limits.getCreateParams().constraints.max_old_generation_size_in_bytes();
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto& memory = *limits.memory;
+  const uint64_t over = memory.maximum + (8ull << 20);
+  v8::Local<v8::String> held;
+  if (figure == NearLimitFigure::HEAP_OVER) {
+    auto bytes = kj::heapArray<kj::byte>(over);
+    memset(bytes.begin(), 'a', bytes.size());
+    held = v8::String::NewFromOneByte(
+        isolate, bytes.begin(), v8::NewStringType::kNormal, int(bytes.size()))
+               .ToLocalChecked();
+    KJ_ASSERT(uint64_t(held->Length()) == over);
+  }
+  void* stored = nullptr;
+  uint64_t storedSize = 0;
+  if (figure == NearLimitFigure::STORES_OVER) {
+    storedSize = memory.maximum - memory.heapUsed.load() - memory.otherExternal() -
+        memory.external.load();
+    stored = memory.Allocate(storedSize);
+    KJ_ASSERT(stored != nullptr, storedSize);
+  }
+  KJ_DEFER(if (stored != nullptr) memory.Free(stored, storedSize));
+  uint64_t other = 0;
+  if (figure == NearLimitFigure::OTHER_OVER) other = over;
+  if (figure == NearLimitFigure::STORES_OVER) other = 1ull << 20;
+  v8::ExternalMemoryAccounter accounter;
+  if (other != 0) accounter.Increase(isolate, other);
+  KJ_DEFER(if (other != 0) accounter.Decrease(isolate, other));
+  v8::HeapStatistics stats;
+  isolate->GetHeapStatistics(&stats);
+  const uint64_t count = stats.used_heap_size() + memory.external.load() + memory.otherExternal();
+  KJ_ASSERT((count >= memory.maximum) == (figure != NearLimitFigure::UNDER), count);
+  KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+  KJ_ASSERT(!memory.pendingPressure.load());
+  body(limits, isolate, *resources, ceiling);
+  isolate->CancelTerminateExecution();
+}
+
+// Calls the near-heap-limit callback as V8 does, with the isolate's configured ceiling, in a call
+// whose cause is `ending` or, with no `ending`, outside any call while process pressure is
+// pending, and returns the memory state it leaves. The ceiling the callback returns is V8's to
+// apply, which a direct call does not do; the last-resort collection tests check that route.
+LimitCause nearLimitDecision(kj::Maybe<LimitCause> ending, NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget& resources, size_t ceiling) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    KJ_IF_SOME(callCause, ending) {
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+      cause.store(callCause);
+      MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
+      decided = limits.memoryState->load();
+      KJ_EXPECT(resources.lent > 0);
+      if (decided == LimitCause::NONE) {
+        KJ_EXPECT(cause.load() == callCause, unsigned(cause.load()));
+      }
+      execution.finish();
+    } else {
+      memory.pendingPressure.store(true);
+      MemoryBudget::nearHeapLimit(&memory, ceiling, ceiling);
+      decided = limits.memoryState->load();
+      KJ_EXPECT(resources.lent > 0);
+      // The next call begins ending for the pressure; its finish() gives back what the raise lent.
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+      execution.finish();
+    }
+    KJ_EXPECT(!isolate->IsExecutionTerminating());
+    KJ_EXPECT(resources.lent == 0, resources.lent);
+    if (decided == LimitCause::NONE) KJ_EXPECT(!memory.raisedThisCall);
+  });
+  return decided;
+}
+
+KJ_TEST("the near-heap-limit callback keeps a process or CPU cause only while the Worker's heap and other external memory are under its limit") {
+  for (auto ending: {LimitCause::PROCESS_MEMORY, LimitCause::CPU}) {
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::UNDER) == LimitCause::NONE,
+        unsigned(ending));
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::HEAP_OVER) == LimitCause::MEMORY,
+        unsigned(ending));
+    KJ_EXPECT(nearLimitDecision(ending, NearLimitFigure::OTHER_OVER) == LimitCause::MEMORY,
+        unsigned(ending));
+  }
+  // A call ending for no other cause: the Worker's memory.
+  KJ_EXPECT(nearLimitDecision(LimitCause::NONE, NearLimitFigure::UNDER) == LimitCause::MEMORY);
+}
+
+KJ_TEST("outside any call, with process pressure pending, the near-heap-limit callback decides the Worker's memory only when its heap or other external memory is at or over its limit") {
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::UNDER) == LimitCause::NONE);
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::HEAP_OVER) == LimitCause::MEMORY);
+  KJ_EXPECT(nearLimitDecision(kj::none, NearLimitFigure::OTHER_OVER) == LimitCause::MEMORY);
+}
+
+KJ_TEST("a store the process refuses after CPU ended the call keeps the CPU cause and the isolate's ceiling") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/cpu-refusal\","), reservation, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  limits.memory->observe();
+  // Charge only the ledger: the process has nothing left for the small buffer.
+  KJ_ASSERT(neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  v8::HeapStatistics beforeRun;
+  isolate->GetHeapStatistics(&beforeRun);
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+  cause.store(LimitCause::CPU);
+  v8::TryCatch caught(isolate);
+  KJ_EXPECT(script->Run(context).IsEmpty());
+  KJ_EXPECT(limits.memory->ceilingRaised.load() > 0);
+  KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()));
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  KJ_EXPECT(resources->pressureTerminations.load() == 0);
+  caught.Reset();
+  execution.finish();
+  KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()));
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  KJ_EXPECT(!isolate->IsExecutionTerminating());
+  KJ_EXPECT(resources->lent == 0, resources->lent);
+  v8::HeapStatistics afterFinish;
+  isolate->GetHeapStatistics(&afterFinish);
+  KJ_EXPECT(afterFinish.heap_size_limit() == beforeRun.heap_size_limit(),
+      afterFinish.heap_size_limit(), beforeRun.heap_size_limit());
+  KJ_EXPECT(!limits.memory->raisedThisCall);
+}
+
+// Observes from the host in a call that process pressure ended, and returns the memory state.
+LimitCause observedUnderPressure(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(
+      figure, [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    limits.memory->pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    limits.memory->observe();
+    decided = limits.memoryState->load();
+    if (decided == LimitCause::NONE) {
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    }
+    execution.finish();
+  });
+  return decided;
+}
+
+KJ_TEST("in a call that process pressure ended, an observation decides the Worker's memory when its count is at or over its limit, and under it leaves the call's cause") {
+  KJ_EXPECT(observedUnderPressure(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(observedUnderPressure(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+// Finishes a call that process pressure ended after the ceiling was raised in it (raise(), as the
+// near-heap-limit callback raises it, without the callback's decision), and returns the memory
+// state.
+LimitCause finishedUnderPressure(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget& resources, size_t ceiling) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    memory.pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    (void)memory.raise(ceiling);
+    KJ_ASSERT(memory.raisedThisCall);
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    execution.finish();
+    decided = limits.memoryState->load();
+    KJ_EXPECT(resources.lent == 0, resources.lent);
+    if (decided == LimitCause::NONE) {
+      KJ_EXPECT(!memory.raisedThisCall);
+      KJ_EXPECT(!isolate->IsExecutionTerminating());
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    } else {
+      // The ceiling is not put back.
+      KJ_EXPECT(memory.raisedThisCall);
+    }
+  });
+  return decided;
+}
+
+KJ_TEST("the end of a call that process pressure ended decides the Worker's memory when its count is at or over its limit, and puts the ceiling back only under it") {
+  KJ_EXPECT(finishedUnderPressure(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(finishedUnderPressure(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+// Observes from the host outside any call while process pressure is pending, and returns the
+// memory state.
+LimitCause observedWithPressurePending(NearLimitFigure figure) {
+  auto decided = LimitCause::NONE;
+  nearLimitComponent(figure, [&](IsolateLimits& limits, v8::Isolate*, ResourceBudget&, size_t) {
+    limits.memory->pendingPressure.store(true);
+    limits.memory->observe();
+    decided = limits.memoryState->load();
+  });
+  return decided;
+}
+
+KJ_TEST("outside any call, with process pressure pending, an observation decides the Worker's memory when its count is at or over its limit") {
+  KJ_EXPECT(observedWithPressurePending(NearLimitFigure::UNDER) == LimitCause::NONE);
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER,
+         NearLimitFigure::STORES_OVER}) {
+    KJ_EXPECT(observedWithPressurePending(figure) == LimitCause::MEMORY, unsigned(figure));
+  }
+}
+
+KJ_TEST("in a call that process pressure ended, a collection at the limit asks for a settle, and one that finds it unanswered with heap and other external memory at the limit decides the Worker's memory") {
+  for (auto figure: {NearLimitFigure::HEAP_OVER, NearLimitFigure::OTHER_OVER}) {
+    nearLimitComponent(
+        figure, [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+      auto& memory = *limits.memory;
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+      memory.pressure();
+      KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+      KJ_ASSERT(!memory.settleRequested);
+      memory.afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(memory.settleRequested, unsigned(figure));
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(figure));
+      memory.afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(figure),
+          unsigned(limits.memoryState->load()));
+      execution.finish();
+    });
+  }
+}
+
+KJ_TEST("in a call that process pressure ended, a pending refusal decides nothing and stays pending") {
+  nearLimitComponent(NearLimitFigure::UNDER,
+      [&](IsolateLimits& limits, v8::Isolate* isolate, ResourceBudget&, size_t) {
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A live store of 40 MiB; the refused 32 MiB is more than the limit has left.
+    auto* kept = memory.Allocate(40ull << 20);
+    KJ_ASSERT(kept != nullptr);
+    KJ_DEFER(memory.Free(kept, 40ull << 20));
+    KJ_ASSERT(memory.Allocate(32ull << 20) == nullptr);
+    KJ_ASSERT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    memory.pressure();
+    KJ_ASSERT(cause.load() == LimitCause::PROCESS_MEMORY);
+    memory.observe(true);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    const auto rounds = memory.refusedFullCollections.load();
+    memory.afterCollection(v8::kGCTypeMarkSweepCompact);
+    memory.afterCollection(v8::kGCTypeMarkSweepCompact);
+    KJ_EXPECT(memory.refusedFullCollections.load() == rounds,
+        memory.refusedFullCollections.load(), rounds);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
+    execution.finish();
+  });
+}
+
 KJ_TEST("old-space sliding ArrayBuffer chunks remain collectible") {
   collectibleBufferComponent("globalThis.completed=0; const ring=new Array(256);"
                              "for(let i=0;i<8192;i++) { ring[i%256]=new Uint8Array(65536).fill(97);"
@@ -4433,7 +4821,7 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
   });
 }
 
-KJ_TEST("settled external accounter includes ordinary and resizable backing stores") {
+KJ_TEST("ordinary and resizable buffers count in the budget's own memory, not in other external memory") {
   initializeV8();
   IsolateLimits limits(
       10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
@@ -4446,6 +4834,7 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
   uint64_t expectedOwned = 0;
+  const auto other = limits.memory->otherExternal();
   for (auto code:
       {"globalThis.ordinary=new ArrayBuffer(16*1024*1024)",
         "globalThis.resizable=new ArrayBuffer(65536,{maxByteLength:16*1024*1024}); resizable.resize(16*1024*1024)"}) {
@@ -4459,6 +4848,8 @@ KJ_TEST("settled external accounter includes ordinary and resizable backing stor
     auto total = isolate->GetExternalMemory();
     KJ_EXPECT(total >= static_cast<int64_t>(stats.external_memory()));
     KJ_EXPECT(owned == expectedOwned, owned);
+    // V8 accounts the buffer while its collector sweeps it, so it is not other external memory.
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   }
   KJ_EXPECT(isolate->GetExternalMemory() >= (32ll << 20));
@@ -4493,6 +4884,300 @@ KJ_TEST("a direct refused allocation does not survive a host boundary") {
   next.finish();
 }
 
+// An isolate made as the server makes one, entered with its lock held and a context.
+template <typename Body>
+void onHeapViewComponent(
+    uint32_t limitMiB, std::shared_ptr<ResourceReservation> reservation, Body&& body) {
+  initializeV8();
+  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/on-heap-view\","),
+      kj::mv(reservation), newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  body(limits, isolate, context);
+  isolate->CancelTerminateExecution();
+}
+
+// Runs `code`, which makes a typed array, and returns the array.
+v8::Local<v8::Uint8Array> newView(
+    v8::Isolate* isolate, v8::Local<v8::Context> context, kj::StringPtr code) {
+  auto source = v8::String::NewFromUtf8(isolate, code.cStr()).ToLocalChecked();
+  auto result =
+      v8::Script::Compile(context, source).ToLocalChecked()->Run(context).ToLocalChecked();
+  KJ_ASSERT(result->IsUint8Array());
+  return result.As<v8::Uint8Array>();
+}
+
+// What the count leaves under the limit, as reserve() reads it.
+uint64_t roomUnderLimit(MemoryBudget& memory) {
+  const uint64_t counted =
+      memory.heapUsed.load() + memory.otherExternal() + memory.external.load();
+  KJ_ASSERT(counted + (1ull << 20) < memory.maximum, counted, memory.maximum);
+  return memory.maximum - counted;
+}
+
+KJ_TEST("a typed array of the allocator's on-heap view size has no buffer until one is asked for; one byte longer has one") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits&, v8::Isolate* isolate, v8::Local<v8::Context> context) {
+    auto onHeap = newView(isolate, context, "new Uint8Array(64)");
+    auto stored = newView(isolate, context, "new Uint8Array(65)");
+    KJ_ASSERT(onHeap->ByteLength() == MemoryBudget::ON_HEAP_VIEW_BYTES, onHeap->ByteLength());
+    KJ_ASSERT(
+        stored->ByteLength() == MemoryBudget::ON_HEAP_VIEW_BYTES + 1, stored->ByteLength());
+    KJ_EXPECT(!onHeap->HasBuffer());
+    KJ_EXPECT(stored->HasBuffer());
+  });
+}
+
+KJ_TEST("at the limit the allocator grants a store of the on-heap view size, counts it, asks for a settle and leaves a pending refusal pending") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A store charged through the budget leaves 32 bytes under the limit.
+    const uint64_t heldSize = roomUnderLimit(memory) - 32;
+    auto* held = memory.Allocate(heldSize);
+    KJ_ASSERT(held != nullptr);
+    KJ_ASSERT(memory.Allocate(4096) == nullptr);
+    KJ_ASSERT(memory.refusedSize.load() == 4096, memory.refusedSize.load());
+    KJ_ASSERT(!memory.settleRequested);
+    const auto before = memory.external.load();
+    auto* zeroed = memory.Allocate(VIEW);
+    KJ_EXPECT(zeroed != nullptr);
+    KJ_EXPECT(memory.external.load() == before + VIEW, memory.external.load(), before);
+    KJ_EXPECT(memory.settleRequested);
+    auto* uninitialized = memory.AllocateUninitialized(VIEW);
+    KJ_EXPECT(uninitialized != nullptr);
+    KJ_EXPECT(memory.external.load() == before + 2 * VIEW, memory.external.load(), before);
+    KJ_EXPECT(memory.refusedSize.load() == 4096, memory.refusedSize.load());
+    KJ_EXPECT(memory.Allocate(VIEW + 1) == nullptr);
+    if (zeroed != nullptr) memory.Free(zeroed, VIEW);
+    if (uninitialized != nullptr) memory.Free(uninitialized, VIEW);
+    KJ_EXPECT(memory.external.load() == before, memory.external.load(), before);
+    memory.Free(held, heldSize);
+    execution.finish();
+  });
+}
+
+KJ_TEST("the buffer of an on-heap typed array asked for at the limit holds the array's bytes, and the next interrupt check decides MEMORY") {
+  onHeapViewComponent(
+      32, nullptr, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    auto view = newView(isolate, context, "new Uint8Array(64)");
+    KJ_ASSERT(view->ByteLength() == VIEW, view->ByteLength());
+    KJ_ASSERT(!view->HasBuffer());
+    for (uint32_t i = 0; i < VIEW; ++i) {
+      KJ_ASSERT(view->Set(context, i, v8::Integer::New(isolate, int32_t(i + 1))).FromJust());
+    }
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    // A live store charged through the budget brings the count to the limit; 1 MiB of other
+    // external memory, which no collection releases, puts it past the limit.
+    const uint64_t heldSize = roomUnderLimit(memory);
+    auto* held = memory.Allocate(heldSize);
+    KJ_ASSERT(held != nullptr);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 1ull << 20);
+    KJ_ASSERT(!memory.settleRequested);
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    {
+      v8::HandleScope temporary(isolate);
+      auto buffer = view->Buffer();
+      KJ_EXPECT(view->HasBuffer());
+      KJ_EXPECT(buffer->ByteLength() == VIEW, buffer->ByteLength());
+      auto* bytes = static_cast<const uint8_t*>(buffer->Data());
+      for (uint32_t i = 0; i < VIEW; ++i) KJ_EXPECT(bytes[i] == i + 1, i, bytes[i]);
+    }
+    // Script reaches V8's interrupt check on entry.
+    {
+      v8::TryCatch caught(isolate);
+      auto source = v8::String::NewFromUtf8Literal(isolate, "new Uint8Array(64)");
+      (void)v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+    }
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
+        unsigned(limits.memoryState->load()));
+    execution.finish();
+    accounter.Decrease(isolate, 1ull << 20);
+    memory.Free(held, heldSize);
+  });
+}
+
+KJ_TEST("a store of the on-heap view size the process has no room for is granted and charged to the process reservation, and the call ends for process pressure") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  onHeapViewComponent(
+      128, reservation, [&](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>) {
+    constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+    auto& memory = *limits.memory;
+    memory.observe();
+    // Charge only the ledger: the process has nothing left.
+    KJ_ASSERT(
+        neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+    const auto reserved = resources->memoryReserved.load();
+    const auto owned = reservation->ownedExternal;
+    const auto external = memory.external.load();
+    auto* granted = memory.Allocate(VIEW);
+    KJ_EXPECT(granted != nullptr);
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    KJ_EXPECT(memory.external.load() == external + VIEW, memory.external.load(), external);
+    KJ_EXPECT(reservation->ownedExternal == owned + VIEW, reservation->ownedExternal, owned);
+    KJ_EXPECT(memory.Allocate(VIEW + 1) == nullptr);
+    if (granted != nullptr) memory.Free(granted, VIEW);
+    KJ_EXPECT(memory.external.load() == external, memory.external.load(), external);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    KJ_EXPECT(resources->memoryReserved.load() == reserved, resources->memoryReserved.load(),
+        reserved);
+    execution.finish();
+  });
+}
+
+KJ_TEST("the allocator grants a store of the on-heap view size to a call already ending for process pressure") {
+  initializeV8();
+  constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, nullptr, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  auto* granted = budget.Allocate(VIEW);
+  KJ_EXPECT(granted != nullptr);
+  KJ_EXPECT(budget.external.load() == VIEW, budget.external.load());
+  KJ_EXPECT(budget.Allocate(VIEW + 1) == nullptr);
+  if (granted != nullptr) budget.Free(granted, VIEW);
+  KJ_EXPECT(budget.external.load() == 0, budget.external.load());
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+}
+
+// A store of the on-heap view size on a call already ending for the process is charged to the
+// Worker's reservation at once, with no maintenance pass: reserve() does not wait for a reclaim
+// there. The allocation runs on a second thread and the wait for it is bounded; maintenance passes
+// that find no idle Worker then release an allocation still waiting.
+KJ_TEST("a call already ending for the process gets a store of the on-heap view size without waiting for a reclaim") {
+  initializeV8();
+  constexpr size_t VIEW = MemoryBudget::ON_HEAP_VIEW_BYTES;
+  auto resources = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  KJ_ASSERT(resources->reclaimMode == ResourceBudget::ReclaimMode::BACKGROUND);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  // Charge only the ledger: the process has nothing left.
+  KJ_ASSERT(
+      neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget budget(128, state, reservation, newGroup());
+  std::atomic<LimitCause> current{LimitCause::PROCESS_MEMORY};
+  budget.currentCause = &current;
+  const auto owned = reservation->ownedExternal;
+  const auto reserved = resources->memoryReserved.load();
+  const auto epoch = [&] {
+    std::lock_guard lock(resources->mutex);
+    return resources->reclaimEpoch;
+  };
+  const auto passes = epoch();
+  auto allocation = std::async(std::launch::async, [&] { return budget.Allocate(VIEW); });
+  const bool returned =
+      allocation.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const auto passesBefore = epoch();
+  while (allocation.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+    resources->finishReclaim(true);
+  }
+  auto* granted = allocation.get();
+  KJ_EXPECT(returned, "the store waited for a maintenance pass");
+  KJ_EXPECT(passesBefore == passes, passesBefore, passes);
+  KJ_EXPECT(granted != nullptr);
+  KJ_EXPECT(budget.external.load() == VIEW, budget.external.load());
+  KJ_EXPECT(reservation->ownedExternal == owned + VIEW, reservation->ownedExternal, owned);
+  if (granted != nullptr) budget.Free(granted, VIEW);
+  KJ_EXPECT(budget.external.load() == 0, budget.external.load());
+  KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+  KJ_EXPECT(resources->memoryReserved.load() == reserved, resources->memoryReserved.load(),
+      reserved);
+  KJ_EXPECT(state->load() == LimitCause::NONE && current.load() == LimitCause::PROCESS_MEMORY);
+}
+
+// V8 restores its built-in snapshot into a new isolate and context without asking the allocator
+// for a store. The process has no room from before the isolate exists: a store above the on-heap
+// view size is refused for process room, which records process pressure (pressure(); pending
+// outside a call), and a granted store is counted in `external`. allocationRefusals counts the
+// refusals at the Worker's limit. The ArrayBuffer at the end is refused in the same setup and
+// records the pressure.
+KJ_TEST("a new isolate, its context and a script that makes no buffer ask the allocator for no store") {
+  initializeV8();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  // Charge only the ledger: the process has nothing left.
+  KJ_ASSERT(
+      neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/no-store\","), reservation, newGroup());
+  auto& memory = *limits.memory;
+  const auto refusals = memory.allocationRefusals;
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  KJ_ASSERT(!context.IsEmpty());
+  v8::Context::Scope inContext(context);
+  auto run = [&](const char* code) {
+    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
+    return v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  };
+  v8::Local<v8::Value> sum;
+  KJ_ASSERT(run("1 + 1").ToLocal(&sum));
+  KJ_EXPECT(sum->IsInt32() && sum.As<v8::Int32>()->Value() == 2);
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+  KJ_EXPECT(memory.allocationRefusals == refusals, memory.allocationRefusals, refusals);
+  KJ_EXPECT(!memory.pendingPressure.load(), memory.heapUsed.load());
+  {
+    v8::TryCatch caught(isolate);
+    (void)run("new ArrayBuffer(1024)");
+  }
+  KJ_EXPECT(memory.pendingPressure.load(), memory.heapUsed.load());
+}
+
+// A Worker's top level is evaluated in its own isolate, where the budget's allocator counts its
+// stores: the server restores no Worker from a startup snapshot, whatever the environment asks.
+KJ_TEST("with WORKERD_ALL_AUTOGATES set, the server's autogates leave the startup snapshot off") {
+  const char* before = getenv("WORKERD_ALL_AUTOGATES");
+  const std::optional<std::string> previous =
+      before == nullptr ? std::nullopt : std::optional<std::string>(before);
+  KJ_ASSERT(setenv("WORKERD_ALL_AUTOGATES", "1", 1) == 0);
+  initializeServerAutogates();
+  KJ_EXPECT(!util::Autogate::isEnabled(util::AutogateKey::STARTUP_SNAPSHOT));
+  if (previous) {
+    setenv("WORKERD_ALL_AUTOGATES", previous->c_str(), 1);
+  } else {
+    unsetenv("WORKERD_ALL_AUTOGATES");
+  }
+  util::Autogate::deinitAutogate();
+}
+
 // How far above the tenant limit a call that keeps allocating heap without returning to the host
 // can get: the collection that finds the limit passed has seen at most what was allocated since the
 // collection before it, which is the young generation's new space (one semi-space) and its new large
@@ -4516,20 +5201,6 @@ KJ_TEST("the young generation is the size the growth bound assumes") {
   }
 }
 
-// An ArrayBuffer whose memory the tenant's allocator did not allocate (as the runtime's own
-// buffers): V8 counts it as external backing memory, the budget does not own it.
-v8::Local<v8::ArrayBuffer> nonOwnedBuffer(
-    v8::Isolate* isolate, MemoryBudget& memory, size_t length) {
-  auto* inner = memory.inner;
-  auto* data = inner->Allocate(length);
-  KJ_ASSERT(data != nullptr);
-  auto store = v8::ArrayBuffer::NewBackingStore(data, length,
-      [](void* data, size_t length, void* inner) {
-    static_cast<v8::ArrayBuffer::Allocator*>(inner)->Free(data, length);
-  }, inner);
-  return v8::ArrayBuffer::New(isolate, std::move(store));
-}
-
 void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::Value> value) {
   auto* isolate = v8::Isolate::GetCurrent();
   KJ_ASSERT(context->Global()
@@ -4537,11 +5208,18 @@ void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::V
                 .FromJust());
 }
 
+// How a shape's call ends. TERMINATED: by a termination, which JavaScript cannot catch.
+// CATCHABLE: a refused commit of the pages of a resizable buffer or of a WebAssembly memory
+// reaches JavaScript as a RangeError, which it could catch and go on from, while the MEMORY
+// decision follows (issue 337).
+enum class Ending { TERMINATED, CATCHABLE };
+
 void synchronousGrowthComponent(kj::StringPtr code,
     bool ownedGrowth,
     uint32_t limitMiB = 32,
     ResourceBudget::ReclaimMode mode = ResourceBudget::ReclaimMode::NONE,
-    bool boundHolds = true) {
+    bool boundHolds = true,
+    Ending ending = Ending::TERMINATED) {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, mode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
@@ -4579,6 +5257,16 @@ void synchronousGrowthComponent(kj::StringPtr code,
   auto result = script->Run(context);
   KJ_EXPECT(collections > 0);
   KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  // The call was ended by termination, which JavaScript cannot catch, not by an exception that
+  // it could have caught and gone on from. The shapes marked CATCHABLE end with such an exception
+  // today and are checked to, so the fix of issue 337 has to mark them TERMINATED.
+  if (ending == Ending::TERMINATED) {
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught(), unsigned(cause.load()),
+        unsigned(limits.memoryState->load()));
+  } else {
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
+        caught.HasCaught());
+  }
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
       unsigned(cause.load()), isolate->GetExternalMemory());
   fprintf(stdout, "SYNCHRONOUS_GROWTH limitMiB=%u peak=%llu bound=%llu collections=%u full=%u\n",
@@ -4765,6 +5453,145 @@ KJ_TEST("the budget's page allocator charges committed pages and returns them") 
   KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
 }
 
+// A commit is charged for what it adds to the accessible prefix whichever call makes it, and a
+// commit that starts past the end of the prefix is refused: it would make pages accessible that
+// no charge describes.
+KJ_TEST("the budget's page allocator charges a recommit and refuses a commit past the prefix") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  auto* region = static_cast<uint8_t*>(pages.AllocatePages(
+      nullptr, 64 * MiB, pages.AllocatePageSize(), v8::PageAllocator::kNoAccess));
+  KJ_ASSERT(region != nullptr);
+  KJ_EXPECT(pages.SetPermissions(region, 8 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(pages.DecommitPages(region + 4 * MiB, 4 * MiB));
+  KJ_EXPECT(memory.external.load() == 4 * MiB, memory.external.load());
+  // RecommitPages at the end of the prefix is charged as SetPermissions is. V8's contract lets it
+  // make pages accessible (v8-platform.h; on Windows it commits them), though on Linux it only
+  // undoes a discard and leaves these pages inaccessible, so the test does not touch them.
+  KJ_EXPECT(pages.RecommitPages(region + 4 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  // Past the end of the prefix, through either call: refused, nothing charged, nothing waits
+  // for a collection.
+  KJ_EXPECT(!pages.SetPermissions(region + 16 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(!pages.RecommitPages(region + 16 * MiB, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  KJ_EXPECT(memory.refusedSize.load() == 0, memory.refusedSize.load());
+  // Inside the prefix nothing more is charged.
+  KJ_EXPECT(pages.SetPermissions(region, 4 * MiB, v8::PageAllocator::kReadWrite));
+  KJ_EXPECT(memory.external.load() == 8 * MiB, memory.external.load());
+  KJ_EXPECT(pages.FreePages(region, 64 * MiB));
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// Two commits of one region at once, the first refused by the limit: the region's charge is
+// still its accessible prefix. The first commit is held after it has decided what it adds and
+// before it charges it; the second runs meanwhile, or waits for the first if commits of a region
+// are serialized. Before they were, the first extended the prefix ahead of its charge, the
+// second found its pages inside that prefix and committed them uncharged, and the first's
+// refusal then shortened the prefix again.
+KJ_TEST("two commits of one region at once leave its charge equal to its accessible prefix") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  const size_t page = pages.AllocatePageSize();
+  // 20 MiB of another region leave 12 MiB under the limit: the first commit's 24 MiB do not fit,
+  // the second's 8 MiB do.
+  auto* other = static_cast<uint8_t*>(
+      pages.AllocatePages(nullptr, 20 * MiB, page, v8::PageAllocator::kReadWrite));
+  KJ_ASSERT(other != nullptr);
+  auto* region = static_cast<uint8_t*>(
+      pages.AllocatePages(nullptr, 64 * MiB, page, v8::PageAllocator::kNoAccess));
+  KJ_ASSERT(region != nullptr);
+  std::atomic<std::thread::id> firstThread;
+  std::atomic<bool> firstHeld{false}, secondDone{false};
+  MemoryBudget::ResizablePages::beforeChargeForTest = [&] {
+    if (std::this_thread::get_id() != firstThread.load()) return;
+    firstHeld = true;
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (!secondDone && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+  KJ_DEFER(MemoryBudget::ResizablePages::beforeChargeForTest = nullptr);
+  bool firstCommitted = true, secondCommitted = false;
+  std::thread first([&] {
+    firstThread = std::this_thread::get_id();
+    firstCommitted = pages.SetPermissions(region, 24 * MiB, v8::PageAllocator::kReadWrite);
+  });
+  while (!firstHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  std::thread second([&] {
+    secondCommitted = pages.SetPermissions(region, 8 * MiB, v8::PageAllocator::kReadWrite);
+    secondDone = true;
+  });
+  first.join();
+  second.join();
+  KJ_EXPECT(!firstCommitted);
+  KJ_EXPECT(secondCommitted);
+  KJ_EXPECT(memory.external.load() == 28 * MiB, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 28 * MiB, reservation->ownedExternal);
+  region[8 * MiB - 1] = 1;
+  KJ_EXPECT(pages.FreePages(region, 64 * MiB));
+  KJ_EXPECT(pages.FreePages(other, 20 * MiB));
+  KJ_EXPECT(memory.external.load() == 0, memory.external.load());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// A region is charged for its accessible prefix, not for the calls that made it accessible: two
+// commits of the same pages, by SetPermissions or RecommitPages in either order, charge them once,
+// at the start of a region and again after the end of its prefix was decommitted.
+KJ_TEST("pages committed twice by SetPermissions and RecommitPages in any order are charged once") {
+  initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  KJ_ASSERT(reservation->registerPreparation());
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  MemoryBudget memory(32, state, reservation, newGroup());
+  auto& pages = *memory.GetPageAllocator();
+  constexpr uint64_t MiB = 1ull << 20;
+  using Commit = bool (*)(v8::PageAllocator&, uint8_t*, size_t);
+  Commit set = [](v8::PageAllocator& pages, uint8_t* at, size_t length) {
+    return pages.SetPermissions(at, length, v8::PageAllocator::kReadWrite);
+  };
+  Commit recommit = [](v8::PageAllocator& pages, uint8_t* at, size_t length) {
+    return pages.RecommitPages(at, length, v8::PageAllocator::kReadWrite);
+  };
+  struct Order {
+    const char* name;
+    Commit first;
+    Commit second;
+  };
+  for (auto order: {Order{"set, set", set, set}, Order{"set, recommit", set, recommit},
+           Order{"recommit, set", recommit, set}, Order{"recommit, recommit", recommit, recommit}}) {
+    auto* region = static_cast<uint8_t*>(pages.AllocatePages(
+        nullptr, 16 * MiB, pages.AllocatePageSize(), v8::PageAllocator::kNoAccess));
+    KJ_ASSERT(region != nullptr);
+    KJ_EXPECT(order.first(pages, region, 8 * MiB), order.name);
+    KJ_EXPECT(order.second(pages, region, 8 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 8 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(pages.DecommitPages(region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 4 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(order.first(pages, region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(order.second(pages, region + 4 * MiB, 4 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 8 * MiB, order.name, memory.external.load());
+    KJ_EXPECT(reservation->ownedExternal == 8 * MiB, order.name, reservation->ownedExternal);
+    KJ_EXPECT(pages.FreePages(region, 16 * MiB), order.name);
+    KJ_EXPECT(memory.external.load() == 0, order.name, memory.external.load());
+  }
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
 // ResizablePages defines every virtual function of V8's PageAllocator, so none falls back to a
 // default of the base class that bypasses the charge. page-allocator-virtuals.inc lists the
 // virtual functions V8's header declares (generated from it by page-allocator-virtuals.awk); a
@@ -4788,6 +5615,50 @@ KJ_TEST("the budget's page allocator defines each virtual function of V8's PageA
   };
   KJ_EXPECT(declared.size() >= 10, declared.size());
   KJ_EXPECT(declared == defined, joined(declared).c_str(), joined(defined).c_str());
+}
+
+// page-allocator-virtuals.awk reads each form of declaration in its fixture: after an attribute
+// or a macro, a return type on its own line, overloads, bodies, default arguments with braces,
+// two on one line; it skips comments, nested classes, the destructor, other classes. The
+// refused inputs (page-allocator-virtuals-refused.txt) each made it fail, or this would not build.
+#include "workerd/threaded/page-allocator-virtuals-refused.inc"
+KJ_TEST("page-allocator-virtuals.awk reads each form of declaration") {
+  constexpr const char* READ[] = {
+#include "workerd/threaded/page-allocator-virtuals-fixture.inc"
+  };
+  std::vector<std::string> read(std::begin(READ), std::end(READ));
+  std::vector<std::string> expected = {"Plain", "AfterMacro", "AfterAttribute",
+    "ReturnTypeOnItsOwnLine", "Overloaded", "Overloaded", "WithBody", "BracedDefault", "Private",
+    "First", "SecondOnTheSameLine"};
+  std::string text;
+  for (auto& name: read) text += name + " ";
+  KJ_EXPECT(read == expected, text.c_str());
+}
+
+// Each call that makes an ArrayBuffer backing store in the code built into coworkerd-threaded is
+// one that backing-store-sites.txt lists under where its memory comes from: the isolate's memory
+// count leaves out memory a store takes from anywhere but the budget's allocators. The list is
+// compared at build time, with every C, C++ and Rust file of the binary (V8's aside) read by
+// backing-store-sites.awk; this would not build if the calls differed, if a call made a store from
+// a length in a form that does not return the allocator's refusal, if the script misread a form of
+// call in its fixture, or if it accepted an input of backing-store-sites-refused.txt.
+#include "workerd/threaded/backing-store-sites-refused.inc"
+KJ_TEST("each call that makes a backing store is one the list names") {
+  constexpr const char* SITES[] = {
+#include "workerd/threaded/backing-store-sites.inc"
+  };
+  constexpr const char* FIXTURE[] = {
+#include "workerd/threaded/backing-store-sites-fixture.inc"
+  };
+  // The wrap of an array for JavaScript: the call that takes memory it did not allocate.
+  size_t wraps = 0;
+  for (auto site: SITES) {
+    if (std::string(site).starts_with("src/workerd/jsg/value.h v8::ArrayBuffer::NewBackingStore(begin,")) {
+      wraps++;
+    }
+  }
+  KJ_EXPECT(wraps == 1, wraps);
+  KJ_EXPECT(std::size(FIXTURE) == 10, std::size(FIXTURE));
 }
 
 // The runtime can hold a buffer past its isolate (a backing store kept by native code). Its pages
@@ -4879,14 +5750,14 @@ KJ_TEST("page commits and frees from several threads keep the charge exact") {
 KJ_TEST("a loop that only resizes a buffer ends at a 32 MiB limit") {
   synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
                              "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("a builtin-only loop of resizes and allocations ends at a 32 MiB limit") {
   synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
                              "for(let i=1;i<=256;i++) {"
                              " kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit") {
@@ -4894,14 +5765,14 @@ KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit")
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024});"
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=64;i++) step(i);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 KJ_TEST("a growable SharedArrayBuffer is charged as it grows") {
   synchronousGrowthComponent(
       "globalThis.kept=new SharedArrayBuffer(0,{maxByteLength:256*1024*1024});"
       "for(let i=1;i<=256;i++) kept.grow(i*1024*1024);",
-      true);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
 // The process reservation sees a resizable buffer's bytes as soon as the call returns, exactly
@@ -4930,16 +5801,15 @@ KJ_TEST("a 16 MiB resizable buffer under a 128 MiB limit is charged exactly at t
   KJ_ASSERT(!script->Run(context).IsEmpty());
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(limits.memory->settledNonOwnedBacking == 0, limits.memory->settledNonOwnedBacking);
   KJ_EXPECT(limits.memory->external.load() == (16ull << 20), limits.memory->external.load());
   KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
   KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
 }
 
-// External strings (a module's source is one) count in V8's backing-store bytes, not in its
-// external memory, and the process reservation charges module source separately. The process
-// figure for other external memory is total - backing + carried: the string's bytes cancel, and
-// other external memory still counts (the worked example at MemoryBudget::processOther()).
+// External strings (a module's source is one) are not in V8's external memory, and the process
+// reservation charges module source separately. The other external memory is V8's external memory
+// less the ArrayBuffers its collector sweeps: here the embedder's 1 MiB, neither the string nor
+// the 16 MiB buffer, which `external` holds.
 KJ_TEST("an external string is not charged to the process twice") {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
@@ -4970,35 +5840,326 @@ KJ_TEST("an external string is not charged to the process twice") {
   v8::ExternalMemoryAccounter accounter;
   accounter.Increase(isolate, 1ull << 20);
   KJ_DEFER(accounter.Decrease(isolate, 1ull << 20));
-  limits.memory->settleObservation();
+  limits.memory->observe();
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
   KJ_EXPECT(stats.external_memory() >= (18ull << 20), stats.external_memory());
   KJ_EXPECT(reservation->ownedExternal == (16ull << 20), reservation->ownedExternal);
+  KJ_EXPECT(reservation->otherExternal == limits.memory->otherExternal(),
+      reservation->otherExternal, limits.memory->otherExternal());
   KJ_EXPECT(reservation->otherExternal >= (1ull << 20), reservation->otherExternal);
   KJ_EXPECT(reservation->otherExternal < (1ull << 20) + (256ull << 10), reservation->otherExternal);
 }
 
-// WebAssembly memories keep V8's page allocator: V8 charges each by an estimate of its size,
-// rounded up to a power of two, which the tenant limit counts at the next collection or host
-// boundary. This test checks that counting: a memory grown past the limit in one turn sets the
-// isolate's limit state to MEMORY. It checks the counting only.
-KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn is counted against the limit") {
+// The Worker's module registry: one of the two that its compatibility settings select.
+
+// One way a Worker's compatibility settings select its module registry: a date on each side of the
+// date the new registry is the default from, the new registry asked for on an earlier date, and
+// the legacy registry asked for on a later one.
+struct RegistrySelection {
+  kj::StringPtr date;
+  kj::StringPtr flag;
+  bool newRegistry;
+};
+constexpr RegistrySelection REGISTRY_SELECTIONS[] = {
+  {"2026-11-16"_kj, ""_kj, false},
+  {"2026-11-17"_kj, ""_kj, true},
+  {"2026-11-01"_kj, "new_module_registry"_kj, true},
+  {"2026-12-01"_kj, "legacy_module_registry"_kj, false},
+};
+
+// The descriptor fields of a selection, with `more` compatibility flags.
+kj::String compatibilityFields(
+    const RegistrySelection& selection, kj::ArrayPtr<const kj::StringPtr> more = nullptr) {
+  kj::Vector<kj::String> flags;
+  if (selection.flag.size() != 0) flags.add(kj::str("\"", selection.flag, "\""));
+  for (auto flag: more) flags.add(kj::str("\"", flag, "\""));
+  return kj::str(R"("compatibilityDate":")", selection.date, R"(","compatibilityFlags":[)",
+      kj::strArray(flags, ","), "],");
+}
+
+// The text the main modules below answer with first: which registry loaded them.
+constexpr auto REGISTRY_PROBE =
+    "const registry = import.meta.url === undefined ? 'legacy' : 'new';\n"_kj;
+kj::StringPtr registryName(const RegistrySelection& selection) {
+  return selection.newRegistry ? "new"_kj : "legacy"_kj;
+}
+
+// Loads `source` as a Worker's one module with a 128 MiB limit, on the registry `selection` selects.
+kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::StringPtr source,
+    const RegistrySelection& selection = REGISTRY_SELECTIONS[0]) {
+  JsonDoc descriptor(kj::str(R"({"workerId":"test/source","versionId":"v1",
+      "mainModule":"index.js",)", compatibilityFields(selection), R"("memoryLimitMiB":128,"contentHash":")",
+      digest(source.asBytes()).c_str(), "\"}"));
+  slot.reservation = std::make_shared<ResourceReservation>(server.resources, 128);
+  KJ_REQUIRE(slot.reservation->registerPreparation());
+  return kj::runCatchingExceptions(
+      [&] { slot.worker = server.compile(slot, descriptor.get(), source); });
+}
+
+// A Worker's isolate copies strings into its own memory through the budget's string allocator
+// (the new module registry copies module sources so): a string copied in a loaded Worker's
+// isolate is in the Worker's count, and in its process reservation, as soon as it is made.
+KJ_TEST("a string copied in a loaded Worker's isolate is charged to the Worker as it is made") {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj, selection) == kj::none);
+    auto& memory = *slot.limits->memory;
+    const auto before = memory.external.load();
+    const auto owned = slot.reservation->ownedExternal;
+    auto text = kj::heapArray<char>(8ull << 20);
+    memset(text.begin(), 'x', text.size());
+    auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
+    worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+      auto& js = static_cast<jsg::Lock&>(lock);
+      v8::HandleScope handles(lock.getIsolate());
+      v8::Context::Scope context(lock.getContext());
+      KJ_EXPECT(jsg::copyToExternalOneByteString(js, text.asPtr())->Length() == text.size());
+      KJ_EXPECT(memory.external.load() == before + text.size(), memory.external.load(), before);
+      KJ_EXPECT(slot.reservation->ownedExternal == owned + text.size(),
+          slot.reservation->ownedExternal, owned);
+    });
+  }
+}
+
+// The isolate's own start makes external strings too, the per-isolate bootstrap's sources among
+// them, over storage the process keeps. They are not the Worker's: after a Worker with an empty
+// module has loaded, nothing is charged to it.
+KJ_TEST("an empty Worker's load charges it no external string") {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, ""_kj, selection) == kj::none);
+    KJ_EXPECT(slot.limits->memory->external.load() == 0, slot.limits->memory->external.load());
+    KJ_EXPECT(slot.reservation->ownedExternal == 0, slot.reservation->ownedExternal);
+  }
+}
+
+// A copied string is charged for the bytes its characters take, two for each of a two-byte string,
+// and given back when V8 disposes of it, at a full collection that finds it dropped. V8 scans the
+// collecting thread's stack conservatively when it collects the C++ heap: a word left on that
+// stack that points at a string's wrapper keeps the string through that collection, and its charge
+// with it. So the test makes the strings on another thread and collects them on this one.
+KJ_TEST("a copied string is charged as it is made and given back once dropped and collected") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/copied-strings\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  auto oneByte = kj::heapArray<char>(16ull << 20);
+  memset(oneByte.begin(), 'x', oneByte.size());
+  auto twoByte = kj::heapArray<uint16_t>(8ull << 20);
+  for (auto& unit: twoByte) unit = 0x20ac;
+  const auto before = limits.memory->external.load();
+  const auto owned = reservation->ownedExternal;
+  // Read on the other thread, checked on this one, whose failures the test sees.
+  bool lengths = false;
+  uint64_t charged = 0, ownedThen = 0;
+  std::thread([&] {
+    isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+      limits.customizeIsolate(lock.v8Isolate);
+      v8::HandleScope handles(lock.v8Isolate);
+      auto context = v8::Context::New(lock.v8Isolate);
+      v8::Context::Scope inContext(context);
+      auto first = jsg::copyToExternalOneByteString(lock, oneByte.asPtr());
+      auto second = jsg::copyToExternalTwoByteString(lock, twoByte.asPtr());
+      lengths = first->Length() == oneByte.size() && second->Length() == twoByte.size();
+      charged = limits.memory->external.load();
+      ownedThen = reservation->ownedExternal;
+    });
+  }).join();
+  KJ_EXPECT(lengths);
+  KJ_EXPECT(charged == before + (32ull << 20), charged, before);
+  KJ_EXPECT(ownedThen == owned + (32ull << 20), ownedThen, owned);
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock&) {
+    limits.memory->settleObservation(limits.memory->external.load());
+  });
+  KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+}
+
+// A 40 MiB string beside a live 40 MiB ArrayBuffer under a 64 MiB limit: the budget refuses the
+// copy, which makes no string and charges nothing, and the isolate goes on.
+KJ_TEST("a copied string the budget refuses makes no string and is not charged") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/refused-string\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 40ull << 20));
+    auto text = kj::heapArray<char>(40ull << 20);
+    memset(text.begin(), 'x', text.size());
+    const auto before = limits.memory->external.load();
+    const auto owned = reservation->ownedExternal;
+    const auto refusals = limits.memory->allocationRefusals;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(limits.memory->allocationRefusals == refusals + 1, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    // The refusal reaches the caller as an exception it can catch, a RangeError in JavaScript. A
+    // copy that the limit could hold decides nothing; one larger than the whole limit decides
+    // MEMORY (a test below).
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(refused).getDescription() ==
+            "jsg.RangeError: String allocation failed",
+        KJ_REQUIRE_NONNULL(refused).getDescription());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    // A copy that fits is made and charged.
+    {
+      v8::HandleScope temporary(v8Isolate);
+      KJ_EXPECT(jsg::copyToExternalOneByteString(lock, text.first(1ull << 20))->Length() ==
+          (1ull << 20));
+      KJ_EXPECT(limits.memory->external.load() == before + (1ull << 20),
+          limits.memory->external.load(), before);
+    }
+  });
+}
+
+// The refused copy of the test above leaves nothing pending: nothing retries it, so neither the
+// full collections after it nor a settle decide with its size still wanted.
+KJ_TEST("a copied string the budget refuses leaves nothing pending") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 64);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/refused-string-pending\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 40ull << 20));
+    auto text = kj::heapArray<char>(40ull << 20);
+    memset(text.begin(), 'x', text.size());
+    const auto refusals = limits.memory->allocationRefusals;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(refused != kj::none);
+    KJ_EXPECT(limits.memory->allocationRefusals == refusals + 1, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->refusedSize.load() == 0, limits.memory->refusedSize.load());
+    // Full collections with no reservation between them. With the refused size still wanted, the
+    // second would decide MEMORY: 40 MiB live and 40 MiB wanted do not fit in 64.
+    const auto external = limits.memory->external.load();
+    unsigned full = 0;
+    v8::Isolate::GCCallbackWithData countFull =
+        [](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+      if (type == v8::kGCTypeMarkSweepCompact) ++*static_cast<unsigned*>(data);
+    };
+    v8Isolate->AddGCEpilogueCallback(countFull, &full);
+    v8Isolate->LowMemoryNotification();
+    v8Isolate->LowMemoryNotification();
+    v8Isolate->RemoveGCEpilogueCallback(countFull, &full);
+    KJ_EXPECT(full >= 2, full);
+    KJ_EXPECT(limits.memory->external.load() == external, limits.memory->external.load(), external);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    // A settle that a later collection asks for decides on what is live, which fits.
+    const auto settles = limits.memory->settles;
+    limits.memory->settleObservation(limits.memory->external.load());
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    v8Isolate->CancelTerminateExecution();
+  });
+}
+
+// A copy larger than the whole limit is refused as a store that large is: no collection can make it
+// fit, so the budget decides MEMORY at once. The copy makes no string and charges nothing.
+KJ_TEST("a copied string larger than the whole limit makes no string and decides MEMORY") {
+  auto& system = initializeV8();
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, 16);
+  KJ_ASSERT(reservation->registerPreparation());
+  IsolateLimits limits(
+      10000, 16, kj::str("\"workerId\":\"a/oversized-string\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      limits.newExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    auto text = kj::heapArray<char>((16ull << 20) + 1);
+    memset(text.begin(), 'x', text.size());
+    const auto before = limits.memory->external.load();
+    const auto owned = reservation->ownedExternal;
+    auto refused = kj::runCatchingExceptions([&] {
+      v8::HandleScope temporary(v8Isolate);
+      jsg::copyToExternalOneByteString(lock, text.asPtr());
+    });
+    KJ_EXPECT(refused != kj::none);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    KJ_EXPECT(reservation->ownedExternal == owned, reservation->ownedExternal, owned);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    v8Isolate->CancelTerminateExecution();
+  });
+}
+
+// A WebAssembly memory takes its pages from the budget's page allocator, as a resizable buffer
+// does: each commit is charged, and refused where an allocation of its bytes would be. A loop that
+// grows one past the limit ends at the commit that would pass it, whether it grows the memory
+// through WebAssembly.Memory.prototype.grow, which throws a RangeError, or with memory.grow in
+// WebAssembly, which returns -1.
+KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn ends at the refused commit") {
   synchronousGrowthComponent(
       "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
       "for(let step=0;step<32;step++){ memory.grow(256); const view=new Uint8Array(memory.buffer);"
       " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
-      false, 32, ResourceBudget::ReclaimMode::NONE, false);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
 }
 
-KJ_TEST("settled non-owned backing remains charged through the next epilogue") {
+// A module that imports a memory as "m"."memory" (at least 1 page, at most 16384) and exports
+// grow(pages), which runs memory.grow and returns its result.
+#define WASM_GROW_MODULE                                                                         \
+  "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,"           \
+  " 2,16,1,1,109,6,109,101,109,111,114,121,2,1,1,128,128,1, 3,2,1,0, 7,8,1,4,103,114,111,119,0,0," \
+  " 10,8,1,6,0,32,0,64,0,11]))"
+
+KJ_TEST("memory.grow in WebAssembly past a 32 MiB limit in one turn ends at the refused commit") {
+  synchronousGrowthComponent(
+      "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
+      "const grow=new WebAssembly.Instance(" WASM_GROW_MODULE ",{m:{memory}}).exports.grow;"
+      "globalThis.refused=0;"
+      "for(let step=0;step<32;step++){ if(grow(256)<0){ refused++; continue; }"
+      " const view=new Uint8Array(memory.buffer);"
+      " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
+      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::TERMINATED);
+}
+
+// Runs `setup` outside any call, then hands `body` a call under a tenant limit of `limitMiB` with a
+// process reservation; `run` runs a script in the call and says whether it completed. The call
+// ends after `body`.
+template <typename Body>
+void wasmMemoryComponent(uint32_t limitMiB, kj::StringPtr setup, Body&& body) {
   initializeV8();
-  auto budget =
-      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
-  auto reservation = std::make_shared<ResourceReservation>(budget, 32);
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
+  auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
   IsolateLimits limits(
-      10000, 32, kj::str("\"workerId\":\"a/below-limit-charge\","), reservation, newGroup());
+      10000, limitMiB, kj::str("\"workerId\":\"a/wasm-memory\","), reservation, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5007,32 +6168,261 @@ KJ_TEST("settled non-owned backing remains charged through the next epilogue") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 32ull << 20));
-  auto source = v8::String::NewFromUtf8Literal(isolate, "kept.byteLength");
-  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  auto run = [&](kj::StringPtr code) {
+    v8::TryCatch caught(isolate);
+    auto source =
+        v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+            .ToLocalChecked();
+    return !v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty();
+  };
+  if (setup.size() > 0) KJ_ASSERT(run(setup));
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
-      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
-  KJ_ASSERT(!script->Run(context).IsEmpty());
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, limitMiB, limits.identity);
+  body(limits, *reservation, run);
   execution.finish();
-  KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
-  KJ_EXPECT(limits.memory->external.load() == 0);
-  KJ_EXPECT(isolate->GetExternalMemory() == (32ll << 20));
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
-  limits.memory->afterCollection(v8::kGCTypeScavenge);
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
-  limits.memory->observe();
-  KJ_EXPECT(reservation->otherExternal == (32ull << 20), reservation->otherExternal);
 }
 
-KJ_TEST("released settled backing lowers the carry without another settle") {
+// V8 estimates a WebAssembly memory's size as the next power of two of its length after a
+// growth. The budget's own memory holds the memory's length instead, and the other external
+// memory leaves the estimate out: around 64 MiB, where the estimate doubles, the count follows
+// the length. The process reservation holds the pages when grow returns.
+KJ_TEST("a WebAssembly memory is charged its length around 64 MiB, not V8's estimate") {
+  wasmMemoryComponent(256, "", [](IsolateLimits& limits, ResourceReservation& reservation,
+                                   auto& run) {
+    KJ_ASSERT(run("globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"));
+    const uint64_t page = 64ull << 10;
+    const auto external = limits.memory->external.load() - page;
+    const auto owned = reservation.ownedExternal - page;
+    const auto other = limits.memory->otherExternal();
+    for (uint64_t pages: {1023, 1024, 1025}) {
+      KJ_ASSERT(run(kj::str("memory.grow(", pages, " - memory.buffer.byteLength / 65536);")));
+      KJ_EXPECT(limits.memory->external.load() == external + pages * page, pages,
+          limits.memory->external.load(), external);
+      KJ_EXPECT(reservation.ownedExternal == owned + pages * page, pages,
+          reservation.ownedExternal, owned);
+      KJ_EXPECT(limits.memory->otherExternal() == other, pages, limits.memory->otherExternal(),
+          other);
+    }
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+  });
+}
+
+// A memory is charged its length, not V8's estimate, the next power of two of its length after a
+// growth (issue 363): memories of 63 MiB and of 65 MiB, grown to that length or created at it, fit
+// a 128 MiB limit, in the count, which asks for no settle while they grow, and in the heap-only
+// limit that a collection applies when a settle asked for earlier went unanswered.
+KJ_TEST("WebAssembly memories of 63 MiB and of 65 MiB, grown or created, fit a 128 MiB limit") {
+  for (uint64_t pages: {1008, 1040}) {
+    for (bool grown: {true, false}) {
+      wasmMemoryComponent(128, "", [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+        const auto settles = limits.memory->settles;
+        auto create = grown
+            ? kj::str("globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"
+                      "memory.grow(",
+                  pages - 1, ");")
+            : kj::str("globalThis.memory=new WebAssembly.Memory({initial:", pages,
+                  ",maximum:2048});");
+        // Each collection while the memory is made, those its external memory starts among them,
+        // reads the count with the estimate left out and asks for no settle. V8 runs epilogue
+        // callbacks in the order they were added, so this one runs after the budget's.
+        struct Seen {
+          const MemoryBudget* budget;
+          bool requested = false;
+          unsigned collections = 0;
+        } seen{limits.memory.get()};
+        v8::Isolate::GCCallbackWithData sawRequest =
+            [](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+          auto& seen = *static_cast<Seen*>(data);
+          if (type == v8::kGCTypeMarkSweepCompact || type == v8::kGCTypeScavenge ||
+              type == v8::kGCTypeMinorMarkSweep)
+            ++seen.collections;
+          seen.requested = seen.requested || seen.budget->settleRequested;
+        };
+        auto* isolate = v8::Isolate::GetCurrent();
+        isolate->AddGCEpilogueCallback(sawRequest, &seen);
+        KJ_EXPECT(
+            run(kj::str(create, "new Uint8Array(memory.buffer)[", pages * 65536 - 1, "]=1;")),
+            pages, grown);
+        isolate->RemoveGCEpilogueCallback(sawRequest, &seen);
+        KJ_EXPECT(!seen.requested, pages, grown);
+        // Past V8's soft limit for external memory, 64 MiB, raising a memory's estimate collects
+        // at once, since incremental marking is off (Heap::HandleExternalMemoryInterrupt()): a
+        // 65 MiB memory is made across a collection, which reads the count with the estimate
+        // raised.
+        if (pages == 1040) KJ_EXPECT(seen.collections >= 1, pages, grown, seen.collections);
+        KJ_EXPECT(limits.memory->external.load() >= pages << 16, pages, grown,
+            limits.memory->external.load());
+        isolate->LowMemoryNotification();
+        limits.memory->observe();
+        KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, pages, grown,
+            unsigned(limits.memoryState->load()));
+        KJ_EXPECT(limits.memory->settles == settles, pages, grown, limits.memory->settles);
+        limits.memory->requestSettle();
+        limits.memory->afterCollection(v8::kGCTypeScavenge);
+        KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, pages, grown,
+            unsigned(limits.memoryState->load()));
+        // Runs the interrupt the request queued.
+        KJ_EXPECT(run("for (let i = 0; i < 100000; i++) {}"), pages, grown);
+      });
+    }
+  }
+}
+
+// A refused commit of a WebAssembly memory's pages collects garbage and tries again, as the
+// allocation of a memory does: a memory dropped outside the call holds 80 MiB of a 128 MiB limit,
+// and a memory grown to 80 MiB in the call is refused, collects the dropped one and fits. Shared
+// or not, the memory grows in place.
+KJ_TEST("a refused WebAssembly memory growth collects a dropped memory and succeeds") {
+  for (bool shared: {false, true}) {
+    wasmMemoryComponent(128,
+        "globalThis.dropped=new WebAssembly.Memory({initial:1,maximum:2048});"
+        "dropped.grow(1279); dropped=null;",
+        [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+      KJ_ASSERT(limits.memory->external.load() >= (80ull << 20), limits.memory->external.load());
+      const auto refusals = limits.memory->allocationRefusals;
+      auto grow = kj::str("globalThis.kept=new WebAssembly.Memory({initial:1,maximum:2048,shared:",
+          shared ? "true" : "false",
+          "}); kept.grow(1279); new Uint8Array(kept.buffer)[80*1024*1024-1]=1;");
+      KJ_EXPECT(run(grow), shared);
+      KJ_EXPECT(limits.memory->allocationRefusals > refusals, shared,
+          limits.memory->allocationRefusals);
+      KJ_EXPECT(limits.memory->external.load() >= (80ull << 20), shared,
+          limits.memory->external.load());
+      KJ_EXPECT(limits.memory->external.load() < (96ull << 20), shared,
+          limits.memory->external.load());
+      limits.memory->observe();
+      KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, shared,
+          unsigned(limits.memoryState->load()));
+    });
+  }
+}
+
+// Counts the rounds of garbage collection and retry that V8 runs for allocations the budget
+// refuses. A round ends with a last-resort collection, whose collections carry
+// kGCCallbackFlagCollectAllAvailableGarbage; a refusal between two such collections starts another
+// round.
+struct LastResortRounds {
+  explicit LastResortRounds(IsolateLimits& limits): limits(limits) {
+    v8::Isolate::GetCurrent()->AddGCEpilogueCallback(&epilogue, this);
+  }
+  ~LastResortRounds() noexcept(false) {
+    v8::Isolate::GetCurrent()->RemoveGCEpilogueCallback(&epilogue, this);
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(LastResortRounds);
+
+  static void epilogue(v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    auto& self = *static_cast<LastResortRounds*>(data);
+    if (type != v8::kGCTypeMarkSweepCompact) return;
+    if ((flags & v8::kGCCallbackFlagCollectAllAvailableGarbage) == 0) {
+      self.inRound = false;
+      return;
+    }
+    const auto refusals = self.limits.memory->allocationRefusals;
+    if (!self.inRound || refusals != self.refusalsInRound) ++self.count;
+    self.inRound = true;
+    self.refusalsInRound = refusals;
+  }
+
+  IsolateLimits& limits;
+  uint64_t count = 0;
+  bool inRound = false;
+  uint64_t refusalsInRound = 0;
+};
+
+// A commit of a WebAssembly memory's pages that the budget still refuses after one round of
+// garbage collection and retry fails the growth or the creation: a memory that is not shared
+// takes no copy to new pages, and a memory being created tries no smaller maximum. A live 40 MiB
+// buffer leaves less than 25 MiB of a 64 MiB limit.
+KJ_TEST("a refused WebAssembly memory commit gets one round of collection and retry") {
+  for (bool grown: {true, false}) {
+    wasmMemoryComponent(64, "globalThis.kept=new ArrayBuffer(40*1024*1024);",
+        [&](IsolateLimits& limits, ResourceReservation&, auto& run) {
+      const auto refusals = limits.memory->allocationRefusals;
+      LastResortRounds rounds(limits);
+      auto code = grown
+          ? "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:2048});"
+            "memory.grow(399);"_kj
+          : "globalThis.memory=new WebAssembly.Memory({initial:400,maximum:2048});"_kj;
+      KJ_EXPECT(!run(code), grown);
+      KJ_EXPECT(limits.memory->allocationRefusals > refusals, grown,
+          limits.memory->allocationRefusals);
+      KJ_EXPECT(rounds.count == 1, grown, rounds.count);
+    });
+  }
+}
+
+// A shared memory's pages come from the same page allocator: a shared and an ordinary memory,
+// each created and then grown, are charged their lengths together.
+KJ_TEST("a shared and an ordinary WebAssembly memory are charged their lengths together") {
+  wasmMemoryComponent(128, "", [](IsolateLimits& limits, ResourceReservation& reservation,
+                                   auto& run) {
+    const auto external = limits.memory->external.load();
+    const auto owned = reservation.ownedExternal;
+    const auto other = limits.memory->otherExternal();
+    KJ_ASSERT(run(
+        "globalThis.shared=new WebAssembly.Memory({initial:256,maximum:1024,shared:true});"
+        "globalThis.plain=new WebAssembly.Memory({initial:128,maximum:1024});"
+        "shared.grow(128); plain.grow(64);"));
+    KJ_EXPECT(limits.memory->external.load() == external + (36ull << 20),
+        limits.memory->external.load(), external);
+    KJ_EXPECT(reservation.ownedExternal == owned + (36ull << 20), reservation.ownedExternal, owned);
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
+  });
+}
+
+// The runtime can hold a WebAssembly memory's pages past its isolate, as it can a buffer's: they
+// are freed when the last reference goes, on any thread, and the charge returns to the process
+// reservation then.
+KJ_TEST("a WebAssembly memory kept past its isolate returns its charge when freed on another thread") {
   initializeV8();
-  auto budget =
-      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
-      10000, 32, kj::str("\"workerId\":\"a/released-carry\","), reservation, newGroup());
+  std::shared_ptr<v8::BackingStore> kept;
+  std::weak_ptr<MemoryBudget> memory;
+  {
+    IsolateLimits limits(
+        10000, 32, kj::str("\"workerId\":\"a/kept-wasm-memory\","), reservation, newGroup());
+    memory = limits.memory;
+    auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+    customizeEntered(limits, isolate);
+    {
+      v8::Locker locker(isolate);
+      v8::Isolate::Scope entered(isolate);
+      v8::HandleScope handles(isolate);
+      auto context = v8::Context::New(isolate);
+      v8::Context::Scope inContext(context);
+      auto source = v8::String::NewFromUtf8Literal(isolate,
+          "const kept = new WebAssembly.Memory({initial: 1, maximum: 1024});"
+          "kept.grow(127); kept.buffer");
+      auto result =
+          v8::Script::Compile(context, source).ToLocalChecked()->Run(context).ToLocalChecked();
+      kept = result.As<v8::ArrayBuffer>()->GetBackingStore();
+      KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+    }
+    isolate->Dispose();
+  }
+  KJ_EXPECT(!memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == (8ull << 20), reservation->ownedExternal);
+  std::thread([&] { kept.reset(); }).join();
+  KJ_EXPECT(memory.expired());
+  KJ_EXPECT(reservation->ownedExternal == 0, reservation->ownedExternal);
+}
+
+// Runs `body` with an isolate under a tenant limit of `limitMiB` (no process reservation), entered,
+// with a context, and counts its full collections: all of them, and those a settle made.
+struct Collections {
+  MemoryBudget* memory = nullptr;
+  unsigned full = 0;
+  unsigned settling = 0;
+  // Called in the epilogue of each collection a settle makes.
+  std::function<void()> duringSettle;
+};
+template <typename Body>
+void settleComponent(uint32_t limitMiB, Body&& body) {
+  initializeV8();
+  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/settle\","), nullptr, newGroup());
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5041,33 +6431,617 @@ KJ_TEST("released settled backing lowers the carry without another settle") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto run = [&](const char* code) {
-    v8::HandleScope temporary(isolate);
-    auto source = v8::String::NewFromUtf8(isolate, code).ToLocalChecked();
-    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  Collections counted{.memory = limits.memory.get()};
+  auto count = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags, void* data) {
+    auto& counted = *static_cast<Collections*>(data);
+    if (!(type & v8::kGCTypeMarkSweepCompact)) return;
+    ++counted.full;
+    if (!counted.memory->settlingObservation) return;
+    ++counted.settling;
+    if (counted.duringSettle) counted.duringSettle();
   };
-  {
-    v8::HandleScope temporary(isolate);
-    setGlobal(context, "kept", nonOwnedBuffer(isolate, *limits.memory, 20ull << 20));
-  }
-  limits.memory->settleObservation();
-  KJ_ASSERT(reservation->otherExternal == (20ull << 20));
-  run("kept=null;");
-  isolate->LowMemoryNotification();
-  // Sweeping has completed, but no settled observation refreshes the carry.
-  KJ_ASSERT(limits.memory->settledNonOwnedBacking == (20ull << 20));
-  limits.memory->afterCollection(v8::kGCTypeScavenge);
-  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
-  run("globalThis.heapKept=new Array(4*1024*1024).fill(7);");
+  isolate->AddGCEpilogueCallback(count, &counted);
+  KJ_DEFER(isolate->RemoveGCEpilogueCallback(count, &counted));
+  body(limits, isolate, context, counted);
+  counted.duringSettle = nullptr;
+  isolate->CancelTerminateExecution();
+}
+
+KJ_TEST("a settle that brings the count under the limit lets the call go on after one collection") {
+  // A dead ArrayBuffer of 24 MiB and 10 MiB of other external memory put the count past 32 MiB;
+  // the settle's collection releases the buffer.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    {
+      v8::HandleScope temporary(isolate);
+      KJ_ASSERT(v8::ArrayBuffer::New(isolate, 24ull << 20)->ByteLength() == (24ull << 20));
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    KJ_ASSERT(limits.memory->external.load() == (24ull << 20), limits.memory->external.load());
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 1, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(limits.memory->external.load() == 0, limits.memory->external.load());
+  });
+}
+
+KJ_TEST("a settle whose collections free nothing decides MEMORY after two collections") {
+  // A live ArrayBuffer of 24 MiB and 10 MiB of other external memory, in a heap that V8 has
+  // already collected: the settle's collections do not lower the count.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    isolate->LowMemoryNotification();
+    KJ_ASSERT(counted.settling == 0);
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 2, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(kept->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("a settle whose first collection only lets go of a store frees it with the second") {
+  // An ArrayBuffer of 24 MiB held only through a handle, and 10 MiB of other external memory, in
+  // a heap that V8 has already collected: the settle's first collection frees nothing the count
+  // sees. After it the handle is reset, as a native object's finalizer resets the handles it
+  // holds, and the second collection frees the buffer: the call goes on.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    const auto before = limits.memory->external.load();
+    v8::Global<v8::ArrayBuffer> held;
+    {
+      v8::HandleScope temporary(isolate);
+      held.Reset(isolate, v8::ArrayBuffer::New(isolate, 24ull << 20));
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    isolate->LowMemoryNotification();
+    KJ_ASSERT(counted.settling == 0);
+    KJ_ASSERT(limits.memory->external.load() == before + (24ull << 20),
+        limits.memory->external.load(), before);
+    counted.duringSettle = [&] { held.Reset(); };
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 2, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+    KJ_EXPECT(held.IsEmpty());
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("a settle whose count keeps falling but stays at the limit stops after seven collections") {
+  // 20 MiB that the budget holds and 20 MiB of other external memory; each collection of the
+  // settle releases 1 MiB of the budget's: the count falls each time, and is still past 32 MiB
+  // after seven, V8's own cap for the collections of a LowMemoryNotification().
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections& counted) {
+    constexpr size_t BLOCK = 1 << 20;
+    kj::Vector<void*> blocks;
+    for (int i = 0; i < 20; ++i) {
+      auto* block = limits.memory->Allocate(BLOCK);
+      KJ_ASSERT(block != nullptr);
+      blocks.add(block);
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 20ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 20ull << 20));
+    counted.duringSettle = [&] {
+      limits.memory->Free(blocks.back(), BLOCK);
+      blocks.removeLast();
+    };
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 7, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    counted.duringSettle = nullptr;
+    for (auto* block: blocks) limits.memory->Free(block, BLOCK);
+  });
+}
+
+KJ_TEST("a settle goes on while each collection frees a holder the one before let go") {
+  // Three holders, each held only by a weak handle. The native part of the first two holds the
+  // next holder strongly and lets go of it when its own holder is collected, as a runtime wrapper
+  // holds JavaScript objects: each collection can free one holder only. The first two hold an
+  // ArrayBuffer of 1 MiB each, the last one of 24 MiB; with other external memory the count is
+  // 3 MiB past the 32 MiB limit. The count falls with each collection and is under the limit
+  // after the third: the call goes on.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    struct Holder {
+      v8::Global<v8::Object> self;
+      v8::Global<v8::Object> next;
+    };
+    Holder holders[3];
+    isolate->LowMemoryNotification();
+    const auto before = limits.memory->external.load();
+    {
+      v8::HandleScope temporary(isolate);
+      auto make = [&](kj::StringPtr code) {
+        auto source = v8::String::NewFromUtf8(
+            isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+                          .ToLocalChecked();
+        return v8::Script::Compile(context, source)
+            .ToLocalChecked()
+            ->Run(context)
+            .ToLocalChecked()
+            .As<v8::Object>();
+      };
+      v8::Local<v8::Object> objects[3];
+      objects[2] = make("({buffer: new ArrayBuffer(24 * 1024 * 1024)})");
+      objects[1] = make("({buffer: new ArrayBuffer(1024 * 1024)})");
+      objects[0] = make("({buffer: new ArrayBuffer(1024 * 1024)})");
+      for (int i = 0; i < 3; ++i) {
+        holders[i].self.Reset(isolate, objects[i]);
+        // V8 calls a weak callback as a function of WeakCallbackInfo<void>.
+        holders[i].self.SetWeak(static_cast<void*>(&holders[i]),
+            [](const v8::WeakCallbackInfo<void>& data) {
+          auto* holder = static_cast<Holder*>(data.GetParameter());
+          holder->self.Reset();
+          holder->next.Reset();
+        }, v8::WeakCallbackType::kParameter);
+        if (i < 2) holders[i].next.Reset(isolate, objects[i + 1]);
+      }
+    }
+    KJ_ASSERT(limits.memory->external.load() == before + (26ull << 20),
+        limits.memory->external.load(), before);
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    const uint64_t target = (32ull << 20) + (3ull << 20);
+    const auto now =
+        stats.used_heap_size() + limits.memory->external.load() + limits.memory->otherExternal();
+    KJ_ASSERT(now < target, now);
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, target - now);
+    KJ_DEFER(accounter.Decrease(isolate, target - now));
+    // No collection has run since the holders were made.
+    KJ_ASSERT(!holders[0].self.IsEmpty());
+    KJ_ASSERT(counted.settling == 0);
+    limits.memory->observe();
+    KJ_EXPECT(counted.settling == 3, counted.settling);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(holders[2].self.IsEmpty());
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("other external memory read without the isolate's lock is the value last observed") {
+  // V8's counters are read on the thread that holds the isolate; any other thread gets the value
+  // the last observation stored.
+  settleComponent(128, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                           Collections&) {
+    limits.memory->observe();
+    const auto observed = limits.memory->otherExternal();
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 8ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 8ull << 20));
+    KJ_EXPECT(limits.memory->otherExternal() == observed + (8ull << 20),
+        limits.memory->otherExternal(), observed);
+    uint64_t elsewhere = 0;
+    std::thread([&] { elsewhere = limits.memory->otherExternal(); }).join();
+    KJ_EXPECT(elsewhere == observed, elsewhere, observed);
+  });
+}
+
+// A count past a 32 MiB limit with nothing to collect: an array of about 16 MiB of heap, which
+// alone is under the limit, so an epilogue does not decide, then a live ArrayBuffer of 24 MiB.
+v8::Local<v8::ArrayBuffer> liveCountAtLimit(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "globalThis.heapKept = new Array(4 * 1024 * 1024).fill(7);");
+  KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+  auto buffer = v8::ArrayBuffer::New(isolate, 24ull << 20);
   v8::HeapStatistics stats;
   isolate->GetHeapStatistics(&stats);
-  KJ_ASSERT(stats.used_heap_size() > (13ull << 20));
-  KJ_ASSERT(stats.used_heap_size() < (32ull << 20));
-  limits.memory->observe();
+  KJ_ASSERT(stats.used_heap_size() > (13ull << 20), stats.used_heap_size());
+  KJ_ASSERT(stats.used_heap_size() < (28ull << 20), stats.used_heap_size());
+  return buffer;
+}
+
+// The decision is cleared here (the server retires such an isolate) only to look for an interrupt
+// still asked for: JavaScript that reaches V8's interrupt checks, and allocates almost nothing,
+// must run without a collection or a decision.
+void expectNoSettleInJavaScript(
+    IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context, Collections& counted) {
+  isolate->CancelTerminateExecution();
+  limits.memoryState->store(LimitCause::NONE);
+  const auto decisions = limits.memory->memoryDecisions;
+  const auto settles = limits.memory->settles;
+  counted.full = 0;
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum");
+  v8::TryCatch caught(isolate);
+  auto result = v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  KJ_EXPECT(!result.IsEmpty() && !caught.HasTerminated(), caught.HasTerminated());
+  KJ_EXPECT(counted.full == 0, counted.full);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-  KJ_EXPECT(reservation->otherExternal == 0, reservation->otherExternal);
-  KJ_EXPECT(limits.memory->heap.load() < (32ull << 20));
-  KJ_EXPECT(limits.memory->settledNonOwnedBacking == (20ull << 20));
+  KJ_EXPECT(limits.memory->memoryDecisions == decisions, limits.memory->memoryDecisions, decisions);
+  KJ_EXPECT(limits.memory->settles == settles, limits.memory->settles, settles);
+  caught.Reset();
+}
+
+KJ_TEST("a host boundary before the interrupt check answers the settle an epilogue asked for") {
+  // An epilogue that finds the count at the limit asks for a settle at V8's next interrupt check,
+  // which comes only while JavaScript runs. A host boundary that comes first settles and decides;
+  // the interrupt then finds nothing asked.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    auto buffer = liveCountAtLimit(isolate, context);
+    isolate->LowMemoryNotification();
+    KJ_EXPECT(limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    const auto settles = limits.memory->settles;
+    limits.memory->observe();
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("the collections of a settle only record, and the settle decides once") {
+  // A settle's own collections reach the epilogue too. There it records what it reads, asks for no
+  // settle and decides nothing; the settle decides after its collections.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    auto buffer = liveCountAtLimit(isolate, context);
+    KJ_ASSERT(!limits.memory->settleRequested);
+    const auto settles = limits.memory->settles;
+    limits.memory->observe();
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+    KJ_EXPECT(counted.settling >= 1, counted.settling);
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
+    KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
+  });
+}
+
+KJ_TEST("a collection that finds a settle unanswered ends the call when the heap alone is at the limit") {
+  // Code that reaches no interrupt check between two collections, one long builtin or
+  // straight-line code, leaves the settle the first asked for unanswered. The second ends the call
+  // if the heap and the external memory no settle releases are at the limit. A budget of its own
+  // with an 8 MiB limit reads the isolate's heap of about 16 MiB; the test calls its epilogue
+  // twice in a call's scope, with nothing run between.
+  settleComponent(128, [](IsolateLimits& limits, v8::Isolate* isolate,
+                           v8::Local<v8::Context> context, Collections&) {
+    auto source = v8::String::NewFromUtf8Literal(
+        isolate, "globalThis.heapKept = new Array(4 * 1024 * 1024).fill(7);");
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    KJ_ASSERT(stats.used_heap_size() > (8ull << 20), stats.used_heap_size());
+    auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+    auto alone = std::make_shared<MemoryBudget>(8, state, nullptr, limits.group);
+    alone->isolate = isolate;
+    {
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(isolate, cause, state, alone, 0, 0, 0, limits.identity);
+      alone->afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(alone->settleRequested);
+      KJ_EXPECT(state->load() == LimitCause::NONE);
+      alone->afterCollection(v8::kGCTypeScavenge);
+      KJ_EXPECT(state->load() == LimitCause::MEMORY);
+      KJ_EXPECT(alone->memoryDecisions == 1, alone->memoryDecisions);
+    }
+    // The interrupt the first collection asked for is still queued with this budget: JavaScript
+    // runs it, with nothing left to settle (the end of the scope answered it), before the budget
+    // goes.
+    KJ_EXPECT(!alone->settleRequested);
+    isolate->CancelTerminateExecution();
+    auto drain = v8::String::NewFromUtf8Literal(
+        isolate, "{ let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; }");
+    KJ_ASSERT(!v8::Script::Compile(context, drain).ToLocalChecked()->Run(context).IsEmpty());
+  });
+}
+
+KJ_TEST("a collection that finds a settle unanswered leaves the stores of dead buffers to it") {
+  // A dead ArrayBuffer of 24 MiB and 10 MiB of other external memory put the count past 32 MiB;
+  // the heap and the other external memory are under it. Of two collections in a call's scope
+  // with no interrupt check between, the first asks for a settle and the second does not decide:
+  // the buffer's store is the settle's to release. JavaScript then reaches the check, the settle
+  // releases the store, and the JavaScript goes on.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections&) {
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    const auto before = limits.memory->external.load();
+    {
+      v8::HandleScope temporary(isolate);
+      KJ_ASSERT(v8::ArrayBuffer::New(isolate, 24ull << 20)->ByteLength() == (24ull << 20));
+    }
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, 10ull << 20);
+    KJ_DEFER(accounter.Decrease(isolate, 10ull << 20));
+    KJ_ASSERT(limits.memory->external.load() == before + (24ull << 20),
+        limits.memory->external.load(), before);
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    const auto heapAndOther = stats.used_heap_size() + limits.memory->otherExternal();
+    KJ_ASSERT(heapAndOther < (32ull << 20), heapAndOther);
+    KJ_ASSERT(heapAndOther + limits.memory->external.load() >= (32ull << 20), heapAndOther);
+    KJ_ASSERT(!limits.memory->settleRequested);
+    limits.memory->afterCollection(v8::kGCTypeScavenge);
+    KJ_EXPECT(limits.memory->settleRequested);
+    limits.memory->afterCollection(v8::kGCTypeScavenge);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(limits.memory->memoryDecisions == 0, limits.memory->memoryDecisions);
+    KJ_EXPECT(limits.memory->settleRequested);
+    const auto settles = limits.memory->settles;
+    auto source = v8::String::NewFromUtf8Literal(
+        isolate, "{ let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; }");
+    v8::TryCatch caught(isolate);
+    auto result = v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+    KJ_EXPECT(!result.IsEmpty() && !caught.HasTerminated(), caught.HasTerminated());
+    KJ_EXPECT(limits.memory->settles == settles + 1, limits.memory->settles, settles);
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("a collection that finds a settle unanswered reads the other external memory as the count does") {
+  // The heap figure is the heap and the count's other external memory. V8 keeps the bytes of
+  // external strings out of the external memory it reports and in its heap statistics' external
+  // memory; they do not lower the figure. A 4 MiB external string is alive, and external memory
+  // the embedder reports brings the figure 1 MiB past the 32 MiB limit, with the heap far below.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context>,
+                          Collections&) {
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    struct Bytes final: v8::String::ExternalOneByteStringResource {
+      std::string bytes = std::string(4ull << 20, 'x');
+      const char* data() const override {
+        return bytes.data();
+      }
+      size_t length() const override {
+        return bytes.size();
+      }
+    };
+    v8::HeapStatistics before;
+    isolate->GetHeapStatistics(&before);
+    const auto external = isolate->GetExternalMemory();
+    auto string = v8::String::NewExternalOneByte(isolate, new Bytes).ToLocalChecked();
+    v8::HeapStatistics stats;
+    isolate->GetHeapStatistics(&stats);
+    KJ_ASSERT(isolate->GetExternalMemory() == external, isolate->GetExternalMemory(), external);
+    KJ_ASSERT(stats.external_memory() >= before.external_memory() + (4ull << 20),
+        stats.external_memory(), before.external_memory());
+    const auto other = limits.memory->otherExternal();
+    KJ_ASSERT(stats.used_heap_size() + other < (16ull << 20), stats.used_heap_size(), other);
+    const uint64_t added = (33ull << 20) - stats.used_heap_size() - other;
+    v8::ExternalMemoryAccounter accounter;
+    accounter.Increase(isolate, added);
+    KJ_DEFER(accounter.Decrease(isolate, added));
+    KJ_ASSERT(!limits.memory->settleRequested);
+    limits.memory->afterCollection(v8::kGCTypeScavenge);
+    KJ_EXPECT(limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    limits.memory->afterCollection(v8::kGCTypeScavenge);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
+    KJ_EXPECT(string->Length() == int(4ull << 20), string->Length());
+    isolate->CancelTerminateExecution();
+  });
+}
+
+KJ_TEST("the observation that ends an allocator refusal answers a settle asked for before it") {
+  // A collection asked for a settle, and no interrupt check has run since. An allocation is then
+  // refused, and the store that held the budget up is freed. The second full collection after the
+  // refusal ends it with a settled observation, which finds that the refused store fits and
+  // answers the settle: the call goes on, and no JavaScript settles later.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    auto* held = limits.memory->Allocate(12ull << 20);
+    KJ_ASSERT(held != nullptr);
+    KJ_ASSERT(limits.memory->Allocate(24ull << 20) == nullptr);
+    KJ_ASSERT(
+        limits.memory->refusedSize.load() == (24ull << 20), limits.memory->refusedSize.load());
+    limits.memory->Free(held, 12ull << 20);
+    limits.memory->requestSettle();
+    KJ_ASSERT(limits.memory->settleRequested);
+    isolate->LowMemoryNotification();
+    KJ_EXPECT(limits.memory->refusedSize.load() == 0, limits.memory->refusedSize.load());
+    KJ_EXPECT(!limits.memory->settleRequested);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
+        unsigned(limits.memoryState->load()));
+    execution.finish();
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+  });
+}
+
+KJ_TEST("a nested call scope keeps the settle its outer call asked for") {
+  // A nested scope runs within its outer call, under the same lock, where the interrupt asked for
+  // is still pending. The request the outer call asked for stays while the nested scope runs; the
+  // end of the nested scope, a host boundary, answers it, and the queued interrupt settles nothing
+  // when JavaScript runs after the outer call.
+  settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
+                          v8::Local<v8::Context> context, Collections& counted) {
+    std::atomic<LimitCause> outerCause{LimitCause::NONE};
+    CpuExecution outer(
+        isolate, outerCause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+    limits.memory->requestSettle();
+    KJ_ASSERT(limits.memory->settleRequested);
+    {
+      std::atomic<LimitCause> innerCause{LimitCause::NONE};
+      CpuExecution inner(
+          isolate, innerCause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
+      KJ_EXPECT(limits.memory->settleRequested);
+    }
+    KJ_EXPECT(!limits.memory->settleRequested);
+    outer.finish();
+    expectNoSettleInJavaScript(limits, isolate, context, counted);
+  });
+}
+
+KJ_TEST("bytes the runtime wraps as an ArrayBuffer count in the budget's own memory") {
+  // Without the V8 sandbox they are copied into a store from the isolate's allocator; with it,
+  // only bytes that already lie in the isolate's sandbox are taken over, and these do not.
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/wrapped-bytes\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    limits.customizeIsolate(lock.v8Isolate);
+    v8::HandleScope handles(lock.v8Isolate);
+    auto context = v8::Context::New(lock.v8Isolate);
+    v8::Context::Scope inContext(context);
+    const auto before = limits.memory->external.load();
+    const auto other = limits.memory->otherExternal();
+    v8::Global<v8::ArrayBuffer> wrapped;
+    {
+      v8::HandleScope temporary(lock.v8Isolate);
+      wrapped.Reset(lock.v8Isolate, lock.wrapBytes(kj::heapArray<kj::byte>(8ull << 20)));
+    }
+    KJ_EXPECT(limits.memory->external.load() == before + (8ull << 20),
+        limits.memory->external.load(), before);
+    KJ_EXPECT(limits.memory->otherExternal() == other, limits.memory->otherExternal(), other);
+    wrapped.Reset();
+    lock.v8Isolate->CollectAllGarbageAndSweepArrayBuffers();
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+  });
+}
+
+KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are not counted") {
+  // A live ArrayBuffer of 32 MiB under a 64 MiB limit, then bytes of 48 MiB to wrap: the budget
+  // refuses the copy's store. V8's collections on the refusal free nothing, and the budget
+  // decides MEMORY; the store is not made, and the count is what it was.
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/wrapped-bytes-refused\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 32ull << 20));
+    auto wrap = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      jsg::liftKj(info, [&] {
+        return jsg::Lock::from(info.GetIsolate()).wrapBytes(kj::heapArray<kj::byte>(48ull << 20));
+      });
+    }).ToLocalChecked();
+    KJ_ASSERT(context->Global()
+                  ->Set(context, v8::String::NewFromUtf8Literal(v8Isolate, "wrap"), wrap)
+                  .FromJust());
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    const auto before = limits.memory->external.load();
+    const auto refusals = limits.memory->allocationRefusals;
+    v8::TryCatch caught(v8Isolate);
+    auto result = v8::Script::Compile(context, v8::String::NewFromUtf8Literal(v8Isolate, "wrap();"))
+                      .ToLocalChecked()
+                      ->Run(context);
+    KJ_EXPECT(result.IsEmpty());
+    // The refusal reaches JavaScript as a RangeError, which it could catch, while the MEMORY
+    // decision is already in force (issue 337: its fix has to make this a termination).
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
+        caught.HasCaught());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->allocationRefusals > refusals, limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+    // JavaScript after the RangeError runs only to V8's next interrupt check.
+    caught.Reset();
+    auto after = v8::Script::Compile(context,
+        v8::String::NewFromUtf8Literal(
+            v8Isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum"))
+                     .ToLocalChecked()
+                     ->Run(context);
+    KJ_EXPECT(after.IsEmpty() && caught.HasTerminated(), caught.HasTerminated());
+    caught.Reset();
+    v8Isolate->CancelTerminateExecution();
+    KJ_EXPECT(v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20));
+    kept.Reset();
+  });
+}
+
+// One of the functions through which the Rust bindings make ArrayBuffers and typed arrays from Rust
+// data, under a 64 MiB limit with a live ArrayBuffer of 32 MiB, asked for 48 MiB: the budget
+// refuses the store, and decides MEMORY as for bytes the runtime wraps. The function returns an
+// empty handle with a RangeError pending, and the count is what it was.
+void expectRustBindingStoreRefused(kj::StringPtr name,
+    kj::FunctionParam<::workerd::rust::jsg::MaybeLocal(v8::Isolate*, size_t)> make) {
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 64, kj::str("\"workerId\":\"a/rust-binding-refused\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 32ull << 20));
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE, name);
+    const auto before = limits.memory->external.load();
+    const auto refusals = limits.memory->allocationRefusals;
+    v8::TryCatch caught(v8Isolate);
+    auto made = make(v8Isolate, 48ull << 20);
+    KJ_EXPECT(made.ptr == 0, name);
+    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), name, caught.HasTerminated(),
+        caught.HasCaught());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, name,
+        unsigned(limits.memoryState->load()));
+    KJ_EXPECT(limits.memory->allocationRefusals > refusals, name,
+        limits.memory->allocationRefusals);
+    KJ_EXPECT(limits.memory->external.load() == before, name, limits.memory->external.load(),
+        before);
+    auto exception = caught.Exception();
+    // JavaScript after the RangeError runs only to V8's next interrupt check.
+    caught.Reset();
+    auto after = v8::Script::Compile(context,
+        v8::String::NewFromUtf8Literal(
+            v8Isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum"))
+                     .ToLocalChecked()
+                     ->Run(context);
+    KJ_EXPECT(after.IsEmpty() && caught.HasTerminated(), name, caught.HasTerminated());
+    caught.Reset();
+    v8Isolate->CancelTerminateExecution();
+    v8::String::Utf8Value text(v8Isolate, exception);
+    kj::StringPtr thrown = *text == nullptr ? "(none)"_kj : kj::StringPtr(*text);
+    KJ_EXPECT(thrown == "RangeError: Failed to allocate ArrayBuffer backing store", name, thrown);
+    KJ_EXPECT(
+        v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20), name);
+    kept.Reset();
+  });
+}
+
+KJ_TEST("a store the budget refuses fails a Rust binding's call with a RangeError, uncounted") {
+  constexpr size_t ASKED = 48ull << 20;
+  auto bytes = kj::heapArray<kj::byte>(ASKED);
+  auto doubles = kj::heapArray<double>(ASKED / sizeof(double));
+  expectRustBindingStoreRefused("local_new_array_buffer", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_array_buffer(isolate, bytes.begin(), length);
+  });
+  expectRustBindingStoreRefused(
+      "local_new_array_buffer_empty", [](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_array_buffer_empty(isolate, length);
+  });
+  expectRustBindingStoreRefused("local_new_uint8_array", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_uint8_array(isolate, bytes.begin(), length);
+  });
+  expectRustBindingStoreRefused(
+      "local_new_float64_array", [&](v8::Isolate* isolate, size_t length) {
+    return ::workerd::rust::jsg::local_new_float64_array(
+        isolate, doubles.begin(), length / sizeof(double));
+  });
 }
 
 KJ_TEST("each collection refreshes process heap during a turn") {
@@ -5179,7 +7153,9 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
     v8::HeapStatistics stats;
     args.GetIsolate()->GetHeapStatistics(&stats);
     KJ_ASSERT(stats.used_heap_size() > (32ull << 20));
-    // Exercise the young-epilogue decision during the same JavaScript entry.
+    // A young collection during the same JavaScript entry: it asks for a settle, which the
+    // interrupt check at the script's next function call runs, and the termination the settle
+    // requests takes effect at the check after that.
     pending.afterCollection(v8::kGCTypeScavenge);
   }, v8::External::New(isolate, &pending, v8::kExternalPointerTypeTagDefault))
                    .ToLocalChecked();
@@ -5187,7 +7163,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
                 ->Set(context, v8::String::NewFromUtf8Literal(isolate, "checkYoungForTest"), check)
                 .FromJust());
   auto source = v8::String::NewFromUtf8Literal(isolate,
-      "function checkpoint() { return 1; } kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest(); checkpoint();");
+      "function checkpoint() { return 1; } kept.push(new Array(8*1024*1024).fill(7)); checkYoungForTest(); checkpoint(); checkpoint();");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   v8::TryCatch caught(isolate);
   KJ_EXPECT(script->Run(context).IsEmpty());
@@ -5220,6 +7196,57 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
   KJ_EXPECT(!loadFailureRetryable(loaded, true, false) && loaded == kj::none);
   KJ_EXPECT(loadFailureRetryable(loaded, true, true));
   KJ_EXPECT(isCapacityError(KJ_ASSERT_NONNULL(loaded)));
+}
+
+// Whether a startup ended for the process's memory and not for the Worker's own
+// (IsolateLimits::startupEndedForProcess()), and what the load path makes of it through
+// loadFailureRetryable(), for a fetched source within its deadline. Each row's error is the one
+// the startup scope gives for that state: the limit error of the Worker's memory when its state is
+// MEMORY, the process-pressure error when only the startup cause is PROCESS_MEMORY, none otherwise.
+KJ_TEST("a startup that put the Worker over its own limit stays the Worker's failure under process pressure; one that ended for the process is retried as a capacity error") {
+  initializeV8();
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/startup-cause\","), nullptr, newGroup());
+  struct Row {
+    LimitCause state;
+    LimitCause startup;
+    bool pending;
+    kj::Maybe<LimitCause> error;
+    bool forProcess;
+  };
+  const Row rows[] = {
+    {LimitCause::MEMORY, LimitCause::PROCESS_MEMORY, false, LimitCause::MEMORY, false},
+    {LimitCause::NONE, LimitCause::PROCESS_MEMORY, false, LimitCause::PROCESS_MEMORY, true},
+    {LimitCause::NONE, LimitCause::NONE, true, kj::none, true},
+    {LimitCause::MEMORY, LimitCause::NONE, true, LimitCause::MEMORY, false},
+    {LimitCause::NONE, LimitCause::NONE, false, kj::none, false},
+  };
+  for (const auto& row: rows) {
+    const auto name = kj::str(unsigned(row.state), "/", unsigned(row.startup), "/", row.pending);
+    limits.memoryState->store(row.state);
+    limits.startupCause.store(row.startup);
+    limits.memory->pendingPressure.store(row.pending);
+    const bool forProcess = limits.startupEndedForProcess();
+    KJ_EXPECT(forProcess == row.forProcess, name, forProcess);
+    kj::Maybe<kj::Exception> error =
+        row.error.map([](LimitCause cause) { return limitException(cause); });
+    const auto before = error.map([](kj::Exception& e) { return kj::str(e.getDescription()); });
+    const bool retryable = loadFailureRetryable(error, true, forProcess, false);
+    KJ_EXPECT(retryable == row.forProcess, name, retryable);
+    if (row.forProcess) {
+      KJ_EXPECT(error != kj::none && isCapacityError(KJ_ASSERT_NONNULL(error)), name);
+    } else {
+      KJ_EXPECT((error == kj::none) == (before == kj::none), name);
+      KJ_IF_SOME(failure, error) {
+        KJ_EXPECT(!isCapacityError(failure), name);
+        KJ_EXPECT(failure.getDescription() == KJ_ASSERT_NONNULL(before), name,
+            failure.getDescription());
+      }
+    }
+  }
+  limits.memoryState->store(LimitCause::NONE);
+  limits.startupCause.store(LimitCause::NONE);
+  limits.memory->pendingPressure.store(false);
 }
 
 KJ_TEST("a refused isolate group lowers the process's resident limit to its residents") {
@@ -6541,8 +8568,9 @@ KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations"
       v8::Context::Scope context(lock.getContext());
       auto object = v8::Object::New(isolate);
       marker.weak.Reset(isolate, object);
-      marker.weak.SetWeak(&marker, [](const v8::WeakCallbackInfo<Marker>& info) {
-        auto& marker = *info.GetParameter();
+      // V8 calls a weak callback as a function of WeakCallbackInfo<void>.
+      marker.weak.SetWeak(static_cast<void*>(&marker), [](const v8::WeakCallbackInfo<void>& info) {
+        auto& marker = *static_cast<Marker*>(info.GetParameter());
         marker.weak.Reset();
         marker.collected = true;
       }, v8::WeakCallbackType::kParameter);
@@ -6745,6 +8773,588 @@ KJ_TEST("HTTP entry evidence comes from delivered requests, not canceled probes"
   KJ_EXPECT(text(row.get(), "target") == "caller@v1");
   KJ_EXPECT(text(row.get(), "entrypoint") == "default");
   KJ_EXPECT(text(row.get(), "callId") == "probe-7");
+}
+
+struct PackageModule {
+  kj::StringPtr name;
+  kj::StringPtr type;
+  kj::ArrayPtr<const kj::byte> content;
+};
+PackageModule packageModule(kj::StringPtr name, kj::StringPtr type, kj::StringPtr content) {
+  return {name, type, content.asBytes()};
+}
+
+kj::String jsonText(kj::StringPtr value) {
+  capnp::MallocMessageBuilder arena;
+  auto json = arena.initRoot<Json>();
+  json.setString(value);
+  return encode(json.asReader());
+}
+
+// A format v2 package: its manifest's hash and the package's text.
+struct Package {
+  kj::String contentHash;
+  kj::String text;
+};
+Package makePackage(kj::ArrayPtr<const PackageModule> modules) {
+  kj::Vector<kj::String> declarations, bodies;
+  for (auto& module: modules) {
+    auto hash = digest(module.content);
+    declarations.add(kj::str(R"({"name":")", module.name, R"(","type":")", module.type,
+        R"(","sha256":")", hash.c_str(), R"(","bytes":)", module.content.size(), "}"));
+    bodies.add(kj::str("\"", hash.c_str(), "\":", jsonText(kj::encodeBase64(module.content))));
+  }
+  auto manifest = kj::str(R"({"modules":[)", kj::strArray(declarations, ","), "]}");
+  return {kj::str(digest(manifest.asBytes()).c_str()),
+    kj::str(R"({"manifest":)", jsonText(manifest), R"(,"modules":{)", kj::strArray(bodies, ","),
+        "}}")};
+}
+
+// The response to one call through an ordinary invocation, or the exception that ended the call.
+struct CallOutcome {
+  uint status = 0;
+  kj::String body;
+  kj::Maybe<kj::String> error;
+
+  bool endedBy(kj::StringPtr code) const {
+    KJ_IF_SOME(description, error) {
+      return description.contains(code);
+    }
+    return status == 503 && body.contains(code);
+  }
+};
+
+// A threaded server whose source service serves one package, called through ordinary invocations
+// (the trial load among them) of a Worker named test/registry.
+class PackageServer {
+ public:
+  // `fields` are further descriptor fields, each followed by a comma.
+  PackageServer(kj::ArrayPtr<const PackageModule> modules, kj::String fields,
+      kj::StringPtr rootPlan = R"({"kind":"tenant","namespaces":[]})"_kj)
+      : package(makePackage(modules)),
+        fields(kj::mv(fields)),
+        rootPlan(rootPlan),
+        sourceService(*state.headers,
+            kj::str(R"({"workerId":"test/registry","versionId":"v1","contentHash":")",
+                package.contentHash, R"(","source":)", jsonText(package.text), "}")),
+        listener(state.io.provider->getNetwork()
+                .parseAddress("127.0.0.1", 0)
+                .wait(state.io.waitScope)
+                ->listen()),
+        sourceServer(state.io.provider->getTimer(), *state.headers, sourceService),
+        listening(sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr)),
+        address(kj::str("127.0.0.1:", listener->getPort())),
+        server(1, address.cStr(), "", -1, {}, {}, &initializeV8()),
+        background(state.errors) {}
+
+  kj::String descriptor(bool trial = false) {
+    return kj::str(R"({"workerId":"test/registry","versionId":"v1","format":"v2",)",
+        R"("definitionHash":")", package.contentHash, R"(","invocationId":"call-)", ++calls,
+        R"(","processId":"process","processGeneration":1,"lease":null,)",
+        R"("dispatchReceipt":"0123456789abcdef0123456789abcdef","mainModule":"index.js",)", fields,
+        trial ? R"("trial":true,)" : "", R"("contentHash":")", package.contentHash,
+        R"(","rootPlan":)", rootPlan,
+        R"(,"rootSelection":{"kind":"plain","dispatchChecked":true}})");
+  }
+
+  CallOutcome call(kj::StringPtr url, bool trial = false) {
+    CallOutcome outcome;
+    KJ_IF_SOME(error, kj::runCatchingExceptions([&] {
+      Invocation invocation(server, state, background, descriptor(trial), Frankenvalue(), {},
+          kj::none);
+      auto client = kj::newHttpClient(invocation);
+      auto response = client->request(kj::HttpMethod::GET, url, kj::HttpHeaders(*state.headers))
+                          .response.wait(state.io.waitScope);
+      outcome.status = response.statusCode;
+      outcome.body = response.body->readAllText().wait(state.io.waitScope);
+    })) {
+      outcome.error = kj::str(error.getDescription());
+    }
+    return outcome;
+  }
+
+  // The trial load's report.
+  kj::String trial() {
+    auto outcome = call("http://test/trial"_kj, true);
+    KJ_REQUIRE(outcome.error == kj::none && outcome.status == 200, outcome.status, outcome.error);
+    return kj::mv(outcome.body);
+  }
+
+  // The body of a call that succeeds.
+  kj::String get(kj::StringPtr url = "http://test/"_kj) {
+    auto outcome = call(url);
+    KJ_REQUIRE(outcome.error == kj::none && outcome.status == 200, outcome.status, outcome.body,
+        outcome.error);
+    return kj::mv(outcome.body);
+  }
+
+  struct SourceService final: kj::HttpService {
+    SourceService(const kj::HttpHeaderTable& headers, kj::String reply)
+        : headers(headers),
+          reply(kj::mv(reply)) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      KJ_REQUIRE(method == kj::HttpMethod::GET && url.contains("/v1/source?"), url);
+      ++fetches;
+      auto output = response.send(200, "OK", kj::HttpHeaders(headers), reply.size());
+      co_await output->write(reply.asBytes());
+    }
+    const kj::HttpHeaderTable& headers;
+    kj::String reply;
+    uint fetches = 0;
+  };
+
+  ThreadState state;
+  Package package;
+  kj::String fields;
+  kj::StringPtr rootPlan;
+  SourceService sourceService;
+  kj::Own<kj::ConnectionReceiver> listener;
+  kj::HttpServer sourceServer;
+  kj::Promise<void> listening;
+  kj::String address;
+  ThreadedServer server;
+  kj::TaskSet background;
+  uint calls = 0;
+};
+
+// Loads `modules` on each selection, checks that the trial load accepts the Worker, and expects
+// the main module's answer to a GET to be the registry's name, a colon and `expected`.
+void expectServes(kj::ArrayPtr<const PackageModule> modules, kj::StringPtr expected,
+    kj::ArrayPtr<const kj::StringPtr> flags = nullptr) {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    auto report = worker.trial();
+    KJ_EXPECT(report.startsWith(R"({"ok":true,)"), report);
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":", expected));
+  }
+}
+
+KJ_TEST("an ES module Worker loads and serves on the registry its date and flags select") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "export default { fetch() { return new Response(registry + ':esm'); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  expectServes(modules, "esm");
+}
+
+KJ_TEST("a CommonJS module and its require() load on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import lib from './lib.cjs';\n",
+      "export default { fetch() { return new Response(registry + ':' + lib.kind + ':' + lib.inner); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("lib.cjs", "cjs", "module.exports = { kind: 'cjs', inner: require('./inner.cjs').value };"),
+    packageModule("inner.cjs", "cjs", "exports.value = 'inner';")};
+  expectServes(modules, "cjs:inner");
+}
+
+KJ_TEST("a text module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import note from './note.txt';\n",
+      "export default { fetch() { return new Response(registry + ':' + typeof note + ':' + note); } };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("note.txt", "text", "plain text")};
+  expectServes(modules, "string:plain text");
+}
+
+KJ_TEST("a data module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import blob from './blob.bin';\n",
+      "export default { fetch() {\n",
+      "  return new Response(registry + ':' + (blob instanceof ArrayBuffer) + ':' + new Uint8Array(blob).join(','));\n",
+      "} };");
+  const kj::byte blob[] = {1, 2, 3, 250};
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), {"blob.bin"_kj, "data"_kj, kj::arrayPtr(blob)}};
+  expectServes(modules, "true:1,2,3,250");
+}
+
+KJ_TEST("a JSON module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import conf from './conf.json';\n",
+      "export default { fetch() { return new Response(registry + ':' + JSON.stringify(conf)); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("conf.json", "json", R"({ "answer": 42, "list": [1, "two"] })")};
+  expectServes(modules, R"({"answer":42,"list":[1,"two"]})");
+}
+
+// A module of one function, add(a, b), that returns a + b.
+constexpr kj::byte ADD_WASM[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01,
+  0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64,
+  0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b};
+
+KJ_TEST("a WebAssembly module loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import add from './add.wasm';\n",
+      "export default { fetch() {\n",
+      "  const instance = new WebAssembly.Instance(add);\n",
+      "  return new Response(registry + ':' + (add instanceof WebAssembly.Module) + ':' + instance.exports.add(2, 3));\n",
+      "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), {"add.wasm"_kj, "wasm"_kj, kj::arrayPtr(ADD_WASM)}};
+  expectServes(modules, "true:5");
+}
+
+KJ_TEST("a dynamic import() loads a module once on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  const late = await import('./late.js');\n",
+      "  return new Response(registry + ':' + late.value + ':' + late.count());\n", "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("late.js", "esm", "let calls = 0; export const value = 'late'; export function count() { return ++calls; }")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":late:1"));
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":late:2"));
+  }
+}
+
+// Module URLs under the new registry: the bundle's base is file:///bundle/, so a module's
+// import.meta.url is that base and its name. A Worker does not see its modules as files on either
+// registry.
+KJ_TEST("import.meta.url is the module's URL under file:///bundle/ on the new registry only") {
+  auto index = kj::str(REGISTRY_PROBE, "import fs from 'node:fs';\n",
+      "import { url as innerUrl } from './sub/inner.js';\n",
+      "export default { fetch() {\n",
+      "  const meta = import.meta;\n",
+      "  return new Response(registry + ':' + JSON.stringify({ url: meta.url, inner: innerUrl,\n",
+      "    main: meta.main, filename: meta.filename, dirname: meta.dirname,\n",
+      "    resolved: typeof meta.resolve === 'function' ? meta.resolve('./other.js') : null,\n",
+      "    file: fs.existsSync('/bundle/index.js'), innerFile: fs.existsSync('/bundle/sub/inner.js') }));\n",
+      "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("sub/inner.js", "esm", "export const url = import.meta.url;")};
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    auto body = worker.get();
+    if (selection.newRegistry) {
+      KJ_EXPECT(body == R"(new:{"url":"file:///bundle/index.js","inner":"file:///bundle/sub/inner.js",)"
+                        R"("main":true,"filename":"/bundle/index.js","dirname":"/bundle",)"
+                        R"("resolved":"file:///bundle/other.js","file":false,"innerFile":false})", body);
+    } else {
+      KJ_EXPECT(body == R"(legacy:{"resolved":null,"file":false,"innerFile":false})", body);
+    }
+  }
+}
+
+// What a Worker sees differently on the two registries besides import.meta: a query string makes
+// a separate instance of a module on the new registry, and a module that is not there fails with
+// different text.
+KJ_TEST("the registries differ in query specifiers and in the text of a missing module") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  const plain = await import('./late.js');\n",
+      "  let query;\n",
+      "  try { query = (await import('./late.js?copy')) === plain ? 'same' : 'separate'; }\n",
+      "  catch (e) { query = e.message; }\n",
+      "  let missing;\n",
+      "  try { await import('./missing.js'); missing = 'found'; } catch (e) { missing = e.message; }\n",
+      "  return new Response(registry + '|' + query + '|' + missing);\n", "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("late.js", "esm", "export const value = 'late';")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    auto body = worker.get();
+    if (selection.newRegistry) {
+      KJ_EXPECT(body == "new|separate|Module not found: file:///bundle/missing.js", body);
+    } else {
+      KJ_EXPECT(body == "legacy|No such module \"late.js?copy\".|No such module \"missing.js\".", body);
+    }
+  }
+}
+
+// A package that the new registry cannot be built from is the Worker's own load failure, at the
+// package stage, not retried. The legacy registry reports the same package at evaluation.
+KJ_TEST("two modules with one name fail the load at the package stage on the new registry") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default { fetch() { return new Response('unused'); } };"),
+    packageModule("dup.js", "esm", "export default 1;"),
+    packageModule("dup.js", "esm", "export default 2;")};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    for (uint attempt = 0; attempt < 2; ++attempt) {
+      auto report = worker.trial();
+      if (selection.newRegistry) {
+        KJ_EXPECT(report == R"({"ok":false,"stage":"code","codeStage":"package","name":"Error",)"
+                            R"("message":"Module \"file:///bundle/dup.js\" already added to bundle"})",
+            report);
+      } else {
+        KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                            R"("message":"Uncaught Error: Module \"dup.js\" already added to bundle"})",
+            report);
+      }
+    }
+    KJ_EXPECT(worker.sourceService.fetches == 1);
+    KJ_EXPECT(worker.server.isolateCreationAttempts.load() == 1);
+  }
+}
+
+// Each isolate copy of a Worker loads separately: it builds its own registry and has its own
+// module state.
+KJ_TEST("two isolate copies of a Worker each build a registry and keep their own module state") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "let calls = 0;\n",
+      "export default { fetch() { return new Response(registry + ':' + ++calls); } };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection));
+    JsonDoc descriptor(worker.descriptor());
+    const auto route = ordinaryRouteKey(descriptor.get());
+    struct Copy {
+      std::string key;
+      std::shared_ptr<Slot> resident;
+      std::atomic<bool> loaded{false};
+    } copies[2];
+    copies[0].key = route + "/1";
+    copies[1].key = route + "/2";
+    auto use = [&](Copy& copy) {
+      worker.state.ordinaryCopy = copy.key;
+      worker.state.ordinaryResident = &copy.resident;
+      worker.state.ordinaryLoaded = &copy.loaded;
+    };
+    auto name = registryName(selection);
+    use(copies[0]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1"));
+    KJ_EXPECT(worker.get() == kj::str(name, ":2"));
+    use(copies[1]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1"));
+    use(copies[0]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":3"));
+    KJ_EXPECT(worker.server.compilations.load() == 2);
+    KJ_REQUIRE(copies[0].resident != nullptr && copies[1].resident != nullptr);
+    KJ_EXPECT(copies[0].resident != copies[1].resident);
+    worker.state.ordinaryResident = nullptr;
+    worker.state.ordinaryLoaded = nullptr;
+  }
+}
+
+// A Worker binds a D1 database through a wrapped binding whose module is a built-in one.
+KJ_TEST("a wrapped D1 binding loads on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { fetch(request, env) {\n",
+      "  return new Response(registry + ':' + typeof env.DB.prepare + ':' + typeof env.DB.batch);\n",
+      "} };");
+  PackageModule modules[] = {packageModule("index.js", "esm", index)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection),
+        R"({"kind":"tenant","namespaces":[],"durableObjects":[{"metadata":{"binding":"DB","database":"main"}}]})"_kj);
+    KJ_EXPECT(worker.get() == kj::str(registryName(selection), ":function:function"));
+  }
+}
+
+// About 1e9 additions: far more CPU than the limits below allow, and still a loop that ends, so
+// a top level that no limit stops finishes and the tests below see it finish.
+constexpr auto SPIN_TOP_LEVEL =
+    "let sum = 0;\n"
+    "for (let i = 0; i < 10000; i++) for (let j = 0; j < 100000; j++) sum = (sum + j) | 0;\n"
+    "export const spun = sum;\n"_kj;
+
+// On the new registry a dynamic import() runs the imported module's top level inside the calling
+// request, with no CPU scope of its own, so the request's CPU limit ends it and the request cannot
+// catch that. On the legacy registry the import has a CPU scope of its own, whose end the request
+// sees as a rejected import.
+KJ_TEST("on the new registry the request's CPU limit ends a dynamically imported top level") {
+  auto index = kj::str(REGISTRY_PROBE, "export default { async fetch() {\n",
+      "  try { await import('./spin.js'); return new Response(registry + ':imported'); }\n",
+      "  catch (e) { return new Response(registry + ':caught'); }\n", "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("spin.js", "esm", SPIN_TOP_LEVEL)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    if (!selection.newRegistry) continue;
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("cpuLimitMs":100,)"));
+    KJ_EXPECT(worker.trial().startsWith(R"({"ok":true,)"));
+    auto outcome = worker.call("http://test/"_kj);
+    KJ_EXPECT(outcome.endedBy("CPU_LIMIT_EXCEEDED"), outcome.status, outcome.body, outcome.error);
+    KJ_EXPECT(!outcome.body.contains("caught") && !outcome.body.contains("imported"), outcome.body);
+  }
+}
+
+// A statically imported module's top level runs at startup on both registries, under the startup
+// CPU limit: the load fails.
+KJ_TEST("the startup CPU limit ends a statically imported top level on both registries") {
+  auto index = kj::str("import { spun } from './spin.js';\n",
+      "export default { fetch() { return new Response('loaded:' + spun); } };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index), packageModule("spin.js", "esm", SPIN_TOP_LEVEL)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("cpuLimitMs":100,)"));
+    auto report = worker.trial();
+    KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                        R"("message":"Error: CPU_LIMIT_EXCEEDED"})", report);
+  }
+}
+
+// A package whose module source cannot fit in the Worker's whole memory limit fails its trial load
+// with a named load error.
+KJ_TEST("a module source larger than the Worker's memory limit fails the trial load by name") {
+  auto source = kj::heapString(40u << 20);
+  memset(source.begin(), ' ', source.size());
+  memcpy(source.begin(), "//", 2);
+  auto end = "\nexport default {};"_kj;
+  memcpy(source.end() - end.size(), end.begin(), end.size());
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection), R"("memoryLimitMiB":32,)"));
+    auto report = worker.trial();
+    KJ_EXPECT(report == R"({"ok":false,"stage":"evaluation","codeStage":"","name":"Error",)"
+                        R"("message":"Error: MEMORY_LIMIT_EXCEEDED"})", report);
+  }
+}
+
+// The server gives no isolate a code-cache store, and builds the new registry without bundle
+// code-cache keys: on either registry, a Worker's modules are compiled from source in each isolate.
+KJ_TEST("neither registry has a code cache for a Worker's modules") {
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    Reporter reporter;
+    JsonDoc descriptor(kj::str("{", compatibilityFields(selection), R"("memoryLimitMiB":128})"));
+    auto flags = compileTenantFlags(slot, descriptor.get(), reporter);
+    capnp::MallocMessageBuilder message;
+    auto config = message.initRoot<server::config::Worker>();
+    auto module = config.initModules(1)[0];
+    module.setName("index.js");
+    module.setEsModule("export default {};");
+    auto source = server::WorkerdApi::extractSource("test", config, flags.asReader(), reporter);
+    reporter.requireValid();
+    static const api::pyodide::PythonConfig python{
+      .createSnapshot = false, .createBaselineSnapshot = false};
+    auto base = KJ_ASSERT_NONNULL(jsg::Url::tryParse("file:///bundle/"_kj));
+    auto registry =
+        ThreadedServer::buildModuleRegistry(slot, source, flags.asReader(), python, base);
+    KJ_IF_SOME(built, registry) {
+      KJ_EXPECT(selection.newRegistry);
+      KJ_EXPECT(built->getBundleCodeCacheKeys().size() == 0);
+    } else {
+      KJ_EXPECT(!selection.newRegistry);
+    }
+
+    Slot loaded;
+    KJ_REQUIRE(loadModule(server, loaded, "export default {};"_kj, selection) == kj::none);
+    auto& worker = *KJ_ASSERT_NONNULL(loaded.worker);
+    worker.runInLockScope(Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+      KJ_EXPECT(jsg::IsolateBase::from(lock.getIsolate()).tryGetCodeCache() == kj::none);
+    });
+  }
+}
+
+// On the new registry a module's source is copied into the isolate through the Worker's string
+// allocator when the module is compiled, so it is in the Worker's count, and in its process
+// reservation, once the Worker has loaded. The legacy registry compiles it from a string on the
+// isolate's heap.
+KJ_TEST("on the new registry a loaded module's source is charged to the Worker") {
+  auto source = kj::heapString(1u << 20);
+  memset(source.begin(), ' ', source.size());
+  memcpy(source.begin(), "//", 2);
+  auto end = "\nexport default {};"_kj;
+  memcpy(source.end() - end.size(), end.begin(), end.size());
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+    Slot slot;
+    KJ_REQUIRE(loadModule(server, slot, source, selection) == kj::none);
+    const auto external = slot.limits->memory->external.load();
+    if (selection.newRegistry) {
+      KJ_EXPECT(external >= source.size(), external);
+      KJ_EXPECT(slot.reservation->ownedExternal >= source.size(), slot.reservation->ownedExternal);
+    } else {
+      KJ_EXPECT(external < source.size(), external);
+    }
+  }
+}
+
+// A durable process loads a Worker's Durable Object class through the same compiler: the class
+// loads and keeps its state on both registries.
+KJ_TEST("a Durable Object class loads in a durable home on both registries") {
+  auto index = kj::str(REGISTRY_PROBE, "import { DurableObject } from 'cloudflare:workers';\n",
+      "import { label } from './label.js';\n",
+      "export class Store extends DurableObject {\n",
+      "  deliveries = 0;\n",
+      "  fetch() { return new Response(registry + ':' + label + ':' + ++this.deliveries); }\n",
+      "}\n",
+      "export default { fetch() { return new Response('unused'); } };\n");
+  PackageModule modules[] = {packageModule("index.js", "esm", index),
+    packageModule("label.js", "esm", "export const label = 'store';")};
+  auto package = makePackage(modules);
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // server alive until that loop and all of its queued callbacks have been destroyed.
+    std::unique_ptr<ThreadedServer> serverStorage;
+    ThreadState state;
+    state.durableHome = 1;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    PackageServer::SourceService sourceService(*state.headers,
+        kj::str(R"({"workerId":"test/registry-durable","versionId":"v1","contentHash":")",
+            package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+    auto listener =
+        state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+      kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    auto home = std::make_unique<ThreadedServer::Thread>();
+    kj::AutoCloseFd homeWake(home->wake);
+    home->homeId = 1;
+    home->home.emplace();
+    server.durableHomes.emplace(1, std::move(home));
+
+    const auto namespaceId = digest("registry-namespace"_kj.asBytes());
+    const auto objectId = digest("registry-object"_kj.asBytes());
+    const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+    threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    auto compatibility = compatibilityFields(selection);
+    auto open = [&](uint64_t sequence) {
+      auto invocation = kj::str("registry-", sequence);
+      auto request = session.openRequest();
+      auto attempt = request.initAttempt();
+      endpoint.write(attempt.initEndpoint());
+      attempt.setInvocationId(invocation);
+      attempt.setSequence(sequence);
+      request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
+          R"(","workerId":"test/registry-durable","versionId":"v1","format":"v2","mainModule":"index.js",)",
+          compatibility, R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
+          package.contentHash, R"(","processId":"d0","processGeneration":1,"contentHash":")",
+          package.contentHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+          "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
+          R"(","objectId":")", objectId.c_str(), R"(","dataEpoch":"1"},
+          "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+          R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)",
+          namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+          "definition":"definition","className":"Store","invocationId":")", invocation,
+          R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    };
+    for (uint64_t sequence: {1, 2}) {
+      {
+        auto reply = open(sequence);
+        const auto result = reply.getResult();
+        KJ_REQUIRE(result.isPrepared());
+        auto dispatcher = result.getPrepared().getDispatcher();
+        auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+        auto http = state.http.capnpToKj(kj::mv(service));
+        auto client = kj::newHttpClient(*http);
+        auto call = client->request(
+            kj::HttpMethod::GET, "http://test/object", kj::HttpHeaders(*state.headers));
+        auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+        KJ_EXPECT(response.statusCode == 200);
+        KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) ==
+            kj::str(registryName(selection), ":store:", sequence));
+      }
+      wait.poll();
+    }
+    KJ_EXPECT(sourceService.fetches == 1);
+  }
 }
 
 }  // namespace

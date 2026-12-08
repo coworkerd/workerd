@@ -611,8 +611,10 @@ class ExternalStringAllocator {
  public:
   virtual ~ExternalStringAllocator() = default;
 
+  // Returns `size` bytes for the characters of one string, or null if it refuses them.
   virtual void* allocate(size_t size) = 0;
-  virtual void deallocate(void* ptr) = 0;
+  // Takes back a buffer from allocate(), with the size it was allocated with.
+  virtual void deallocate(void* ptr, size_t size) = 0;
 };
 
 // Returns a singleton DefaultExternalStringAllocator.
@@ -686,7 +688,8 @@ v8::Local<v8::String> newExternalString(Lock& js, StaticExternalStringSource buf
 v8::Local<v8::String> newExternalString(Lock& js, const ExternalStringSource& buf);
 
 // Copies `buf` into a buffer from the isolate's ExternalStringAllocator and returns an external
-// string over it. The buffer is freed when V8 disposes of the string.
+// string over it. The buffer is freed when V8 disposes of the string. Throws a RangeError if the
+// allocator refuses the buffer.
 v8::Local<v8::String> copyToExternalOneByteString(Lock& js, kj::ArrayPtr<const char> buf);
 v8::Local<v8::String> copyToExternalTwoByteString(Lock& js, kj::ArrayPtr<const uint16_t> buf);
 

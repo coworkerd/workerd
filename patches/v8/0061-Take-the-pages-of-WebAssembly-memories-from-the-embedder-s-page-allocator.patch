@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Take the pages of WebAssembly memories from the embedder's
+ page allocator
+
+An ArrayBuffer::Allocator can return a page allocator of its own, through
+which the buffers that JavaScript resizes in place reserve, commit and free
+their pages, so that the embedder sees, and may refuse, each commit. A
+WebAssembly memory takes its pages from that page allocator in the same
+cases. Its guard regions, if any, are reserved, never committed. The memory
+records the page allocator, and the allocator if the isolate holds it
+through a shared pointer, in fields of its own, since a shared memory
+keeps its shared data where a buffer records the allocator.
+
+A commit that the embedder's page allocator refuses gets one round of
+garbage collection and retry, in a growth as in the allocation of a
+memory. In a growth the collection runs without the memory's grow mutex,
+and each attempt reads the memory's length again. A commit still refused
+fails the operation: a growth takes no copy to new pages, and an
+allocation tries no smaller maximum (one whose reservation fails still
+does). memory.grow then returns -1, and WebAssembly.Memory.prototype.grow
+and the WebAssembly.Memory constructor throw a RangeError. Without a page
+allocator of the embedder's, V8's page allocator holds a memory's pages.
+---
+ include/v8-array-buffer.h                     |  12 +-
+ src/objects/backing-store.cc                  | 131 +++++++++-----
+ src/objects/backing-store.h                   |  25 ++-
+ src/wasm/wasm-objects.cc                      |  13 +-
+ .../unittests/api/v8-array-buffer-unittest.cc | 167 +++++++++++++++++-
+ 5 files changed, 285 insertions(+), 63 deletions(-)
+
+diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
+index 4a2ebf7..68f9ad4 100644
+--- a/include/v8-array-buffer.h
++++ b/include/v8-array-buffer.h
+@@ -306,11 +306,13 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
+      * An Allocator may instead return a page allocator of its own, for example
+      * to account for the memory of an isolate. ArrayBuffers that JavaScript
+      * resizes in place (resizable ArrayBuffers and growable
+-     * SharedArrayBuffers, not WebAssembly memories) then reserve, commit and
+-     * free their pages through it, so it sees each commit as JavaScript grows
+-     * such a buffer, and may refuse it: the resize then fails with a
+-     * RangeError. With the sandbox, its pages must lie inside the sandbox of
+-     * the isolate group.
++     * SharedArrayBuffers) and WebAssembly memories then reserve, commit and
++     * free their pages through it, so it sees each commit as such a buffer or
++     * memory grows, and may refuse it: the resize then fails with a
++     * RangeError, and the growth of a WebAssembly memory fails (memory.grow
++     * returns -1, WebAssembly.Memory.prototype.grow throws a RangeError). A
++     * WebAssembly memory's guard regions are reserved, never committed. With
++     * the sandbox, its pages must lie inside the sandbox of the isolate group.
+      */
+     virtual PageAllocator* GetPageAllocator() { return nullptr; }
+ 
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+index e898bb0..4e8fa94 100644
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -312,7 +312,7 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     Isolate* isolate, size_t byte_length, size_t max_byte_length,
+     size_t page_size, size_t initial_pages, size_t maximum_pages,
+     WasmMemoryFlag wasm_memory, SharedFlag shared,
+-    HasGuardRegions has_guard_regions) {
++    HasGuardRegions has_guard_regions, bool* commit_refused) {
+   // Enforce engine limitation on the maximum number of pages.
+   if (maximum_pages > std::numeric_limits<size_t>::max() / page_size) {
+     return nullptr;
+@@ -372,13 +372,13 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+ #else
+   PageAllocator* page_allocator = GetPlatformPageAllocator();
+ #endif
+-  // A buffer that JavaScript resizes in place takes its pages from the page
+-  // allocator of the embedder's ArrayBuffer::Allocator when that is not the
+-  // one V8 would use. The embedder then sees each commit and release of the
+-  // buffer's pages, and can refuse a commit, which fails like any failed
+-  // commit. Wasm memories keep V8's page allocator.
++  // A buffer that JavaScript resizes in place, and a Wasm memory, take their
++  // pages from the page allocator of the embedder's ArrayBuffer::Allocator
++  // when that is not the one V8 would use. The embedder then sees each commit
++  // and release of the pages, and can refuse a commit, which fails like any
++  // failed commit. Guard regions are reserved, never committed.
+   PageAllocator* embedder_page_allocator = nullptr;
+-  if (!is_wasm_memory && isolate != nullptr) {
++  if (isolate != nullptr) {
+     embedder_page_allocator =
+         isolate->array_buffer_allocator()->GetPageAllocator();
+     if (embedder_page_allocator == page_allocator) {
+@@ -426,6 +426,9 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     TRACE_BS("BSw:try   failed to set permissions (%p, %zu)\n", buffer_start,
+              committed_byte_length);
+     FreePages(page_allocator, allocation_base, reservation_size);
++    if (commit_refused != nullptr) {
++      *commit_refused = embedder_page_allocator != nullptr;
++    }
+     // SetPermissions put us over the process memory limit.
+     // We return an empty result so that the caller can throw an exception.
+     return {};
+@@ -448,10 +451,17 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     result->set_page_allocator(page_allocator_shared_ptr);
+   }
+ #endif
+-  // Through the allocator, GetEmbedderPageAllocator() finds the page
+-  // allocator for later commits and for the release of the pages.
++  // GetEmbedderPageAllocator() finds the page allocator for later commits and
++  // for the release of the pages: through the allocator, or for a Wasm memory
++  // in a field of its own.
+   if (embedder_page_allocator != nullptr) {
+-    result->SetAllocatorFromIsolate(isolate);
++    if (is_wasm_memory) {
++      result->wasm_memory_page_allocator_ = embedder_page_allocator;
++      result->wasm_memory_allocator_shared_ =
++          isolate->array_buffer_allocator_shared();
++    } else {
++      result->SetAllocatorFromIsolate(isolate);
++    }
+   }
+ 
+   TRACE_BS(
+@@ -484,12 +494,19 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+       (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
+        (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling))};
+ 
++  // A commit of the initial pages that the embedder's page allocator refuses
++  // gets one round of garbage collection and retry; if it is still refused,
++  // the allocation fails and tries no smaller maximum. A reservation that
++  // fails tries smaller maxima.
++  bool commit_refused = false;
+   auto TryAllocate = [isolate, initial_pages, wasm_memory, shared,
+-                      has_guard_regions](size_t maximum_pages) {
++                      has_guard_regions,
++                      &commit_refused](size_t maximum_pages) {
+     auto result = TryAllocateAndPartiallyCommitMemory(
+         isolate, initial_pages * wasm::kWasmPageSize,
+         maximum_pages * wasm::kWasmPageSize, wasm::kWasmPageSize, initial_pages,
+-        maximum_pages, wasm_memory, shared, has_guard_regions);
++        maximum_pages, wasm_memory, shared, has_guard_regions,
++        &commit_refused);
+     if (result && shared) {
+       result->type_specific_data_.shared_wasm_memory_data =
+           new SharedWasmMemoryData();
+@@ -498,7 +515,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+   };
+   auto backing_store = TryAllocate(maximum_pages);
+ 
+-  if (!backing_store &&
++  if (!backing_store && !commit_refused &&
+       !has_guard_regions &&  // With guard regions we always reserved a fixed
+                              // number of pages.
+       maximum_pages - initial_pages >= 4) {
+@@ -509,7 +526,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+ 
+     for (size_t reduced_maximum_pages : sizes) {
+       backing_store = TryAllocate(reduced_maximum_pages);
+-      if (backing_store) break;
++      if (backing_store || commit_refused) break;
+     }
+   }
+ 
+@@ -554,10 +571,9 @@ std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(
+ 
+ // Try to grow the size of a wasm memory in place, without realloc + copy.
+ // Returns the previous number of pages on success.
+-std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+-                                                          size_t delta_pages,
+-                                                          size_t max_pages,
+-                                                          GrowMode mode) {
++std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(
++    Isolate* isolate, size_t delta_pages, size_t max_pages, GrowMode mode,
++    bool* commit_refused) {
+   // This function grows wasm memory by
+   // * changing the permissions of additional {delta_pages} pages to kReadWrite;
+   // * increment {byte_length_};
+@@ -585,37 +601,66 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+   DCHECK(is_wasm_memory());
+   max_pages = std::min(max_pages, byte_capacity_ / wasm::kWasmPageSize);
+ 
+-  std::optional<base::MutexGuard> mutex_guard;
+-  if (is_shared()) {
+-    mutex_guard.emplace(&get_shared_wasm_memory_data()->grow_mutex_);
+-  }
++  // The embedder's page allocator, if it holds the pages, may refuse a commit
++  // while garbage holds what it allows: then collect garbage and try again
++  // once, as when the memory is allocated. The collection runs without
++  // {grow_mutex_} held, and each attempt reads {byte_length_} again. A commit
++  // still refused fails the growth and sets {*commit_refused}.
++  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  PageAllocator* page_allocator = embedder_page_allocator != nullptr
++                                      ? embedder_page_allocator
++                                      : GetPlatformPageAllocator();
++  std::optional<size_t> result;
++  // Returns false if the commit failed; otherwise sets {result} if the memory
++  // has the requested size.
++  auto try_grow = [&] {
++    std::optional<base::MutexGuard> mutex_guard;
++    if (is_shared()) {
++      mutex_guard.emplace(&get_shared_wasm_memory_data()->grow_mutex_);
++    }
+ 
+-  size_t old_length = byte_length_.load(std::memory_order_seq_cst);
+-  size_t current_pages = old_length / wasm::kWasmPageSize;
+-  DCHECK_LE(current_pages, max_pages);
++    size_t old_length = byte_length_.load(std::memory_order_seq_cst);
++    size_t current_pages = old_length / wasm::kWasmPageSize;
++    DCHECK_LE(current_pages, max_pages);
+ 
+-  // Check if we have exceeded the supplied maximum.
+-  if (mode == GrowMode::kGrowBy && delta_pages > max_pages - current_pages) {
+-    return {};
+-  }
+-  size_t new_pages =
+-      mode == GrowMode::kGrowTo ? delta_pages : current_pages + delta_pages;
+-  if (new_pages <= current_pages) return {current_pages};
+-  if (new_pages > max_pages) return {};
++    // Check if we have exceeded the supplied maximum.
++    if (mode == GrowMode::kGrowBy && delta_pages > max_pages - current_pages) {
++      return true;
++    }
++    size_t new_pages =
++        mode == GrowMode::kGrowTo ? delta_pages : current_pages + delta_pages;
++    if (new_pages <= current_pages) {
++      result = current_pages;
++      return true;
++    }
++    if (new_pages > max_pages) return true;
+ 
+-  size_t new_length = new_pages * wasm::kWasmPageSize;
++    size_t new_length = new_pages * wasm::kWasmPageSize;
+ 
+-  // Try to adjust the permissions on the memory.
+-  if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_, new_length,
+-                         PageAllocator::kReadWrite)) {
++    // Try to adjust the permissions on the memory.
++    if (!i::SetPermissions(page_allocator, buffer_start_, new_length,
++                           PageAllocator::kReadWrite)) {
++      return false;
++    }
++
++    byte_length_.store(new_length, std::memory_order_seq_cst);
++    result = current_pages;
++    return true;
++  };
++  if (!try_grow() &&
++      (embedder_page_allocator == nullptr || isolate == nullptr ||
++       !isolate->heap()->allocator()->RetryCustomAllocate(
++           try_grow, AllocationType::kOld,
++           GarbageCollectionReason::kAllocationFailure))) {
++    if (commit_refused != nullptr) {
++      *commit_refused = embedder_page_allocator != nullptr;
++    }
+     // This is a nondeterministic failure; mark as such in the WasmEngine (for
+     // differential fuzzing).
+     wasm::WasmEngine::set_had_nondeterminism();
+     return {};
+   }
+-
+-  byte_length_.store(new_length, std::memory_order_seq_cst);
+-  return {current_pages};
++  return result;
+ }
+ 
+ void BackingStore::BroadcastSharedWasmMemoryGrow(Isolate* isolate) const {
+@@ -836,8 +881,10 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
+ 
+ PageAllocator* BackingStore::GetEmbedderPageAllocator() {
+   // Only a buffer whose pages the embedder's page allocator holds records the
+-  // embedder's allocator (see TryAllocateAndPartiallyCommitMemory()).
+-  if (!is_resizable_by_js() || is_wasm_memory()) return nullptr;
++  // embedder's allocator, and a Wasm memory its page allocator (see
++  // TryAllocateAndPartiallyCommitMemory()).
++  if (is_wasm_memory()) return wasm_memory_page_allocator_;
++  if (!is_resizable_by_js()) return nullptr;
+   v8::ArrayBuffer::Allocator* allocator =
+       holds_shared_ptr_to_allocator()
+           ? type_specific_data_.v8_api_array_buffer_allocator_shared.get()
+diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
+index dea553c..0c532ef 100644
+--- a/src/objects/backing-store.h
++++ b/src/objects/backing-store.h
+@@ -82,12 +82,14 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   //
+   // If {isolate} is not null, initial failure to allocate the backing store may
+   // trigger GC, after which the allocation is retried. If {isolate} is null, no
+-  // GC will be triggered.
++  // GC will be triggered. If the embedder's page allocator still refuses to
++  // commit the initial pages, {*commit_refused} is set (if given).
+   static std::unique_ptr<BackingStore> TryAllocateAndPartiallyCommitMemory(
+       Isolate* isolate, size_t byte_length, size_t max_byte_length,
+       size_t page_size, size_t initial_pages, size_t maximum_pages,
+       WasmMemoryFlag wasm_memory, SharedFlag shared,
+-      HasGuardRegions has_guard_regions = HasGuardRegions{false});
++      HasGuardRegions has_guard_regions = HasGuardRegions{false},
++      bool* commit_refused = nullptr);
+ 
+   // Create a backing store that wraps existing allocated memory.
+   static std::unique_ptr<BackingStore> WrapAllocation(
+@@ -176,10 +178,13 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   // as fixed-length.
+   void MakeWasmMemoryResizableByJS(ResizableFlag resizable);
+ 
+-  // Attempt to grow this backing store in place.
++  // Attempt to grow this backing store in place. A commit that the
++  // embedder's page allocator refuses gets one round of garbage collection
++  // and retry; if it is still refused, the growth fails and {*commit_refused}
++  // is set (if given), and the caller takes no copy.
+   std::optional<size_t> GrowWasmMemoryInPlace(
+       Isolate* isolate, size_t delta_pages, size_t max_pages,
+-      GrowMode mode = GrowMode::kGrowBy);
++      GrowMode mode = GrowMode::kGrowBy, bool* commit_refused = nullptr);
+ 
+   // Allocate a new, larger, backing store for this Wasm memory and copy the
+   // contents of this backing store into it.
+@@ -260,8 +265,8 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   // Accessors for type-specific data.
+   v8::ArrayBuffer::Allocator* get_v8_api_array_buffer_allocator();
+   // The page allocator of the embedder's ArrayBuffer::Allocator if it holds
+-  // the pages of this buffer, which JavaScript resizes; nullptr if V8's own
+-  // page allocator holds them.
++  // the pages of this buffer, which JavaScript resizes, or of this Wasm
++  // memory; nullptr if V8's own page allocator holds them.
+   v8::PageAllocator* GetEmbedderPageAllocator();
+   SharedWasmMemoryData* get_shared_wasm_memory_data() const;
+ 
+@@ -312,6 +317,14 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   std::weak_ptr<v8::PageAllocator> page_allocator_;
+ #endif
+ 
++  // For a Wasm memory whose pages the page allocator of the embedder's
++  // ArrayBuffer::Allocator holds: that page allocator, and the allocator if
++  // the isolate holds it through a shared pointer, which keeps it alive until
++  // the pages are freed. Not in {type_specific_data_}, where a shared Wasm
++  // memory keeps its SharedWasmMemoryData.
++  v8::PageAllocator* wasm_memory_page_allocator_ = nullptr;
++  std::shared_ptr<v8::ArrayBuffer::Allocator> wasm_memory_allocator_shared_;
++
+   union TypeSpecificData {
+     TypeSpecificData() : v8_api_array_buffer_allocator(nullptr) {}
+     ~TypeSpecificData() {}
+diff --git a/src/wasm/wasm-objects.cc b/src/wasm/wasm-objects.cc
+index ce27abf..624ce32 100644
+--- a/src/wasm/wasm-objects.cc
++++ b/src/wasm/wasm-objects.cc
+@@ -1031,11 +1031,16 @@ int32_t WasmMemoryObject::Grow(Isolate* isolate,
+   const bool try_grow_in_place =
+       must_grow_in_place || !v8_flags.stress_wasm_memory_moving;
+ 
++  // A commit that the embedder's page allocator refused fails the growth
++  // (BackingStore::GrowWasmMemoryInPlace()): the memory takes no copy.
++  bool commit_refused = false;
+   std::optional<size_t> result_inplace =
+-      try_grow_in_place ? backing_store->GrowWasmMemoryInPlace(isolate, pages,
+-                                                               max_pages, mode)
+-                        : std::nullopt;
+-  if (must_grow_in_place && !result_inplace.has_value()) {
++      try_grow_in_place
++          ? backing_store->GrowWasmMemoryInPlace(isolate, pages, max_pages,
++                                                 mode, &commit_refused)
++          : std::nullopt;
++  if ((must_grow_in_place || commit_refused) &&
++      !result_inplace.has_value()) {
+     // There are different limits per platform, thus crash if the correctness
+     // fuzzer is running.
+     if (v8_flags.correctness_fuzzer_suppressions) {
+diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
+index 6e22bc1..82e1fea 100644
+--- a/test/unittests/api/v8-array-buffer-unittest.cc
++++ b/test/unittests/api/v8-array-buffer-unittest.cc
+@@ -17,6 +17,7 @@
+ #include "include/v8-script.h"
+ #include "src/objects/backing-store.h"
+ #include "src/utils/allocation.h"
++#include "test/common/flag-utils.h"
+ #include "test/unittests/test-utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
+@@ -89,6 +90,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+ 
+   size_t reserved() const { return reserved_; }
+   size_t committed() const { return committed_; }
++  size_t reservations() const { return reservations_; }
+   void set_commit_limit(size_t limit) { commit_limit_ = limit; }
+ 
+   size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
+@@ -102,7 +104,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+     EXPECT_EQ(kNoAccess, permissions);
+     void* result =
+         inner_->AllocatePages(address, length, alignment, permissions);
+-    if (result != nullptr) reserved_ += length;
++    if (result != nullptr) {
++      reserved_ += length;
++      ++reservations_;
++    }
+     return result;
+   }
+   bool FreePages(void* address, size_t length) override {
+@@ -131,6 +136,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+   PageAllocator* const inner_;
+   size_t reserved_ = 0;
+   size_t committed_ = 0;
++  size_t reservations_ = 0;
+   size_t commit_limit_ = std::numeric_limits<size_t>::max();
+ };
+ 
+@@ -199,17 +205,166 @@ TEST_F(ResizableArrayBufferPagesTest, TakesPagesFromTheEmbedderPageAllocator) {
+     pages.set_commit_limit(std::numeric_limits<size_t>::max());
+     run("rab.resize(" + p + " + 1);");
+     EXPECT_EQ(2 * page, pages.committed());
++  }
++  // The pages are freed through the embedder's page allocator.
++  isolate->Dispose();
++  EXPECT_EQ(0u, pages.reserved());
++}
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+-    // A Wasm memory keeps V8's page allocator.
+-    run("globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 2});");
+-    EXPECT_EQ(16 * page, pages.reserved());
+-#endif  // V8_ENABLE_WEBASSEMBLY
++// Lifts the commit limit of {pages} at each garbage collection while {lift}.
++struct LiftOnCollection {
++  CommitLimitingPageAllocator* pages;
++  bool lift = true;
++};
++
++void LiftCommitLimit(Isolate*, GCType, GCCallbackFlags, void* data) {
++  auto* lifting = static_cast<LiftOnCollection*>(data);
++  if (lifting->lift) {
++    lifting->pages->set_commit_limit(std::numeric_limits<size_t>::max());
++  }
++}
++
++TEST_F(ResizableArrayBufferPagesTest, TakesWasmMemoryPagesFromTheEmbedder) {
++  constexpr size_t kWasmPage = 64 * 1024;
++  for (bool shared : {false, true}) {
++    PageLimitingAllocator allocator;
++    CommitLimitingPageAllocator& pages = allocator.pages();
++    Isolate::CreateParams create_params;
++    create_params.array_buffer_allocator = &allocator;
++    Isolate* isolate = Isolate::New(create_params);
++    LiftOnCollection lifting{&pages};
++    isolate->AddGCPrologueCallback(LiftCommitLimit, &lifting);
++    {
++      Isolate::Scope isolate_scope(isolate);
++      HandleScope handle_scope(isolate);
++      Local<Context> context = Context::New(isolate);
++      Context::Scope context_scope(context);
++      auto run = [&](const std::string& source) {
++        return Script::Compile(context,
++                               String::NewFromUtf8(isolate, source.c_str())
++                                   .ToLocalChecked())
++            .ToLocalChecked()
++            ->Run(context)
++            .ToLocalChecked();
++      };
++      auto run_int = [&](const std::string& source) {
++        return run(source)->Int32Value(context).FromJust();
++      };
++      // A memory of up to 16 pages, and grow(n), which grows it by n pages in
++      // Wasm code and returns what memory.grow returns.
++      const std::string s = shared ? "true" : "false";
++      run("globalThis.memory = new WebAssembly.Memory({initial: 1, "
++          "maximum: 16, shared: " + s + "});"
++          "const limits = " + s + " ? [3, 1, 16] : [0, 1];"
++          "const imports = [1, 1, 109, 6, 109, 101, 109, 111, 114, 121, 2,"
++          "                 ...limits];"
++          "globalThis.grow = new WebAssembly.Instance(new WebAssembly.Module("
++          "    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1,"
++          "    127, 1, 127, 2, imports.length, ...imports, 3, 2, 1, 0, 7, 8,"
++          "    1, 4, 103, 114, 111, 119, 0, 0, 10, 8, 1, 6, 0, 32, 0, 64, 0,"
++          "    11])), {m: {memory}}).exports.grow;");
++      // The memory reserves at least its maximum and commits its length.
++      EXPECT_LE(16 * kWasmPage, pages.reserved());
++      EXPECT_EQ(kWasmPage, pages.committed());
++      EXPECT_EQ(1, run_int("memory.grow(1)"));
++      EXPECT_EQ(2 * kWasmPage, pages.committed());
++      EXPECT_EQ(2, run_int("grow(1)"));
++      EXPECT_EQ(3 * kWasmPage, pages.committed());
++
++      // A commit refused until a garbage collection succeeds after it.
++      pages.set_commit_limit(3 * kWasmPage);
++      EXPECT_EQ(3, run_int("memory.grow(1)"));
++      EXPECT_EQ(4 * kWasmPage, pages.committed());
++      pages.set_commit_limit(4 * kWasmPage);
++      EXPECT_EQ(4, run_int("grow(1)"));
++      EXPECT_EQ(5 * kWasmPage, pages.committed());
++
++      // A commit still refused after one round of collections fails the
++      // growth: the memory keeps its length and its pages, and takes no copy.
++      lifting.lift = false;
++      pages.set_commit_limit(5 * kWasmPage);
++      EXPECT_TRUE(run("try { memory.grow(1); false; } catch (e) {"
++                      "  e instanceof RangeError; }")
++                      ->IsTrue());
++      EXPECT_EQ(-1, run_int("grow(1)"));
++      EXPECT_EQ(5, run_int("memory.buffer.byteLength / 65536"));
++      EXPECT_EQ(5 * kWasmPage, pages.committed());
++
++      // A memory whose initial pages are still refused after one round of
++      // collections is not created, and tries no smaller maximum.
++      const size_t reservations = pages.reservations();
++      EXPECT_TRUE(run("try { new WebAssembly.Memory({initial: 6, maximum: 16,"
++                      " shared: " + s + "}); false; } catch (e) {"
++                      "  e instanceof RangeError; }")
++                      ->IsTrue());
++      EXPECT_EQ(reservations + 1, pages.reservations());
++    }
++    // The pages are freed through the embedder's page allocator.
++    isolate->Dispose();
++    EXPECT_EQ(0u, pages.reserved());
++  }
++}
++
++// A growth past a memory's reservation copies the memory into a new one; the
++// flag makes every growth of a non-shared memory copy. {pages} counts only the
++// length of the last commit, so the copy is read from its reservations.
++TEST_F(ResizableArrayBufferPagesTest, CopiesWasmMemoryIntoEmbedderPages) {
++  i::FlagScope<bool> moving(&i::v8_flags.stress_wasm_memory_moving, true);
++  constexpr size_t kWasmPage = 64 * 1024;
++  PageLimitingAllocator allocator;
++  CommitLimitingPageAllocator& pages = allocator.pages();
++  Isolate::CreateParams create_params;
++  create_params.array_buffer_allocator = &allocator;
++  Isolate* isolate = Isolate::New(create_params);
++  {
++    Isolate::Scope isolate_scope(isolate);
++    HandleScope handle_scope(isolate);
++    Local<Context> context = Context::New(isolate);
++    Context::Scope context_scope(context);
++    auto run = [&](const std::string& source) {
++      return Script::Compile(context,
++                             String::NewFromUtf8(isolate, source.c_str())
++                                 .ToLocalChecked())
++          .ToLocalChecked()
++          ->Run(context)
++          .ToLocalChecked();
++    };
++    auto run_int = [&](const std::string& source) {
++      return run(source)->Int32Value(context).FromJust();
++    };
++    run("globalThis.memory = new WebAssembly.Memory({initial: 2, "
++        "maximum: 16});");
++    const size_t reserved = pages.reserved();
++    EXPECT_LE(16 * kWasmPage, reserved);
++    EXPECT_EQ(2 * kWasmPage, pages.committed());
++    const size_t reservations = pages.reservations();
++
++    // A copy whose pages are still refused after one round of collections
++    // fails the growth, tries no smaller maximum and gives its reservation
++    // back; the memory keeps its length.
++    pages.set_commit_limit(2 * kWasmPage);
++    EXPECT_TRUE(run("try { memory.grow(1); false; } catch (e) {"
++                    "  e instanceof RangeError; }")
++                    ->IsTrue());
++    EXPECT_EQ(reservations + 1, pages.reservations());
++    EXPECT_EQ(reserved, pages.reserved());
++    EXPECT_EQ(2, run_int("memory.buffer.byteLength / 65536"));
++
++    // A copy takes its pages from the embedder's page allocator, and the old
++    // memory's pages go back to it.
++    pages.set_commit_limit(std::numeric_limits<size_t>::max());
++    EXPECT_EQ(2, run_int("memory.grow(1)"));
++    EXPECT_EQ(reservations + 2, pages.reservations());
++    isolate->LowMemoryNotification();
++    EXPECT_LE(3 * kWasmPage, pages.reserved());
++    EXPECT_LT(pages.reserved(), reserved);
++    EXPECT_EQ(3, run_int("memory.buffer.byteLength / 65536"));
+   }
+-  // The pages are freed through the embedder's page allocator.
+   isolate->Dispose();
+   EXPECT_EQ(0u, pages.reserved());
+ }
++#endif  // V8_ENABLE_WEBASSEMBLY
+ 
+ }  // namespace
+ }  // namespace v8
