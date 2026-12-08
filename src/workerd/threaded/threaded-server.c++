@@ -12459,6 +12459,11 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
     }
   }
 }
+
+// The autogates the server runs with: none, whether or not WORKERD_ALL_AUTOGATES is set.
+void initializeServerAutogates() {
+  util::Autogate::initAutogateNamesForTest({}, util::IgnoreAllAutogatesEnv(true));
+}
 }  // namespace
 }  // namespace workerd
 
@@ -12522,7 +12527,7 @@ int main(int argc, char **argv) {
     return 78;
   }
   signal(SIGPIPE, SIG_IGN);
-  util::Autogate::initAutogateNamesForTest({}, util::IgnoreAllAutogatesEnv(true));
+  initializeServerAutogates();
   setenv("COWORKERD_THREADED", "1", 1);
   const int listener = strtol(argv[1], nullptr, 10);
   const char *parentEnv = getenv("COWORKERD_PARENT_FD");
