@@ -102,10 +102,11 @@ fn array_buffer_new_zeroed_with_allocation_failure_skips_fill() {
     });
 }
 
-/// A store V8 cannot allocate fails the call with a `RangeError`, pending for the caller: an
-/// `ArrayBuffer` of `usize::MAX` bytes is longer than one can be. The isolate goes on.
+/// A length longer than V8 allows an `ArrayBuffer`, such as `usize::MAX`, gets no store: V8
+/// returns none without asking the allocator, and the call fails with a `RangeError`, pending for
+/// the caller. The isolate goes on.
 #[test]
-fn array_buffer_new_zeroed_that_cannot_be_allocated_is_a_range_error() {
+fn array_buffer_new_zeroed_longer_than_v8_allows_is_a_range_error() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
         let mut pending = false;
@@ -122,7 +123,10 @@ fn array_buffer_new_zeroed_that_cannot_be_allocated_is_a_range_error() {
         let description: String = ctx
             .eval(lock, "`${caught instanceof RangeError}:${caught.message}`")
             .unwrap();
-        assert_eq!(description, "true:Failed to allocate ArrayBuffer backing store");
+        assert_eq!(
+            description,
+            "true:Failed to allocate ArrayBuffer backing store"
+        );
 
         let buf = v8::ArrayBuffer::new(lock, &[7u8])?;
         assert_eq!(buf.as_slice(lock), &[7u8]);

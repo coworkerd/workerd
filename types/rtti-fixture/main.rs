@@ -99,7 +99,7 @@ impl Fixture {
         &self,
         lock: &mut jsg::Lock<'s>,
         bytes: &[u16],
-    ) -> jsg::v8::Local<'s, jsg::v8::Uint16Array> {
+    ) -> jsg::Result<jsg::v8::Local<'s, jsg::v8::Uint16Array>> {
         bytes.to_js_typed_array(lock)
     }
 

@@ -414,7 +414,16 @@ struct JsCapnpConverter {
 
           // In theory we could avoid a copy if we kept the response message in memory, but we
           // probably don't want to do that.
-          auto result = jsg::check(v8::ArrayBuffer::MaybeNew(js.v8Isolate, data.size()));
+          v8::Local<v8::ArrayBuffer> result;
+          if (!v8::ArrayBuffer::MaybeNew(js.v8Isolate, data.size()).ToLocal(&result)) {
+            // V8 throws nothing when it makes no store. An exception or a termination already
+            // pending stays as it is; otherwise the call fails with a RangeError, as
+            // jsg::Lock::allocBackingStore() does.
+            if (!js.v8Isolate->IsExecutionTerminating() && !js.v8Isolate->HasPendingException()) {
+              js.throwException(js.rangeError("Failed to allocate ArrayBuffer backing store"));
+            }
+            throw jsg::JsExceptionThrown();
+          }
           memcpy(result->GetBackingStore()->Data(), data.begin(), data.size());
 
           return result;

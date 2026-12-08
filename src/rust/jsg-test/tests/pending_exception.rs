@@ -150,6 +150,19 @@ impl Thrower {
         })
     }
 
+    /// Creates an `ArrayBuffer` longer than V8 allows, which gets no store. The bindings' helper
+    /// leaves the exception `first` threw pending in place of its `RangeError`.
+    #[jsg_method]
+    fn throw_then_create_too_long_array_buffer<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+        first: v8::Local<'s, v8::Value>,
+    ) -> jsg::Result<()> {
+        self.throw_then(lock, first, |lock| {
+            v8::ArrayBuffer::new_zeroed(lock, usize::MAX)
+        })
+    }
+
     /// Converts `value` with `Utf8Value`, whose `toString` must not run.
     #[jsg_method]
     fn throw_then_utf8_value<'s>(
@@ -255,6 +268,11 @@ fn throwing_a_dom_error_while_exception_pending_keeps_the_exception() {
 #[test]
 fn detaching_while_exception_pending_fails() {
     exception_survives("throwThenDetach(first)");
+}
+
+#[test]
+fn creating_a_too_long_array_buffer_while_exception_pending_keeps_the_exception() {
+    exception_survives("throwThenCreateTooLongArrayBuffer(first)");
 }
 
 #[test]
