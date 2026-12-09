@@ -11249,17 +11249,15 @@ public:
             co_return;
           }
           auto& home = *found->second->home;
-          if (!home.pressure.resetting() && state.durableSlot &&
+          const bool invalidCopy = state.durableSlot &&
               state.durableSlot->planRevision == route.open.definition &&
-              state.durableSlot->limits->memoryState->load() == LimitCause::MEMORY) {
-            refuse(Refusal::UNAVAILABLE);
-            co_return;
-          }
+              state.durableSlot->limits->memoryState->load() == LimitCause::MEMORY;
           const auto peer = database ? state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation})
                                      : state.executionPeers.end();
           const auto databaseBinding = peer != state.executionPeers.end() && peer->second.endpoint == endpoint
               ? peer->second.databaseBindingToClaim() : 0;
-          auto* binding = database || home.pressure.resetting() ? server.findDurableRegistration(route.key, now)
+          auto* binding = database || home.pressure.resetting() || invalidCopy
+              ? server.findDurableRegistration(route.key, now)
                                                                : nullptr;
           if (databaseBinding != 0) {
             const bool currentClaim = binding && binding->id == databaseBinding &&
@@ -11285,7 +11283,7 @@ public:
             refuse(Refusal::UNAVAILABLE);
             co_return;
           }
-          if (home.pressure.resetting()) {
+          if (home.pressure.resetting() || invalidCopy) {
             const auto* root = closingRoot();
             // Keep an authenticated event on its home while the exact tree or
             // its copy closes. A replacement tree or binding still fences it.
@@ -11294,7 +11292,9 @@ public:
             const bool awaitingCopy = (heldHome || sameCopy) &&
                 !server.durableAdmission->hasTree(route.key) &&
                 (!binding || (binding->home == state.durableHome && binding->open == route.open));
-            if (!(root && root->resetting) && !awaitingCopy) {
+            const bool beforeReset = invalidCopy &&
+                server.durableAdmission->assignedHome(route.key, route.open) == state.durableHome;
+            if (!(root && root->resetting) && !awaitingCopy && !beforeReset) {
               refuse(Refusal::FENCED);
               co_return;
             }
@@ -11303,6 +11303,9 @@ public:
             waitUntil = recoveryBy;
             if (!state.durableCopyAvailability) state.durableCopyAvailability.emplace();
             admissionReady = state.durableCopyAvailability->ready.addBranch();
+            // The limit can precede the maintenance turn that starts reset. Wake
+            // that turn after installing the waiter, even if no other event arrives.
+            if (invalidCopy && !home.pressure.resetting()) server.wake(found->second->wake);
           } else if (auto admission = server.durableAdmission->queueForHome(
                          route.key, route.open, state.durableHome, bytes, deadline, now, true, database, true);
                      !admission.ticket) {

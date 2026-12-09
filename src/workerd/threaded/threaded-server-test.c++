@@ -2305,13 +2305,14 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
     }
     export default { fetch() { return new Response('ok'); } };
   )"_kj;
-  enum class Case { COMPILER_MEMORY, EVALUATION, PACKAGE, CPU, WAL, ROUTE, CLASS, COPY };
+  enum class Case { COMPILER_MEMORY, EVALUATION, PACKAGE, CPU, WAL, ROUTE, CLASS, COPY_WAIT, COPY_TIMEOUT };
   for (auto scenario: {Case::COMPILER_MEMORY, Case::EVALUATION, Case::PACKAGE, Case::CPU,
-           Case::WAL, Case::ROUTE, Case::CLASS, Case::COPY}) {
+           Case::WAL, Case::ROUTE, Case::CLASS, Case::COPY_WAIT, Case::COPY_TIMEOUT}) {
     KJ_CONTEXT(static_cast<int>(scenario));
     // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
     kj::AutoCloseFd walPeer;
+    kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
     state.durableHome = 1;
@@ -2368,6 +2369,7 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
       kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
     auto& server = *serverStorage;
     server.ready = true;
+    server.managerWake = managerWake.get();
     if (scenario == Case::WAL) {
       int sockets[2];
       KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
@@ -2387,7 +2389,7 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
     const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
     threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
-    auto open = [&](uint64_t sequence) {
+    auto beginOpen = [&](uint64_t sequence) {
       auto invocation = kj::str("compiler-", sequence);
       auto request = session.openRequest();
       auto attempt = request.initAttempt();
@@ -2410,8 +2412,11 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
           namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
           "definition":"definition","className":")", scenario == Case::CLASS ? "Missing" : "Store",
           R"(","invocationId":")", invocation,
-          R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
-      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+          R"(","expiresMonotonicNs":")", nowNs() + 10'000'000'000, "\"}}"));
+      return request.send().dropPipeline();
+    };
+    auto open = [&](uint64_t sequence) {
+      return timer.timeoutAfter(2 * kj::SECONDS, beginOpen(sequence)).wait(wait);
     };
     auto expectRefusal = [&](uint64_t sequence, Refusal expected, Owner owner = Owner::UNSPECIFIED,
                              Resource resource = Resource::UNSPECIFIED) {
@@ -2460,16 +2465,67 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
         }
         wait.poll();
       }
-    } else if (scenario == Case::COPY) {
+    } else if (scenario == Case::COPY_WAIT || scenario == Case::COPY_TIMEOUT) {
       {
         auto reply = open(1);
         KJ_REQUIRE(reply.getResult().isPrepared());
       }
       wait.poll();
       KJ_REQUIRE(state.durableSlot != nullptr && state.durableRoots.size() == 1);
+      auto& home = *server.durableHomes.at(1)->home;
+      KJ_REQUIRE(!home.pressure.resetting());
+      KJ_SYSCALL(fcntl(homeWake.get(), F_SETFL, O_NONBLOCK));
+      uint64_t notifications;
+      while (read(homeWake.get(), &notifications, sizeof(notifications)) == sizeof(notifications)) {}
+      KJ_REQUIRE(errno == EAGAIN);
+      pollfd notification{homeWake.get(), POLLIN, 0};
+      KJ_REQUIRE(poll(&notification, 1, 0) == 0);
+      const auto before = server.durableAdmission->state();
       state.durableSlot->limits->memoryState->store(LimitCause::MEMORY);
-      expectRefusal(2, Refusal::UNAVAILABLE);
-      KJ_EXPECT(sourceService.fetches == 1 && state.durableRoots.size() == 1);
+      const auto started = timer.now();
+      auto pending = beginOpen(2);
+      KJ_REQUIRE(!pending.poll(wait), "the open must wait before reset starts");
+      KJ_EXPECT(state.durableReopenWaiters == 1);
+      KJ_EXPECT(!home.pressure.resetting());
+      KJ_EXPECT(server.durableAdmission->state().active == before.active);
+      KJ_EXPECT(server.durableAdmission->state().waiting == before.waiting);
+      KJ_EXPECT(server.durableAdmission->state().reserved.memory > before.reserved.memory);
+      KJ_REQUIRE(poll(&notification, 1, 0) == 1, "the waiting open must wake maintenance");
+      if (scenario == Case::COPY_TIMEOUT) {
+        // Hold maintenance beyond the production recovery bound, with the lease still live.
+        auto reply = timer.timeoutAfter(7 * kj::SECONDS, kj::mv(pending)).wait(wait);
+        const auto result = reply.getResult();
+        KJ_REQUIRE(result.isRefused());
+        KJ_EXPECT(result.getRefused().getReason() == Refusal::UNAVAILABLE);
+        KJ_EXPECT(timer.now() - started >= 5 * kj::SECONDS);
+        KJ_EXPECT(result.getAttempt().getSequence() == 2);
+        KJ_EXPECT(result.getAttempt().getInvocationId() == "compiler-2"_kj);
+        KJ_EXPECT(ExecutionEndpoint::read(result.getAttempt().getEndpoint()) == endpoint);
+        KJ_EXPECT(state.durableReopenWaiters == 0);
+        KJ_EXPECT(server.durableAdmission->state().reserved == before.reserved);
+        KJ_EXPECT(sourceService.fetches == 1 && state.durableRoots.size() == 1);
+      } else {
+        // Release the held maintenance turn and let real actor/copy teardown finish.
+        for (uint turn = 0; turn < 4 && server.durableIsolateResets.load() == 0; ++turn) {
+          server.retireIdleDurableRoots(state);
+          wait.poll();
+        }
+        KJ_REQUIRE(server.durableIsolateResets.load() == 1);
+        auto reply = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(pending)).wait(wait);
+        const auto result = reply.getResult();
+        KJ_REQUIRE(result.isPrepared());
+        KJ_EXPECT(result.getAttempt().getSequence() == 2);
+        KJ_EXPECT(result.getAttempt().getInvocationId() == "compiler-2"_kj);
+        KJ_EXPECT(ExecutionEndpoint::read(result.getAttempt().getEndpoint()) == endpoint);
+        KJ_EXPECT(state.durableReopenWaiters == 0 && sourceService.fetches == 2);
+        auto service = result.getPrepared().getDispatcher().getHttpServiceRequest().send().wait(wait).getHttp();
+        auto http = state.http.capnpToKj(kj::mv(service));
+        auto client = kj::newHttpClient(*http);
+        auto call = client->request(kj::HttpMethod::GET, "http://test/compiler", kj::HttpHeaders(*state.headers));
+        auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+        KJ_EXPECT(response.statusCode == 200);
+        KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) == "delivery:1"_kj);
+      }
     } else {
       switch (scenario) {
         case Case::EVALUATION: {
