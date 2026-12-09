@@ -7583,11 +7583,12 @@ struct ThreadedServer {
       // that cross the diagnostic's truncation boundary.
       std::vector<std::string_view> sensitive;
       for (auto section: {"secrets", "variables"}) {
+        const size_t minimum = kj::StringPtr(section) == "secrets" ? 1 : 4;
         auto values = field(input, section);
         if (!values.isArray()) continue;
         for (auto item: values.getArray()) {
           auto value = field(item, "value");
-          if (value.isString() && value.getString().size() > 0) {
+          if (value.isString() && value.getString().size() >= minimum) {
             auto secret = value.getString();
             sensitive.emplace_back(secret.begin(), secret.size());
           }

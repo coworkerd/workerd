@@ -2324,7 +2324,7 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
     };
     auto source = kj::str(healthy);
     if (scenario == Case::EVALUATION) {
-      source = kj::str(R"(throw new Error("fixture durable application error fixture-private-value");)", healthy);
+      source = kj::str(R"(throw new Error("fixture durable application error fixture-private-value | ~");)", healthy);
     } else if (scenario == Case::CPU) {
       source = kj::str("let sum = 0; for (let i = 0; i < 10000; ++i) ",
           "for (let j = 0; j < 100000; ++j) sum = (sum + j) | 0; export const spun = sum;", healthy);
@@ -2393,7 +2393,9 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
       attempt.setSequence(sequence);
       request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
           R"(","workerId":"test/durable-compiler","versionId":"v1","format":"v2","mainModule":"index.js",
-          "variables":[{"name":"PRIVATE_VALUE","value":"fixture-private-value","type":"text"}],
+          "variables":[{"name":"PRIVATE_VALUE","value":"fixture-private-value","type":"text"},
+            {"name":"SHORT_VALUE","value":"a","type":"text"}],
+          "secrets":[{"name":"PRIVATE_SECRET","value":"~","type":"text"}],
           "compatibilityDate":"2026-11-01","cpuLimitMs":100,"memoryLimitMiB":128,"lease":{},"definitionHash":")",
           contentHash.c_str(), R"(","processId":"d0","processGeneration":1,"contentHash":")",
           contentHash.c_str(), R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
@@ -2461,14 +2463,14 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
         KJ_REQUIRE(reply.getResult().isPrepared());
       }
       wait.poll();
-      KJ_REQUIRE(state.durableSlot && state.durableRoots.size() == 1);
+      KJ_REQUIRE(state.durableSlot != nullptr && state.durableRoots.size() == 1);
       state.durableSlot->limits->memoryState->store(LimitCause::MEMORY);
       expectRefusal(2, Refusal::UNAVAILABLE);
       KJ_EXPECT(sourceService.fetches == 1 && state.durableRoots.size() == 1);
     } else {
       switch (scenario) {
         case Case::EVALUATION: {
-          KJ_EXPECT_LOG(WARNING, "fixture durable application error [redacted]");
+          KJ_EXPECT_LOG(WARNING, "fixture durable application error [redacted] | [redacted]");
           expectRefusal(1, Refusal::LOAD_EVALUATION_FAILED);
           break;
         }
