@@ -7,6 +7,7 @@
 
 #include "isolate-thread-metadata-for-test.h"
 
+#include <workerd/api/streams/queue.h>
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/type-wrapper.h>
 #include <workerd/rust/jsg/ffi-inl.h>
@@ -4206,23 +4207,71 @@ KJ_TEST("CPU remaining budget, previous CPU, nested attribution and late termina
   }
 }
 
-void allocationComponent(kj::StringPtr code) {
-  initializeV8();
-  IsolateLimits neighborLimits(1000, 32, kj::str("\"workerId\":\"a/neighbor\","), nullptr, newGroup());
-  auto* neighbor = v8::Isolate::New(neighborLimits.group, neighborLimits.getCreateParams());
-  KJ_DEFER(neighbor->Dispose());
-  customizeEntered(neighborLimits, neighbor);
-  auto checkNeighbor = [&] {
-    v8::Locker lock(neighbor);
-    v8::Isolate::Scope scope(neighbor);
-    v8::HandleScope handles(neighbor);
-    auto context = v8::Context::New(neighbor);
+// An isolate of another Worker, in a group of its own, which runs a script before and after a call
+// of the Worker under test ends at a limit.
+struct NeighborIsolate {
+  IsolateLimits limits{1000, 32, kj::str("\"workerId\":\"a/neighbor\","), nullptr, newGroup()};
+  v8::Isolate* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  NeighborIsolate() {
+    customizeEntered(limits, isolate);
+  }
+  ~NeighborIsolate() noexcept(false) {
+    isolate->Dispose();
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(NeighborIsolate);
+  void check() {
+    v8::Locker lock(isolate);
+    v8::Isolate::Scope scope(isolate);
+    v8::HandleScope handles(isolate);
+    auto context = v8::Context::New(isolate);
     v8::Context::Scope entered(context);
-    auto source = v8::String::NewFromUtf8Literal(neighbor, "6 * 7");
+    auto source = v8::String::NewFromUtf8Literal(isolate, "6 * 7");
     auto script = v8::Script::Compile(context, source).ToLocalChecked();
     KJ_EXPECT(script->Run(context).ToLocalChecked()->Int32Value(context).FromJust() == 42);
-  };
-  checkNeighbor();
+  }
+};
+
+// Sets `marks`, an Int32Array of four zeros, on the global object, and returns its store, which the
+// test reads without running JavaScript: a call that ended by termination leaves the termination
+// pending until the call's cleanup.
+std::shared_ptr<v8::BackingStore> installMarks(
+    v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  auto buffer = v8::ArrayBuffer::New(isolate, 4 * sizeof(int32_t));
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8Literal(isolate, "marks"),
+                    v8::Int32Array::New(buffer, 0, 4))
+                .FromJust());
+  return buffer->GetBackingStore();
+}
+
+void expectNoMarks(const std::shared_ptr<v8::BackingStore>& marks) {
+  const auto* marked = static_cast<const int32_t*>(marks->Data());
+  for (int i = 0; i < 4; ++i) KJ_EXPECT(marked[i] == 0, i, marked[i]);
+}
+
+v8::Local<v8::Script> compileForCall(v8::Local<v8::Context> context, kj::StringPtr code) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  auto source =
+      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
+          .ToLocalChecked();
+  return v8::Script::Compile(context, source).ToLocalChecked();
+}
+
+// Runs `code` as one call of a Worker under a 32 MiB limit, after `setup` outside the call, with a
+// neighbouring isolate. The call ends with MEMORY. Read in this order, before the call's cleanup
+// cancels the termination: the cause, then an empty result, a termination (not an exception the
+// Worker could catch), no mark set (see installMarks()), the first word of `memory` (a
+// WebAssembly.Memory that `setup` may define) as `setup` left it, and no refused bytes in the
+// count; with `countUnchanged`, the count is not above what it was before the call.
+// `decidedForTest()` says whether a cause is recorded. With `decidedAtFinish`, the call completes
+// and the cause is recorded only when the call's cleanup reads the heap.
+void allocationComponent(kj::StringPtr code,
+    kj::StringPtr setup = ""_kj,
+    bool countUnchanged = false,
+    bool decidedAtFinish = false) {
+  initializeV8();
+  NeighborIsolate neighbor;
+  neighbor.check();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
@@ -4237,15 +4286,54 @@ void allocationComponent(kj::StringPtr code) {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
+  auto marks = installMarks(isolate, context);
+  auto decided = v8::Function::New(context,
+      [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto& state = *static_cast<std::atomic<LimitCause>*>(
+        info.DataV2().As<v8::Value>().As<v8::External>()->Value(
+            v8::kExternalPointerTypeTagDefault));
+    info.GetReturnValue().Set(state.load() != LimitCause::NONE);
+  }, v8::External::New(isolate, limits.memoryState.get(), v8::kExternalPointerTypeTagDefault))
+                     .ToLocalChecked();
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8Literal(isolate, "decidedForTest"), decided)
+                .FromJust());
+  std::shared_ptr<v8::BackingStore> wasmMemory;
+  if (setup.size() > 0) {
+    v8::TryCatch caught(isolate);
+    KJ_ASSERT(!compileForCall(context, setup)->Run(context).IsEmpty());
+    auto memory = compileForCall(
+        context, "globalThis.memory instanceof WebAssembly.Memory ? memory.buffer : undefined")
+                      ->Run(context)
+                      .ToLocalChecked();
+    if (memory->IsArrayBuffer()) wasmMemory = memory.As<v8::ArrayBuffer>()->GetBackingStore();
+  }
+  KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+  const auto before = limits.memory->external.load();
   std::atomic<LimitCause> cause{LimitCause::NONE};
   CpuExecution execution(
       isolate, cause, limits.memoryState, limits.memory, 0, 1000, 32, limits.identity);
   v8::TryCatch caught(isolate);
-  auto source =
-      v8::String::NewFromUtf8(isolate, code.begin(), v8::NewStringType::kNormal, code.size())
-          .ToLocalChecked();
-  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  auto script = compileForCall(context, code);
   auto result = script->Run(context);
+  if (decidedAtFinish) {
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
+    KJ_EXPECT(!result.IsEmpty());
+  } else {
+    KJ_EXPECT(
+        limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()));
+    KJ_EXPECT(result.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    expectNoMarks(marks);
+  }
+  if (wasmMemory != nullptr) {
+    const auto word = *static_cast<const int32_t*>(wasmMemory->Data());
+    KJ_EXPECT(word == 0x55, word);
+  }
+  KJ_EXPECT(limits.memory->external.load() <= (32ull << 20), limits.memory->external.load());
+  if (countUnchanged) {
+    KJ_EXPECT(limits.memory->external.load() <= before, limits.memory->external.load(), before);
+  }
   caught.Reset();
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
@@ -4254,7 +4342,7 @@ void allocationComponent(kj::StringPtr code) {
   KJ_EXPECT(reservation->heapPhysical > 0);
   KJ_EXPECT(threaded::rawField(metrics, "heapPhysicalBytes") ==
       std::to_string(reservation->heapPhysical));
-  checkNeighbor();
+  neighbor.check();
 }
 
 KJ_TEST("a Worker's ArrayBuffers lie in its own isolate group's sandbox") {
@@ -4284,10 +4372,13 @@ KJ_TEST("a Worker's ArrayBuffers lie in its own isolate group's sandbox") {
 }
 
 KJ_TEST("one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED") {
-  // With or without the V8 sandbox: the buffer reaches the budget, which marks MEMORY and ends
-  // the execution, never a RangeError the Worker could catch.
+  // With or without the V8 sandbox: the buffer reaches the budget, which refuses it and records
+  // MEMORY, and the call ends by termination: no catch or finally block runs, and nothing after the
+  // allocation.
   allocationComponent(
-      "try { globalThis.retained = new ArrayBuffer(64 * 1024 * 1024); } catch (e) { globalThis.caught = e; }");
+      "try { globalThis.retained = new ArrayBuffer(64 * 1024 * 1024); marks[1] = 1; }"
+      " catch (e) { marks[0] = 1; } finally { marks[3] = 1; } marks[2] = 1;",
+      ""_kj, true);
 }
 
 // Exercise real V8 retry/exception behavior, including JS catch and continuation.
@@ -4342,12 +4433,13 @@ KJ_TEST("collectible ArrayBuffer chunks survive repeated allocation retries") {
       true);
 }
 
-// Strict catch/continuation assertions are preserved separately in #337. This
-// regression checks the established call-level MEMORY result for retained stores.
+// Retained chunks reach the limit: the call ends with MEMORY by termination, with no catch block
+// and nothing after the loop run.
 KJ_TEST("retained ArrayBuffer chunks still report the tenant memory limit") {
   allocationComponent(
       "globalThis.retained=[]; try { for(let i=0;i<1024;i++) "
-      "retained.push(new Uint8Array(65536).fill(97)); } catch(e) { globalThis.caught=e; }");
+      "retained.push(new Uint8Array(65536).fill(97)); marks[1]=1; } catch(e) { marks[0]=1; }"
+      " marks[2]=1;");
 }
 
 KJ_TEST("buffer allocation retry preserves process memory pressure") {
@@ -4383,7 +4475,12 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   v8::HandleScope handles(isolate);
   auto context = v8::Context::New(isolate);
   v8::Context::Scope inContext(context);
-  auto source = v8::String::NewFromUtf8Literal(isolate, "new ArrayBuffer(1024 * 1024);");
+  auto marks = installMarks(isolate, context);
+  // The marks are the only bytes the count holds.
+  const auto marksBytes = limits.memory->external.load();
+  auto source = v8::String::NewFromUtf8Literal(isolate,
+      "try { new ArrayBuffer(1024 * 1024); marks[1] = 1; } catch (e) { marks[0] = 1; }"
+      " marks[2] = 1;");
   auto script = v8::Script::Compile(context, source).ToLocalChecked();
   limits.memory->observe();
   struct Collections {
@@ -4410,8 +4507,13 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
     CpuExecution execution(
         isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
     v8::TryCatch caught(isolate);
-    KJ_EXPECT(script->Run(context).IsEmpty());
-    // Check before finish(), which performs its own process-pressure collection.
+    auto result = script->Run(context);
+    // Check before finish(), which performs its own process-pressure collection: the cause first,
+    // then an empty result, a termination (not an exception the Worker could catch) and no mark.
+    KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+    KJ_EXPECT(result.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    expectNoMarks(marks);
     KJ_EXPECT(collections.full >= 2, collections.full);
     KJ_EXPECT(collections.lastResort >= 2, collections.lastResort);
     KJ_EXPECT(limits.memory->ceilingRaised.load() > raisesBefore);
@@ -4419,7 +4521,7 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
     KJ_EXPECT(resources->lent >= MAX_SINGLE_HEAP_OBJECT, call, resources->lent);
     KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
-    KJ_EXPECT(limits.memory->external.load() == 0);
+    KJ_EXPECT(limits.memory->external.load() == marksBytes, limits.memory->external.load());
     KJ_EXPECT(resources->pressureTerminations.load() == call);
     caught.Reset();
     execution.finish();
@@ -5208,18 +5310,11 @@ void setGlobal(v8::Local<v8::Context> context, const char* name, v8::Local<v8::V
                 .FromJust());
 }
 
-// How a shape's call ends. TERMINATED: by a termination, which JavaScript cannot catch.
-// CATCHABLE: a refused commit of the pages of a resizable buffer or of a WebAssembly memory
-// reaches JavaScript as a RangeError, which it could catch and go on from, while the MEMORY
-// decision follows (issue 337).
-enum class Ending { TERMINATED, CATCHABLE };
-
 void synchronousGrowthComponent(kj::StringPtr code,
     bool ownedGrowth,
     uint32_t limitMiB = 32,
     ResourceBudget::ReclaimMode mode = ResourceBudget::ReclaimMode::NONE,
-    bool boundHolds = true,
-    Ending ending = Ending::TERMINATED) {
+    bool boundHolds = true) {
   initializeV8();
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, mode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
@@ -5255,20 +5350,15 @@ void synchronousGrowthComponent(kj::StringPtr code,
       isolate, cause, limits.memoryState, limits.memory, 0, 10000, limitMiB, limits.identity);
   v8::TryCatch caught(isolate);
   auto result = script->Run(context);
-  KJ_EXPECT(collections > 0);
-  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
-  // The call was ended by termination, which JavaScript cannot catch, not by an exception that
-  // it could have caught and gone on from. The shapes marked CATCHABLE end with such an exception
-  // today and are checked to, so the fix of issue 337 has to mark them TERMINATED.
-  if (ending == Ending::TERMINATED) {
-    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught(), unsigned(cause.load()),
-        unsigned(limits.memoryState->load()));
-  } else {
-    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
-        caught.HasCaught());
-  }
+  // The cause is recorded; the call was ended by termination, which JavaScript cannot catch, also
+  // where the limit refused a commit of the pages of a resizable buffer or of a WebAssembly memory,
+  // which fails with a RangeError or with -1.
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()),
       unsigned(cause.load()), isolate->GetExternalMemory());
+  KJ_EXPECT(collections > 0);
+  KJ_EXPECT(result.IsEmpty(), collections, isolate->GetExternalMemory());
+  KJ_EXPECT(caught.HasTerminated(), caught.HasCaught(), unsigned(cause.load()),
+      unsigned(limits.memoryState->load()));
   fprintf(stdout, "SYNCHRONOUS_GROWTH limitMiB=%u peak=%llu bound=%llu collections=%u full=%u\n",
       limitMiB, static_cast<unsigned long long>(limits.memory->peakUsedBytes.load()),
       static_cast<unsigned long long>((uint64_t(limitMiB) << 20) + SYNCHRONOUS_GROWTH_BOUND),
@@ -5742,7 +5832,7 @@ KJ_TEST("page commits and frees from several threads keep the charge exact") {
 }
 
 // A resizable buffer's pages are charged when they are committed: a loop that grows one past
-// the limit ends at the commit that would pass it (a RangeError, and the call ends as MEMORY),
+// the limit ends at the commit that would pass it (the call ends by termination as MEMORY),
 // whether it only resizes, allocates between resizes without calling a function, or calls a
 // function per step. Before, no commit was charged: the loop that only resizes reached the
 // buffer's 256 MiB maximum without a collection, and the others reached it unless a collection
@@ -5750,14 +5840,15 @@ KJ_TEST("page commits and frees from several threads keep the charge exact") {
 KJ_TEST("a loop that only resizes a buffer ends at a 32 MiB limit") {
   synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
                              "for(let i=1;i<=256;i++) kept.resize(i*1024*1024);",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 KJ_TEST("a builtin-only loop of resizes and allocations ends at a 32 MiB limit") {
-  synchronousGrowthComponent("globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
-                             "for(let i=1;i<=256;i++) {"
-                             " kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+  synchronousGrowthComponent(
+      "globalThis.kept=new ArrayBuffer(0,{maxByteLength:256*1024*1024});"
+      "for(let i=1;i<=256;i++) {"
+      " kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }",
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit") {
@@ -5765,14 +5856,14 @@ KJ_TEST("resizable growth with a function call per step ends at a 32 MiB limit")
       "globalThis.kept=new ArrayBuffer(0,{maxByteLength:64*1024*1024});"
       "function step(i) { kept.resize(i*1024*1024); globalThis.churn=new Array(128*1024).fill(7); }"
       "for(let i=1;i<=64;i++) step(i);",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 KJ_TEST("a growable SharedArrayBuffer is charged as it grows") {
   synchronousGrowthComponent(
       "globalThis.kept=new SharedArrayBuffer(0,{maxByteLength:256*1024*1024});"
       "for(let i=1;i<=256;i++) kept.grow(i*1024*1024);",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 // The process reservation sees a resizable buffer's bytes as soon as the call returns, exactly
@@ -6120,15 +6211,14 @@ KJ_TEST("a copied string larger than the whole limit makes no string and decides
 
 // A WebAssembly memory takes its pages from the budget's page allocator, as a resizable buffer
 // does: each commit is charged, and refused where an allocation of its bytes would be. A loop that
-// grows one past the limit ends at the commit that would pass it, whether it grows the memory
-// through WebAssembly.Memory.prototype.grow, which throws a RangeError, or with memory.grow in
-// WebAssembly, which returns -1.
+// grows one past the limit ends at the commit that would pass it, by termination, whether it grows
+// the memory through WebAssembly.Memory.prototype.grow or with memory.grow in WebAssembly.
 KJ_TEST("a WebAssembly memory grown past a 32 MiB limit in one turn ends at the refused commit") {
   synchronousGrowthComponent(
       "globalThis.memory=new WebAssembly.Memory({initial:1,maximum:16384});"
       "for(let step=0;step<32;step++){ memory.grow(256); const view=new Uint8Array(memory.buffer);"
       " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::CATCHABLE);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 // A module that imports a memory as "m"."memory" (at least 1 page, at most 16384) and exports
@@ -6146,7 +6236,7 @@ KJ_TEST("memory.grow in WebAssembly past a 32 MiB limit in one turn ends at the 
       "for(let step=0;step<32;step++){ if(grow(256)<0){ refused++; continue; }"
       " const view=new Uint8Array(memory.buffer);"
       " for(let i=(1+step*256)*65536;i<(1+(step+1)*256)*65536;i+=4096) view[i]=1; }",
-      true, 32, ResourceBudget::ReclaimMode::NONE, true, Ending::TERMINATED);
+      true, 32, ResourceBudget::ReclaimMode::NONE, true);
 }
 
 // Runs `setup` outside any call, then hands `body` a call under a tenant limit of `limitMiB` with a
@@ -6932,6 +7022,7 @@ KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are
     auto context = v8::Context::New(v8Isolate);
     v8::Context::Scope inContext(context);
     v8::Global<v8::ArrayBuffer> kept(v8Isolate, v8::ArrayBuffer::New(v8Isolate, 32ull << 20));
+    auto marks = installMarks(v8Isolate, context);
     auto wrap = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
       jsg::liftKj(info, [&] {
         return jsg::Lock::from(info.GetIsolate()).wrapBytes(kj::heapArray<kj::byte>(48ull << 20));
@@ -6944,26 +7035,18 @@ KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are
     const auto before = limits.memory->external.load();
     const auto refusals = limits.memory->allocationRefusals;
     v8::TryCatch caught(v8Isolate);
-    auto result = v8::Script::Compile(context, v8::String::NewFromUtf8Literal(v8Isolate, "wrap();"))
-                      .ToLocalChecked()
+    auto result = compileForCall(
+        context, "try { wrap(); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;")
                       ->Run(context);
-    KJ_EXPECT(result.IsEmpty());
-    // The refusal reaches JavaScript as a RangeError, which it could catch, while the MEMORY
-    // decision is already in force (issue 337: its fix has to make this a termination).
-    KJ_EXPECT(!caught.HasTerminated() && caught.HasCaught(), caught.HasTerminated(),
-        caught.HasCaught());
+    // The refusal ends the call by termination, which JavaScript cannot catch: nothing after it
+    // runs.
     KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY,
         unsigned(limits.memoryState->load()));
+    KJ_EXPECT(result.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    expectNoMarks(marks);
     KJ_EXPECT(limits.memory->allocationRefusals > refusals, limits.memory->allocationRefusals);
     KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
-    // JavaScript after the RangeError runs only to V8's next interrupt check.
-    caught.Reset();
-    auto after = v8::Script::Compile(context,
-        v8::String::NewFromUtf8Literal(
-            v8Isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum"))
-                     .ToLocalChecked()
-                     ->Run(context);
-    KJ_EXPECT(after.IsEmpty() && caught.HasTerminated(), caught.HasTerminated());
     caught.Reset();
     v8Isolate->CancelTerminateExecution();
     KJ_EXPECT(v8::Local<v8::ArrayBuffer>::New(v8Isolate, kept)->ByteLength() == (32ull << 20));
@@ -7041,6 +7124,473 @@ KJ_TEST("a store the budget refuses fails a Rust binding's call with a RangeErro
       "local_new_float64_array", [&](v8::Isolate* isolate, size_t length) {
     return ::workerd::rust::jsg::local_new_float64_array(
         isolate, doubles.begin(), length / sizeof(double));
+  });
+}
+
+// The Rust side's jsg::Lock::try_catch() decides with catch_exception(): an exception caught while
+// a termination is requested and has not taken effect yet is not handed back, and the TryCatch
+// holds the termination; without a request the exception is handed back.
+KJ_TEST("the Rust bindings' catch hands back no exception while a termination is requested") {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/rust-catch\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  for (bool request: {false, true}) {
+    KJ_CONTEXT(request);
+    {
+      v8::TryCatch caught(isolate);
+      KJ_EXPECT(compileForCall(context, "throw new RangeError('refused')")->Run(context).IsEmpty());
+      KJ_ASSERT(caught.HasCaught() && caught.CanContinue());
+      if (request) isolate->TerminateExecution();
+      ::workerd::rust::jsg::MaybeLocal exception{};
+      const bool handed = ::workerd::rust::jsg::catch_exception(caught, exception);
+      KJ_EXPECT(handed == !request);
+      KJ_EXPECT((exception.ptr != 0) == !request);
+      KJ_EXPECT(caught.HasTerminated() == request, caught.HasTerminated());
+    }
+    isolate->CancelTerminateExecution();
+    KJ_EXPECT(!isolate->IsExecutionTerminating());
+  }
+}
+
+// A module like WASM_GROW_MODULE whose grow(pages) stores what memory.grow returned at address 0
+// of the memory, then returns 7: the store is the instruction after the memory.grow.
+#define WASM_GROW_AND_STORE_MODULE                                                                 \
+  "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,"             \
+  " 2,16,1,1,109,6,109,101,109,111,114,121,2,1,1,128,128,1, 3,2,1,0, 7,8,1,4,103,114,111,119,0,0," \
+  " 10,15,1,13,0,65,0,32,0,64,0,54,2,0,65,7,11]))"
+
+// A module whose own memory has 1,024 pages (64 MiB).
+#define WASM_OWN_MEMORY_MODULE                                                                     \
+  "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 5,4,1,0,128,8]))"
+
+// A module like WASM_GROW_MODULE whose grow(pages) runs memory.grow inside a try with a catch_all
+// handler that stores 1 at address 0 of the memory, stores 2 there after the try, and returns what
+// memory.grow returned.
+#define WASM_GROW_CATCH_ALL_MODULE                                                                 \
+  "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,"             \
+  " 2,16,1,1,109,6,109,101,109,111,114,121,2,1,1,128,128,1, 3,2,1,0, 7,8,1,4,103,114,111,119,0,0," \
+  " 10,32,1,30,1,1,127,6,64,32,0,64,0,33,1,25,65,0,65,1,54,2,0,11,65,0,65,2,54,2,0,32,1,11]))"
+
+// Each refusal shape inside try/catch with a mark after the refused operation, in its catch block
+// and after the statement: the refusal records MEMORY and requests termination, and the call ends
+// there; no mark is set, and memory.grow in WebAssembly runs no instruction after it, neither a
+// catch_all handler nor the code after its try. The shapes fail as specified when nothing is
+// decided (see the next test but one).
+KJ_TEST("a refused allocation or growth ends the call before a catch block or the code after it") {
+  struct Shape {
+    kj::StringPtr setup;
+    kj::StringPtr code;
+  };
+  const Shape shapes[] = {
+    {""_kj,
+      "const b = new ArrayBuffer(0, {maxByteLength: 256 * 1024 * 1024});"
+      "try { b.resize(64 * 1024 * 1024); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;"_kj},
+    {""_kj,
+      "const b = new SharedArrayBuffer(0, {maxByteLength: 256 * 1024 * 1024});"
+      "try { b.grow(64 * 1024 * 1024); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;"_kj},
+    {"globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 16384});"
+     "new Int32Array(memory.buffer)[0] = 0x55;"_kj,
+      "try { memory.grow(1024); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;"_kj},
+    {"globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 16384});"
+     "new Int32Array(memory.buffer)[0] = 0x55;"
+     "globalThis.grow = new WebAssembly.Instance(" WASM_GROW_AND_STORE_MODULE
+     ", {m: {memory}}).exports.grow;"_kj,
+      "try { grow(1024); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;"_kj},
+    {"globalThis.memory = new WebAssembly.Memory({initial: 1, maximum: 16384});"
+     "new Int32Array(memory.buffer)[0] = 0x55;"
+     "globalThis.grow = new WebAssembly.Instance(" WASM_GROW_CATCH_ALL_MODULE
+     ", {m: {memory}}).exports.grow;"_kj,
+      "try { grow(1024); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;"_kj},
+    {""_kj,
+      "try { new WebAssembly.Memory({initial: 1024}); marks[1] = 1; } catch (e) { marks[0] = 1; }"
+      " marks[2] = 1;"_kj},
+    {"globalThis.module = " WASM_OWN_MEMORY_MODULE ";"_kj,
+      "try { new WebAssembly.Instance(module); marks[1] = 1; } catch (e) { marks[0] = 1; }"
+      " marks[2] = 1;"_kj},
+    {"globalThis.module = " WASM_OWN_MEMORY_MODULE ";"_kj,
+      "try { const p = WebAssembly.instantiate(module); marks[1] = 1;"
+      " p.then(() => { marks[3] = 1; }, () => { marks[3] = 1; }); } catch (e) { marks[0] = 1; }"
+      " marks[2] = 1;"_kj},
+  };
+  for (auto& shape: shapes) {
+    KJ_CONTEXT(shape.code);
+    allocationComponent(shape.code, shape.setup, true);
+  }
+}
+
+// A constructor reads `new.target.prototype`, which a Proxy can trap with JavaScript. V8 reads it
+// before it allocates the store: the trap never runs after the refusal has decided MEMORY.
+KJ_TEST("a refused store runs no prototype trap after the decision") {
+  for (kj::StringPtr constructor: {"ArrayBuffer"_kj, "Uint8Array"_kj}) {
+    KJ_CONTEXT(constructor);
+    allocationComponent(
+        kj::str("const target = new Proxy(function() {}, {get(t, k, r) {"
+                " if (decidedForTest()) marks[3] = 1; return Reflect.get(t, k, r); }});"
+                "try { Reflect.construct(",
+            constructor,
+            ", [64 * 1024 * 1024], target); marks[1] = 1; }"
+            " catch (e) { marks[0] = 1; } marks[2] = 1;"),
+        ""_kj, true);
+  }
+}
+
+// Failures that decide nothing keep their specified behaviour inside a call: an invalid length,
+// growth past a declared maximum (a RangeError, or -1 from memory.grow, also inside a try with a
+// catch_all handler, which does not run) and allocations within the limit. JavaScript catches them and goes on, and the call completes with no cause.
+KJ_TEST("failures that decide nothing are still caught inside a call") {
+  initializeV8();
+  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/undecided\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  CpuExecution execution(
+      isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+  v8::TryCatch caught(isolate);
+  auto result = compileForCall(context,
+      "let n = 0;"
+      "try { new ArrayBuffer(-1); } catch (e) { if (e instanceof RangeError) n++; }"
+      "const b = new ArrayBuffer(16, {maxByteLength: 32});"
+      "try { b.resize(64); } catch (e) { if (e instanceof RangeError) n++; }"
+      "const memory = new WebAssembly.Memory({initial: 1, maximum: 2});"
+      "try { memory.grow(2); } catch (e) { if (e instanceof RangeError) n++; }"
+      "const grow = new WebAssembly.Instance(" WASM_GROW_MODULE ", {m: {memory}}).exports.grow;"
+      "if (grow(2) === -1) n++;"
+      "const growCatchAll = new WebAssembly.Instance(" WASM_GROW_CATCH_ALL_MODULE
+      ", {m: {memory}}).exports.grow;"
+      "if (growCatchAll(2) === -1 && new Int32Array(memory.buffer)[0] === 2) n++;"
+      "for (let i = 0; i < 256; i++) new Uint8Array(1024 * 1024).fill(1);"
+      "n++; n")
+                    ->Run(context);
+  KJ_EXPECT(cause.load() == LimitCause::NONE, unsigned(cause.load()));
+  KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+  KJ_EXPECT(!caught.HasCaught());
+  KJ_ASSERT(!result.IsEmpty());
+  KJ_EXPECT(result.ToLocalChecked()->Int32Value(context).FromJust() == 6);
+  caught.Reset();
+  execution.finish();
+}
+
+// A store the runtime makes for a Worker (JsArrayBuffer::create() with a null result on failure),
+// refused past the limit: the call ends by termination with MEMORY, not with the RangeError the
+// runtime would throw, and the count is what it was.
+KJ_TEST("a store the runtime makes past the limit ends the call with MEMORY") {
+  auto& system = initializeV8();
+  NeighborIsolate neighbor;
+  neighbor.check();
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/runtime-store-refused\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    auto marks = installMarks(v8Isolate, context);
+    auto make = v8::Function::New(context, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      jsg::liftKj(info, [&]() -> v8::Local<v8::Value> {
+        auto& js = jsg::Lock::from(info.GetIsolate());
+        return jsg::JsArrayBuffer::create(js, 64ull << 20);
+      });
+    }).ToLocalChecked();
+    KJ_ASSERT(context->Global()
+                  ->Set(context, v8::String::NewFromUtf8Literal(v8Isolate, "makeForTest"), make)
+                  .FromJust());
+    KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
+    const auto before = limits.memory->external.load();
+    {
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      v8::TryCatch caught(v8Isolate);
+      auto result = compileForCall(
+          context, "try { makeForTest(); marks[1] = 1; } catch (e) { marks[0] = 1; } marks[2] = 1;")
+                        ->Run(context);
+      KJ_EXPECT(
+          limits.memoryState->load() == LimitCause::MEMORY, unsigned(limits.memoryState->load()));
+      KJ_EXPECT(result.IsEmpty());
+      KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+      expectNoMarks(marks);
+      KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+      caught.Reset();
+      execution.finish();
+    }
+    KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
+  });
+  neighbor.check();
+}
+
+// Under process pressure every store is refused, and the last-resort collection's callback records
+// the process cause and requests termination. A stream read whose buffer is refused
+// (ByteQueue::Consumer::drainingRead(), which turns a refusal into a rejected promise) ends the
+// call by termination with that cause; with room again, the next call on the same isolate runs
+// normally.
+KJ_TEST("a stream read whose buffer is refused ends the call with the process cause") {
+  auto& system = initializeV8();
+  NeighborIsolate neighborIsolate;
+  neighborIsolate.check();
+  auto resources =
+      std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
+  auto reservation = std::make_shared<ResourceReservation>(resources, 128);
+  ResourceReservation neighbor(resources, 128);
+  KJ_ASSERT(reservation->registerPreparation());
+  KJ_ASSERT(neighbor.registerPreparation());
+  IsolateLimits limits(
+      10000, 128, kj::str("\"workerId\":\"a/stream-read-refused\","), reservation, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = lock.newContext<StartupEntryGlobal>().getHandle(lock);
+    v8::Context::Scope inContext(context);
+    auto marks = installMarks(v8Isolate, context);
+    api::ByteQueue queue(2);
+    api::ByteQueue::Consumer consumer(queue);
+    auto read = v8::Function::New(context,
+        [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+      jsg::liftKj(info, [&]() -> v8::Local<v8::Value> {
+        auto& consumer = *static_cast<api::ByteQueue::Consumer*>(
+            info.DataV2().As<v8::Value>().As<v8::External>()->Value(
+                v8::kExternalPointerTypeTagDefault));
+        auto& js = jsg::Lock::from(info.GetIsolate());
+        return consumer.drainingRead(js).consumeHandle(js);
+      });
+    }, v8::External::New(v8Isolate, &consumer, v8::kExternalPointerTypeTagDefault))
+                    .ToLocalChecked();
+    KJ_ASSERT(context->Global()
+                  ->Set(context, v8::String::NewFromUtf8Literal(v8Isolate, "readForTest"), read)
+                  .FromJust());
+    const auto filled = resources->memoryMaximum - resources->memoryReserved.load();
+    KJ_ASSERT(neighbor.allocateExternal(filled));
+    const auto before = limits.memory->external.load();
+    {
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+      v8::TryCatch caught(v8Isolate);
+      auto result = compileForCall(context,
+          "try { const p = readForTest(); marks[1] = 1;"
+          " p.then(() => { marks[3] = 1; }, () => { marks[3] = 1; }); }"
+          " catch (e) { marks[0] = 1; } marks[2] = 1;")
+                        ->Run(context);
+      KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
+      KJ_EXPECT(result.IsEmpty());
+      KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+      expectNoMarks(marks);
+      KJ_EXPECT(limits.memory->external.load() == before, limits.memory->external.load(), before);
+      caught.Reset();
+      execution.finish();
+    }
+    KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE, unsigned(limits.memoryState->load()));
+    neighbor.freeExternal(filled);
+    {
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 128, limits.identity);
+      v8::TryCatch caught(v8Isolate);
+      auto next =
+          compileForCall(context, "marks[1] = 6 * 7; new Uint8Array(16384).length")->Run(context);
+      KJ_EXPECT(!caught.HasCaught());
+      KJ_ASSERT(!next.IsEmpty());
+      KJ_EXPECT(next.ToLocalChecked()->Int32Value(context).FromJust() == 16384);
+      KJ_EXPECT(static_cast<const int32_t*>(marks->Data())[1] == 42);
+      KJ_EXPECT(cause.load() == LimitCause::NONE, unsigned(cause.load()));
+      caught.Reset();
+      execution.finish();
+    }
+  });
+  neighborIsolate.check();
+}
+
+// A CPU limit's termination, requested while the Worker runs (here by a native function, as the
+// limit's timer would), comes before an exception the Worker throws inside try/catch: the call ends
+// with the CPU cause, no catch or finally block runs, and the next call on the isolate runs
+// normally.
+KJ_TEST("a throw inside try/catch while a CPU termination is pending ends the call with CPU") {
+  initializeV8();
+  NeighborIsolate neighbor;
+  neighbor.check();
+  IsolateLimits limits(1000, 32, kj::str("\"workerId\":\"a/cpu-throw\","), nullptr, newGroup());
+  auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
+  KJ_DEFER(isolate->Dispose());
+  customizeEntered(limits, isolate);
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope entered(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = v8::Context::New(isolate);
+  v8::Context::Scope inContext(context);
+  auto marks = installMarks(isolate, context);
+  std::atomic<LimitCause> cause{LimitCause::NONE};
+  auto expire = v8::Function::New(context,
+      [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    static_cast<std::atomic<LimitCause>*>(
+        info.DataV2().As<v8::Value>().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault))
+        ->store(LimitCause::CPU);
+    info.GetIsolate()->TerminateExecution();
+  }, v8::External::New(isolate, &cause, v8::kExternalPointerTypeTagDefault))
+                    .ToLocalChecked();
+  KJ_ASSERT(context->Global()
+                ->Set(context, v8::String::NewFromUtf8Literal(isolate, "expireForTest"), expire)
+                .FromJust());
+  {
+    CpuExecution execution(
+        isolate, cause, limits.memoryState, nullptr, 0, 1000, 32, limits.identity);
+    v8::TryCatch caught(isolate);
+    auto result = compileForCall(context,
+        "try { expireForTest(); throw new Error('tenant'); } catch (e) { marks[0] = 1; }"
+        " finally { marks[3] = 1; } marks[2] = 1;")
+                      ->Run(context);
+    KJ_EXPECT(cause.load() == LimitCause::CPU, unsigned(cause.load()));
+    KJ_EXPECT(result.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    expectNoMarks(marks);
+    caught.Reset();
+    execution.finish();
+  }
+  KJ_EXPECT(!isolate->IsExecutionTerminating());
+  {
+    std::atomic<LimitCause> nextCause{LimitCause::NONE};
+    CpuExecution execution(
+        isolate, nextCause, limits.memoryState, nullptr, 0, 1000, 32, limits.identity);
+    v8::TryCatch caught(isolate);
+    auto next = compileForCall(context, "marks[1] = 6 * 7")->Run(context);
+    KJ_EXPECT(!caught.HasCaught());
+    KJ_ASSERT(!next.IsEmpty());
+    KJ_EXPECT(next.ToLocalChecked()->Int32Value(context).FromJust() == 42);
+    KJ_EXPECT(nextCause.load() == LimitCause::NONE, unsigned(nextCause.load()));
+    caught.Reset();
+    execution.finish();
+  }
+  neighbor.check();
+}
+
+// A scope nested in a call (the scope of a dynamic import, of logging or of the inspector) that
+// ends while the Worker's memory state is MEMORY, or while the call has a cause, leaves the
+// pending termination in place: the call's next JavaScript does not run. In a call without a
+// cause, a nested scope that ended for a cause of its own cancels its termination, and the call
+// goes on.
+KJ_TEST("a nested scope leaves a call's pending termination in place") {
+  auto& system = initializeV8();
+  enum class Case { MEMORY_STATE, CALL_CAUSE, OWN_CAUSE_ONLY };
+  for (auto which: {Case::MEMORY_STATE, Case::CALL_CAUSE, Case::OWN_CAUSE_ONLY}) {
+    KJ_CONTEXT(unsigned(which));
+    IsolateLimits limits(
+        10000, 32, kj::str("\"workerId\":\"a/nested-scope\","), nullptr, newGroup());
+    StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+        jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+    isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+      auto* v8Isolate = lock.v8Isolate;
+      limits.customizeIsolate(v8Isolate);
+      v8::HandleScope handles(v8Isolate);
+      auto context = v8::Context::New(v8Isolate);
+      v8::Context::Scope inContext(context);
+      std::atomic<LimitCause> cause{LimitCause::NONE};
+      CpuExecution execution(
+          v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      if (which == Case::MEMORY_STATE) {
+        // The budget has decided MEMORY and requested termination.
+        limits.memoryState->store(LimitCause::MEMORY);
+        v8Isolate->TerminateExecution();
+        kj::OneOf<kj::Exception, kj::Duration> result;
+        { auto scope = limits.enterLoggingJs(lock, result); }
+        KJ_EXPECT(result.is<kj::Exception>());
+      } else {
+        if (which == Case::CALL_CAUSE) {
+          cause.store(LimitCause::CPU);
+          v8Isolate->TerminateExecution();
+        }
+        // The scope every nested scope holds, ended for a cause of its own.
+        std::atomic<LimitCause> innerCause{LimitCause::NONE};
+        CpuExecution inner(v8Isolate, innerCause, limits.memoryState, limits.memory, 0, 10000, 32,
+            limits.identity);
+        innerCause.store(LimitCause::CPU);
+        v8Isolate->TerminateExecution();
+        inner.finish();
+      }
+      v8::TryCatch caught(v8Isolate);
+      auto next = compileForCall(context, "6 * 7")->Run(context);
+      if (which == Case::OWN_CAUSE_ONLY) {
+        KJ_EXPECT(!caught.HasCaught());
+        KJ_EXPECT(!next.IsEmpty());
+      } else {
+        KJ_EXPECT(next.IsEmpty());
+        KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+      }
+      caught.Reset();
+      execution.finish();
+      KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
+    });
+  }
+}
+
+// The watchdog can decide a cause for the call while a scope nested in it ends: between the
+// scope's reading of the call's cause and its cancelling of its own termination, for example
+// during the collection that a scope ended by process pressure runs. The call's next JavaScript
+// still ends by termination.
+KJ_TEST("a cause decided for the call while a nested scope ends still ends the call") {
+  auto& system = initializeV8();
+  IsolateLimits limits(
+      10000, 32, kj::str("\"workerId\":\"a/nested-scope-race\","), nullptr, newGroup());
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = v8::Context::New(v8Isolate);
+    v8::Context::Scope inContext(context);
+    std::atomic<LimitCause> cause{LimitCause::NONE};
+    CpuExecution execution(
+        v8Isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+    // As the watchdog decides: the cause first, then the request.
+    struct Decision {
+      std::atomic<LimitCause>* cause;
+      bool made = false;
+    } decision{&cause};
+    auto decide = [](v8::Isolate* isolate, v8::GCType, v8::GCCallbackFlags, void* data) {
+      auto& decision = *static_cast<Decision*>(data);
+      if (decision.made) return;
+      decision.made = true;
+      decision.cause->store(LimitCause::CPU);
+      isolate->TerminateExecution();
+    };
+    {
+      // A nested scope that process pressure ended: its finish() collects.
+      std::atomic<LimitCause> innerCause{LimitCause::NONE};
+      CpuExecution inner(
+          v8Isolate, innerCause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
+      innerCause.store(LimitCause::PROCESS_MEMORY);
+      v8Isolate->TerminateExecution();
+      v8Isolate->AddGCEpilogueCallback(decide, &decision);
+      inner.finish();
+      v8Isolate->RemoveGCEpilogueCallback(decide, &decision);
+    }
+    KJ_EXPECT(decision.made);
+    v8::TryCatch caught(v8Isolate);
+    auto next = compileForCall(context, "6 * 7")->Run(context);
+    KJ_EXPECT(next.IsEmpty());
+    KJ_EXPECT(caught.HasTerminated(), caught.HasCaught());
+    KJ_EXPECT(cause.load() == LimitCause::CPU);
+    caught.Reset();
+    execution.finish();
+    KJ_EXPECT(!v8Isolate->IsExecutionTerminating());
   });
 }
 
@@ -7277,7 +7827,7 @@ KJ_TEST("a refused isolate group lowers the process's resident limit to its resi
 }
 
 KJ_TEST("single large heap allocation preserves the process") {
-  allocationComponent("globalThis.retained = new Array(12*1024*1024).fill(7)");
+  allocationComponent("globalThis.retained = new Array(12*1024*1024).fill(7)", ""_kj, false, true);
 }
 KJ_TEST("continuous heap growth preserves the process") {
   allocationComponent(

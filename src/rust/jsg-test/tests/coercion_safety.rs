@@ -531,11 +531,10 @@ fn reentrant_panic_during_coercion_does_not_poison_isolate() {
                 "({ toString() { resource.panicNow(); return 'unreachable'; } })",
             )
             .expect("expression should evaluate");
+        // The panic requested termination, which comes before the internal error it threw: the
+        // conversion ends by termination, and no exception is handed back as a value.
         let result = lock.try_catch(|lock| <String as FromJS>::from_js(lock, value));
-        assert!(!matches!(result, Ok(Ok(_))));
-        // The panic requested termination, which takes effect when JavaScript next runs, as it
-        // would when the Rust code that coerced returned to its JavaScript caller.
-        assert!(ctx.eval_raw(lock, "0").is_err());
+        assert!(result.is_err());
         Ok(())
     });
 

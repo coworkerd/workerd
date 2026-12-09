@@ -3087,13 +3087,20 @@ class Lock {
         // same as if `CanContinue()` returned false.
         // TODO(cleanup): Do more investigation, maybe explicitly check for the termination
         // flag or arrange to maintain our own separate termination flag to avoid confusion.
-        if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty()) {
+        // A termination that was requested and has not taken effect yet comes before the
+        // exception: the exception is not handed to `errorHandler()` as a value.
+        if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty() ||
+            v8Isolate->DeliverRequestedTermination()) {
           tryCatch.ReThrow();
           throw;
         }
 
         error = Value(v8Isolate, tryCatch.Exception());
       } catch (kj::Exception& e) {
+        if (v8Isolate->DeliverRequestedTermination()) {
+          tryCatch.ReThrow();
+          throw JsExceptionThrown();
+        }
         error = exceptionToJs(kj::mv(e), options);
       }
     }

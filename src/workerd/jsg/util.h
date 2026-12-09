@@ -505,6 +505,9 @@ struct LiftKj_<v8::Local<v8::Promise>> {
       try {
         info.GetReturnValue().Set(func());
       } catch (kj::Exception& exception) {
+        // A termination that was requested and has not taken effect yet comes before the
+        // exception: it does not become a rejection.
+        if (isolate->DeliverRequestedTermination()) throw JsExceptionThrown();
         // returnRejectedPromise() may decode a tunneled error. While constructing
         // the v8::Value representing the tunneled error, it itself may cause a JS exception to be
         // thrown. This is the reason for the nested try-catch blocks -- we need to be able to
@@ -512,7 +515,7 @@ struct LiftKj_<v8::Local<v8::Promise>> {
         returnRejectedPromise(info, exceptionToJs(isolate, kj::mv(exception)), tryCatch);
       }
     } catch (JsExceptionThrown&) {
-      if (tryCatch.CanContinue()) {
+      if (tryCatch.CanContinue() && !isolate->DeliverRequestedTermination()) {
         returnRejectedPromise(info, tryCatch.Exception(), tryCatch);
       }
       // If CanContinue() is false, then there's nothing we can do.

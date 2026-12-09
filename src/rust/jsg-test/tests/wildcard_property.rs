@@ -432,28 +432,18 @@ fn error_does_not_replace_termination() {
     }
 }
 
-// The panic throws an internal error, without the panic message.
+// The panic throws an internal error, without the panic message, and requests termination; the
+// termination comes first.
 #[test]
-fn panic_is_an_internal_error() {
+fn panic_ends_the_call_by_termination() {
     for read in ["panicker.panic", "'panic' in panicker"] {
         let harness = crate::Harness::new();
         harness.run_in_context(|lock, ctx| {
             let panicker = panicker(lock);
             ctx.set_global(lock, "panicker", panicker);
-            let err = ctx
-                .eval::<String>(lock, read)
+            ctx.eval::<String>(lock, read)
                 .unwrap_err()
-                .unwrap_jsg_err(lock);
-            assert!(
-                err.message.contains("internal error"),
-                "{read}: {}",
-                err.message
-            );
-            assert!(
-                !err.message.contains("intentional panic"),
-                "{read}: {}",
-                err.message
-            );
+                .assert_terminated();
             Ok(())
         });
     }

@@ -734,6 +734,9 @@ std::unique_ptr<v8::BackingStore> Lock::allocBackingStore(size_t size, AllocOpti
       : v8::BackingStoreInitializationMode::kUninitialized;
   auto store = v8::ArrayBuffer::NewBackingStore(
       v8Isolate, size, v8_mode, v8::BackingStoreOnFailureMode::kReturnNull);
+  // A refusal on a limit for which the embedder requested termination ends the execution instead
+  // of a RangeError that JavaScript, or a caller that turns it into a value, could catch.
+  if (store == nullptr && v8Isolate->DeliverRequestedTermination()) throw JsExceptionThrown();
   JSG_REQUIRE(store != nullptr, RangeError, "Failed to allocate ArrayBuffer backing store");
   return kj::mv(store);
 }
@@ -789,12 +792,17 @@ void JsgCatchScope::catchException(ExceptionToJsOptions options) {
   try {
     throw;
   } catch (JsExceptionThrown&) {
-    if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty()) {
+    if (!tryCatch.CanContinue() || !tryCatch.HasCaught() || tryCatch.Exception().IsEmpty() ||
+        js.v8Isolate->DeliverRequestedTermination()) {
       tryCatch.ReThrow();
       throw;
     }
     caughtException.emplace(js.v8Isolate, tryCatch.Exception());
   } catch (kj::Exception& e) {
+    if (js.v8Isolate->DeliverRequestedTermination()) {
+      tryCatch.ReThrow();
+      throw JsExceptionThrown();
+    }
     caughtException.emplace(js.exceptionToJs(kj::mv(e), options));
   }
 }

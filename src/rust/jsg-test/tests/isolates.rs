@@ -177,7 +177,7 @@ fn taking_a_global_of_another_isolate_out_of_a_cell_panics() {
 }
 
 #[test]
-fn callback_entered_while_another_isolate_has_scopes_throws() {
+fn callback_entered_while_another_isolate_has_scopes_ends_the_call() {
     let a = crate::Harness::new();
     let b = crate::Harness::new();
     b.run_in_context(|lock_b, ctx_b| {
@@ -188,22 +188,17 @@ fn callback_entered_while_another_isolate_has_scopes_throws() {
         unsafe {
             jsg::allow_scopes_of_another_isolate(|| {
                 a.run_in_context(|_lock_a, _ctx| {
-                    // The callback of B cannot open its scope, and must throw instead of
-                    // unwinding into V8.
+                    // The callback of B cannot open its scope, and must end the call instead
+                    // of unwinding into V8.
                     result = Some(ctx_b.eval_raw(lock_b, "thing.ping()"));
                     Ok(())
                 });
             });
         }
-        let err = result
+        result
             .expect("ran in A")
-            .expect_err("calling into B while A's scope is open must throw")
-            .unwrap_jsg_err(lock_b);
-        assert!(
-            err.message.contains("internal error"),
-            "unexpected error: {:?}",
-            err.message
-        );
+            .expect_err("calling into B while A's scope is open must end the call")
+            .assert_terminated();
         Ok(())
     });
 }

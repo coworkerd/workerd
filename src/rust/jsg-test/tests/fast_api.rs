@@ -459,8 +459,9 @@ fn wrong_receiver_takes_slow_path_and_throws() {
     });
 }
 
+// The panic throws an internal error and requests termination; the termination comes first.
 #[test]
-fn panic_in_fast_callback_is_an_internal_error() {
+fn panic_in_fast_callback_ends_the_call_by_termination() {
     let harness = crate::Harness::with_fast_api();
     harness.run_in_context(|lock, ctx| {
         set_resource(lock, ctx, 0);
@@ -470,19 +471,9 @@ fn panic_in_fast_callback_is_an_internal_error() {
                 &optimized("code", "return r.panicOn(code);", "0", "1"),
             )
             .unwrap_err()
-            .unwrap_jsg_err(lock)
         });
         assert_ne!(fast_calls, Some(0));
-        assert!(
-            err.message.contains("internal error"),
-            "unexpected error message: {:?}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("intentional panic"),
-            "raw panic message must not be exposed to JS, got: {:?}",
-            err.message
-        );
+        err.assert_terminated();
         Ok(())
     });
 }

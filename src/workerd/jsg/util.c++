@@ -432,7 +432,9 @@ DecodedException decodeTunneledException(
             return result;
           }
         } catch (jsg::JsExceptionThrown&) {
-          if (!tryCatch.CanContinue()) {
+          // A termination that was requested and has not taken effect yet comes before the
+          // fallback below.
+          if (!tryCatch.CanContinue() || isolate->DeliverRequestedTermination()) {
             tryCatch.ReThrow();
             throw;
           }

@@ -105,24 +105,18 @@ fn function_throws_closure_error() {
     });
 }
 
+// The panic throws an internal error and requests termination; the termination comes first.
 #[test]
-fn panic_in_closure_is_an_internal_error() {
+fn panic_in_closure_ends_the_call_by_termination() {
     crate::Harness::new().run_in_context(|lock, ctx| {
         let panics = v8::Function::new(lock, (), |_lock, (), _args| -> Result<_, jsg::Error> {
             panic!("intentional panic in a function closure");
         })
         .unwrap();
         ctx.set_global(lock, "panics", v8::Local::<v8::Value>::from(panics));
-        let err = ctx
-            .eval::<bool>(lock, "panics()")
+        ctx.eval::<bool>(lock, "panics()")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-        assert!(err.message.contains("internal error"), "{}", err.message);
-        assert!(
-            !err.message.contains("intentional panic"),
-            "{}",
-            err.message
-        );
+            .assert_terminated();
         Ok(())
     });
 }
@@ -500,8 +494,9 @@ fn function_from_a_callback_has_the_shape_of_a_plain_v8_function() {
     });
 }
 
+// The panic throws an internal error and requests termination; the termination comes first.
 #[test]
-fn panic_in_a_from_callback_closure_is_an_internal_error() {
+fn panic_in_a_from_callback_closure_ends_the_call_by_termination() {
     crate::Harness::new().run_in_context(|lock, ctx| {
         let panics = v8::Function::from_callback(
             lock,
@@ -511,16 +506,9 @@ fn panic_in_a_from_callback_closure_is_an_internal_error() {
         )
         .unwrap();
         ctx.set_global(lock, "panics", v8::Local::<v8::Value>::from(panics));
-        let err = ctx
-            .eval::<bool>(lock, "panics()")
+        ctx.eval::<bool>(lock, "panics()")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-        assert!(err.message.contains("internal error"), "{}", err.message);
-        assert!(
-            !err.message.contains("intentional panic"),
-            "{}",
-            err.message
-        );
+            .assert_terminated();
         Ok(())
     });
 }

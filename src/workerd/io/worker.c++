@@ -1013,8 +1013,9 @@ struct Worker::Script::Impl {
             kj::throwException(kj::mv(ex));
           }
 
-          KJ_ASSERT(tryCatch.HasCaught());
-          if (!tryCatch.CanContinue() || tryCatch.Exception().IsEmpty()) {
+          // A limit scope that ends may cancel the termination it decided, and with it what the
+          // TryCatch held: nothing caught counts as a termination.
+          if (!tryCatch.HasCaught() || !tryCatch.CanContinue() || tryCatch.Exception().IsEmpty()) {
             // There's nothing else we can do here but throw a generic fatal exception.
             KJ_SWITCH_ONEOF(limitErrorOrTime) {
               KJ_CASE_ONEOF(limitError, kj::Exception) {

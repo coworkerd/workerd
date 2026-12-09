@@ -1,0 +1,521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Deliver a requested termination where a refused allocation
+ returns a value
+
+A refusal that fails with an exception gives way to a requested
+termination as it unwinds. Where a refusal fails with a value instead:
+
+- memory.grow returns -1. Runtime_WasmMemoryGrow, which the WasmMemoryGrow
+  builtin of Liftoff and of optimized code calls, ends the call with the
+  termination when one is requested, or already thrown, after the growth,
+  so no instruction after the memory.grow runs. The Turboshaft descriptor
+  of the builtin says that it can throw.
+- WebAssembly.instantiate() turns a failed instantiation into a rejected
+  promise. A requested termination comes before the rejection where the
+  catcher hands the termination on (an outer TryCatch or an outer call
+  into V8). In the task that finishes the compilation of
+  WebAssembly.instantiateStreaming(), at call depth zero, the request
+  stays pending and the promise is rejected; its reactions are
+  JavaScript, which ends by the termination when entered.
+- An embedder that turns a refusal into a value itself (a null result, a
+  rejected promise) calls Isolate::DeliverRequestedTermination(), which
+  consumes a pending request, throws the termination exception in place
+  of any exception the isolate holds, and returns whether it did. It may
+  allocate, so it is not called under DisallowGarbageCollection or from a
+  GC callback; after true the caller returns to V8 or rethrows from its
+  innermost TryCatch; a TryCatch that is reset, or destroyed at call
+  depth zero with no outer TryCatch, drops the termination.
+---
+ include/v8-isolate.h                          |  21 ++
+ src/api/api.cc                                |  11 +
+ .../turboshaft/builtin-call-descriptors.h     |   7 +-
+ src/runtime/runtime-wasm.cc                   |  12 +-
+ src/wasm/wasm-engine.cc                       |  24 ++
+ .../unittests/api/v8-array-buffer-unittest.cc | 242 +++++++++++++++++-
+ .../execution/thread-termination-unittest.cc  |  36 +++
+ 7 files changed, 348 insertions(+), 5 deletions(-)
+
+diff --git a/include/v8-isolate.h b/include/v8-isolate.h
+index ba909b3..802ba0d 100644
+--- a/include/v8-isolate.h
++++ b/include/v8-isolate.h
+@@ -1376,6 +1376,27 @@ class V8_EXPORT Isolate {
+    */
+   bool IsExecutionTerminating();
+ 
++  /**
++   * Makes a termination that was requested with TerminateExecution(), and has
++   * not taken effect yet, take effect now: the request is consumed, an
++   * exception the isolate holds is dropped, and the termination exception is
++   * thrown in its place. Returns whether a request was delivered.
++   *
++   * An embedder that refuses an allocation on a limit, requests termination
++   * and then turns the refusal into a value (a null result, a rejected
++   * promise) calls this before it returns the value, so that no JavaScript
++   * runs after the refusal. Must be called on the thread that holds the
++   * isolate.
++   *
++   * It may allocate: it must not be called under DisallowGarbageCollection or
++   * from a garbage collection callback. After it returns true, the caller
++   * returns to V8 (an empty result from a callback) or rethrows from its
++   * innermost TryCatch, so that the termination unwinds. A TryCatch that is
++   * reset, or that is destroyed at call depth zero with no outer TryCatch,
++   * drops the termination.
++   */
++  bool DeliverRequestedTermination();
++
+   /**
+    * Resume execution capability in the given isolate, whose execution
+    * was previously forcefully terminated using TerminateExecution().
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 28ff55b..7dc5502 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -10297,6 +10297,17 @@ bool Isolate::IsExecutionTerminating() {
+   return i_isolate->is_execution_terminating();
+ }
+ 
++bool Isolate::DeliverRequestedTermination() {
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
++  if (!i_isolate->stack_guard()->HasTerminationRequest()) return false;
++  if (i_isolate->has_exception()) {
++    if (i_isolate->is_execution_terminating()) return true;
++    i_isolate->clear_exception();
++  }
++  i_isolate->TerminateExecution();
++  return true;
++}
++
+ void Isolate::CancelTerminateExecution() {
+   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
+   i_isolate->stack_guard()->ClearTerminateExecution();
+diff --git a/src/compiler/turboshaft/builtin-call-descriptors.h b/src/compiler/turboshaft/builtin-call-descriptors.h
+index 724e1b4..2451594 100644
+--- a/src/compiler/turboshaft/builtin-call-descriptors.h
++++ b/src/compiler/turboshaft/builtin-call-descriptors.h
+@@ -1166,8 +1166,11 @@ struct BuiltinCallDescriptor {
+     static constexpr bool kNeedsFrameState = false;
+     static constexpr bool kNeedsContext = false;
+     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
+-    static constexpr OpEffects kEffects =
+-        base_effects.CanReadMemory().CanWriteMemory().CanAllocate();
++    // The growth ends the call with a requested termination.
++    static constexpr OpEffects kEffects = base_effects.CanReadMemory()
++                                              .CanWriteMemory()
++                                              .CanAllocate()
++                                              .CanThrowOrTrap();
+   };
+ 
+   struct WasmStringFromCodePoint : public Descriptor<WasmStringFromCodePoint> {
+diff --git a/src/runtime/runtime-wasm.cc b/src/runtime/runtime-wasm.cc
+index 867fe75..0b8a728 100644
+--- a/src/runtime/runtime-wasm.cc
++++ b/src/runtime/runtime-wasm.cc
+@@ -172,10 +172,18 @@ RUNTIME_FUNCTION(Runtime_WasmMemoryGrow) {
+   DirectHandle<WasmMemoryObject> memory_object{
+       trusted_instance_data->memory_object(memory_index), isolate};
+   int ret = WasmMemoryObject::Grow(isolate, memory_object, delta_pages);
+-  // The WasmMemoryGrow builtin which calls this runtime function expects us to
+-  // always return a Smi.
+   DCHECK(!isolate->has_exception() ||
+          IsTerminationException(isolate->exception()));
++  // An embedder that refuses the pages of a growth on a limit may request
++  // termination, and memory.grow returns -1, a value. A termination that is
++  // requested, or that a callback has already thrown, ends the call here, so
++  // that no instruction after the memory.grow runs.
++  if (isolate->has_exception()) return ReadOnlyRoots(isolate).exception();
++  if (isolate->stack_guard()->HasTerminationRequest()) {
++    return isolate->TerminateExecution();
++  }
++  // Otherwise the WasmMemoryGrow builtin which calls this runtime function
++  // expects a Smi.
+   return Smi::FromInt(ret);
+ }
+ 
+diff --git a/src/wasm/wasm-engine.cc b/src/wasm/wasm-engine.cc
+index 71500a1..671829c 100644
+--- a/src/wasm/wasm-engine.cc
++++ b/src/wasm/wasm-engine.cc
+@@ -740,6 +740,16 @@ void WasmEngine::AsyncInstantiate(
+   // They will still be set as exceptions on the isolate.
+   // TODO(clemensb): Avoid TryCatch, use Execution::TryCall internally to invoke
+   // start function and report thrown exception explicitly via out argument.
++  //
++  // The catcher hands a termination on only to an outer TryCatch or to an
++  // outer call into V8 (as when JavaScript calls WebAssembly.instantiate(), or
++  // a microtask instantiates what it compiled); at call depth zero with no
++  // outer TryCatch, as in the task that finishes the compilation of
++  // WebAssembly.instantiateStreaming(), it drops it.
++  const bool catcher_passes_termination_on =
++      isolate->try_catch_handler() != nullptr ||
++      !isolate->thread_local_top()->CallDepthIsZero() ||
++      isolate->should_check_side_effects();
+   v8::TryCatch catcher(reinterpret_cast<v8::Isolate*>(isolate));
+   catcher.SetVerbose(false);
+   catcher.SetCaptureMessage(false);
+@@ -752,6 +762,20 @@ void WasmEngine::AsyncInstantiate(
+     return;
+   }
+ 
++  // A failure, such as memory the embedder refused on a limit, rejects the
++  // promise, a value; a termination that the embedder requested comes before
++  // it and ends the execution instead. Where the catcher would drop the
++  // termination, the request stays pending and the promise is rejected: its
++  // reactions are JavaScript, which ends by the termination when it is
++  // entered.
++  if (catcher_passes_termination_on && !isolate->is_execution_terminating() &&
++      isolate->stack_guard()->HasTerminationRequest()) {
++    thrower.Reset();
++    if (isolate->has_exception()) isolate->clear_exception();
++    isolate->TerminateExecution();
++    return;
++  }
++
+   if (isolate->has_exception()) {
+     thrower.Reset();
+     if (isolate->is_execution_terminating()) return;
+diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
+index 5309c19..649e6b2 100644
+--- a/test/unittests/api/v8-array-buffer-unittest.cc
++++ b/test/unittests/api/v8-array-buffer-unittest.cc
+@@ -6,21 +6,31 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <functional>
+ #include <limits>
+ #include <memory>
+ #include <span>
+ #include <string>
+ 
++#include "include/libplatform/libplatform.h"
+ #include "include/v8-context.h"
+ #include "include/v8-isolate.h"
+ #include "include/v8-platform.h"
++#include "include/v8-promise.h"
+ #include "include/v8-script.h"
++#include "src/api/api-inl.h"
++#include "src/execution/isolate.h"
++#include "src/init/v8.h"
+ #include "src/objects/backing-store.h"
+ #include "src/utils/allocation.h"
+ #include "test/common/flag-utils.h"
+ #include "test/unittests/test-utils.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ 
++#if V8_ENABLE_WEBASSEMBLY
++#include "src/wasm/wasm-engine.h"
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ namespace v8 {
+ namespace {
+ 
+@@ -116,6 +126,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+   size_t committed() const { return committed_; }
+   size_t reservations() const { return reservations_; }
+   void set_commit_limit(size_t limit) { commit_limit_ = limit; }
++  // Called on each commit refused on the limit.
++  void set_on_refusal(std::function<void()> on_refusal) {
++    on_refusal_ = std::move(on_refusal);
++  }
+ 
+   size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
+   size_t CommitPageSize() override { return inner_->CommitPageSize(); }
+@@ -147,7 +161,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+     if (permissions == kNoAccess) {
+       committed_ -= length;
+     } else {
+-      if (length > commit_limit_) return false;
++      if (length > commit_limit_) {
++        if (on_refusal_) on_refusal_();
++        return false;
++      }
+       committed_ = length;
+     }
+     return inner_->SetPermissions(address, length, permissions);
+@@ -162,6 +179,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+   size_t committed_ = 0;
+   size_t reservations_ = 0;
+   size_t commit_limit_ = std::numeric_limits<size_t>::max();
++  std::function<void()> on_refusal_;
+ };
+ 
+ // The default allocator, with a page allocator of its own.
+@@ -388,6 +406,228 @@ TEST_F(ResizableArrayBufferPagesTest, CopiesWasmMemoryIntoEmbedderPages) {
+   isolate->Dispose();
+   EXPECT_EQ(0u, pages.reserved());
+ }
++
++// An embedder that refuses a commit on a limit and requests termination ends
++// the execution there: a memory.grow it refuses runs no instruction after it,
++// in Liftoff code and in optimized code, and WebAssembly.instantiate() of a
++// module whose memory it refuses rejects no promise. Without the request,
++// memory.grow returns -1 and the promise is rejected.
++TEST_F(ResizableArrayBufferPagesTest, RequestedTerminationEndsRefusedWasmMemory) {
++  constexpr size_t kWasmPage = 64 * 1024;
++  for (bool liftoff : {true, false}) {
++    i::FlagScope<bool> use_liftoff(&i::v8_flags.liftoff, liftoff);
++    i::FlagScope<bool> liftoff_only(&i::v8_flags.liftoff_only, liftoff);
++    i::FlagScope<bool> tier_up(&i::v8_flags.wasm_tier_up, false);
++    i::FlagScope<bool> dynamic_tiering(&i::v8_flags.wasm_dynamic_tiering,
++                                       false);
++    i::FlagScope<bool> natives(&i::v8_flags.allow_natives_syntax, true);
++    for (bool request : {true, false}) {
++      PageLimitingAllocator allocator;
++      CommitLimitingPageAllocator& pages = allocator.pages();
++      Isolate::CreateParams create_params;
++      create_params.array_buffer_allocator = &allocator;
++      Isolate* isolate = Isolate::New(create_params);
++      if (request) {
++        pages.set_on_refusal([isolate] { isolate->TerminateExecution(); });
++      }
++      // Counts promises rejected with no handler: a refused instantiation
++      // rejects its promise only without the request.
++      static int rejections;
++      rejections = 0;
++      isolate->SetPromiseRejectCallback([](PromiseRejectMessage message) {
++        if (message.GetEvent() == kPromiseRejectWithNoHandler) ++rejections;
++      });
++      {
++        Isolate::Scope isolate_scope(isolate);
++        HandleScope handle_scope(isolate);
++        Local<Context> context = Context::New(isolate);
++        Context::Scope context_scope(context);
++        auto try_run = [&](const std::string& source) {
++          return Script::Compile(context,
++                                 String::NewFromUtf8(isolate, source.c_str())
++                                     .ToLocalChecked())
++              .ToLocalChecked()
++              ->Run(context);
++        };
++        auto run_int = [&](const std::string& source) {
++          return try_run(source)
++              .ToLocalChecked()
++              ->Int32Value(context)
++              .FromJust();
++        };
++        // grow(n) grows the memory by n pages and stores what memory.grow
++        // returned at address 0; then it returns 7.
++        try_run(
++            "globalThis.memory = new WebAssembly.Memory({initial: 1,"
++            "    maximum: 16});"
++            "globalThis.grow = new WebAssembly.Instance(new WebAssembly.Module("
++            "    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1,"
++            "    127, 1, 127, 2, 13, 1, 1, 109, 6, 109, 101, 109, 111, 114,"
++            "    121, 2, 0, 1, 3, 2, 1, 0, 7, 8, 1, 4, 103, 114, 111, 119, 0,"
++            "    0, 10, 15, 1, 13, 0, 65, 0, 32, 0, 64, 0, 54, 2, 0, 65, 7,"
++            "    11])), {m: {memory}}).exports.grow;"
++            // A module whose own memory has two pages.
++            "globalThis.twoPages = new WebAssembly.Module(new Uint8Array([0,"
++            "    97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 2]));"
++            "new Int32Array(memory.buffer)[0] = 0x55;"
++            "globalThis.marks = '';")
++            .ToLocalChecked();
++        EXPECT_EQ(7, run_int("grow(0)"));
++        // grow runs in the tier the loop names.
++        EXPECT_EQ(1, run_int(liftoff ? "%IsLiftoffFunction(grow) ? 1 : 0"
++                                     : "%IsTurboFanFunction(grow) ? 1 : 0"));
++        EXPECT_EQ(1, run_int("new Int32Array(memory.buffer)[0]"));
++        try_run("new Int32Array(memory.buffer)[0] = 0x55;").ToLocalChecked();
++        pages.set_commit_limit(kWasmPage);
++
++        const char* sources[] = {
++            "try { grow(1); marks += 'x'; } catch (e) { marks += 'c'; }"
++            " finally { marks += 'f'; } marks += 'n'; 0",
++            "try { WebAssembly.instantiate(twoPages).then("
++            "    () => { marks += 'y'; }, () => { marks += 'r'; });"
++            "  marks += 'x'; } catch (e) { marks += 'c'; } marks += 'n'; 0",
++        };
++        for (const char* source : sources) {
++          try_run("marks = '';").ToLocalChecked();
++          {
++            TryCatch try_catch(isolate);
++            MaybeLocal<Value> result = try_run(source);
++            EXPECT_EQ(request, result.IsEmpty());
++            EXPECT_EQ(request, try_catch.HasTerminated());
++            EXPECT_EQ(request, isolate->IsExecutionTerminating());
++          }
++          EXPECT_FALSE(isolate->IsExecutionTerminating());
++          isolate->PerformMicrotaskCheckpoint();
++          std::string marks = request ? "" : "xfn";
++          if (source == sources[1]) marks = request ? "" : "xnr";
++          Local<Value> read = try_run("marks").ToLocalChecked();
++          EXPECT_EQ(marks, *String::Utf8Value(isolate, read));
++          // The refused pages of the growth were not committed.
++          if (source == sources[0]) EXPECT_EQ(kWasmPage, pages.committed());
++          if (source == sources[1]) EXPECT_EQ(request ? 0 : 1, rejections);
++        }
++        // The memory keeps its length, and the store after the refused
++        // memory.grow ran only without the request.
++        EXPECT_EQ(1, run_int("memory.buffer.byteLength / 65536"));
++        EXPECT_EQ(request ? 0x55 : -1,
++                  run_int("new Int32Array(memory.buffer)[0]"));
++      }
++      isolate->Dispose();
++    }
++  }
++}
++
++// Rejects a promise with the failure of an instantiation.
++class RejectingInstantiationResolver final
++    : public i::wasm::InstantiationResultResolver {
++ public:
++  RejectingInstantiationResolver(Isolate* isolate, Local<Context> context,
++                                 Local<Promise::Resolver> resolver)
++      : isolate_(isolate),
++        context_(isolate, context),
++        resolver_(isolate, resolver) {}
++  void OnInstantiationSucceeded(
++      i::DirectHandle<i::WasmInstanceObject> instance) override {
++    CHECK(resolver_.Get(isolate_)
++              ->Resolve(context_.Get(isolate_), Undefined(isolate_))
++              .FromJust());
++  }
++  void OnInstantiationFailed(i::DirectHandle<i::JSAny> error) override {
++    CHECK(resolver_.Get(isolate_)
++              ->Reject(context_.Get(isolate_), Utils::ToLocal(error))
++              .FromJust());
++  }
++
++ private:
++  Isolate* isolate_;
++  Global<Context> context_;
++  Global<Promise::Resolver> resolver_;
++};
++
++// Instantiates a compiled module in the task that finishes its compilation,
++// as WebAssembly.instantiateStreaming() does.
++class InstantiatingCompilationResolver final
++    : public i::wasm::CompilationResultResolver {
++ public:
++  InstantiatingCompilationResolver(
++      i::Isolate* isolate,
++      std::unique_ptr<i::wasm::InstantiationResultResolver> instantiation)
++      : isolate_(isolate), instantiation_(std::move(instantiation)) {}
++  void OnCompilationSucceeded(
++      i::DirectHandle<i::WasmModuleObject> module) override {
++    i::wasm::GetWasmEngine()->AsyncInstantiate(
++        isolate_, std::move(instantiation_), module, {});
++  }
++  void OnCompilationFailed(i::DirectHandle<i::JSAny> error) override {
++    ADD_FAILURE() << "the module does not compile";
++  }
++
++ private:
++  i::Isolate* isolate_;
++  std::unique_ptr<i::wasm::InstantiationResultResolver> instantiation_;
++};
++
++// An instantiation that finishes in a task runs at call depth zero with no
++// TryCatch around it, where a termination thrown would be dropped. A refusal
++// there with termination requested rejects the promise and leaves the request
++// pending: the reaction, which is JavaScript, does not run.
++TEST_F(ResizableArrayBufferPagesTest,
++       RefusedInstantiationInATaskLeavesTheRequestPending) {
++  constexpr size_t kWasmPage = 64 * 1024;
++  PageLimitingAllocator allocator;
++  CommitLimitingPageAllocator& pages = allocator.pages();
++  Isolate::CreateParams create_params;
++  create_params.array_buffer_allocator = &allocator;
++  Isolate* isolate = Isolate::New(create_params);
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
++  isolate->SetMicrotasksPolicy(MicrotasksPolicy::kExplicit);
++  pages.set_on_refusal([isolate] { isolate->TerminateExecution(); });
++  {
++    Isolate::Scope isolate_scope(isolate);
++    HandleScope handle_scope(isolate);
++    Local<Context> context = Context::New(isolate);
++    Context::Scope context_scope(context);
++    auto run = [&](const char* source) {
++      return Script::Compile(
++                 context, String::NewFromUtf8(isolate, source).ToLocalChecked())
++          .ToLocalChecked()
++          ->Run(context)
++          .ToLocalChecked();
++    };
++    Local<Promise::Resolver> resolver =
++        Promise::Resolver::New(context).ToLocalChecked();
++    Local<Promise> promise = resolver->GetPromise();
++    CHECK(context->Global()
++              ->Set(context, String::NewFromUtf8Literal(isolate, "promise"),
++                    promise)
++              .FromJust());
++    run("globalThis.marks = '';"
++        "promise.then(() => { marks += 'y'; }, () => { marks += 'r'; });");
++    pages.set_commit_limit(kWasmPage);
++    // A module whose own memory has two pages.
++    static constexpr uint8_t kModule[] = {0, 97, 115, 109, 1, 0, 0,
++                                          0, 5,  3,   1,   0, 2};
++    i::wasm::GetWasmEngine()->AsyncCompile(
++        i_isolate, i::wasm::WasmEnabledFeatures::FromIsolate(i_isolate),
++        i::wasm::CompileTimeImports{},
++        std::make_shared<InstantiatingCompilationResolver>(
++            i_isolate, std::make_unique<RejectingInstantiationResolver>(
++                           isolate, context, resolver)),
++        base::UniqueCopyOf(kModule, sizeof(kModule)), "test");
++    while (promise->State() == Promise::kPending &&
++           i::wasm::GetWasmEngine()->HasRunningCompileJob(i_isolate)) {
++      platform::PumpMessageLoop(i::V8::GetCurrentPlatform(), isolate,
++                                platform::MessageLoopBehavior::kWaitForWork);
++    }
++    EXPECT_EQ(Promise::kRejected, promise->State());
++    EXPECT_FALSE(isolate->IsExecutionTerminating());
++    EXPECT_TRUE(i_isolate->stack_guard()->CheckTerminateExecution());
++    isolate->PerformMicrotaskCheckpoint();
++    isolate->CancelTerminateExecution();
++    EXPECT_EQ(std::string(""), *String::Utf8Value(isolate, run("marks")));
++  }
++  isolate->Dispose();
++}
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+ }  // namespace
+diff --git a/test/unittests/execution/thread-termination-unittest.cc b/test/unittests/execution/thread-termination-unittest.cc
+index 19a3521..b052298 100644
+--- a/test/unittests/execution/thread-termination-unittest.cc
++++ b/test/unittests/execution/thread-termination-unittest.cc
+@@ -795,6 +795,42 @@ TEST_F(ThreadTerminationTest, RequestedTerminationComesBeforeCatchableException)
+   }
+ }
+ 
++void DeliverRequestedTermination(const FunctionCallbackInfo<Value>& info) {
++  CHECK(i::ValidateCallbackInfo(info));
++  info.GetReturnValue().Set(info.GetIsolate()->DeliverRequestedTermination());
++}
++
++// Isolate::DeliverRequestedTermination() makes a requested termination take
++// effect where the embedder returns a value: nothing after the call runs, no
++// catch or finally block, and no request is left. Without a request it
++// returns false and changes nothing.
++TEST_F(ThreadTerminationTest, DeliverRequestedTerminationEndsTheCall) {
++  HandleScope scope(isolate());
++  Local<ObjectTemplate> global = ObjectTemplate::New(isolate());
++  global->Set(NewString("requestTermination"),
++              FunctionTemplate::New(isolate(), RequestTermination));
++  global->Set(NewString("deliver"),
++              FunctionTemplate::New(isolate(), DeliverRequestedTermination));
++  Local<Context> context = Context::New(isolate(), nullptr, global);
++  Context::Scope context_scope(context);
++  RunJS("globalThis.marks = '';");
++  CHECK(!isolate()->DeliverRequestedTermination());
++  {
++    TryCatch try_catch(isolate());
++    CHECK(TryRunJS("try { requestTermination(); deliver(); marks += 'x'; }"
++                   " catch (e) { marks += 'c'; } finally { marks += 'f'; }"
++                   " marks += 'n';")
++              .IsEmpty());
++    CHECK(try_catch.HasTerminated());
++    CHECK(!try_catch.CanContinue());
++  }
++  CHECK(!isolate()->IsExecutionTerminating());
++  CHECK_EQ(0, RunJS("marks.length")->Int32Value(context).FromJust());
++  CHECK(RunJS("try { marks += deliver(); } catch (e) { marks += 'c'; }"
++              " marks += 'n'; marks === 'falsen'")
++            ->IsTrue());
++}
++
+ TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
+   i::v8_flags.allow_natives_syntax.Set(true);
+   HandleScope scope(isolate());
