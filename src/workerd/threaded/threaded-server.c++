@@ -4,7 +4,6 @@
 
 #include "fatal-attribution.h"
 #include "execution-deadline.h"
-#include "isolate-busy.h"
 #include "durable-reply.h"
 #include "protocol.h"
 #include "session-read-boundary.h"
@@ -342,8 +341,7 @@ struct ResourceBudget {
       ReclaimMode reclaimMode = ReclaimMode::BACKGROUND)
       : reclaimMode(reclaimMode),
         memoryMaximum(maximum),
-        admissionMaximum(maximum -
-            kj::min(maximum / 10, kj::max<uint64_t>(8 * MiB, uint64_t(callThreads) * MiB))),
+        admissionMaximum(maximum - kj::min<uint64_t>(maximum / 10, 512 * MiB)),
         addressMaximum(v8::IsolateGroup::CanCreateNewGroups()
                 ? UINT64_MAX
                 : (4ull << 30) - MAX_SINGLE_HEAP_OBJECT - (256ull << 20)),
@@ -2179,20 +2177,6 @@ struct Reporter final: Worker::ValidationErrorReporter {
   void addWorkflowClass(kj::StringPtr, kj::Array<kj::String>) override {}
 };
 
-class BusyIsolateObserver final: public JsgIsolateObserver {
- public:
-  explicit BusyIsolateObserver(const kj::MonotonicClock &clock): window(clock) {}
-
-  void onLockAcquired() noexcept override {
-    window.acquired();
-  }
-  void onLockReleasing() noexcept override {
-    window.releasing();
-  }
-
-  threaded::IsolateBusyWindow window;
-};
-
 struct Slot {
   CompilerArena configArena, flagsArena;
   api::MemoryCacheProvider cache;
@@ -2200,7 +2184,6 @@ struct Slot {
   std::atomic<bool> complete{false};
   std::atomic<bool> retryableLoad{false};
   std::shared_ptr<ResourceReservation> reservation;
-  kj::Maybe<kj::Own<BusyIsolateObserver>> busy;
   std::string workerId, versionId, planRevision, isolateLabel;
   uint64_t instance = 0;
   std::atomic<uint64_t> lastUseNs{nowNs()};
@@ -3684,7 +3667,6 @@ struct ThreadedServer {
   };
   const std::unique_ptr<Engine> engine;
   jsg::V8System& v8;
-  const kj::MonotonicClock& isolateBusyClock;
   const std::string sourceAddress, identity;
   const std::unique_ptr<server::DurableStorage> durableStorage;
   kj::Own<server::ThreadedWalLog> durableLog;
@@ -3885,8 +3867,8 @@ struct ThreadedServer {
   }
   const uint64_t ordinaryOwnerBytes = ordinaryOwnerMemory();
   std::atomic<uint64_t> nextExecutionSession{0};
-  static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 100000000;
-  static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 500000000;
+  static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 500000000;
+  static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 1500000000;
   // The reader and writer share this whole-message ceiling. It includes the
   // 32 MiB application payload and the existing space for RPC encoding.
   static constexpr uint64_t ORDINARY_RPC_WORDS = (64ull << 20) / sizeof(capnp::word);
@@ -3946,11 +3928,9 @@ struct ThreadedServer {
       kj::Own<const kj::Directory> durableDirectory = {},
       kj::Own<server::ThreadedWalLog> durableLog = {},
       jsg::V8System* existingV8 = nullptr,
-      const kj::MonotonicClock& isolateBusyClock = kj::systemPreciseMonotonicClock(),
       std::optional<server::DurablePlacementLimits> placement = std::nullopt)
       : engine(existingV8 == nullptr ? std::make_unique<Engine>() : nullptr),
         v8(existingV8 == nullptr ? engine->v8 : *existingV8),
-        isolateBusyClock(isolateBusyClock),
         sourceAddress(std::move(sourceAddress)),
         identity(std::move(identity)),
         durableStorage(durableDirectory
@@ -4155,16 +4135,6 @@ struct ThreadedServer {
           ",\"loading\":" + (complete ? "false" : "true") +
           ",\"backgroundActive\":" + (contexts && js == 0 ? "true" : "false") +
           ",\"nativeMemory\":" + slot->reservation->metrics();
-      if (complete) {
-        KJ_IF_SOME(busy, slot->busy) {
-          const auto sample = busy->window.sample();
-          json += ",\"isolateBusy\":{\"windowMs\":" +
-              std::to_string(threaded::IsolateBusyWindow::WINDOW_NS / 1000000) +
-              ",\"throughMonotonicMs\":" + std::to_string(sample.throughNs / 1000000) +
-              ",\"busyNs\":" + std::to_string(sample.busyNs) +
-              ",\"permille\":" + std::to_string(sample.permille()) + "}";
-        }
-      }
       json += "}";
     }
     const auto memory = resources->snapshotMemory();
@@ -7294,15 +7264,9 @@ struct ThreadedServer {
     // WorkerdApi retains the configuration for the isolate's lifetime.
     static const api::pyodide::PythonConfig python{
       .createSnapshot = false, .createBaselineSnapshot = false};
-    kj::Own<JsgIsolateObserver> jsgObserver;
-    KJ_IF_SOME(busy, slot.busy) {
-      jsgObserver = kj::atomicAddRef(*busy);
-    } else {
-      jsgObserver = kj::atomicRefcounted<JsgIsolateObserver>();
-    }
     auto api = kj::heap<server::WorkerdApi>(v8, flags.asReader(),
         capnp::List<server::config::Extension>::Reader(), limits->getCreateParams(), group,
-        kj::mv(jsgObserver), slot.cache, python, nullptr, kj::none, kj::none,
+        kj::atomicRefcounted<JsgIsolateObserver>(), slot.cache, python, nullptr, kj::none, kj::none,
         limits->newExternalStringAllocator());
     auto name = kj::str(text(descriptor, "workerId"), "@", text(descriptor, "versionId"));
     // Declared before the isolate so that a load that fails tears its Worker down in this scope.
@@ -7653,7 +7617,6 @@ struct ThreadedServer {
             else {
               slot = std::make_shared<Slot>();
               slot->reservation = std::move(reservation);
-              slot->busy = kj::atomicRefcounted<BusyIsolateObserver>(isolateBusyClock);
               slot->instance = ++nextInstance;
               slot->workerId = str(descriptor, "workerId");
               slot->versionId = str(descriptor, "versionId");
@@ -7735,9 +7698,6 @@ struct ThreadedServer {
           }
           KJ_REQUIRE(nowNs() < loadBy, "ordinary Worker initialization timed out");
           slot->worker = kj::mv(worker);
-          // All startup locks have been released. Clear their time before the slot is
-          // published to request threads and the lifecycle sampler.
-          KJ_ASSERT_NONNULL(slot->busy)->window.reset();
           trace("compiled");
         } catch (kj::Exception &error) {
           // KJ treats an exception moved out of a Maybe as none.

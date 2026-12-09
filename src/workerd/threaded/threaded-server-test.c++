@@ -52,19 +52,7 @@ void customizeEntered(IsolateLimits& limits, v8::Isolate* isolate) {
   limits.customizeIsolate(isolate);
 }
 
-KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP request") {
-  struct BusyClock final: kj::MonotonicClock {
-    kj::TimePoint now() const override {
-      const auto reading = kj::origin<kj::TimePoint>() + time;
-      time += advanceAfterRead;
-      advanceAfterRead = 0 * kj::MILLISECONDS;
-      return reading;
-    }
-
-    mutable kj::Duration time = 0 * kj::MILLISECONDS;
-    mutable kj::Duration advanceAfterRead = 2850 * kj::MILLISECONDS;
-  } clock;
-
+KJ_TEST("interleaved calls on a loaded stateless isolate retain separate CPU totals") {
   constexpr auto source = R"(
     const entered = new Set();
     export default {
@@ -125,22 +113,12 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   kj::HttpServer sourceServer(state.io.provider->getTimer(), *state.headers, sourceService);
   auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
   ThreadedServer server{
-    4, kj::str("127.0.0.1:", listener->getPort()).cStr(), "", -1, {}, {}, &initializeV8(), clock};
+    4, kj::str("127.0.0.1:", listener->getPort()).cStr(), "", -1, {}, {}, &initializeV8()};
 
   bool coldLoaded = false;
   auto slot = server.getWorker(input.get(), state, coldLoaded).wait(waitScope);
   KJ_REQUIRE(coldLoaded && slot->complete && slot->worker != kj::none);
-  KJ_EXPECT(clock.time == 2850 * kj::MILLISECONDS);
   KJ_EXPECT(slot->contexts.load() == 0);
-  auto& window = KJ_ASSERT_NONNULL(slot->busy)->window;
-  const auto ready = window.sample();
-  KJ_EXPECT(ready.throughNs == 2800000000);
-  KJ_EXPECT(ready.busyNs == 0);
-  KJ_EXPECT(ready.permille() == 0);
-
-  // The first lock taken while serving the request lasts 200 ms on the controlled clock.
-  clock.time = 2875 * kj::MILLISECONDS;
-  clock.advanceAfterRead = 200 * kj::MILLISECONDS;
   kj::TaskSet background(state.errors);
   Invocation invocation(server, state, background, kj::str(descriptor), Frankenvalue(), {}, kj::none);
   auto client = kj::newHttpClient(invocation);
@@ -150,12 +128,6 @@ KJ_TEST("a stateless isolate starts idle after loading and counts its next HTTP 
   KJ_EXPECT(response.statusCode == 200);
   KJ_EXPECT(response.body->readAllText().wait(waitScope) == "served");
   KJ_EXPECT(server.compilations.load() == 1);
-  KJ_EXPECT(clock.time == 3075 * kj::MILLISECONDS);
-  clock.time = 3100 * kj::MILLISECONDS;
-  const auto served = window.sample();
-  KJ_EXPECT(served.busyNs == 200000000);
-  KJ_EXPECT(served.permille() == 66);
-
   // Two real IoContexts use the same loaded Worker. Each waits until both
   // first turns ran, and the second call does its CPU-heavy turn later.
   struct EntryService final: kj::HttpService {
@@ -247,6 +219,56 @@ private:
   ExecutionEndpoint expected;
   kj::Own<kj::PromiseFulfiller<void>> received;
 };
+
+void expectOrdinaryRssBoundary(uint64_t budget, uint64_t expectedLine) {
+  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
+  server.resources =
+      std::make_shared<ResourceBudget>(budget, 10, 4, ResourceBudget::ReclaimMode::NONE);
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(managerWake.get() >= 0);
+  server.managerWake = managerWake.get();
+  KJ_EXPECT(server.resources->admissionMaximum == expectedLine);
+
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = expectedLine - 1;
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  server.ordinaryRssBytes = expectedLine;
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  KJ_EXPECT(!server.ordinaryRssReclaim.load());
+  server.ordinaryRssBytes = expectedLine + 1;
+  auto refusal = server.ordinaryRssRefusal();
+  KJ_REQUIRE(static_cast<bool>(refusal));
+  KJ_EXPECT(kj::StringPtr(refusal) == "memory");
+  KJ_EXPECT(server.ordinaryRssReclaim.load());
+  uint64_t notification = 0;
+  KJ_SYSCALL(read(managerWake.get(), &notification, sizeof(notification)));
+  KJ_EXPECT(notification == 1);
+}
+
+KJ_TEST("ordinary RSS admission leaves ten percent below the headroom cap") {
+  // A 1 GiB budget reserves 107,374,182 bytes, independently of call-thread count.
+  expectOrdinaryRssBoundary(1ull << 30, 966367642);
+}
+
+KJ_TEST("ordinary RSS admission caps headroom at 512 MiB for large budgets") {
+  expectOrdinaryRssBoundary(8ull << 30, 7680ull << 20);
+}
+
+KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample intervals") {
+  KJ_EXPECT(ThreadedServer::ORDINARY_RSS_SAMPLE_NS == 500000000);
+  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
+  auto missing = server.ordinaryRssRefusal();
+  KJ_REQUIRE(static_cast<bool>(missing));
+  KJ_EXPECT(kj::StringPtr(missing) == "memory-sample-unavailable");
+  server.ordinaryRssBytes = 1;
+  server.ordinaryRssSampledAt = nowNs() - 1000000000;
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  server.ordinaryRssSampledAt = nowNs() - 2000000000;
+  auto stale = server.ordinaryRssRefusal();
+  KJ_REQUIRE(static_cast<bool>(stale));
+  KJ_EXPECT(kj::StringPtr(stale) == "memory-sample-unavailable");
+  KJ_EXPECT(!server.ordinaryRssReclaim.load());
+}
 
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
   constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1899,8 +1921,10 @@ struct ObjectAdmissionFixture {
   const Time now = Admission::Clock::now();
   const Time lease = now + std::chrono::seconds(5);
   ThreadedServer server{3, "", "", -1, {}, {}, &initializeV8(),
-    kj::systemPreciseMonotonicClock(), server::DurablePlacementLimits{
-      .treesPerCopy = 2, .placementBytes = 64, .busyThreshold = std::chrono::seconds(3),
+    server::DurablePlacementLimits{
+      .treesPerCopy = 2,
+      .placementBytes = 64,
+      .busyThreshold = std::chrono::seconds(3),
     }};
 
   explicit ObjectAdmissionFixture(uint32_t target = 2, uint64_t memory = 256) {
@@ -3885,7 +3909,7 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
   auto budget = std::make_shared<ResourceBudget>(2ull << 30, 10, 512);
   KJ_EXPECT(budget->memoryMaximum - budget->admissionMaximum == (2ull << 30) / 10);
   auto smaller = std::make_shared<ResourceBudget>(2ull << 30, 10, 16);
-  KJ_EXPECT(smaller->memoryMaximum - smaller->admissionMaximum == (16ull << 20));
+  KJ_EXPECT(smaller->memoryMaximum - smaller->admissionMaximum == (2ull << 30) / 10);
   const auto baseline = budget->memoryReserved.load();
   {
     auto reservation = std::make_shared<ResourceReservation>(budget, 128);
