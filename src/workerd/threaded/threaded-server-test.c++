@@ -256,12 +256,13 @@ KJ_TEST("ordinary RSS admission caps headroom at 512 MiB for large budgets") {
 
 KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample intervals") {
   KJ_EXPECT(ThreadedServer::ORDINARY_RSS_SAMPLE_NS == 500000000);
+  KJ_EXPECT(ThreadedServer::ORDINARY_RSS_MAX_AGE_NS == 1500000000);
   ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
   auto missing = server.ordinaryRssRefusal();
   KJ_REQUIRE(static_cast<bool>(missing));
   KJ_EXPECT(kj::StringPtr(missing) == "memory-sample-unavailable");
   server.ordinaryRssBytes = 1;
-  server.ordinaryRssSampledAt = nowNs() - 1000000000;
+  server.ordinaryRssSampledAt = nowNs() - 100000000;
   KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
   server.ordinaryRssSampledAt = nowNs() - 2000000000;
   auto stale = server.ordinaryRssRefusal();
