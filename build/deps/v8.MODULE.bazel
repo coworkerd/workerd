@@ -36,6 +36,8 @@ v8_archive(
         "0060-Let-the-embedder-read-the-ArrayBuffer-part-of-external-memory-and-collect-it.patch",
         "0061-Take-the-pages-of-WebAssembly-memories-from-the-embedder-s-page-allocator.patch",
         "0062-Let-the-embedder-read-the-WebAssembly-memory-part-of-external-memory.patch",
+        "0063-Let-a-requested-termination-come-before-a-catchable-exception.patch",
+        "0064-Deliver-a-requested-termination-where-a-refused-allocation-returns-a-value.patch",
     ],
     strip_prefix = "v8-" + VERSION,
     url = "https://github.com/v8/v8/archive/refs/tags/" + VERSION + ".tar.gz",

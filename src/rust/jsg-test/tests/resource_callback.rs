@@ -515,13 +515,13 @@ impl PanicResource {
 /// Full round-trip: a JS "request handler" function calls a Rust-backed API
 /// method that panics.  Verifies that:
 ///
-/// 1. `catch_panic` converts the panic to an `"internal error"` JS exception
-///    whose message does NOT expose the raw Rust panic string to JS.
-/// 2. `terminate_execution()` is called so no further JS executes.
+/// 1. `catch_panic` requests termination, which comes before the internal
+///    error it throws: no JS sees that error or runs after the panic.
+/// 2. The call ends by termination.
 /// 3. The process is not aborted.
 ///
 /// This mirrors a real Worker fetch handler that delegates to a Rust-backed
-/// binding: the panic must error the request cleanly and terminate the isolate.
+/// binding: the panic must end the request and terminate the isolate.
 #[test]
 fn panic_in_rust_backed_api_errors_request_and_terminates_isolate() {
     let harness = crate::Harness::new();
@@ -541,24 +541,11 @@ fn panic_in_rust_backed_api_errors_request_and_terminates_isolate() {
 
         // Invoke the handler — the panic inside panicNow() is caught by
         // catch_panic, which calls throw_internal_error() then
-        // terminate_execution().  The internal error exception is set first
-        // and is visible to eval's TryCatch; it carries "internal error" in
-        // its message while hiding the raw panic string from JS.
-        let err = ctx
-            .eval::<bool>(lock, "handleRequest()")
+        // terminate_execution(). The termination comes before the internal
+        // error as it unwinds, so eval's TryCatch holds the termination.
+        ctx.eval::<bool>(lock, "handleRequest()")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-
-        assert!(
-            err.message.contains("internal error"),
-            "JS error message should say \"internal error\", got: {:?}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("intentional panic in jsg_method"),
-            "raw panic message must not be exposed to JS, got: {:?}",
-            err.message
-        );
+            .assert_terminated();
 
         Ok(())
     });
@@ -587,24 +574,17 @@ impl CatchPanicResource {
     }
 }
 
-/// A panic caught by `jsg::catch_panic` leaves an internal error pending, which
-/// reaches JavaScript once the method returns.
+/// A panic caught by `jsg::catch_panic` leaves an internal error pending and requests
+/// termination; the termination comes first and ends the call once the method returns.
 #[test]
-fn catch_panic_returns_none_and_leaves_exception_pending() {
+fn catch_panic_returns_none_and_the_call_ends_by_termination() {
     let harness = crate::Harness::new();
     harness.run_in_context(|lock, ctx| {
         let wrapped = jsg::Rc::new(lock, CatchPanicResource).to_js(lock)?;
         ctx.set_global(lock, "obj", wrapped);
-        let err = ctx
-            .eval::<bool>(lock, "obj.catchNestedPanic(); true")
+        ctx.eval::<bool>(lock, "obj.catchNestedPanic(); true")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-        assert!(
-            err.message.contains("internal error"),
-            "unexpected error: {:?}",
-            err.message
-        );
-        assert!(!err.message.contains("intentional nested panic"));
+            .assert_terminated();
         Ok(())
     });
 }
@@ -1381,7 +1361,8 @@ fn constructor_with_wrong_resource_type_throws_type_error() {
 // =============================================================================
 
 /// An object that wraps a resource keeps it: its methods borrow the resource from the wrapper
-/// while they run. `attach_to_this` outside a constructor call panics.
+/// while they run. `attach_to_this` outside a constructor call panics, which ends the call by
+/// termination.
 #[test]
 fn attach_to_this_keeps_the_resource_of_a_wrapper() {
     let harness = crate::Harness::new();
@@ -1406,11 +1387,9 @@ fn attach_to_this_keeps_the_resource_of_a_wrapper() {
             .unwrap();
         let greeting = <jsg::Rc<Greeting> as jsg::FromJS>::from_js(lock, wrapper)?;
 
-        let err = ctx
-            .eval_raw(lock, "rebind.call(greeting)")
+        ctx.eval_raw(lock, "rebind.call(greeting)")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-        assert!(err.message.contains("internal error"), "{}", err.message);
+            .assert_terminated();
 
         let resource = v8::resolve_receiver::<Greeting>(lock, wrapper).unwrap();
         assert!(std::ptr::eq(resource.as_ptr(), greeting.get(lock)));
@@ -1441,7 +1420,8 @@ impl jsg::Resource for TwiceAttached {
     }
 }
 
-/// A constructor's object takes one resource. A second `attach_to_this` panics.
+/// A constructor's object takes one resource. A second `attach_to_this` panics, which ends the
+/// call by termination.
 #[test]
 fn attach_to_this_twice_in_a_constructor_panics() {
     let harness = crate::Harness::new();
@@ -1449,11 +1429,9 @@ fn attach_to_this_twice_in_a_constructor_panics() {
         let constructor = jsg::resource::function_template_of::<TwiceAttached>(lock).unwrap();
         ctx.set_global(lock, "TwiceAttached", constructor);
 
-        let err = ctx
-            .eval_raw(lock, "new TwiceAttached()")
+        ctx.eval_raw(lock, "new TwiceAttached()")
             .unwrap_err()
-            .unwrap_jsg_err(lock);
-        assert!(err.message.contains("internal error"), "{}", err.message);
+            .assert_terminated();
         Ok(())
     });
 }

@@ -2479,7 +2479,7 @@ class JsRpcTargetBase: public rpc::JsRpcTarget::Server, public kj::PtrTarget {
               } catch (jsg::JsExceptionThrown&) {
                 // As in jsg::Lock::tryCatch(): a termination cannot become a rejection.
                 if (!tryCatch.CanContinue() || !tryCatch.HasCaught() ||
-                    tryCatch.Exception().IsEmpty()) {
+                    tryCatch.Exception().IsEmpty() || js.v8Isolate->DeliverRequestedTermination()) {
                   tryCatch.ReThrow();
                   throw;
                 }

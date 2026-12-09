@@ -1975,7 +1975,9 @@ void IoContext::runImpl(Runnable& runnable,
     try {
       runnable.run(workerLock);
     } catch (const jsg::JsExceptionThrown&) {
-      if (tryCatch.HasTerminated()) {
+      // A termination that was requested and has not taken effect yet comes before the exception:
+      // the turn ends as terminated, and the exception is not tunneled.
+      if (tryCatch.HasTerminated() || workerLock.getIsolate()->DeliverRequestedTermination()) {
         gotTermination = true;
         limiterScope = nullptr;
 

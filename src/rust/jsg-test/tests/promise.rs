@@ -592,8 +592,10 @@ fn then_or_catch_runs_the_callback_for_the_outcome() {
     });
 }
 
+// The panic throws an internal error and requests termination; the termination comes first and
+// ends the reaction, so the promise is not settled.
 #[test]
-fn panic_in_then_callback_is_an_internal_error() {
+fn panic_in_then_callback_ends_the_reaction_by_termination() {
     crate::Harness::new().run_in_context(|lock, ctx| {
         let promise = ctx.eval_raw(lock, "Promise.resolve(1)").unwrap();
         let promise = v8::Local::<v8::Promise>::try_from(promise).unwrap();
@@ -608,10 +610,7 @@ fn panic_in_then_callback_is_an_internal_error() {
             .unwrap();
         panicked.mark_as_handled();
         crate::Harness::run_microtasks(lock);
-        assert_eq!(panicked.state(), PromiseState::Rejected);
-        let reason = panicked.result(lock).unwrap();
-        let err = jsg::Error::from_js(lock, reason)?;
-        assert!(err.message.contains("internal error"), "{}", err.message);
+        assert_eq!(panicked.state(), PromiseState::Pending);
         Ok(())
     });
 }

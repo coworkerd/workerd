@@ -694,12 +694,24 @@ uint JsFunction::hashCode() const {
 // ======================================================================================
 // JsArrayBuffer
 
+namespace {
+// The embedder may refuse a buffer's memory on a limit and request termination. A refusal is
+// then not a value the caller may hand to JavaScript (none, a RangeError it could catch): the
+// termination takes effect and nothing after the refusal runs.
+void deliverRequestedTermination(Lock& js) {
+  if (js.v8Isolate->DeliverRequestedTermination()) throw JsExceptionThrown();
+}
+}  // namespace
+
 kj::Maybe<JsArrayBuffer> JsArrayBuffer::tryCreate(Lock& js, size_t length) {
   JSG_REQUIRE(length < v8::ArrayBuffer::kMaxByteLength, RangeError, "The length is too large");
   auto backing = v8::ArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
-  if (backing == nullptr) return kj::none;
+  if (backing == nullptr) {
+    deliverRequestedTermination(js);
+    return kj::none;
+  }
   return create(js, kj::mv(backing));
 }
 
@@ -708,6 +720,7 @@ JsArrayBuffer JsArrayBuffer::create(Lock& js, size_t length) {
   auto backing = v8::ArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
+  if (backing == nullptr) deliverRequestedTermination(js);
   JSG_REQUIRE(backing != nullptr, RangeError, "Failed to allocate memory for ArrayBuffer");
   return create(js, kj::mv(backing));
 }
@@ -893,7 +906,10 @@ kj::Maybe<JsSharedArrayBuffer> JsSharedArrayBuffer::tryCreate(Lock& js, size_t l
   auto backing = v8::SharedArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
-  if (backing == nullptr) return kj::none;
+  if (backing == nullptr) {
+    deliverRequestedTermination(js);
+    return kj::none;
+  }
   return create(js, kj::mv(backing));
 }
 
@@ -902,6 +918,7 @@ JsSharedArrayBuffer JsSharedArrayBuffer::create(Lock& js, size_t length) {
   auto backing = v8::SharedArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
+  if (backing == nullptr) deliverRequestedTermination(js);
   JSG_REQUIRE(backing != nullptr, RangeError, "Failed to allocate memory for ArrayBuffer");
   return create(js, kj::mv(backing));
 }
@@ -1561,7 +1578,10 @@ kj::Maybe<JsUint8Array> JsUint8Array::tryCreate(Lock& js, size_t length) {
   auto backing = v8::ArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
-  if (backing == nullptr) return kj::none;
+  if (backing == nullptr) {
+    deliverRequestedTermination(js);
+    return kj::none;
+  }
   return create(js, kj::mv(backing), 0, length);
 }
 
@@ -1570,6 +1590,7 @@ JsUint8Array JsUint8Array::create(Lock& js, size_t length) {
   auto backing = v8::ArrayBuffer::NewBackingStore(js.v8Isolate, length,
       v8::BackingStoreInitializationMode::kZeroInitialized,
       v8::BackingStoreOnFailureMode::kReturnNull);
+  if (backing == nullptr) deliverRequestedTermination(js);
   JSG_REQUIRE(backing != nullptr, RangeError, "Failed to allocate memory for Uint8Array");
   return create(js, kj::mv(backing), 0, length);
 }
