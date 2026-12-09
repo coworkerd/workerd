@@ -4,7 +4,6 @@
 
 #include "fatal-attribution.h"
 #include "execution-deadline.h"
-#include "isolate-busy.h"
 #include "durable-reply.h"
 #include "protocol.h"
 #include "session-read-boundary.h"
@@ -342,8 +341,7 @@ struct ResourceBudget {
       ReclaimMode reclaimMode = ReclaimMode::BACKGROUND)
       : reclaimMode(reclaimMode),
         memoryMaximum(maximum),
-        admissionMaximum(maximum -
-            kj::min(maximum / 10, kj::max<uint64_t>(8 * MiB, uint64_t(callThreads) * MiB))),
+        admissionMaximum(maximum - kj::min<uint64_t>(maximum / 10, 512 * MiB)),
         addressMaximum(v8::IsolateGroup::CanCreateNewGroups()
                 ? UINT64_MAX
                 : (4ull << 30) - MAX_SINGLE_HEAP_OBJECT - (256ull << 20)),
@@ -765,7 +763,18 @@ void noSandboxRoom(ResourceBudget &budget) {
 constexpr kj::Exception::DetailTypeId CAPACITY_DETAIL = 0x9f232974b0ac7143ull;
 // The node reads this detail on the private durable bootstrap, before it has an event dispatcher.
 constexpr kj::Exception::DetailTypeId DURABLE_COPY_RESERVATION_REFUSED = 0xe05c5dbb242a7eb4ull;
-constexpr kj::Exception::DetailTypeId DURABLE_COMPILER_ALLOCATION_REFUSED = 0xa7e2db7bc248f5b1ull;
+constexpr kj::Exception::DetailTypeId DURABLE_OPEN_REFUSAL = 0xe92bae865fc6ed82ull;
+using OpenRefusal = threaded::rpc::NativeExecutionRefusal;
+using OpenResource = threaded::rpc::NativeResource;
+
+kj::Exception durableOpenRefusal(kj::Exception error, OpenRefusal refusal,
+    OpenResource resource = OpenResource::UNSPECIFIED) {
+  auto detail = kj::heapArray<kj::byte>(2);
+  detail[0] = static_cast<kj::byte>(refusal);
+  detail[1] = static_cast<kj::byte>(resource);
+  error.setDetail(DURABLE_OPEN_REFUSAL, kj::mv(detail));
+  return error;
+}
 enum class CapacityScope { PROCESS, TENANT };
 bool isCapacityError(const kj::Exception &error) {
   return error.getDetail(CAPACITY_DETAIL) != kj::none;
@@ -2179,20 +2188,6 @@ struct Reporter final: Worker::ValidationErrorReporter {
   void addWorkflowClass(kj::StringPtr, kj::Array<kj::String>) override {}
 };
 
-class BusyIsolateObserver final: public JsgIsolateObserver {
- public:
-  explicit BusyIsolateObserver(const kj::MonotonicClock &clock): window(clock) {}
-
-  void onLockAcquired() noexcept override {
-    window.acquired();
-  }
-  void onLockReleasing() noexcept override {
-    window.releasing();
-  }
-
-  threaded::IsolateBusyWindow window;
-};
-
 struct Slot {
   CompilerArena configArena, flagsArena;
   api::MemoryCacheProvider cache;
@@ -2200,7 +2195,6 @@ struct Slot {
   std::atomic<bool> complete{false};
   std::atomic<bool> retryableLoad{false};
   std::shared_ptr<ResourceReservation> reservation;
-  kj::Maybe<kj::Own<BusyIsolateObserver>> busy;
   std::string workerId, versionId, planRevision, isolateLabel;
   uint64_t instance = 0;
   std::atomic<uint64_t> lastUseNs{nowNs()};
@@ -2637,15 +2631,24 @@ uint32_t readDurableLifecycleSetting(kj::StringPtr name) {
   return parsed.ec == std::errc() ? value : 0;
 }
 
-bool refuseCopyReservationForTest() {
-  const auto request = readDurableLifecycleSetting("copy-reservation-refusal");
-  static std::atomic<uint32_t> lastRefusal = 0;
+bool consumeDurableLifecycleRequest(kj::StringPtr name, std::atomic<uint32_t>& lastRefusal) {
+  const auto request = readDurableLifecycleSetting(name);
   auto last = lastRefusal.load();
-  // A fixture request is consumed once, even when several homes attempt a cold copy.
+  // A fixture request is consumed once, even when several homes open concurrently.
   while (request > last) {
     if (lastRefusal.compare_exchange_weak(last, request)) return true;
   }
   return false;
+}
+
+bool refuseCopyReservationForTest() {
+  static std::atomic<uint32_t> lastRefusal = 0;
+  return consumeDurableLifecycleRequest("copy-reservation-refusal", lastRefusal);
+}
+
+bool refuseDurableWalOpenForTest() {
+  static std::atomic<uint32_t> lastRefusal = 0;
+  return consumeDurableLifecycleRequest("wal-open-refusal", lastRefusal);
 }
 
 server::DurableIdleLifecycle::Time durableIdleNow() {
@@ -3684,7 +3687,6 @@ struct ThreadedServer {
   };
   const std::unique_ptr<Engine> engine;
   jsg::V8System& v8;
-  const kj::MonotonicClock& isolateBusyClock;
   const std::string sourceAddress, identity;
   const std::unique_ptr<server::DurableStorage> durableStorage;
   kj::Own<server::ThreadedWalLog> durableLog;
@@ -3885,8 +3887,8 @@ struct ThreadedServer {
   }
   const uint64_t ordinaryOwnerBytes = ordinaryOwnerMemory();
   std::atomic<uint64_t> nextExecutionSession{0};
-  static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 100000000;
-  static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 500000000;
+  static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 500000000;
+  static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 1500000000;
   // The reader and writer share this whole-message ceiling. It includes the
   // 32 MiB application payload and the existing space for RPC encoding.
   static constexpr uint64_t ORDINARY_RPC_WORDS = (64ull << 20) / sizeof(capnp::word);
@@ -3946,11 +3948,9 @@ struct ThreadedServer {
       kj::Own<const kj::Directory> durableDirectory = {},
       kj::Own<server::ThreadedWalLog> durableLog = {},
       jsg::V8System* existingV8 = nullptr,
-      const kj::MonotonicClock& isolateBusyClock = kj::systemPreciseMonotonicClock(),
       std::optional<server::DurablePlacementLimits> placement = std::nullopt)
       : engine(existingV8 == nullptr ? std::make_unique<Engine>() : nullptr),
         v8(existingV8 == nullptr ? engine->v8 : *existingV8),
-        isolateBusyClock(isolateBusyClock),
         sourceAddress(std::move(sourceAddress)),
         identity(std::move(identity)),
         durableStorage(durableDirectory
@@ -4155,16 +4155,6 @@ struct ThreadedServer {
           ",\"loading\":" + (complete ? "false" : "true") +
           ",\"backgroundActive\":" + (contexts && js == 0 ? "true" : "false") +
           ",\"nativeMemory\":" + slot->reservation->metrics();
-      if (complete) {
-        KJ_IF_SOME(busy, slot->busy) {
-          const auto sample = busy->window.sample();
-          json += ",\"isolateBusy\":{\"windowMs\":" +
-              std::to_string(threaded::IsolateBusyWindow::WINDOW_NS / 1000000) +
-              ",\"throughMonotonicMs\":" + std::to_string(sample.throughNs / 1000000) +
-              ",\"busyNs\":" + std::to_string(sample.busyNs) +
-              ",\"permille\":" + std::to_string(sample.permille()) + "}";
-        }
-      }
       json += "}";
     }
     const auto memory = resources->snapshotMemory();
@@ -5446,6 +5436,9 @@ struct ThreadedServer {
 
   void retireIdleDurableRoots(
       ThreadState &state, server::DurableIdleLifecycle::Time now = durableIdleNow()) {
+    if (state.durableSlot && state.durableSlot->limits->memoryState->load() == LimitCause::MEMORY &&
+        readDurableLifecycleSetting("hold-copy-reset") != 0)
+      return;
     const auto homeId = state.durableHome;
     const auto [victim, selectedObject, homeWake] = [&] {
       std::lock_guard lock(durableRoutingMutex);
@@ -7144,6 +7137,10 @@ struct ThreadedServer {
     } catch (kj::Exception &error) {
       auto group = KJ_UNWRAP_OR(server::tryNewIsolateGroup(), {
         noSandboxRoom(*resources);
+        if (state.durableHome != 0) {
+          kj::throwRecoverableException(durableOpenRefusal(
+              capacityError(), OpenRefusal::CAPACITY, OpenResource::ADDRESS_SPACE));
+        }
         kj::throwFatalException(capacityError());
       });
       IsolateLimits limits(workerLimit(descriptor, "cpuLimitMs", "COWORKERD_CPU_LIMIT_MS"),
@@ -7278,6 +7275,10 @@ struct ThreadedServer {
             : server::tryNewIsolateGroup(),
         {
           noSandboxRoom(*resources);
+          if (slot.resetDurableRoot) {
+            kj::throwRecoverableException(durableOpenRefusal(
+                capacityError(), OpenRefusal::CAPACITY, OpenResource::ADDRESS_SPACE));
+          }
           kj::throwFatalException(capacityError());
         });
     auto limits = kj::refcounted<IsolateLimits>(
@@ -7294,15 +7295,9 @@ struct ThreadedServer {
     // WorkerdApi retains the configuration for the isolate's lifetime.
     static const api::pyodide::PythonConfig python{
       .createSnapshot = false, .createBaselineSnapshot = false};
-    kj::Own<JsgIsolateObserver> jsgObserver;
-    KJ_IF_SOME(busy, slot.busy) {
-      jsgObserver = kj::atomicAddRef(*busy);
-    } else {
-      jsgObserver = kj::atomicRefcounted<JsgIsolateObserver>();
-    }
     auto api = kj::heap<server::WorkerdApi>(v8, flags.asReader(),
         capnp::List<server::config::Extension>::Reader(), limits->getCreateParams(), group,
-        kj::mv(jsgObserver), slot.cache, python, nullptr, kj::none, kj::none,
+        kj::atomicRefcounted<JsgIsolateObserver>(), slot.cache, python, nullptr, kj::none, kj::none,
         limits->newExternalStringAllocator());
     auto name = kj::str(text(descriptor, "workerId"), "@", text(descriptor, "versionId"));
     // Declared before the isolate so that a load that fails tears its Worker down in this scope.
@@ -7519,30 +7514,82 @@ struct ThreadedServer {
       }
     };
     auto preparation = std::make_shared<ResourcePreparation>(slot->reservation);
-    auto source = co_await fetchSource(input, state, *slot);
-    // End turn accounting before co_return moves the local slot into its result.
-    {
+    CompilerAllocation allocation;
+    try {
+      slot->loadStage = threaded::LoadStage::PACKAGE;
+      auto source = co_await fetchSource(input, state, *slot);
       trackDurableTurn(state.durableHome, true);
       KJ_DEFER({
         const auto* memory = slot->limits ? slot->limits->memory.get() : nullptr;
         trackDurableTurn(state.durableHome, false,
             memory ? memory->heap.load() : 0, memory ? memory->external.load() : 0);
       });
-      CompilerAllocation allocation;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
       allocation.testPoint = std::exchange(state.refuseCompilerArenaForTest, kj::none);
 #endif
-      try {
-        slot->worker = compile(*slot, input, source, allocation);
-      } catch (const kj::Exception&) {
-        if (allocation.refusal == kj::none) throw;
-      }
+      slot->worker = compile(*slot, input, source, allocation);
       KJ_IF_SOME(refusal, allocation.refusal) {
-        // Trust the arena's record even if startup translated or recovered from the error.
-        auto failure = kj::mv(refusal);
-        failure.setDetail(DURABLE_COMPILER_ALLOCATION_REFUSED, kj::heapArray<kj::byte>(0));
-        kj::throwRecoverableException(kj::mv(failure));
+        kj::throwRecoverableException(refusal.clone());
       }
+      if (slot->limits->memoryState->load() == LimitCause::MEMORY)
+        kj::throwRecoverableException(limitException(LimitCause::MEMORY));
+    } catch (kj::Exception& error) {
+      // The arena can record a process refusal even if startup translated it.
+      if (allocation.refusal != kj::none ||
+          (slot->limits && slot->limits->startupEndedForProcess())) {
+        kj::throwRecoverableException(durableOpenRefusal(
+            kj::mv(error), OpenRefusal::CAPACITY, OpenResource::MEMORY));
+      }
+      if (error.getDetail(DURABLE_COPY_RESERVATION_REFUSED) != kj::none ||
+          error.getDetail(DURABLE_OPEN_REFUSAL) != kj::none) throw;
+      if (isCapacityError(error)) {
+        kj::throwRecoverableException(durableOpenRefusal(
+            kj::mv(error), OpenRefusal::CAPACITY, OpenResource::MEMORY));
+      }
+      const bool exceeded = slot->limits &&
+          (slot->limits->startupCause.load() == LimitCause::CPU ||
+              slot->limits->memoryState->load() == LimitCause::MEMORY);
+      const auto refusal = exceeded ? OpenRefusal::LOAD_LIMIT_EXCEEDED
+          : slot->loadStage == threaded::LoadStage::PACKAGE ? OpenRefusal::LOAD_PACKAGE_UNAVAILABLE
+          : OpenRefusal::LOAD_EVALUATION_FAILED;
+      // Redact complete values before taking the prefix, including values
+      // that cross the diagnostic's truncation boundary.
+      std::vector<std::string_view> sensitive;
+      for (auto section: {"secrets", "variables"}) {
+        const size_t minimum = kj::StringPtr(section) == "secrets" ? 1 : 4;
+        auto values = field(input, section);
+        if (!values.isArray()) continue;
+        for (auto item: values.getArray()) {
+          auto value = field(item, "value");
+          if (value.isString() && value.getString().size() >= minimum) {
+            auto secret = value.getString();
+            sensitive.emplace_back(secret.begin(), secret.size());
+          }
+        }
+      }
+      const auto description = error.getDescription();
+      std::string_view remaining(description.begin(), description.size());
+      std::string diagnostic;
+      constexpr size_t MAX_DIAGNOSTIC = 512;
+      while (!remaining.empty() && diagnostic.size() < MAX_DIAGNOSTIC) {
+        size_t matched = 0;
+        for (auto value: sensitive) {
+          if (remaining.starts_with(value)) matched = std::max(matched, value.size());
+        }
+        if (matched == 0) {
+          auto ch = remaining.front();
+          diagnostic += static_cast<unsigned char>(ch) < 0x20 ? ' ' : ch;
+          remaining.remove_prefix(1);
+        } else {
+          constexpr std::string_view replacement = "[redacted]";
+          if (diagnostic.size() + replacement.size() > MAX_DIAGNOSTIC) break;
+          diagnostic += replacement;
+          remaining.remove_prefix(matched);
+        }
+      }
+      KJ_LOG(WARNING, "Durable Object Worker load failed",
+          slot->workerId.c_str(), slot->versionId.c_str(), diagnostic.c_str());
+      kj::throwRecoverableException(durableOpenRefusal(kj::mv(error), refusal));
     }
     slot->complete = true;
     co_return slot;
@@ -7653,7 +7700,6 @@ struct ThreadedServer {
             else {
               slot = std::make_shared<Slot>();
               slot->reservation = std::move(reservation);
-              slot->busy = kj::atomicRefcounted<BusyIsolateObserver>(isolateBusyClock);
               slot->instance = ++nextInstance;
               slot->workerId = str(descriptor, "workerId");
               slot->versionId = str(descriptor, "versionId");
@@ -7735,9 +7781,6 @@ struct ThreadedServer {
           }
           KJ_REQUIRE(nowNs() < loadBy, "ordinary Worker initialization timed out");
           slot->worker = kj::mv(worker);
-          // All startup locks have been released. Clear their time before the slot is
-          // published to request threads and the lifecycle sampler.
-          KJ_ASSERT_NONNULL(slot->busy)->window.reset();
           trace("compiled");
         } catch (kj::Exception &error) {
           // KJ treats an exception moved out of a Maybe as none.
@@ -10542,22 +10585,28 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
     kj::String descriptor, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd,
     std::shared_ptr<ExecutionStart> execution = {}) {
-  KJ_REQUIRE(!server.durableLog || server.durableLog->ready(), "durable WAL channel unavailable");
+  if ((server.durableLog && !server.durableLog->ready()) || refuseDurableWalOpenForTest()) {
+    kj::throwRecoverableException(durableOpenRefusal(
+        KJ_EXCEPTION(OVERLOADED, "durable WAL channel unavailable"), OpenRefusal::WAL_UNAVAILABLE));
+  }
   JsonDoc full(descriptor);
   auto input = full.get();
   auto selection = field(input, "rootSelection");
   auto plan = field(input, "rootPlan");
   const auto kind = text(plan, "kind");
-  KJ_REQUIRE(readDurableRoute(field(input, "durableTestRoute")) == route &&
-          flag(selection, "dispatchChecked") &&
-          str(selection, "namespaceId") == route.key.namespaceId &&
-          str(selection, "objectId") == route.key.objectId &&
-          durableNumber(selection, "dataEpoch") == route.open.dataEpoch &&
-          (kind == "tenant" || (kind == "platformDurable" &&
-              platformDurablePlan(input, plan, selection, route))) &&
-          str(plan, "versionFingerprint") == route.open.definition &&
-          route.uniqueKey == "coworkerd-do-root-v1-" + route.key.namespaceId,
-      "durable routing descriptor mismatch");
+  const bool routeMatches = readDurableRoute(field(input, "durableTestRoute")) == route &&
+      flag(selection, "dispatchChecked") &&
+      str(selection, "namespaceId") == route.key.namespaceId &&
+      str(selection, "objectId") == route.key.objectId &&
+      durableNumber(selection, "dataEpoch") == route.open.dataEpoch &&
+      (kind == "tenant" || (kind == "platformDurable" &&
+          platformDurablePlan(input, plan, selection, route))) &&
+      str(plan, "versionFingerprint") == route.open.definition &&
+      route.uniqueKey == "coworkerd-do-root-v1-" + route.key.namespaceId;
+  if (!routeMatches) {
+    kj::throwRecoverableException(durableOpenRefusal(
+        KJ_EXCEPTION(FAILED, "durable routing descriptor mismatch"), OpenRefusal::INVALID_DURABLE_ROUTE));
+  }
   const bool platformDatabase = kind == "platformDurable" && productPlatformPlan(plan) &&
       route.open.className == "SqlDatabase";
   const auto sqlWalFrameLimitBytes = platformDatabase && server.durableLog
@@ -10608,8 +10657,19 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
   co_await admission;
   checkSqlDeadline();
   auto slot = co_await server.getDurableWorker(state, descriptor, route.open.definition);
-  KJ_REQUIRE(slot->actorClasses.contains(route.open.className),
-      "durable class missing from pinned Worker");
+  auto requireLiveCopy = [&] {
+    // Actor teardown runs on the next maintenance turn. Fence a new open as
+    // soon as this copy reaches its own memory limit.
+    if (slot->limits->memoryState->load() == LimitCause::MEMORY) {
+      kj::throwRecoverableException(durableOpenRefusal(
+          KJ_EXCEPTION(OVERLOADED, "durable copy awaiting memory reset"), OpenRefusal::UNAVAILABLE));
+    }
+  };
+  requireLiveCopy();
+  if (!slot->actorClasses.contains(route.open.className)) {
+    kj::throwRecoverableException(durableOpenRefusal(
+        KJ_EXCEPTION(FAILED, "durable class missing from pinned Worker"), OpenRefusal::LOAD_EVALUATION_FAILED));
+  }
   // Confirm the event's copy credit before opening a new actor or its SQLite
   // connection. A trusted refusal here can still prove the event did not run.
   auto found = state.durableRoots.find(ticket.tree);
@@ -10625,6 +10685,7 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     found = state.durableRoots.find(ticket.tree);
   }
   if (found == state.durableRoots.end()) {
+    requireLiveCopy();
     auto actorId = ObjectIdFactory(kj::StringPtr(route.key.namespaceId.c_str()))
                        .idFromString(kj::str(route.key.objectId.c_str()));
     const auto jitter = std::hash<std::string>{}(route.key.objectId) % 71;
@@ -10757,6 +10818,9 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
       }
     }
   }
+  // The copy can fail while awaiting WAL or socket adoption. A published
+  // root stays owned by this copy and the memory reset clears it.
+  requireLiveCopy();
   auto &root = found->second;
   kj::Own<WorkerInterface> entry;
   kj::Maybe<DurableAlarmEvent> alarm;
@@ -11145,11 +11209,15 @@ public:
             co_return;
           }
           auto& home = *found->second->home;
+          const bool invalidCopy = state.durableSlot &&
+              state.durableSlot->planRevision == route.open.definition &&
+              state.durableSlot->limits->memoryState->load() == LimitCause::MEMORY;
           const auto peer = database ? state.executionPeers.find({endpoint.nodeOwner, endpoint.nodeIncarnation})
                                      : state.executionPeers.end();
           const auto databaseBinding = peer != state.executionPeers.end() && peer->second.endpoint == endpoint
               ? peer->second.databaseBindingToClaim() : 0;
-          auto* binding = database || home.pressure.resetting() ? server.findDurableRegistration(route.key, now)
+          auto* binding = database || home.pressure.resetting() || invalidCopy
+              ? server.findDurableRegistration(route.key, now)
                                                                : nullptr;
           if (databaseBinding != 0) {
             const bool currentClaim = binding && binding->id == databaseBinding &&
@@ -11175,7 +11243,7 @@ public:
             refuse(Refusal::UNAVAILABLE);
             co_return;
           }
-          if (home.pressure.resetting()) {
+          if (home.pressure.resetting() || invalidCopy) {
             const auto* root = closingRoot();
             // Keep an authenticated event on its home while the exact tree or
             // its copy closes. A replacement tree or binding still fences it.
@@ -11184,7 +11252,9 @@ public:
             const bool awaitingCopy = (heldHome || sameCopy) &&
                 !server.durableAdmission->hasTree(route.key) &&
                 (!binding || (binding->home == state.durableHome && binding->open == route.open));
-            if (!(root && root->resetting) && !awaitingCopy) {
+            const bool beforeReset = invalidCopy &&
+                server.durableAdmission->assignedHome(route.key, route.open) == state.durableHome;
+            if (!(root && root->resetting) && !awaitingCopy && !beforeReset) {
               refuse(Refusal::FENCED);
               co_return;
             }
@@ -11193,6 +11263,9 @@ public:
             waitUntil = recoveryBy;
             if (!state.durableCopyAvailability) state.durableCopyAvailability.emplace();
             admissionReady = state.durableCopyAvailability->ready.addBranch();
+            // The limit can precede the maintenance turn that starts reset. Wake
+            // that turn after installing the waiter, even if no other event arrives.
+            if (invalidCopy && !home.pressure.resetting()) server.wake(found->second->wake);
           } else if (auto admission = server.durableAdmission->queueForHome(
                          route.key, route.open, state.durableHome, bytes, deadline, now, true, database, true);
                      !admission.ticket) {
@@ -11372,10 +11445,6 @@ public:
       } catch (const kj::Exception& error) {
         // The event dispatcher has not left the owner. These internal
         // failures prove that the application handler cannot have started.
-        if (error.getDetail(DURABLE_COMPILER_ALLOCATION_REFUSED) != kj::none) {
-          refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
-          co_return;
-        }
         KJ_IF_SOME(detail, error.getDetail(DURABLE_COPY_RESERVATION_REFUSED)) {
           const auto resource = kj::str(detail.asChars()) == "copy-address-space"
               ? Resource::ADDRESS_SPACE : Resource::MEMORY;
@@ -11389,7 +11458,14 @@ public:
         } else if (waitingThroughReset && Admission::Clock::now() >= recoveryBy) {
           refuse(Refusal::UNAVAILABLE);
         } else {
-          throw;
+          KJ_IF_SOME(detail, error.getDetail(DURABLE_OPEN_REFUSAL)) {
+            KJ_ASSERT(detail.size() == 2);
+            const auto reason = static_cast<Refusal>(detail[0]);
+            if (reason == Refusal::CAPACITY) refuse(reason, Owner::PROCESS, static_cast<Resource>(detail[1]));
+            else refuse(reason);
+          } else {
+            throw;
+          }
         }
         co_return;
       }
