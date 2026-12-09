@@ -2325,7 +2325,9 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
     };
     auto source = kj::str(healthy);
     if (scenario == Case::EVALUATION) {
-      source = kj::str(R"(throw new Error("fixture durable application error fixture-private-value | ~");)", healthy);
+      source = kj::str(
+          R"(throw new Error("fixture durable application error fixture-private-value | ~");)",
+          healthy);
     } else if (scenario == Case::CPU) {
       source = kj::str("let sum = 0; for (let i = 0; i < 10000; ++i) ",
           "for (let j = 0; j < 100000; ++j) sum = (sum + j) | 0; export const spun = sum;", healthy);
