@@ -226,12 +226,12 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
       KJ_EXPECT(overlappingResponse.statusCode == 200);
       KJ_EXPECT(getJsEvents(fixture).endsWith("ordinary:false;"));
 
-      firstBody.out->write("x", 1).wait(fixture.getWaitScope());
+      firstBody.out->write("x"_kj.asBytes()).wait(fixture.getWaitScope());
       firstBody.out = nullptr;
       firstCall.wait(fixture.getWaitScope());
       KJ_REQUIRE(firstResponse.statusCode == 200);
       KJ_EXPECT(!getJsEvents(fixture).contains("end:b:"));
-      secondBody.out->write("y", 1).wait(fixture.getWaitScope());
+      secondBody.out->write("y"_kj.asBytes()).wait(fixture.getWaitScope());
       secondBody.out = nullptr;
       secondCall.wait(fixture.getWaitScope());
       KJ_REQUIRE(secondResponse.statusCode == 200);
