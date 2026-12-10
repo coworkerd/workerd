@@ -5271,7 +5271,7 @@ struct ThreadedServer {
     std::lock_guard lock(durableRoutingMutex);
     foreground = durableAdmission->detachForeground(ticket, state.durableHome);
     if (!foreground) return;
-    state.durableRetainedAttemptBytes += foreground->memory;
+    durableRetainedAttemptBytes += foreground->memory;
     root->second.idle->eventFinished(now);
     wakeDurableTree(ticket.tree);
     if (settlingPlacements.contains(state.durableHome))

@@ -2036,11 +2036,11 @@ KJ_TEST(
   KJ_REQUIRE(foreground);
   KJ_EXPECT(table.state().active == 0 && table.state().waitingBytes == 0);
   KJ_EXPECT(table.state().reserved == before);
-  KJ_EXPECT(foreground->memory > 0 && state.durableRetainedAttemptBytes == foreground->memory);
+  KJ_EXPECT(foreground->memory > 0 && server.durableRetainedAttemptBytes == foreground->memory);
   KJ_EXPECT(idle->idleSince() == answeredAt);
   server.detachDurableForeground(state, *ticket, foreground, answeredAt + std::chrono::seconds(1));
   KJ_EXPECT(
-      state.durableRetainedAttemptBytes == foreground->memory && idle->idleSince() == answeredAt);
+      server.durableRetainedAttemptBytes == foreground->memory && idle->idleSince() == answeredAt);
   const auto next = table.queueForHome(route.key, route.open, 1, 0, test.lease, answeredAt).ticket;
   KJ_REQUIRE(next);
   KJ_EXPECT(
@@ -2054,8 +2054,8 @@ KJ_TEST(
   KJ_EXPECT(
       idle->check(answeredAt + Admission::IDLE_DELAY, false, false) == Idle::Decision::RETIRE);
   table.releaseAuxiliary(*foreground);
-  state.durableRetainedAttemptBytes -= foreground->memory;
-  KJ_EXPECT(state.durableRetainedAttemptBytes == 0);
+  server.durableRetainedAttemptBytes -= foreground->memory;
+  KJ_EXPECT(server.durableRetainedAttemptBytes == 0);
 }
 
 KJ_TEST("a registered first open keeps its home while later registrations see the reserved slots") {
