@@ -38,6 +38,7 @@ v8_archive(
         "0062-Let-the-embedder-read-the-WebAssembly-memory-part-of-external-memory.patch",
         "0063-Let-a-requested-termination-come-before-a-catchable-exception.patch",
         "0064-Deliver-a-requested-termination-where-a-refused-allocation-returns-a-value.patch",
+        "0065-Bracket-retryable-backing-store-allocations-for-embedder-accounting.patch",
     ],
     strip_prefix = "v8-" + VERSION,
     url = "https://github.com/v8/v8/archive/refs/tags/" + VERSION + ".tar.gz",
