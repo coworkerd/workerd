@@ -2000,7 +2000,7 @@ KJ_TEST(
   const auto route = test.route("socket-background");
   const auto ticket =
       table.queueForHome(route.key, route.open, 1, 7, test.lease, test.now, true).ticket;
-  KJ_REQUIRE(ticket);
+  KJ_REQUIRE(ticket.has_value());
   KJ_REQUIRE(table.publishHome(ticket->tree, 1));
   KJ_REQUIRE(
       table.begin(*ticket, 1, route.key, route.open, test.now) == Admission::Delivery::ACCEPTED);
@@ -2033,7 +2033,7 @@ KJ_TEST(
     server.detachDurableForeground(state, *ticket, foreground, answeredAt);
   };
   DurableSocketHttp::answer(response, *state.headers, &execution);
-  KJ_REQUIRE(foreground);
+  KJ_REQUIRE(foreground.has_value());
   KJ_EXPECT(table.state().active == 0 && table.state().waitingBytes == 0);
   KJ_EXPECT(table.state().reserved == before);
   KJ_EXPECT(foreground->memory > 0 && server.durableRetainedAttemptBytes == foreground->memory);
@@ -2042,7 +2042,7 @@ KJ_TEST(
   KJ_EXPECT(
       server.durableRetainedAttemptBytes == foreground->memory && idle->idleSince() == answeredAt);
   const auto next = table.queueForHome(route.key, route.open, 1, 0, test.lease, answeredAt).ticket;
-  KJ_REQUIRE(next);
+  KJ_REQUIRE(next.has_value());
   KJ_EXPECT(
       table.begin(*next, 1, route.key, route.open, answeredAt) == Admission::Delivery::ACCEPTED);
   KJ_EXPECT(table.complete(*next, 1));
