@@ -4856,7 +4856,7 @@ LimitCause nearLimitDecision(kj::Maybe<LimitCause> ending, NearLimitFigure figur
       KJ_EXPECT(resources.lent > 0);
       // The next call begins ending for the pressure; its finish() gives back what the raise lent.
       CpuExecution execution(
-          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+          isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
       KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
       execution.finish();
     }
