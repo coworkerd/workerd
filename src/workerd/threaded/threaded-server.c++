@@ -9555,6 +9555,61 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
   return kj::refcounted<RequestObserver>();
 }
 
+void validateOutboundParameters(Json::Reader value, uint depth) {
+  if (value.isArray()) {
+    KJ_REQUIRE(depth <= 64, "outbound parameters exceed 64 nesting levels");
+    for (auto item: value.getArray()) validateOutboundParameters(item, depth + 1);
+  } else if (value.isObject()) {
+    KJ_REQUIRE(depth <= 64, "outbound parameters exceed 64 nesting levels");
+    for (auto entry: value.getObject()) {
+      KJ_REQUIRE(depth != 1 || entry.getName() != "COWORKERD_OUTBOUND_SOURCE",
+          "outbound parameters contain the reserved source binding");
+      validateOutboundParameters(entry.getValue(), depth + 1);
+    }
+  } else {
+    KJ_REQUIRE(value.isNull() || value.isBoolean() || value.isString() || value.isNumber(),
+        "outbound parameters require JSON values");
+  }
+}
+
+// The admitting node supplies this descriptor only for a policy invocation. The source object
+// is environment data, not authority: the node retains the outbound role and accounting owner
+// with the invocation lease, independently of any properties the Worker changes in its env.
+kj::Maybe<Frankenvalue> readOutboundPolicyEnvironment(Json::Reader input) {
+  auto policy = field(input, "outboundPolicy");
+  if (policy.isNull()) return kj::none;
+  KJ_REQUIRE(policy.isObject(), "outboundPolicy must be an object");
+  auto params = text(policy, "paramsJson");
+  KJ_REQUIRE(params.size() <= 64 * 1024, "outbound parameters exceed 64 KiB");
+  capnp::MallocMessageBuilder arena;
+  auto parsed = arena.initRoot<Json>();
+  capnp::JsonCodec codec;
+  codec.setMaxNestingDepth(72);
+  codec.decodeRaw(params.asArray(), parsed);
+  KJ_REQUIRE(parsed.isObject(), "outbound parameters must be an object");
+  validateOutboundParameters(parsed, 1);
+
+  auto source = field(policy, "source");
+  KJ_REQUIRE(source.isObject(), "outbound source must be an object");
+  auto tenant = text(source, "tenant");
+  auto worker = text(source, "worker");
+  auto version = text(source, "version");
+  for (auto value: {tenant.asPtr(), worker.asPtr(), version.asPtr()}) {
+    KJ_REQUIRE(value.size() > 0 && memchr(value.begin(), 0, value.size()) == nullptr,
+        "invalid outbound source identity");
+  }
+  KJ_REQUIRE(tenant.size() <= 63 && worker.size() <= 319 && version.size() <= 255 &&
+          worker.startsWith(kj::str(tenant, "/")) && worker.size() > tenant.size() + 1,
+      "invalid outbound source identity");
+  auto metadata = kj::str("{\"tenant\":", encode(field(source, "tenant")),
+      ",\"worker\":", encode(field(source, "worker")),
+      ",\"version\":", encode(field(source, "version")), "}");
+  auto environment = Frankenvalue::fromJson(kj::mv(params));
+  environment.setProperty(
+      kj::str("COWORKERD_OUTBOUND_SOURCE"), Frankenvalue::fromJson(kj::mv(metadata)));
+  return kj::mv(environment);
+}
+
 PreparedInvocation prepareInvocation(ThreadState &state,
     kj::TaskSet& background,
     ThreadedServer &server,
@@ -9569,6 +9624,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
     kj::Maybe<kj::StringPtr> localActorClass = kj::none,
     std::shared_ptr<SqlExecutionBudget> sqlDeadline = {}) {
+  auto outboundEnvironment = readOutboundPolicyEnvironment(input);
   if (!preparation) preparation = server.prepareSlot(slot);
   auto invocation = kj::refcounted<InvocationState>(slot, std::move(tenant));
   invocation->measurement.preparation = std::move(preparation);
@@ -9616,7 +9672,9 @@ PreparedInvocation prepareInvocation(ThreadState &state,
           ? kj::Maybe<kj::String>(kj::none)
           : kj::Maybe<kj::String>(kj::str(entrypoint.c_str())),
       kj::mv(props), kj::mv(actor), kj::mv(limits), kj::addRef(*invocation), kj::mv(channels),
-      kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none);
+      kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none, kj::none,
+      IsDynamicDispatch::NO, kj::none, kj::none, Persistent::NO, kj::none,
+      kj::mv(outboundEnvironment));
   return {kj::mv(entry), kj::mv(invocation)};
 }
 

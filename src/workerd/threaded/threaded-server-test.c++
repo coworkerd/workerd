@@ -9721,6 +9721,76 @@ class PackageServer {
   uint calls = 0;
 };
 
+kj::String outboundPolicyField(kj::StringPtr params) {
+  return kj::str(R"("outboundPolicy":{"paramsJson":)", jsonText(params),
+      R"(,"source":{"tenant":"customer","worker":"customer/api","version":"v7"}},)");
+}
+
+KJ_TEST("outbound descriptors deliver parameters and source only to the selected invocation") {
+  constexpr auto source = R"SCRIPT(
+    import { WorkerEntrypoint } from "cloudflare:workers";
+    let ordinary;
+    function serve(env) {
+      if (!env.customer) ordinary = env;
+      if (ordinary && "customer" in ordinary) throw new Error("ordinary environment changed");
+      const source = env.COWORKERD_OUTBOUND_SOURCE;
+      return new Response([env.BASE, env.customer ?? "ordinary",
+        source ? [source.tenant, source.worker, source.version].join(":") : "none"].join("|"));
+    }
+    export default { fetch(request, env) { return serve(env); } };
+    export class Policy extends WorkerEntrypoint {
+      constructor(ctx, env) { super(ctx, env); this.customer = env.customer; }
+      fetch() {
+        if (this.customer !== this.env.customer) throw new Error("constructor environment changed");
+        return serve(this.env);
+      }
+    }
+  )SCRIPT"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    for (auto entrypoint: {"default"_kj, "Policy"_kj}) {
+      KJ_CONTEXT(selection.date, selection.flag, entrypoint);
+      auto ordinaryFields = kj::str(compatibilityFields(selection),
+          R"("variables":[{"name":"BASE","type":"text","value":"binding"}],)");
+      PackageServer worker(modules, kj::str(ordinaryFields));
+      KJ_EXPECT(worker.get() == "binding|ordinary|none");
+      for (auto customer: {"a"_kj, "b"_kj}) {
+        worker.fields = kj::str(ordinaryFields, "\"entrypoint\":", jsonText(entrypoint), ",",
+            outboundPolicyField(kj::str("{\"customer\":", jsonText(customer), "}")));
+        KJ_EXPECT(worker.get() == kj::str("binding|", customer, "|customer:customer/api:v7"));
+      }
+      worker.fields = kj::str(ordinaryFields);
+      KJ_EXPECT(worker.get() == "binding|ordinary|none");
+      KJ_EXPECT(worker.sourceService.fetches == 1);
+      KJ_EXPECT(worker.server.compilations.load() == 1);
+    }
+  }
+}
+
+KJ_TEST("outbound descriptor parameters are bounded and cannot supply the source binding") {
+  auto read = [](kj::StringPtr params) {
+    JsonDoc descriptor(kj::str("{", outboundPolicyField(params), "\"unused\":null}"));
+    return readOutboundPolicyEnvironment(descriptor.get());
+  };
+  JsonDoc ordinary("{}");
+  KJ_EXPECT(readOutboundPolicyEnvironment(ordinary.get()) == kj::none);
+  KJ_EXPECT(read("{}") != kj::none);
+  KJ_EXPECT_THROW_MESSAGE("outbound parameters must be an object", read("[]"));
+  KJ_EXPECT_THROW_MESSAGE("reserved source binding", read(R"({"COWORKERD_OUTBOUND_SOURCE":{}})"));
+  auto large = kj::heapString(64 * 1024 + 1);
+  memset(large.begin(), ' ', large.size());
+  KJ_EXPECT_THROW_MESSAGE("outbound parameters exceed 64 KiB", read(large));
+  auto nested = kj::str("0");
+  for (uint i = 0; i < 64; ++i) nested = kj::str("{\"value\":", nested, "}");
+  KJ_EXPECT(read(nested) != kj::none);
+  KJ_EXPECT_THROW_MESSAGE(
+      "outbound parameters exceed 64 nesting levels", read(kj::str("{\"value\":", nested, "}")));
+  JsonDoc invalidSource(R"({"outboundPolicy":{"paramsJson":"{}",
+    "source":{"tenant":"customer","worker":"other/api","version":"v7"}}})");
+  KJ_EXPECT_THROW_MESSAGE(
+      "invalid outbound source identity", readOutboundPolicyEnvironment(invalidSource.get()));
+}
+
 // Loads `modules` on each selection, checks that the trial load accepts the Worker, and expects
 // the main module's answer to a GET to be the registry's name, a colon and `expected`.
 void expectServes(kj::ArrayPtr<const PackageModule> modules, kj::StringPtr expected,
