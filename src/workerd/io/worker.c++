@@ -2988,7 +2988,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
       rejectOutboundEnvironment("outbound environment must be an object");
     }
     auto source = KJ_ASSERT_NONNULL(object);
-    auto sourceName = js.str("COWORKERD_OUTBOUND_SOURCE");
+    auto sourceName = js.str("COWORKERD_OUTBOUND_SOURCE"_kj);
     if (source.has(js, sourceName, jsg::JsObject::HasOption::OWN)) {
       rejectOutboundEnvironment("outbound parameters contain the reserved source binding");
     }
