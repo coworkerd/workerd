@@ -9707,8 +9707,8 @@ KJ_TEST("a dynamic import() loads a module once on both registries") {
 }
 
 // Module URLs under the new registry: the bundle's base is file:///bundle/, so a module's
-// import.meta.url is that base and its name. A Worker does not see its modules as files on either
-// registry.
+// import.meta.url is that base and its name. A Worker sees its modules as files under /bundle
+// on both registries.
 KJ_TEST("import.meta.url is the module's URL under file:///bundle/ on the new registry only") {
   auto index = kj::str(REGISTRY_PROBE, "import fs from 'node:fs';\n",
       "import { url as innerUrl } from './sub/inner.js';\n",
@@ -9730,9 +9730,278 @@ KJ_TEST("import.meta.url is the module's URL under file:///bundle/ on the new re
     if (selection.newRegistry) {
       KJ_EXPECT(body == R"(new:{"url":"file:///bundle/index.js","inner":"file:///bundle/sub/inner.js",)"
                         R"("main":true,"filename":"/bundle/index.js","dirname":"/bundle",)"
-                        R"("resolved":"file:///bundle/other.js","file":false,"innerFile":false})", body);
+                        R"("resolved":"file:///bundle/other.js","file":true,"innerFile":true})", body);
     } else {
-      KJ_EXPECT(body == R"(legacy:{"resolved":null,"file":false,"innerFile":false})", body);
+      KJ_EXPECT(body == R"(legacy:{"resolved":null,"file":true,"innerFile":true})", body);
+    }
+  }
+}
+
+// A Worker reads its text, data, and ES modules under /bundle during trial load and serving on
+// both registries; writes and deletes under /bundle are refused while /tmp stays writable.
+KJ_TEST("a Worker reads its text, data and ES modules under /bundle read-only and keeps /tmp") {
+  const kj::byte blobBytes[] = {0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff};
+  const kj::StringPtr noteText = "hello from text module\nline 2"_kj;
+  const kj::StringPtr helperSource = "export const helperTag = 'bundle-helper';\n"_kj;
+  auto index = kj::str(REGISTRY_PROBE,
+      "import fs from 'node:fs';\n",
+      "import { helperTag } from './sub/helper.js';\n",
+      "const loadedAtStartup = fs.readFileSync('/bundle/docs/notes.txt', 'utf8');\n",
+      "export default { async fetch() {\n",
+      "  const readHandle = () => {\n",
+      "    const fd = fs.openSync('/bundle/bin/blob.bin', 'r');\n",
+      "    try {\n",
+      "      const buf = Buffer.alloc(6);\n",
+      "      const n = fs.readSync(fd, buf, 0, buf.length, 0);\n",
+      "      return Array.from(buf.subarray(0, n));\n",
+      "    } finally {\n",
+      "      fs.closeSync(fd);\n",
+      "    }\n",
+      "  };\n",
+      "  const blobCopy = await fs.openAsBlob('/bundle/docs/notes.txt');\n",
+      "  const blobCopyText = await blobCopy.text();\n",
+      "  const catchCode = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code || e.message; } };\n",
+      "  const writeNew = catchCode(() => fs.writeFileSync('/bundle/new.txt', 'nope'));\n",
+      "  const overwrite = catchCode(() => fs.writeFileSync('/bundle/docs/notes.txt', 'nope'));\n",
+      "  const unlinkErr = catchCode(() => fs.unlinkSync('/bundle/docs/notes.txt'));\n",
+      "  const mkdirErr = catchCode(() => fs.mkdirSync('/bundle/created'));\n",
+      "  const tmpExistedBefore = fs.existsSync('/tmp/scratch.txt');\n",
+      "  fs.writeFileSync('/tmp/scratch.txt', 'tmp-ok');\n",
+      "  const tmpRead = fs.readFileSync('/tmp/scratch.txt', 'utf8');\n",
+      "  fs.unlinkSync('/tmp/scratch.txt');\n",
+      "  const tmpExistsAfter = fs.existsSync('/tmp/scratch.txt');\n",
+      "  return new Response(registry + ':' + JSON.stringify({\n",
+      "    helperTag,\n",
+      "    startupNote: loadedAtStartup,\n",
+      "    note: fs.readFileSync('/bundle/docs/notes.txt', 'utf8'),\n",
+      "    blobCopyText,\n",
+      "    helper: fs.readFileSync('/bundle/sub/helper.js', 'utf8'),\n",
+      "    indexHasMarker: fs.readFileSync('/bundle/index.js', 'utf8').includes('loadedAtStartup'),\n",
+      "    blob: Array.from(fs.readFileSync('/bundle/bin/blob.bin')),\n",
+      "    blobFd: readHandle(),\n",
+      "    writeNew, overwrite, unlinkErr, mkdirErr,\n",
+      "    stillExists: fs.existsSync('/bundle/docs/notes.txt'),\n",
+      "    tmpExistedBefore, tmpRead, tmpExistsAfter,\n",
+      "  }));\n",
+      "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("sub/helper.js", "esm", helperSource),
+    packageModule("docs/notes.txt", "text", noteText),
+    PackageModule{"bin/blob.bin"_kj, "data"_kj, blobBytes},
+  };
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    auto report = worker.trial();
+    KJ_REQUIRE(report.startsWith(R"({"ok":true,)"), report);
+    auto body = worker.get();
+    auto prefix = kj::str(registryName(selection), ":");
+    KJ_REQUIRE(body.startsWith(prefix), body);
+    JsonDoc parsed(kj::str(body.slice(prefix.size())));
+    auto root = parsed.get();
+    KJ_EXPECT(text(root, "helperTag") == "bundle-helper");
+    KJ_EXPECT(text(root, "startupNote") == noteText);
+    KJ_EXPECT(text(root, "note") == noteText);
+    KJ_EXPECT(text(root, "blobCopyText") == noteText);
+    KJ_EXPECT(text(root, "helper") == helperSource);
+    KJ_EXPECT(flag(root, "indexHasMarker"));
+    auto expectBytes = [&](kj::StringPtr key) {
+      auto arr = field(root, key).getArray();
+      KJ_REQUIRE(arr.size() == sizeof(blobBytes), arr.size());
+      for (size_t i = 0; i < sizeof(blobBytes); ++i) {
+        KJ_EXPECT(static_cast<uint8_t>(arr[i].getNumber()) == blobBytes[i], i);
+      }
+    };
+    expectBytes("blob");
+    expectBytes("blobFd");
+    KJ_EXPECT(text(root, "writeNew") != "ok", text(root, "writeNew"));
+    KJ_EXPECT(text(root, "overwrite") != "ok", text(root, "overwrite"));
+    KJ_EXPECT(text(root, "unlinkErr") != "ok", text(root, "unlinkErr"));
+    KJ_EXPECT(text(root, "mkdirErr") != "ok", text(root, "mkdirErr"));
+    KJ_EXPECT(flag(root, "stillExists"));
+    KJ_EXPECT(!flag(root, "tmpExistedBefore"));
+    KJ_EXPECT(text(root, "tmpRead") == "tmp-ok");
+    KJ_EXPECT(!flag(root, "tmpExistsAfter"));
+  }
+}
+
+// Each isolate copy of a Worker builds its own /bundle backed by its own slot configArena, so
+// evicting one copy leaves another copy's /bundle files readable.
+KJ_TEST("two isolate copies of a Worker each read /bundle independently") {
+  const kj::byte blobBytes[] = {0x10, 0x20, 0x30, 0x40};
+  auto index = kj::str(REGISTRY_PROBE,
+      "import fs from 'node:fs';\n",
+      "let calls = 0;\n",
+      "export default { fetch() {\n",
+      "  const note = fs.readFileSync('/bundle/notes.txt', 'utf8');\n",
+      "  const bin = Array.from(fs.readFileSync('/bundle/raw.bin')).join(',');\n",
+      "  return new Response(registry + ':' + ++calls + ':' + note + ':' + bin);\n",
+      "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("notes.txt", "text", "copy-note"),
+    PackageModule{"raw.bin"_kj, "data"_kj, blobBytes},
+  };
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, compatibilityFields(selection, flags));
+    JsonDoc descriptor(worker.descriptor());
+    const auto route = ordinaryRouteKey(descriptor.get());
+    struct Copy {
+      std::string key;
+      std::shared_ptr<Slot> resident;
+      std::atomic<bool> loaded{false};
+    } copies[2];
+    copies[0].key = route + "/1";
+    copies[1].key = route + "/2";
+    auto use = [&](Copy& copy) {
+      worker.state.ordinaryCopy = copy.key;
+      worker.state.ordinaryResident = &copy.resident;
+      worker.state.ordinaryLoaded = &copy.loaded;
+    };
+    auto name = registryName(selection);
+    use(copies[0]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1:copy-note:16,32,48,64"));
+    use(copies[1]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":1:copy-note:16,32,48,64"));
+    KJ_EXPECT(worker.server.compilations.load() == 2);
+    KJ_REQUIRE(copies[0].resident != nullptr && copies[1].resident != nullptr);
+    KJ_EXPECT(copies[0].resident != copies[1].resident);
+    // Drop the first copy and verify the second copy's /bundle remains intact.
+    copies[0].resident.reset();
+    {
+      std::lock_guard lock(worker.server.registryMutex);
+      worker.server.registry.erase(copies[0].key);
+    }
+    worker.server.reapRetired();
+    use(copies[1]);
+    KJ_EXPECT(worker.get() == kj::str(name, ":2:copy-note:16,32,48,64"));
+    worker.state.ordinaryResident = nullptr;
+    worker.state.ordinaryLoaded = nullptr;
+  }
+}
+
+// Reading a /bundle file through node:fs allocates its Buffer/Uint8Array through MemoryBudget,
+// so retaining repeated reads hits the Worker's memory limit.
+KJ_TEST("reading a /bundle module through node:fs is counted toward the Worker's memory limit") {
+  auto payload = kj::heapArray<kj::byte>(1u << 20);
+  memset(payload.begin(), 0x5a, payload.size());
+  auto index = kj::str(
+      "import fs from 'node:fs';\n",
+      "export default { fetch(request) {\n",
+      "  const url = new URL(request.url);\n",
+      "  if (url.pathname === '/single') {\n",
+      "    const buf = fs.readFileSync('/bundle/big.bin');\n",
+      "    return new Response(String(buf.byteLength) + ':' + buf[0] + ':' + buf[buf.byteLength - 1]);\n",
+      "  }\n",
+      "  const held = [];\n",
+      "  for (let i = 0; i < 64; i++) held.push(fs.readFileSync('/bundle/big.bin'));\n",
+      "  return new Response('held:' + held.length);\n",
+      "} };");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index),
+    PackageModule{"big.bin"_kj, "data"_kj, payload.asPtr()},
+  };
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    PackageServer worker(modules, kj::str(compatibilityFields(selection, flags), R"("memoryLimitMiB":32,)"));
+    KJ_REQUIRE(worker.trial().startsWith(R"({"ok":true,)"));
+    KJ_EXPECT(worker.get("http://test/single"_kj) == "1048576:90:90");
+    auto outcome = worker.call("http://test/exceed"_kj);
+    KJ_EXPECT(outcome.endedBy("MEMORY_LIMIT_EXCEEDED"), outcome.status, outcome.body, outcome.error);
+  }
+}
+
+// A package containing modules whose paths collide (a file "a" and a child "a/b") still loads
+// and serves its other /bundle files. The first module in bundle order wins the shared path.
+KJ_TEST("modules sharing a path prefix load and keep other /bundle files working") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "import fs from 'node:fs';\n",
+      "export default { fetch() {\n",
+      "  const aStat = fs.statSync('/bundle/a');\n",
+      "  return new Response(registry + ':' + JSON.stringify({\n",
+      "    other: fs.readFileSync('/bundle/other.txt', 'utf8'),\n",
+      "    aIsFile: aStat.isFile(),\n",
+      "    aIsDir: aStat.isDirectory(),\n",
+      "    aText: aStat.isFile() ? fs.readFileSync('/bundle/a', 'utf8') : null,\n",
+      "    abExists: fs.existsSync('/bundle/a/b'),\n",
+      "    abText: fs.existsSync('/bundle/a/b') ? fs.readFileSync('/bundle/a/b', 'utf8') : null,\n",
+      "  }));\n",
+      "} };");
+  PackageModule fileFirst[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("a", "text", "file-a"),
+    packageModule("a/b", "text", "child-ab"),
+    packageModule("other.txt", "text", "other-ok"),
+  };
+  PackageModule dirFirst[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("a/b", "text", "child-ab"),
+    packageModule("a", "text", "file-a"),
+    packageModule("other.txt", "text", "other-ok"),
+  };
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    {
+      PackageServer worker(fileFirst, compatibilityFields(selection, flags));
+      KJ_REQUIRE(worker.trial().startsWith(R"({"ok":true,)"));
+      KJ_EXPECT(worker.get() == kj::str(registryName(selection),
+          R"(:{"other":"other-ok","aIsFile":true,"aIsDir":false,"aText":"file-a","abExists":false,"abText":null})"));
+    }
+    {
+      PackageServer worker(dirFirst, compatibilityFields(selection, flags));
+      KJ_REQUIRE(worker.trial().startsWith(R"({"ok":true,)"));
+      KJ_EXPECT(worker.get() == kj::str(registryName(selection),
+          R"(:{"other":"other-ok","aIsFile":false,"aIsDir":true,"aText":null,"abExists":true,"abText":"child-ab"})"));
+    }
+  }
+}
+
+// A package containing "a" alongside "a?x" (whose URL shares the path "/a"): the new module
+// registry strips query strings at package validation and rejects the pair as a duplicate module
+// (unchanged); the legacy registry loads both, and /bundle/a shows the plain-path module "a"
+// regardless of manifest order while other /bundle files keep working.
+KJ_TEST("modules differing only by query string load and show the plain path under /bundle") {
+  auto index = kj::str(REGISTRY_PROBE,
+      "import fs from 'node:fs';\n",
+      "export default { fetch() {\n",
+      "  return new Response(registry + ':' + JSON.stringify({\n",
+      "    other: fs.readFileSync('/bundle/other.txt', 'utf8'),\n",
+      "    aText: fs.readFileSync('/bundle/a', 'utf8'),\n",
+      "  }));\n",
+      "} };");
+  PackageModule plainFirst[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("a", "text", "plain-a"),
+    packageModule("a?x", "text", "query-a"),
+    packageModule("other.txt", "text", "other-ok"),
+  };
+  PackageModule queryFirst[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("a?x", "text", "query-a"),
+    packageModule("a", "text", "plain-a"),
+    packageModule("other.txt", "text", "other-ok"),
+  };
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    for (auto modules: {kj::ArrayPtr<const PackageModule>(plainFirst),
+             kj::ArrayPtr<const PackageModule>(queryFirst)}) {
+      PackageServer worker(modules, compatibilityFields(selection, flags));
+      auto report = worker.trial();
+      if (selection.newRegistry) {
+        KJ_EXPECT(report == R"({"ok":false,"stage":"code","codeStage":"package","name":"Error",)"
+                            R"("message":"Module \"file:///bundle/a\" already added to bundle"})",
+            report);
+      } else {
+        KJ_REQUIRE(report.startsWith(R"({"ok":true,)"), report);
+        KJ_EXPECT(worker.get() == R"(legacy:{"other":"other-ok","aText":"plain-a"})");
+      }
     }
   }
 }
@@ -10055,6 +10324,118 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       wait.poll();
     }
     KJ_EXPECT(sourceService.fetches == 1);
+  }
+}
+
+// A Durable Object in a durable home sees its Worker's modules as read-only files under /bundle
+// on both registries, while /tmp remains writable.
+KJ_TEST("a Durable Object reads its bundle modules under /bundle in a durable home on both registries") {
+  const kj::byte blobBytes[] = {0xde, 0xad, 0xbe, 0xef};
+  const kj::StringPtr noteText = "durable-bundle-note"_kj;
+  auto index = kj::str(REGISTRY_PROBE,
+      "import fs from 'node:fs';\n",
+      "import { DurableObject } from 'cloudflare:workers';\n",
+      "export class Store extends DurableObject {\n",
+      "  fetch() {\n",
+      "    const catchCode = (fn) => { try { fn(); return 'ok'; } catch (e) { return e.code || e.message; } };\n",
+      "    const writeErr = catchCode(() => fs.writeFileSync('/bundle/new.txt', 'x'));\n",
+      "    const unlinkErr = catchCode(() => fs.unlinkSync('/bundle/data/note.txt'));\n",
+      "    fs.writeFileSync('/tmp/do-scratch.txt', 'ok');\n",
+      "    const tmp = fs.readFileSync('/tmp/do-scratch.txt', 'utf8');\n",
+      "    fs.unlinkSync('/tmp/do-scratch.txt');\n",
+      "    return new Response(registry + ':' + JSON.stringify({\n",
+      "      note: fs.readFileSync('/bundle/data/note.txt', 'utf8'),\n",
+      "      blob: Array.from(fs.readFileSync('/bundle/data/raw.bin')),\n",
+      "      esm: fs.readFileSync('/bundle/index.js', 'utf8').includes('durable-bundle-note') || fs.readFileSync('/bundle/index.js', 'utf8').includes('Store'),\n",
+      "      writeErr, unlinkErr, tmp,\n",
+      "    }));\n",
+      "  }\n",
+      "}\n",
+      "export default { fetch() { return new Response('unused'); } };\n");
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", index),
+    packageModule("data/note.txt", "text", noteText),
+    PackageModule{"data/raw.bin"_kj, "data"_kj, blobBytes},
+  };
+  auto package = makePackage(modules);
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    KJ_CONTEXT(selection.date, selection.flag);
+    std::unique_ptr<ThreadedServer> serverStorage;
+    ThreadState state;
+    state.durableHome = 1;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    PackageServer::SourceService sourceService(*state.headers,
+        kj::str(R"({"workerId":"test/bundle-durable","versionId":"v1","contentHash":")",
+            package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+    auto listener =
+        state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+      kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    auto home = std::make_unique<ThreadedServer::Thread>();
+    kj::AutoCloseFd homeWake(home->wake);
+    home->homeId = 1;
+    home->home.emplace();
+    server.durableHomes.emplace(1, std::move(home));
+
+    const auto namespaceId = digest("bundle-durable-namespace"_kj.asBytes());
+    const auto objectId = digest("bundle-durable-object"_kj.asBytes());
+    const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+    threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    auto compatibility = compatibilityFields(selection, flags);
+    auto request = session.openRequest();
+    auto attempt = request.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId("bundle-durable-1");
+    attempt.setSequence(1);
+    request.setCfBlobJson(kj::str(R"({"invocationId":"bundle-durable-1",)",
+        R"("workerId":"test/bundle-durable","versionId":"v1","format":"v2","mainModule":"index.js",)",
+        compatibility, R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
+        package.contentHash, R"(","processId":"d0","processGeneration":1,"contentHash":")",
+        package.contentHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+        "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
+        R"(","objectId":")", objectId.c_str(), R"(","dataEpoch":"1"},
+        "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+        R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)",
+        namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+        "definition":"definition","className":"Store","invocationId":"bundle-durable-1",
+        "expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+    {
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+      const auto result = reply.getResult();
+      KJ_REQUIRE(result.isPrepared());
+      auto dispatcher = result.getPrepared().getDispatcher();
+      auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+      auto http = state.http.capnpToKj(kj::mv(service));
+      auto client = kj::newHttpClient(*http);
+      auto call = client->request(
+          kj::HttpMethod::GET, "http://test/object", kj::HttpHeaders(*state.headers));
+      auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+      KJ_EXPECT(response.statusCode == 200);
+      auto body = timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait);
+      auto prefix = kj::str(registryName(selection), ":");
+      KJ_REQUIRE(body.startsWith(prefix), body);
+      JsonDoc parsed(kj::str(body.slice(prefix.size())));
+      auto root = parsed.get();
+      KJ_EXPECT(text(root, "note") == noteText);
+      auto arr = field(root, "blob").getArray();
+      KJ_REQUIRE(arr.size() == sizeof(blobBytes));
+      for (size_t i = 0; i < sizeof(blobBytes); ++i) {
+        KJ_EXPECT(static_cast<uint8_t>(arr[i].getNumber()) == blobBytes[i], i);
+      }
+      KJ_EXPECT(flag(root, "esm"));
+      KJ_EXPECT(text(root, "writeErr") != "ok", text(root, "writeErr"));
+      KJ_EXPECT(text(root, "unlinkErr") != "ok", text(root, "unlinkErr"));
+      KJ_EXPECT(text(root, "tmp") == "ok");
+    }
+    wait.poll();
   }
 }
 

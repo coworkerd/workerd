@@ -109,23 +109,74 @@ kj::Rc<Directory> getBundleDirectory(const WorkerSource& conf) {
     // segment count. Legitimate module paths are short (e.g. "src/util/helpers.js");
     // pathologically deep names can never be addressed by node:fs anyway.
     static constexpr size_t kMaxBundlePathDepth = 1024;
+    struct ParsedEntry {
+      Entry* entry;
+      kj::Path path;
+      bool hasQueryOrHash;
+    };
+    kj::Vector<ParsedEntry> parsed;
     for (auto& entry: entries) {
-      auto url = KJ_ASSERT_NONNULL(jsg::Url::tryParse(entry.name, "file:///"_kj));
+      auto url = KJ_UNWRAP_OR(jsg::Url::tryParse(entry.name, "file:///"_kj), continue);
       // If the name is not a valid file URL path, ignore it.
       if (url.getProtocol() != "file:"_kj) {
         continue;
       }
       auto path = KJ_UNWRAP_OR(fileUrlToPath(url), continue);
+      if (path.size() == 0) {
+        continue;
+      }
       if (path.size() > kMaxBundlePathDepth) {
         KJ_LOG(WARNING, "Skipping overly deep module path", path.size());
         continue;
       }
-      KJ_IF_SOME(owned, entry.ownedData) {
-        // The bytes are owned by the transient WorkerSource; transfer ownership to the File so
-        // they survive both the source's destruction and this closure's (VULN-136997).
-        builder.addPath(path, File::newReadable(kj::mv(owned)));
-      } else {
-        builder.addPath(path, File::newReadable(entry.data));
+      const bool hasQueryOrHash = url.getSearch().size() > 0 || url.getHash().size() > 0;
+      parsed.add(ParsedEntry{&entry, kj::mv(path), hasQueryOrHash});
+    }
+
+    // Track claimed file/directory nodes iteratively so conflicting module names
+    // (such as "a" next to "a/b", or "a" next to "a?x" which shares pathname "/a")
+    // do not fail lazy materialization. Plain paths without query/hash take precedence
+    // over query/hash specifiers; within each pass, the first module in bundle order wins.
+    struct PathNode {
+      bool isFile = false;
+      kj::HashMap<kj::String, kj::Own<PathNode>> children;
+    };
+    PathNode claimed;
+    auto tryClaimPath = [](PathNode& root, kj::PathPtr path) -> bool {
+      const PathNode* check = &root;
+      for (size_t i = 0; i < path.size(); ++i) {
+        if (check->isFile) return false;
+        KJ_IF_SOME(child, check->children.find(path[i])) {
+          check = child.get();
+        } else {
+          check = nullptr;
+          break;
+        }
+      }
+      if (check != nullptr) return false;
+      PathNode* curr = &root;
+      for (size_t i = 0; i < path.size(); ++i) {
+        auto& child = curr->children.findOrCreate(
+            path[i], [&]() -> kj::HashMap<kj::String, kj::Own<PathNode>>::Entry {
+          return {kj::str(path[i]), kj::heap<PathNode>()};
+        });
+        curr = child.get();
+      }
+      curr->isFile = true;
+      return true;
+    };
+
+    for (bool includeQueryOrHash: {false, true}) {
+      for (auto& item: parsed) {
+        if (item.hasQueryOrHash != includeQueryOrHash) continue;
+        if (!tryClaimPath(claimed, item.path)) continue;
+        KJ_IF_SOME(owned, item.entry->ownedData) {
+          // The bytes are owned by the transient WorkerSource; transfer ownership to the File so
+          // they survive both the source's destruction and this closure's (VULN-136997).
+          builder.addPath(item.path, File::newReadable(kj::mv(owned)));
+        } else {
+          builder.addPath(item.path, File::newReadable(item.entry->data));
+        }
       }
     }
     return builder.finish();
