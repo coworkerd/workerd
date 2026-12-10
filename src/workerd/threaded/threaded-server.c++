@@ -9186,22 +9186,25 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     if (channel < IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT) {
       auto source = addRefToThis();
       bool actorOwned = false;
+      bool hasEvent = true;
       if (state.durableHome != 0) {
         auto &context = IoContext::current();
         KJ_REQUIRE(context.getActor() != kj::none, "durable egress requires an actor context");
-        KJ_IF_SOME(factory, context.getRunningActorIoChannelFactory()) {
+        const auto outgoing = context.getActorOutgoingContext();
+        actorOwned = outgoing.actorOwned;
+        hasEvent = false;
+        KJ_IF_SOME(factory, outgoing.event) {
           auto *current = dynamic_cast<Channels *>(&factory);
           KJ_REQUIRE(current != nullptr && current->slot == slot && &current->state == &state,
               "actor egress event belongs to a different home");
           source = current->addRefToThis();
-        } else {
-          actorOwned = true;
+          hasEvent = true;
         }
       }
       auto identity = kj::str(server.egressToken.c_str(),
           " {\"workerId\":", encode(field(source->input(), "workerId")),
           ",\"versionId\":", encode(field(source->input(), "versionId")), ",\"invocationId\":",
-          actorOwned ? kj::str("\"\"") : encode(field(source->input(), "invocationId")),
+          hasEvent ? encode(field(source->input(), "invocationId")) : kj::str("\"\""),
           ",\"actorOwned\":", actorOwned ? "true" : "false", "}");
       return newPromisedWorkerInterface(
           source->queuedRequest(true, kj::mv(identity)).attach(kj::mv(source)));
