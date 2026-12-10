@@ -6,6 +6,7 @@
 
 #include <workerd/io/bench.capnp.h>
 #include <workerd/io/legacy-hibernation-manager.h>
+#include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/util.h>
 #include <workerd/tests/test-fixture.h>
 #include <workerd/util/exception.h>
@@ -267,6 +268,49 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
         KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
       }
     }
+  }
+}
+
+KJ_TEST("outbound environment refusal carries a native code distinct from handler errors") {
+  TestFixture fixture({.mainModuleSource = R"SCRIPT(
+    globalThis.events = "";
+    export default {
+      fetch(request, env) {
+        if (!env.customer) { env.BASE = "binding"; return new Response("ordinary"); }
+        globalThis.events += "handler;";
+        throw Object.assign(new Error("OUTBOUND_UNAVAILABLE"), {code: "OUTBOUND_UNAVAILABLE"});
+      }
+    };
+  )SCRIPT"_kj});
+  kj::HttpHeaderTable table;
+  kj::HttpHeaders headers(table);
+  kj::NullStream empty;
+  TestResponse ordinaryResponse;
+  fixture.makeWorkerEntrypoint()
+      ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, ordinaryResponse)
+      .wait(fixture.getWaitScope());
+  KJ_REQUIRE(ordinaryResponse.statusCode == 200);
+
+  for (bool collision: {true, false}) {
+    auto entrypoint = fixture.makeWorkerEntrypoint(
+        outboundEnvironment(collision ? R"({"BASE":"replacement"})"_kj : R"({"customer":"a"})"_kj),
+        kj::none, TestFixture::ExceptionMode::TUNNEL);
+    TestResponse response;
+    bool caught = false;
+    try {
+      entrypoint->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, response)
+          .wait(fixture.getWaitScope());
+    } catch (const kj::Exception& error) {
+      caught = true;
+      auto code = error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID);
+      if (collision) {
+        KJ_EXPECT(kj::str(KJ_ASSERT_NONNULL(code).asChars()) == "OUTBOUND_UNAVAILABLE");
+      } else {
+        KJ_EXPECT(code == kj::none);
+      }
+    }
+    KJ_EXPECT(caught);
+    KJ_EXPECT(getJsEvents(fixture) == (collision ? "" : "handler;"));
   }
 }
 

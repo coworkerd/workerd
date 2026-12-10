@@ -168,10 +168,13 @@ struct TestFixture {
   // Performs HTTP request on the default module handler, and waits for full response.
   Response runRequest(kj::HttpMethod method, kj::StringPtr url, kj::StringPtr body);
 
+  enum class ExceptionMode { REPORT, TUNNEL };
+
   // Constructs the same WorkerEntrypoint wrapper used in production.
   kj::Own<WorkerInterface> makeWorkerEntrypoint(
       kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none,
-      kj::Maybe<kj::String> entrypointName = kj::none);
+      kj::Maybe<kj::String> entrypointName = kj::none,
+      ExceptionMode exceptions = ExceptionMode::REPORT);
 
   // Whether the calling thread is inside the startup CPU limit scope (enterStartupJs() or
   // enterStartupPython()) of a fixture's isolate.

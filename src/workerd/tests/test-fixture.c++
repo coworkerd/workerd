@@ -610,7 +610,8 @@ TestFixture::Response TestFixture::runRequest(
 
 kj::Own<WorkerInterface> TestFixture::makeWorkerEntrypoint(
     kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment,
-    kj::Maybe<kj::String> entrypointName) {
+    kj::Maybe<kj::String> entrypointName,
+    ExceptionMode exceptions) {
   kj::Rc<IoChannelFactory> channelFactory;
   KJ_IF_SOME(factory, ioChannelFactory) {
     channelFactory = factory(*timerChannel);
@@ -634,9 +635,10 @@ kj::Own<WorkerInterface> TestFixture::makeWorkerEntrypoint(
       Frankenvalue(), kj::mv(actorRef),
       kj::heap<MockLimitEnforcer>(
           kj::none, actorCallReplayMemoryReserver, limitsExceeded, limitsExceededOnLeavingJs),
-      kj::Own<void>(), kj::mv(channelFactory), kj::mv(observer), waitUntilTasks, false, kj::none,
-      kj::none, kj::none, kj::none, IsDynamicDispatch::NO, kj::none, kj::none, Persistent::NO,
-      kj::none, kj::mv(outboundEnvironment));
+      kj::Own<void>(), kj::mv(channelFactory), kj::mv(observer), waitUntilTasks,
+      exceptions == ExceptionMode::TUNNEL, kj::none, kj::none, kj::none, kj::none,
+      IsDynamicDispatch::NO, kj::none, kj::none, Persistent::NO, kj::none,
+      kj::mv(outboundEnvironment));
 }
 
 bool TestFixture::isInStartupLimitScope() {

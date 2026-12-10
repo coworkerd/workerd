@@ -27,6 +27,7 @@
 #include <workerd/io/worker-source-stats.h>
 #include <workerd/io/worker.h>
 #include <workerd/jsg/async-context.h>
+#include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/inspector.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
@@ -2948,6 +2949,13 @@ static inline kj::Own<T> fakeOwn(T& ref) {
   return kj::Own<T>(&ref, kj::NullDisposer::instance);
 }
 
+// This detail is produced before selecting or entering the policy handler. A
+// JavaScript exception's message or `code` property is not this native detail.
+[[noreturn]] static void rejectOutboundEnvironment(kj::StringPtr reason) {
+  kj::throwFatalException(
+      jsg::tagCoworkerdRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
+}
+
 kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     kj::Maybe<kj::StringPtr> name,
     kj::Maybe<VersionInfo> versionInfo,
@@ -2956,8 +2964,9 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     kj::Maybe<IncomingRequestAccess> access,
     bool isDynamicDispatch,
     kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
-  KJ_REQUIRE(actor == kj::none || outboundEnvironment == kj::none,
-      "an outbound policy must be a stateless entrypoint");
+  if (actor != kj::none && outboundEnvironment != kj::none) {
+    rejectOutboundEnvironment("an outbound policy must be a stateless entrypoint");
+  }
   KJ_IF_SOME(a, actor) {
     KJ_IF_SOME(h, a.getHandler()) {
       return fakeOwn(h);
@@ -2974,19 +2983,23 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     KJ_ASSERT(base->IsObject());
     auto target = jsg::JsObject(base.As<v8::Object>()->Clone());
     auto value = overlay.parameters.toJs(js);
-    KJ_REQUIRE(!value.isArray(), "outbound environment must be an object");
-    auto source = KJ_REQUIRE_NONNULL(
-        value.tryCast<jsg::JsObject>(), "outbound environment must be an object");
+    auto object = value.tryCast<jsg::JsObject>();
+    if (value.isArray() || object == kj::none) {
+      rejectOutboundEnvironment("outbound environment must be an object");
+    }
+    auto source = KJ_ASSERT_NONNULL(object);
     auto sourceName = js.str("COWORKERD_OUTBOUND_SOURCE");
-    KJ_REQUIRE(!source.has(js, sourceName, jsg::JsObject::HasOption::OWN),
-        "outbound parameters contain the reserved source binding");
+    if (source.has(js, sourceName, jsg::JsObject::HasOption::OWN)) {
+      rejectOutboundEnvironment("outbound parameters contain the reserved source binding");
+    }
     source.createDataProperty(js, sourceName, overlay.source.toJs(js));
     auto keys = source.getPropertyNames(js, jsg::KeyCollectionFilter::OWN_ONLY,
         jsg::PropertyFilter::ONLY_ENUMERABLE, jsg::IndexFilter::INCLUDE_INDICES);
     for (auto i: kj::zeroTo(keys.size())) {
       auto key = keys.get(js, i);
-      KJ_REQUIRE(!target.has(js, key, jsg::JsObject::HasOption::OWN),
-          "outbound environment collides with an existing binding");
+      if (target.has(js, key, jsg::JsObject::HasOption::OWN)) {
+        rejectOutboundEnvironment("outbound environment collides with an existing binding");
+      }
       target.createDataProperty(js, key, source.get(js, key));
     }
     invocationEnv = js.v8Ref(static_cast<v8::Local<v8::Object>>(target).As<v8::Value>());
@@ -3039,7 +3052,9 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
   } else KJ_IF_SOME(cls, worker.impl->workflowClasses.find(n)) {
     return getHandlerFromEntrypointClass(cls);
   } else if (name == kj::none) {
-    KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy must export a module handler");
+    if (outboundEnvironment != kj::none) {
+      rejectOutboundEnvironment("an outbound policy must export a module handler");
+    }
     // If the default export was requested, and we didn't find a handler for it, we'll fall back
     // to addEventListener().
     //
@@ -3049,6 +3064,9 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     //   Workers in production relying on this so we are stuck with it.
     return kj::none;
   } else {
+    if (outboundEnvironment != kj::none) {
+      rejectOutboundEnvironment("the outbound policy entrypoint is unavailable");
+    }
     if (worker.impl->actorClasses.find(n) != kj::none) {
       if (isDynamicDispatch) {
         JSG_FAIL_REQUIRE(TypeError, "The entrypoint name ", n,
