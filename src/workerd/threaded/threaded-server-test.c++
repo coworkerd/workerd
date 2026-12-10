@@ -5046,8 +5046,9 @@ KJ_TEST("post-collection limit includes the refused store and clears a successfu
   v8::Context::Scope inContext(context);
   auto kept = v8::ArrayBuffer::New(isolate, 24ull << 20);
   KJ_ASSERT(kept->ByteLength() == (24ull << 20));
-  // Refuse outside V8's retry loop: its last-resort near-heap callback must not
-  // supply the MEMORY result and hide a missing refused-size comparison.
+  // Model the interval between V8's attempts explicitly: its last-resort
+  // near-heap callback must not hide a missing refused-size comparison.
+  BackingStoreRetryForTest retry(*limits.memory);
   auto* refused = limits.memory->Allocate(12ull << 20);
   KJ_ASSERT(refused == nullptr);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
