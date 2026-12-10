@@ -70,7 +70,8 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
       kj::Maybe<kj::Own<AccessInfo>> accessInfo,
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
       Persistent fromPersistentStub,
-      kj::Maybe<kj::String> clientAddress);
+      kj::Maybe<kj::String> clientAddress,
+      kj::Maybe<Frankenvalue> outboundEnvironment);
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -105,6 +106,7 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
   bool isDynamicDispatch;
   kj::Maybe<kj::String> entrypointName;
   Frankenvalue props;
+  kj::Maybe<Frankenvalue> outboundEnvironment;
   kj::Maybe<kj::String> cfBlobJson;
   kj::Maybe<Worker::VersionInfo> versionInfo;
 
@@ -250,7 +252,8 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
-    kj::Maybe<kj::String> clientAddress) {
+    kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<Frankenvalue> outboundEnvironment) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::construct()");
 
   // If this request came from a stored ("persistent") stub, re-verify that the target worker still
@@ -274,6 +277,7 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
   auto obj = kj::heap<WorkerEntrypoint>(kj::Badge<WorkerEntrypoint>(), threadContext,
       waitUntilTasks, canceler, tunnelExceptions, isDynamicDispatch, kj::mv(entrypointName),
       kj::mv(props), kj::mv(cfBlobJson), kj::mv(versionInfo));
+  obj->outboundEnvironment = kj::mv(outboundEnvironment);
   auto wrapperMetrics = kj::addRef(*metrics);
   // Attachments belong to the original reference. Keep it with the incoming request's drain.
   obj->init(kj::mv(worker), kj::mv(actor), kj::mv(limitEnforcer), kj::mv(ioContextDependency),
@@ -513,8 +517,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
             [this, method, url, &headers, &requestBody, &wrappedResponse = *wrappedResponse,
                 entrypointName = entrypointName.clone(), access = incomingRequest->getAccess(),
                 metrics = kj::addRef(incomingRequest->getMetrics()),
-                &request = *incomingRequest](
-                    Worker::Lock& lock, IoContext& context) mutable {
+                &request = *incomingRequest](Worker::Lock& lock, IoContext& context) mutable {
           TRACE_EVENT_END("workerd", PERFETTO_TRACK_FROM_POINTER(&context));
           TRACE_EVENT(
               "workerd", "WorkerEntrypoint::request() run", PERFETTO_FLOW_FROM_POINTER(this));
@@ -536,7 +539,8 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
           // Getting the handler finishes actor construction, so the claim sees a constructed actor
           // but still precedes the choice and invocation of the fetch handler.
           auto handler = lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-              context.getActor(), kj::mv(access), isDynamicDispatch);
+              context.getActor(), kj::mv(access), isDynamicDispatch,
+              outboundEnvironment.map([](Frankenvalue& value) -> Frankenvalue& { return value; }));
           auto retryable = IsRetryableHandler::NO;
           KJ_IF_SOME(h, handler) {
             retryable = h->isFetchRetryable(lock);
@@ -1248,13 +1252,15 @@ kj::Own<WorkerInterface> newWorkerEntrypoint(ThreadContext& threadContext,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
-    kj::Maybe<kj::String> clientAddress) {
+    kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<Frankenvalue> outboundEnvironment) {
   return WorkerEntrypoint::construct(threadContext, kj::mv(worker), kj::mv(entrypointName),
       kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), kj::mv(ioContextDependency),
       kj::mv(ioChannelFactory), kj::mv(metrics), waitUntilTasks, tunnelExceptions,
       kj::mv(workerTracer), kj::mv(cfBlobJson), kj::mv(versionInfo),
       kj::mv(maybeTriggerInvocationSpan), isDynamicDispatch, kj::mv(accessInfo),
-      kj::mv(selfTokenFactory), fromPersistentStub, kj::mv(clientAddress));
+      kj::mv(selfTokenFactory), fromPersistentStub, kj::mv(clientAddress),
+      kj::mv(outboundEnvironment));
 }
 
 }  // namespace workerd

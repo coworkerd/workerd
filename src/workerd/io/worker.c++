@@ -2954,7 +2954,10 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     Frankenvalue props,
     kj::Maybe<Worker::Actor&> actor,
     kj::Maybe<IncomingRequestAccess> access,
-    bool isDynamicDispatch) {
+    bool isDynamicDispatch,
+    kj::Maybe<Frankenvalue&> outboundEnvironment) {
+  KJ_REQUIRE(actor == kj::none || outboundEnvironment == kj::none,
+      "an outbound policy must be a stateless entrypoint");
   KJ_IF_SOME(a, actor) {
     KJ_IF_SOME(h, a.getHandler()) {
       return fakeOwn(h);
@@ -2964,6 +2967,34 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
   kj::StringPtr n = name.orDefault("default"_kj);
   auto& ioctx = IoContext::current();
 
+  kj::Maybe<jsg::Value> invocationEnv;
+  KJ_IF_SOME(overlay, outboundEnvironment) {
+    jsg::Lock& js = *this;
+    auto base = KJ_ASSERT_NONNULL(worker.impl->env).getHandle(js);
+    KJ_ASSERT(base->IsObject());
+    auto target = jsg::JsObject(base.As<v8::Object>()->Clone());
+    auto value = overlay.toJs(js);
+    KJ_REQUIRE(!value.isArray(), "outbound environment must be an object");
+    auto source = KJ_REQUIRE_NONNULL(
+        value.tryCast<jsg::JsObject>(), "outbound environment must be an object");
+    auto keys = source.getPropertyNames(js, jsg::KeyCollectionFilter::OWN_ONLY,
+        jsg::PropertyFilter::ONLY_ENUMERABLE, jsg::IndexFilter::INCLUDE_INDICES);
+    for (auto i: kj::zeroTo(keys.size())) {
+      auto key = keys.get(js, i);
+      KJ_REQUIRE(!target.has(js, key, jsg::JsObject::HasOption::OWN),
+          "outbound environment collides with an existing binding");
+      target.createDataProperty(js, key, source.get(js, key));
+    }
+    invocationEnv = js.v8Ref(static_cast<v8::Local<v8::Object>>(target).As<v8::Value>());
+  }
+
+  auto handlerEnv = [&]() {
+    KJ_IF_SOME(env, invocationEnv) {
+      return env.addRef(*this);
+    }
+    return KJ_ASSERT_NONNULL(worker.impl->env).addRef(*this);
+  };
+
   auto getHandlerFromEntrypointClass =
       [&](EntrypointClass& cls) -> kj::Maybe<kj::Own<api::ExportedHandler>> {
     jsg::Lock& js = *this;
@@ -2971,7 +3002,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
         worker.getIsolate().getApi().newExecutionContext(js,
             jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
             kj::mv(versionInfo), kj::mv(access)),
-        KJ_ASSERT_NONNULL(worker.impl->env).addRef(js)));
+        handlerEnv()));
 
     // HACK: We set handler.env and handler.ctx to undefined because we already passed the real
     //   env and ctx into the constructor, and we want the handler methods to act like they take
@@ -2986,8 +3017,11 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
 
   KJ_IF_SOME(h, worker.impl->namedHandlers.find(n)) {
     jsg::Lock& js = *this;
-    if (!FeatureFlags::get(js).getReuseCtxAcrossNonclassEvents()) {
+    if (invocationEnv != kj::none || !FeatureFlags::get(js).getReuseCtxAcrossNonclassEvents()) {
       api::ExportedHandler constructedHandler = h.clone(js);
+      KJ_IF_SOME(env, invocationEnv) {
+        constructedHandler.env = env.addRef(js);
+      }
       constructedHandler.ctx = worker.getIsolate().getApi().newExecutionContext(js,
           jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
           kj::mv(versionInfo), kj::mv(access));
@@ -3001,6 +3035,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
   } else KJ_IF_SOME(cls, worker.impl->workflowClasses.find(n)) {
     return getHandlerFromEntrypointClass(cls);
   } else if (name == kj::none) {
+    KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy must export a module handler");
     // If the default export was requested, and we didn't find a handler for it, we'll fall back
     // to addEventListener().
     //
@@ -5043,7 +5078,8 @@ kj::Rc<NonHibernatableWebSocketCount> Worker::Actor::getNonHibernatableWebSocket
   return impl->nonHibernatableWebSocketCount.addRef();
 }
 
-kj::Own<Worker::Actor::WaitUntilTaskHandle> Worker::Actor::addedWaitUntilTask(bool localSocketTransport) {
+kj::Own<Worker::Actor::WaitUntilTaskHandle> Worker::Actor::addedWaitUntilTask(
+    bool localSocketTransport) {
   KJ_IF_SOME(tracker, waitUntilTaskTracker) {
     if (localSocketTransport && tracker->tracksSocketTransportSeparately()) return {};
     return tracker->registerTask();

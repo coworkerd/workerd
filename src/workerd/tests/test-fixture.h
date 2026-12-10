@@ -169,7 +169,9 @@ struct TestFixture {
   Response runRequest(kj::HttpMethod method, kj::StringPtr url, kj::StringPtr body);
 
   // Constructs the same WorkerEntrypoint wrapper used in production.
-  kj::Own<WorkerInterface> makeWorkerEntrypoint();
+  kj::Own<WorkerInterface> makeWorkerEntrypoint(
+      kj::Maybe<Frankenvalue> outboundEnvironment = kj::none,
+      kj::Maybe<kj::String> entrypointName = kj::none);
 
   // Whether the calling thread is inside the startup CPU limit scope (enterStartupJs() or
   // enterStartupPython()) of a fixture's isolate.

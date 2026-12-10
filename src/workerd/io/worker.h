@@ -914,13 +914,17 @@ class Worker::Lock {
   // Workflows engine via dynamic dispatch) rather than baked into the pipeline at config time. When
   // true, a missing entrypoint is surfaced as a JSG TypeError to the caller rather than being
   // logged as an internal error, since the mismatch is attributable to user configuration.
+  // `outboundEnvironment` is supplied only for an outbound-policy invocation. Its own properties
+  // are added to a fresh shallow copy of the Worker's env, without replacing existing bindings.
+  // Neither the cached handler nor the module-global env receives these invocation values.
   kj::Maybe<kj::Own<api::ExportedHandler>> getExportedHandler(
       kj::Maybe<kj::StringPtr> entrypointName,
       kj::Maybe<VersionInfo> versionInfo,
       Frankenvalue props,
       kj::Maybe<Worker::Actor&> actor,
       kj::Maybe<IncomingRequestAccess> access,
-      bool isDynamicDispatch = false);
+      bool isDynamicDispatch = false,
+      kj::Maybe<Frankenvalue&> outboundEnvironment = kj::none);
 
   // Get the C++ object representing the global scope.
   api::ServiceWorkerGlobalScope& getGlobalScope();
@@ -1143,8 +1147,12 @@ class Worker::Actor final: public kj::Refcounted {
     virtual kj::Own<WaitUntilTaskHandle> registerTask() = 0;
 
     // Hosts with timed actor retirement may track pending I/O on the same home.
-    virtual kj::Own<void> registerPendingIo() { return {}; }
-    virtual bool tracksSocketTransportSeparately() const { return false; }
+    virtual kj::Own<void> registerPendingIo() {
+      return {};
+    }
+    virtual bool tracksSocketTransportSeparately() const {
+      return false;
+    }
   };
 
   // Create a new Actor hosted by this Worker. Note that this Actor object may only be manipulated
