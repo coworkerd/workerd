@@ -1,0 +1,9 @@
+Note: Google Test filter = ResizableArrayBufferPagesTest.RequestedTerminationEndsRefusedWasmMemory
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from ResizableArrayBufferPagesTest
+[ RUN      ] ResizableArrayBufferPagesTest.RequestedTerminationEndsRefusedWasmMemory
+[       OK ] ResizableArrayBufferPagesTest.RequestedTerminationEndsRefusedWasmMemory
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran.
+[  PASSED  ] 1 test.

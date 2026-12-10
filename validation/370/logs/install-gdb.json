@@ -1,0 +1,19 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 7420,
+  "status": "released",
+  "resource": "install-gdb",
+  "started": "2026-12-10T08:53:58.470710+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "sh",
+    "-ec",
+    "apt-get update; apt-get install -y --no-install-recommends gdb"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T08:54:04.112222+00:00"
+}

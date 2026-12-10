@@ -1,0 +1,17 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 2 packages loaded
+Analyzing: target //src/workerd/threaded:threaded-server-test_binary (3 packages loaded, 0 targets configured)
+Analyzing: target //src/workerd/threaded:threaded-server-test_binary (3 packages loaded, 0 targets configured)
+
+Analyzing: target //src/workerd/threaded:threaded-server-test_binary (68 packages loaded, 6806 targets configured, 1 aspect application)
+
+INFO: Analyzed target //src/workerd/threaded:threaded-server-test_binary (68 packages loaded, 7406 targets configured, 814 aspect applications).
+[303 / 5,578] checking cached actions
+[10,506 / 10,507] [Prepa] runfiles for //src/workerd/threaded:threaded-server-test_binary
+INFO: Found 1 target...
+Target //src/workerd/threaded:threaded-server-test_binary up-to-date:
+  bazel-bin/src/workerd/threaded/threaded-server-test_binary
+INFO: Elapsed time: 12.204s, Critical Path: 0.33s
+INFO: 4 processes: 10408 action cache hit, 4 internal.
+INFO: Build completed successfully, 4 total actions

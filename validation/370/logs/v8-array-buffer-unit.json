@@ -1,0 +1,19 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 7080,
+  "status": "released",
+  "resource": "v8-array-buffer-unit",
+  "started": "2026-12-10T08:51:57.162460+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "timeout",
+    "120s",
+    "/work/370-harness/v8-unit-run.sh"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 133,
+  "finished": "2026-12-10T08:51:57.614001+00:00"
+}

@@ -1,0 +1,15 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 8085,
+  "status": "released",
+  "resource": "resize-test-runtime",
+  "started": "2026-12-10T08:57:51.464683+00:00",
+  "command": [
+    "python3",
+    "/Users/maslow/.local/share/cow-b/370/resize-test-runtime.py"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 1,
+  "finished": "2026-12-10T08:59:02.105031+00:00"
+}

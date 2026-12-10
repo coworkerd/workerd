@@ -1,0 +1,22 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 8998,
+  "status": "released",
+  "resource": "native-complete-default",
+  "started": "2026-12-10T09:03:18.451382+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "env",
+    "-u",
+    "WORKERD_ALL_AUTOGATES",
+    "timeout",
+    "300s",
+    "/work/370-harness/threaded-run.sh"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T09:04:08.117948+00:00"
+}

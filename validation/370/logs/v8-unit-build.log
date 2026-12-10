@@ -1,0 +1,23 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 1 packages loaded
+Analyzing: target @@+v8_archive+v8//:coworkerd_array_buffer_unit (1 packages loaded, 0 targets configured)
+Analyzing: target @@+v8_archive+v8//:coworkerd_array_buffer_unit (1 packages loaded, 0 targets configured)
+
+INFO: Analyzed target @@+v8_archive+v8//:coworkerd_array_buffer_unit (2 packages loaded, 4896 targets configured, 10 aspect applications).
+[1 / 1] no actions running
+[2,528 / 5,555] Compiling googlemock/src/gmock-cardinalities.cc; 0s processwrapper-sandbox ... (2 actions running)
+[3,216 / 6,034] Compiling googletest/src/gtest.cc; 1s processwrapper-sandbox ... (2 actions running)
+[4,252 / 6,389] Compiling googletest/src/gtest.cc; 2s processwrapper-sandbox ... (2 actions running)
+[4,358 / 6,447] Compiling googletest/src/gtest.cc; 3s processwrapper-sandbox ... (2 actions running)
+[4,412 / 6,447] Compiling googlemock/src/gmock.cc; 0s processwrapper-sandbox ... (2 actions, 1 running)
+[5,099 / 6,447] Compiling googletest/src/gtest-matchers.cc; 0s processwrapper-sandbox ... (3 actions, 2 running)
+[6,442 / 6,447] Compiling test/unittests/test-utils.cc; 0s processwrapper-sandbox ... (3 actions running)
+[6,445 / 6,447] [Prepa] Linking external/+v8_archive+v8/coworkerd_array_buffer_unit
+[6,445 / 6,447] Linking external/+v8_archive+v8/coworkerd_array_buffer_unit; 1s processwrapper-sandbox
+INFO: Found 1 target...
+Target @@+v8_archive+v8//:coworkerd_array_buffer_unit up-to-date:
+  bazel-bin/external/+v8_archive+v8/coworkerd_array_buffer_unit
+INFO: Elapsed time: 15.765s, Critical Path: 5.81s
+INFO: 25 processes: 6379 action cache hit, 6 internal, 19 processwrapper-sandbox.
+INFO: Build completed successfully, 25 total actions

@@ -1,0 +1,9 @@
+Note: Google Test filter = ArrayBufferTest.TryAllocateAndPartiallyCommitMemoryNullIsolate
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from ArrayBufferTest
+[ RUN      ] ArrayBufferTest.TryAllocateAndPartiallyCommitMemoryNullIsolate
+[       OK ] ArrayBufferTest.TryAllocateAndPartiallyCommitMemoryNullIsolate
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran.
+[  PASSED  ] 1 test.

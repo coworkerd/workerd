@@ -1,0 +1,84 @@
+{
+  "started": "2026-12-10T09:06:55.945139+00:00",
+  "source_sha256": "633feaad3ce2d2652bd18bc6e346face9f61684e4111b7a2f175799236306b38",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "timeout",
+    "45s",
+    "/work/370-harness/threaded-run.sh"
+  ],
+  "expected": "one assertion failure per case",
+  "repeats": 1,
+  "cases": [
+    {
+      "name": "backing-store retry records end with their scope and nested stores preserve the outer record",
+      "line": 7788,
+      "source_line": 7787
+    },
+    {
+      "name": "a direct refusal leaves no request for later full collections or a settle",
+      "line": 7878,
+      "source_line": 7878
+    },
+    {
+      "name": "a direct refusal leaves no request before the finish process-pressure collection",
+      "line": 7881,
+      "source_line": 7881
+    },
+    {
+      "name": "young heap limit remains active after a direct allocator refusal",
+      "line": 7885,
+      "source_line": 7885
+    }
+  ],
+  "runs": [
+    {
+      "repeat": 1,
+      "case": 1,
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "selected": 1,
+      "expected_result": true,
+      "elapsed_seconds": 0.286,
+      "log": "01-1.log"
+    },
+    {
+      "repeat": 1,
+      "case": 2,
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "selected": 1,
+      "expected_result": true,
+      "elapsed_seconds": 0.234,
+      "log": "01-2.log"
+    },
+    {
+      "repeat": 1,
+      "case": 3,
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "selected": 1,
+      "expected_result": true,
+      "elapsed_seconds": 0.286,
+      "log": "01-3.log"
+    },
+    {
+      "repeat": 1,
+      "case": 4,
+      "exit": 1,
+      "pass": 0,
+      "fail": 1,
+      "selected": 1,
+      "expected_result": true,
+      "elapsed_seconds": 0.235,
+      "log": "01-4.log"
+    }
+  ],
+  "finished": "2026-12-10T09:06:56.989674+00:00",
+  "complete": true
+}

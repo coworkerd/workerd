@@ -1,0 +1,7 @@
+[==========] Running 10 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 4 tests from ArrayBufferTest
+[ RUN      ] ArrayBufferTest.WasmMemoryExternalMemoryIsTheEstimateOfEachMemory
+[       OK ] ArrayBufferTest.WasmMemoryExternalMemoryIsTheEstimateOfEachMemory (3 ms)
+[ RUN      ] ArrayBufferTest.TransferWithDetachKey
+timeout: the monitored command dumped core

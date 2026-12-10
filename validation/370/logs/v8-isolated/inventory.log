@@ -1,0 +1,12 @@
+ArrayBufferTest.
+  WasmMemoryExternalMemoryIsTheEstimateOfEachMemory
+  TransferWithDetachKey
+  BackingStoreByteSpan
+  TryAllocateAndPartiallyCommitMemoryNullIsolate
+ResizableArrayBufferPagesTest.
+  BackingStoreRetryScopeExcludesAlwaysAllocate
+  TakesPagesFromTheEmbedderPageAllocator
+  TakesWasmMemoryPagesFromTheEmbedder
+  CopiesWasmMemoryIntoEmbedderPages
+  RequestedTerminationEndsRefusedWasmMemory
+  RefusedInstantiationInATaskLeavesTheRequestPending

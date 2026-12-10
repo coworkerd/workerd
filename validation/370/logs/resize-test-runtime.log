@@ -1,0 +1,17 @@
+RUN podman exec cow-b-370-kernel bazel --output_user_root=/work/bazel --host_jvm_args=-Xmx1024m shutdown
+WARNING: Waiting for server process to terminate (waited 5 seconds, waiting at most 60)
+WARNING: Waiting for server process to terminate (waited 10 seconds, waiting at most 60)
+WARNING: Waiting for server process to terminate (waited 30 seconds, waiting at most 60)
+INFO: Waited 60 seconds for server process (pid=8) to terminate.
+WARNING: Waiting for server process to terminate (waited 5 seconds, waiting at most 10)
+WARNING: Waiting for server process to terminate (waited 10 seconds, waiting at most 10)
+INFO: Waited 10 seconds for server process (pid=8) to terminate.
+FATAL: Attempted to kill stale server process (pid=8) using SIGKILL, but it did not die in a timely fashion.
+Traceback (most recent call last):
+  File "/Users/maslow/.local/share/cow-b/370/resize-test-runtime.py", line 16, in <module>
+    run('podman', 'exec', container, 'bazel', '--output_user_root=/work/bazel',
+  File "/Users/maslow/.local/share/cow-b/370/resize-test-runtime.py", line 12, in run
+    subprocess.run(args, check=True)
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py", line 528, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '('podman', 'exec', 'cow-b-370-kernel', 'bazel', '--output_user_root=/work/bazel', '--host_jvm_args=-Xmx1024m', 'shutdown')' returned non-zero exit status 36.

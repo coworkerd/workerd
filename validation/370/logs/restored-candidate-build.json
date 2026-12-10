@@ -1,0 +1,28 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 9970,
+  "status": "released",
+  "resource": "restored-candidate-build",
+  "started": "2026-12-10T09:07:14.611041+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "-w",
+    "/Users/maslow/codes/workerd-370-refusal-lifetime",
+    "cow-b-370-kernel",
+    "bazel",
+    "--batch",
+    "--output_user_root=/work/bazel",
+    "--host_jvm_args=-Xmx1024m",
+    "build",
+    "--config=release",
+    "--nostamp",
+    "--jobs=4",
+    "--local_resources=memory=4096",
+    "//src/workerd/threaded:threaded-server-test@"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T09:07:58.641323+00:00"
+}

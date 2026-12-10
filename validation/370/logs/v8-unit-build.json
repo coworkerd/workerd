@@ -1,0 +1,26 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 6975,
+  "status": "released",
+  "resource": "v8-unit-build",
+  "started": "2026-12-10T08:51:15.668577+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "bazel",
+    "--output_user_root=/work/bazel",
+    "--host_jvm_args=-Xmx1024m",
+    "run",
+    "--config=release",
+    "--nostamp",
+    "--jobs=4",
+    "--local_resources=memory=4096",
+    "--script_path=/work/370-harness/v8-unit-run.sh",
+    "@v8//:coworkerd_array_buffer_unit"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T08:51:31.926776+00:00"
+}

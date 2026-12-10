@@ -1,0 +1,16 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 7725,
+  "status": "released",
+  "resource": "v8-units-isolated",
+  "started": "2026-12-10T08:55:53.395551+00:00",
+  "command": [
+    "python3",
+    "/Users/maslow/.local/share/cow-b/370/run-v8-array-buffer-units.py",
+    "/Users/maslow/.local/share/cow-b/370/v8-isolated"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T08:55:54.998656+00:00"
+}

@@ -1,0 +1,22 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 96035,
+  "status": "released",
+  "resource": "toolchain-build",
+  "started": "2026-12-10T07:54:18.793254+00:00",
+  "command": [
+    "podman",
+    "build",
+    "--cpus",
+    "4",
+    "-t",
+    "localhost/cow-b-kernel-toolchain:9.3.3",
+    "-f",
+    "Dockerfile.toolchain",
+    "."
+  ],
+  "cwd": "/Users/maslow/.local/share/cow-b/370",
+  "exit": 125,
+  "finished": "2026-12-10T07:54:18.854488+00:00"
+}

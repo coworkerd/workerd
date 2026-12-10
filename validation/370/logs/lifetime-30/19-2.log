@@ -1,0 +1,3 @@
+[ TEST ] threaded-server-test.c++:7878: a direct refusal leaves no request for later full collections or a settle
+[ PASS ] threaded-server-test.c++:7878: a direct refusal leaves no request for later full collections or a settle (7.541832ms)
+1 test(s) passed 

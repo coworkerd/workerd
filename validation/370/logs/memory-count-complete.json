@@ -1,0 +1,19 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 9446,
+  "status": "released",
+  "resource": "memory-count-complete",
+  "started": "2026-12-10T09:05:37.203426+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "timeout",
+    "300s",
+    "/work/370-harness/memory-count-run.sh"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T09:05:37.806614+00:00"
+}

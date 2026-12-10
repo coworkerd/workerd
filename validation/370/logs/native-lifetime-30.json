@@ -1,0 +1,28 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 6717,
+  "status": "released",
+  "resource": "native-lifetime-30",
+  "started": "2026-12-10T08:50:24.602679+00:00",
+  "command": [
+    "python3",
+    "/Users/maslow/.local/share/cow-b/370/repeat-lifetime-cases.py",
+    "--source",
+    "/Users/maslow/codes/workerd-370-refusal-lifetime/src/workerd/threaded/threaded-server-test.c++",
+    "--output",
+    "/Users/maslow/.local/share/cow-b/370/lifetime-30",
+    "--repeats",
+    "30",
+    "--",
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "timeout",
+    "45s",
+    "/work/370-harness/threaded-run.sh"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T08:50:55.441409+00:00"
+}

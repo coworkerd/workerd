@@ -1,0 +1,22 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 96441,
+  "status": "released",
+  "resource": "bazel-dependencies",
+  "started": "2026-12-10T07:56:33.476930+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "cow-b-370-kernel",
+    "bazel",
+    "--output_user_root=/work/bazel",
+    "--host_jvm_args=-Xmx1024m",
+    "mod",
+    "deps",
+    "--lockfile_mode=update"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 0,
+  "finished": "2026-12-10T07:59:31.773080+00:00"
+}

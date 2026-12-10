@@ -1,0 +1,24 @@
+[ TEST ] memory-count-test.c++:161: a held 100 MiB buffer and a loop that retains heap end near a 128 MiB limit
+MEMORY_COUNT held-buffer limitMiB=128 completed=0 terminated=1 memory=2 count=137918080 peak=137915868 refusals=0 young=8 full=3 settles=1 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:161: a held 100 MiB buffer and a loop that retains heap end near a 128 MiB limit (47.034513ms)
+[ TEST ] memory-count-test.c++:170: shared, growable and WebAssembly memory together are refused at a 192 MiB limit
+MEMORY_COUNT parts limitMiB=192 completed=0 terminated=1 memory=2 count=134315552 peak=134316680 refusals=4 young=0 full=4 settles=0 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:170: shared, growable and WebAssembly memory together are refused at a 192 MiB limit (10.972354ms)
+[ TEST ] memory-count-test.c++:186: dead buffers that bring the count to the limit do not end a call whose live bytes fit
+MEMORY_COUNT dead-buffers limitMiB=128 completed=1 terminated=0 memory=0 count=8742268 peak=135063084 refusals=0 young=4 full=1 settles=1 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:186: dead buffers that bring the count to the limit do not end a call whose live bytes fit (12.057622ms)
+[ TEST ] memory-count-test.c++:204: old garbage that brings the heap to the limit does not end a call whose live bytes fit
+MEMORY_COUNT old-garbage limitMiB=128 completed=1 terminated=0 memory=0 count=69551964 peak=137993372 refusals=0 young=10 full=1 settles=1 youngAfterSettle=5
+[ PASS ] memory-count-test.c++:204: old garbage that brings the heap to the limit does not end a call whose live bytes fit (84.265482ms)
+[ TEST ] memory-count-test.c++:224: a loop that retains heap one call at a time ends at the settle the limit asks for
+MEMORY_COUNT retaining-steps limitMiB=128 completed=0 terminated=1 memory=2 count=154673560 peak=154725788 refusals=0 young=13 full=3 settles=1 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:224: a loop that retains heap one call at a time ends at the settle the limit asks for (78.930641ms)
+[ TEST ] memory-count-test.c++:241: a settle asked for outside a call does not keep the next call on another thread from settling
+MEMORY_COUNT settle-across-threads limitMiB=128 completed=1 terminated=0 memory=0 count=14431324 peak=139001836 refusals=0 young=11 full=1 settles=1 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:241: a settle asked for outside a call does not keep the next call on another thread from settling (12.053372ms)
+[ TEST ] memory-count-test.c++:334: collections outside a call that find a settle unanswered decide nothing; the host's observation does
+[ PASS ] memory-count-test.c++:334: collections outside a call that find a settle unanswered decide nothing; the host's observation does (13.601066ms)
+[ TEST ] memory-count-test.c++:380: V8's own collections free dropped buffers before the limit refuses one
+MEMORY_COUNT dropped-buffers limitMiB=256 completed=1 terminated=0 memory=0 count=67223348 peak=67271592 refusals=0 young=15 full=0 settles=0 youngAfterSettle=0
+[ PASS ] memory-count-test.c++:380: V8's own collections free dropped buffers before the limit refuses one (14.954714ms)
+8 test(s) passed 

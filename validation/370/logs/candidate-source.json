@@ -1,0 +1,46 @@
+{
+  "head": "c36cc9b51983e2ece57a4f88bdf6bddcce651267",
+  "tree": "710152a3e3ce5aa99b4c9324ee615f837541b1e2",
+  "worktree_clean": true,
+  "v8": "15.9.128.39",
+  "patched_v8_sources_match_bazel_repository": {
+    "include/v8-array-buffer.h": "57b0eef10040bd0269990569235043fd98b0b633f315581fa9f80c663e6f9c0c",
+    "src/heap/heap.cc": "260e180893fd91ae0b93291eefa3ce72ee4281d9407cf4fa4962749c89525d54",
+    "test/unittests/api/v8-array-buffer-unittest.cc": "07ba6b91dfab76e8a955ef4b8a15940fff00bbee08e3deeacc4fc78e4efb2d68"
+  },
+  "checked_at": "2026-12-10T09:08:52.702646+00:00",
+  "native_source_sha256": {
+    "src/workerd/threaded/threaded-server.c++": "a1a7f29d4bc7cc9f97b08473632b75ff586ef1798accce4da52bffd6f6e46f8b",
+    "src/workerd/threaded/threaded-server-test.c++": "633feaad3ce2d2652bd18bc6e346face9f61684e4111b7a2f175799236306b38"
+  },
+  "cpu_quota": 4,
+  "memory_bytes": 6442450944,
+  "build_flags": [
+    "--config=release",
+    "--nostamp",
+    "--jobs=4",
+    "--local_resources=memory=4096"
+  ],
+  "status": "Focused validation complete; candidate source and binary restored exactly",
+  "build_memory_change": {
+    "from_bytes": 6442450944,
+    "to_bytes": 7516192768,
+    "at": "2026-12-10T08:47:35.757271+00:00",
+    "reason": "Four final C++ compiles plus JVM caused cgroup reclaim pressure; oom/oom_kill were0 before change."
+  },
+  "build_exit": 0,
+  "binary_sha256": {
+    "threaded-server-test_binary": "91ecbc22fb0276bf4945d06080922dfd54d999adf7303a6aff61bb255e164f5a",
+    "memory-count-test_binary": "5cdd3a4c5c18d87f33a3aba6352c4c674c61cca380e7571dce3f9a2e42fafc60",
+    "v8_array_buffer_unit": "1308a099b1cbc94dd4f4f2eadc7f27419cb5c8a7ec53811062d95d2fa545a4b4"
+  },
+  "v8_failed_invocation": "Initial all-tests-in-one-process exit133; V8 expressly forbids reinitializing platform. Corrected per-case protocol, same binary, all10PASS.",
+  "test_memory_bytes": 10737418240,
+  "native_complete": {
+    "default": 247,
+    "all_autogates": 247,
+    "memory_count": 8
+  },
+  "lifetime_repeated_per_case": 30,
+  "old_rule_expected_failures": 4
+}

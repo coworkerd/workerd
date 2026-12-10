@@ -1,0 +1,21 @@
+{
+  "host_memory_bytes": 25769803776,
+  "host_memory_free_percent_observed": 46,
+  "vm_before_mib": 8192,
+  "container_build_memory_bytes": 6442450944,
+  "planned_vm_mib": 12288,
+  "planned_test_container_memory_bytes": 10737418240,
+  "cpu_quota_unchanged": 4,
+  "reason": "Existing complete threaded native clone evidence in issue398 reported cgroup peak7595253760 bytes after Bazel shutdown. Current6GiB container cannot cover that existing fixture.",
+  "reference": "https://github.com/coworkerd/coworkerd/issues/398#issuecomment-7578089438",
+  "status": "test runtime configured; Bazel stopped",
+  "build_memory_change": {
+    "from_bytes": 6442450944,
+    "to_bytes": 7516192768,
+    "at": "2026-12-10T08:47:35.758439+00:00",
+    "reason": "Four final C++ compiles plus JVM caused cgroup reclaim pressure; oom/oom_kill were0 before change."
+  },
+  "vm_mib": 12288,
+  "test_container_memory_bytes": 10737418240,
+  "cpu_max": "400000 100000"
+}

@@ -1,0 +1,4 @@
+{"repeat": 1, "case": 1, "exit": 0, "pass": 1, "fail": 0, "selected": 1, "expected_result": true, "elapsed_seconds": 0.278, "log": "01-1.log"}
+{"repeat": 1, "case": 2, "exit": 0, "pass": 1, "fail": 0, "selected": 1, "expected_result": true, "elapsed_seconds": 0.289, "log": "01-2.log"}
+{"repeat": 1, "case": 3, "exit": 0, "pass": 1, "fail": 0, "selected": 1, "expected_result": true, "elapsed_seconds": 0.285, "log": "01-3.log"}
+{"repeat": 1, "case": 4, "exit": 0, "pass": 1, "fail": 0, "selected": 1, "expected_result": true, "elapsed_seconds": 0.29, "log": "01-4.log"}

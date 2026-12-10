@@ -1,0 +1,80 @@
+{
+  "started": "2026-12-10T08:55:53.688167+00:00",
+  "protocol": "one process per test; no runtime or assertion changes",
+  "tests": [
+    "ArrayBufferTest.WasmMemoryExternalMemoryIsTheEstimateOfEachMemory",
+    "ArrayBufferTest.TransferWithDetachKey",
+    "ArrayBufferTest.BackingStoreByteSpan",
+    "ArrayBufferTest.TryAllocateAndPartiallyCommitMemoryNullIsolate",
+    "ResizableArrayBufferPagesTest.BackingStoreRetryScopeExcludesAlwaysAllocate",
+    "ResizableArrayBufferPagesTest.TakesPagesFromTheEmbedderPageAllocator",
+    "ResizableArrayBufferPagesTest.TakesWasmMemoryPagesFromTheEmbedder",
+    "ResizableArrayBufferPagesTest.CopiesWasmMemoryIntoEmbedderPages",
+    "ResizableArrayBufferPagesTest.RequestedTerminationEndsRefusedWasmMemory",
+    "ResizableArrayBufferPagesTest.RefusedInstantiationInATaskLeavesTheRequestPending"
+  ],
+  "results": [
+    {
+      "test": "ArrayBufferTest.WasmMemoryExternalMemoryIsTheEstimateOfEachMemory",
+      "exit": 0,
+      "passed": true,
+      "log": "01.log"
+    },
+    {
+      "test": "ArrayBufferTest.TransferWithDetachKey",
+      "exit": 0,
+      "passed": true,
+      "log": "02.log"
+    },
+    {
+      "test": "ArrayBufferTest.BackingStoreByteSpan",
+      "exit": 0,
+      "passed": true,
+      "log": "03.log"
+    },
+    {
+      "test": "ArrayBufferTest.TryAllocateAndPartiallyCommitMemoryNullIsolate",
+      "exit": 0,
+      "passed": true,
+      "log": "04.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.BackingStoreRetryScopeExcludesAlwaysAllocate",
+      "exit": 0,
+      "passed": true,
+      "log": "05.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.TakesPagesFromTheEmbedderPageAllocator",
+      "exit": 0,
+      "passed": true,
+      "log": "06.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.TakesWasmMemoryPagesFromTheEmbedder",
+      "exit": 0,
+      "passed": true,
+      "log": "07.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.CopiesWasmMemoryIntoEmbedderPages",
+      "exit": 0,
+      "passed": true,
+      "log": "08.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.RequestedTerminationEndsRefusedWasmMemory",
+      "exit": 0,
+      "passed": true,
+      "log": "09.log"
+    },
+    {
+      "test": "ResizableArrayBufferPagesTest.RefusedInstantiationInATaskLeavesTheRequestPending",
+      "exit": 0,
+      "passed": true,
+      "log": "10.log"
+    }
+  ],
+  "complete": true,
+  "finished": "2026-12-10T08:55:54.988567+00:00"
+}

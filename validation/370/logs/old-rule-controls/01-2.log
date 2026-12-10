@@ -1,0 +1,5 @@
+[ TEST ] threaded-server-test.c++:7878: a direct refusal leaves no request for later full collections or a settle
+[ FAIL ] threaded-server-test.c++:7878: a direct refusal leaves no request for later full collections or a settle (9.430174ms)
+1 test(s) failed 
+workerd/threaded/threaded-server-test.c++:7850: failed: expected limits.memory->refusedSize.load() == 0 [12582912 == 0]
+stack: /work/bazel/fdb29664a03306914fe702fc52c14d15/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/threaded-server-test_binary@5d2c77 /work/bazel/fdb29664a03306914fe702fc52c14d15/execroot/_main/bazel-out/aarch64-opt/bin/src/workerd/threaded/../../../_solib_aarch64/libexternal_S+http+capnp-cpp_Ssrc_Skj_Slibkj-test.so@32eff

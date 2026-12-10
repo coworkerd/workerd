@@ -1,0 +1,247 @@
+[ TEST ] threaded-server-test.c++:66: interleaved calls on a loaded stateless isolate retain separate CPU totals
+[ TEST ] threaded-server-test.c++:181: stateless turn settlement leaves the next call's CPU cause clear
+[ TEST ] threaded-server-test.c++:260: ordinary RSS admission leaves ten percent below the headroom cap
+[ TEST ] threaded-server-test.c++:265: ordinary RSS admission caps headroom at 512 MiB for large budgets
+[ TEST ] threaded-server-test.c++:269: ordinary RSS samples every 500 ms and expires after three sample intervals
+[ TEST ] threaded-server-test.c++:286: ordinary routing moves the socket to an accepting owner and reaps it after drain
+[ TEST ] threaded-server-test.c++:515: a native reuse hint waits for the registering node to publish its session
+[ TEST ] threaded-server-test.c++:560: a reselected ordinary open keeps a live owner when CPU samples reverse
+[ TEST ] threaded-server-test.c++:653: native cancellation fences a prepared attempt before HTTP entry
+[ TEST ] threaded-server-test.c++:740: an established durable open waits for copy reset without claiming an event
+[ TEST ] threaded-server-test.c++:850: a durable session prepares its pending open on the same home after copy reset
+[ TEST ] threaded-server-test.c++:958: parent control interrupts only its matching synchronous SQL transaction
+[ TEST ] threaded-server-test.c++:1038: ordinary reclaim waits for the fenced generations in its original snapshot
+[ TEST ] threaded-server-test.c++:1069: loaded ordinary copies spread claims and drain only after the shrink dwell
+[ TEST ] threaded-server-test.c++:1146: a just published ordinary copy gets one full CPU sample window
+[ TEST ] threaded-server-test.c++:1158: ordinary owners return the cached permanent initialization error
+[ TEST ] threaded-server-test.c++:1361: ordinary config arena refusal releases its slot and retries
+[ TEST ] threaded-server-test.c++:1366: ordinary bindings arena refusal keeps its origin across startup reporting
+[ TEST ] threaded-server-test.c++:1374: ordinary compiler preserves a Worker application error in the cache
+[ TEST ] threaded-server-test.c++:1379: a failed ordinary grow reselects a live owner before acknowledging
+[ TEST ] threaded-server-test.c++:1451: abandoned ordinary bootstrap releases its claim and fences the cold owner
+[ TEST ] threaded-server-test.c++:1503: ordinary wait uses independent join, load and caller deadlines
+[ TEST ] threaded-server-test.c++:1519: ordinary route changes coalesce and only name affected routes
+[ TEST ] threaded-server-test.c++:1531: native ordinary registration can park its one socket behind an owner join
+[ TEST ] threaded-server-test.c++:1641: a parked ordinary call stops waiting when its peer becomes readable
+[ TEST ] threaded-server-test.c++:1656: ordinary mailbox failure leaves the socket unacknowledged
+[ TEST ] threaded-server-test.c++:1678: platform durable plans pin the class and copy to the tenant
+[ TEST ] threaded-server-test.c++:1706: platform databases use the database Worker and a copy pinned to the specific object
+[ TEST ] threaded-server-test.c++:1736: unplaced copies return their home while used tenant copies can stay warm
+[ TEST ] threaded-server-test.c++:1748: above the admission ceiling a database replaces only a sufficient charge within the hard budget
+[ TEST ] threaded-server-test.c++:1779: database retirement waits for the final reservation holder only until its deadline
+[ TEST ] threaded-server-test.c++:1804: a database preparation retires only one copy when competing work claims its budget
+[ TEST ] threaded-server-test.c++:1832: one returned copy admits at most one replacement above the admission ceiling
+[ TEST ] threaded-server-test.c++:1855: a returned preparation credit is available to the waiting database first
+[ TEST ] threaded-server-test.c++:1877: a database replacement counts heap headroom lent after the victim was selected
+[ TEST ] threaded-server-test.c++:1905: lent heap leaves the ordinary admission ceiling available to a database replacement
+[ TEST ] threaded-server-test.c++:1993: a registered first open keeps its home while later registrations see the reserved slots
+[ TEST ] threaded-server-test.c++:2046: the final expired registration wakes its empty home without an idle tick
+[ TEST ] threaded-server-test.c++:2088: durable registration credit follows the lookup socket, session and lease
+[ TEST ] threaded-server-test.c++:2137: a cold database claims the home reserved for its first open
+[ TEST ] threaded-server-test.c++:2201: a home that cannot place releases a registration binding exactly once
+[ TEST ] threaded-server-test.c++:2235: an unbound open can place on its authenticated home after copy reset
+[ TEST ] threaded-server-test.c++:2258: a late cold database open gets a matching fenced receipt on its peer
+[ TEST ] threaded-server-test.c++:2333: durable open receipts distinguish refused loads and unavailable homes
+[ TEST ] threaded-server-test.c++:2601: a cached durable open holds its empty home during object retirement
+[ TEST ] threaded-server-test.c++:2740: database reuse hints transfer before they can be read and settle only their own binding
+[ TEST ] threaded-server-test.c++:2878: home admission takes the home with the oldest most recent use
+[ TEST ] threaded-server-test.c++:2909: home admission refuses a new Worker if every home has a queued event
+[ TEST ] threaded-server-test.c++:2927: an event on any selected home tree cancels the whole home retirement
+[ TEST ] threaded-server-test.c++:2947: a fenced home yields the selection at the deadline without resuming its trees
+[ TEST ] threaded-server-test.c++:2975: a mismatched warm spare is released before retiring another Worker's home
+[ TEST ] threaded-server-test.c++:2992: ordinary admission selects the least recently used eligible tree across homes
+[ TEST ] threaded-server-test.c++:3009: ordinary admission refuses before dispatch while full of busy trees and admits a retry
+[ TEST ] threaded-server-test.c++:3052: ordinary admission chooses a victim whose full copy can place the new root
+[ TEST ] threaded-server-test.c++:3082: ordinary admission refuses event pressure without selecting an idle root
+[ TEST ] threaded-server-test.c++:3099: ordinary admission rejects an idle observation superseded before the home can fence
+[ TEST ] threaded-server-test.c++:3114: ordinary retirement avoids a running home and looks elsewhere after it times out
+[ TEST ] threaded-server-test.c++:3140: ordinary admission reclaims one WAL-full tree after its last registration returns
+[ TEST ] threaded-server-test.c++:3202: ordinary admission moves on when a retired root keeps its WAL registration
+[ TEST ] threaded-server-test.c++:3375: an exited database home leaves its brief placement preference with the router
+[ TEST ] threaded-server-test.c++:3405: durable placement skips a full WAL Home for fresh trees and keeps existing routes
+[ TEST ] threaded-server-test.c++:3424: accept expiry releases every waiter and limits replacement to the actual pre-release total
+[ TEST ] threaded-server-test.c++:3466: accept expiry refuses every budget waiter while the charge is still held
+[ TEST ] threaded-server-test.c++:3495: the server rechecks the deadline and activity before stopping the selected tree
+[ TEST ] threaded-server-test.c++:3521: queueDurable holds the returned tree and preparation credits until a database claims them
+[ TEST ] threaded-server-test.c++:3569: SQLite allocations share the copy reservation with V8 and return only their net change
+[ TEST ] threaded-server-test.c++:3620: SQLite heap held by multiple databases meets the process ceiling and returns on close
+[ TEST ] threaded-server-test.c++:3765: ordinary object SQLite heap refusal rolls back and leaves the implicit commit gate usable
+[ TEST ] threaded-server-test.c++:3788: ordinary object SQLite refusal of the first write keeps the connection open
+[ TEST ] threaded-server-test.c++:3802: ordinary object SQLite refusal fails a response already waiting on the output gate
+[ TEST ] threaded-server-test.c++:3817: ordinary object SQLite process refusal rolls back and retries on the same connection
+[ TEST ] threaded-server-test.c++:3864: a copy logs SQLite charge drift and returns its recorded memory once
+[ TEST ] threaded-server-test.c++:3882: fatal record identifies only the invocation on the current V8 thread
+[ TEST ] threaded-server-test.c++:3940: an entry outside any scope or live call takes the Worker's load identity
+[ TEST ] threaded-server-test.c++:3967: another Worker's call never lends its identity to this Worker's entry
+[ TEST ] threaded-server-test.c++:3993: a startup entry opens the fatal scope of its Worker and closes it
+[ TEST ] threaded-server-test.c++:4019: resident durable event preparation uses its existing charge above the admission ceiling
+[ TEST ] threaded-server-test.c++:4038: actual reservation arithmetic, both watermarks and RAII release
+[ TEST ] threaded-server-test.c++:4074: eviction excludes loading, referenced and open-context Workers
+[ TEST ] threaded-server-test.c++:4089: tenant admission releases counts on errors and cancellation
+[ TEST ] threaded-server-test.c++:4127: a console line past 4,096 bytes carries its size to the node
+[ TEST ] threaded-server-test.c++:4140: the maintenance pass's snapshot leaves an idle resident evictable
+[ TEST ] threaded-server-test.c++:4154: the thirty-third subrequest waits for its own invocation
+[ TEST ] threaded-server-test.c++:4182: child subrequest memory and descriptors admit recursive calls and return credit
+[ TEST ] threaded-server-test.c++:4252: log quotas and a failed flush reset pending and in-flight buffers
+[ TEST ] threaded-server-test.c++:4274: JavaScript entries reuse the call's OOM report and identity
+[ TEST ] threaded-server-test.c++:4298: CPU remaining budget, previous CPU, nested attribution and late termination
+[ TEST ] threaded-server-test.c++:4503: a Worker's ArrayBuffers lie in its own isolate group's sandbox
+[ TEST ] threaded-server-test.c++:4529: one ArrayBuffer above the memory limit ends the execution as MEMORY_LIMIT_EXCEEDED
+[ TEST ] threaded-server-test.c++:4584: collectible ArrayBuffer chunks survive repeated allocation retries
+[ TEST ] threaded-server-test.c++:4593: retained ArrayBuffer chunks still report the tenant memory limit
+[ TEST ] threaded-server-test.c++:4600: buffer allocation retry preserves process memory pressure
+[ TEST ] threaded-server-test.c++:4612: V8 last-resort collection preserves an ArrayBuffer process refusal
+[ TEST ] threaded-server-test.c++:4802: the near-heap-limit callback keeps a process or CPU cause only while the Worker's heap and other external memory are under its limit
+[ TEST ] threaded-server-test.c++:4815: outside any call, with process pressure pending, the near-heap-limit callback decides the Worker's memory only when its heap or other external memory is at or over its limit
+[ TEST ] threaded-server-test.c++:4821: a store the process refuses after CPU ended the call keeps the CPU cause and the isolate's ceiling
+[ TEST ] threaded-server-test.c++:4889: in a call that process pressure ended, an observation decides the Worker's memory when its count is at or over its limit, and under it leaves the call's cause
+[ TEST ] threaded-server-test.c++:4928: the end of a call that process pressure ended decides the Worker's memory when its count is at or over its limit, and puts the ceiling back only under it
+[ TEST ] threaded-server-test.c++:4948: outside any call, with process pressure pending, an observation decides the Worker's memory when its count is at or over its limit
+[ TEST ] threaded-server-test.c++:4956: in a call that process pressure ended, a collection at the limit asks for a settle, and one that finds it unanswered with heap and other external memory at the limit decides the Worker's memory
+[ TEST ] threaded-server-test.c++:4978: in a call that process pressure ended, a pending refusal decides nothing and stays pending
+[ TEST ] threaded-server-test.c++:5010: old-space sliding ArrayBuffer chunks remain collectible
+[ TEST ] threaded-server-test.c++:5016: resizable ArrayBuffer growth is charged to the tenant memory limit
+[ TEST ] threaded-server-test.c++:5021: WebAssembly memory growth is charged to the tenant memory limit
+[ TEST ] threaded-server-test.c++:5026: an oversized store is refused without allocating backing memory
+[ TEST ] threaded-server-test.c++:5036: post-collection limit includes the refused store and clears a successful retry
+[ TEST ] threaded-server-test.c++:5065: embedder external adjustments count toward tenant and process memory
+[ TEST ] threaded-server-test.c++:5083: ordinary and resizable buffers count in the budget's own memory, not in other external memory
+[ TEST ] threaded-server-test.c++:5117: a direct refused allocation does not survive a host boundary
+[ TEST ] threaded-server-test.c++:5183: a typed array of the allocator's on-heap view size has no buffer until one is asked for; one byte longer has one
+[ TEST ] threaded-server-test.c++:5196: at the limit the allocator grants a store of the on-heap view size, counts it, asks for a settle and leaves a pending refusal pending
+[ TEST ] threaded-server-test.c++:5230: the buffer of an on-heap typed array asked for at the limit holds the array's bytes, and the next interrupt check decides MEMORY
+[ TEST ] threaded-server-test.c++:5275: a store of the on-heap view size the process has no room for is granted and charged to the process reservation, and the call ends for process pressure
+[ TEST ] threaded-server-test.c++:5312: the allocator grants a store of the on-heap view size to a call already ending for process pressure
+[ TEST ] threaded-server-test.c++:5332: a call already ending for the process gets a store of the on-heap view size without waiting for a reclaim
+[ TEST ] threaded-server-test.c++:5382: a new isolate, its context and a script that makes no buffer ask the allocator for no store
+[ TEST ] threaded-server-test.c++:5426: with WORKERD_ALL_AUTOGATES set, the server's autogates leave the startup snapshot off
+[ TEST ] threaded-server-test.c++:5451: the young generation is the size the growth bound assumes
+[ TEST ] threaded-server-test.c++:5543: retained heap growth ends near the tenant limit before a host boundary
+[ TEST ] threaded-server-test.c++:5560: a builtin-only retaining loop in a function ends near a 32 MiB limit
+[ TEST ] threaded-server-test.c++:5564: a builtin-only retaining loop at the top level ends near a 32 MiB limit
+[ TEST ] threaded-server-test.c++:5568: a builtin-only retaining loop in a function ends near a 128 MiB limit
+[ TEST ] threaded-server-test.c++:5572: a builtin-only retaining loop at the top level ends near a 128 MiB limit
+[ TEST ] threaded-server-test.c++:5582: a retaining loop of pretenured objects ends as MEMORY (old-generation overshoot reading)
+[ TEST ] threaded-server-test.c++:5633: a CPU limit ends an optimized loop that allocates arrays without keeping them
+[ TEST ] threaded-server-test.c++:5644: a CPU limit ends an optimized nest of short loops
+[ TEST ] threaded-server-test.c++:5669: the budget's page allocator charges committed pages and returns them
+[ TEST ] threaded-server-test.c++:5707: the budget's page allocator charges a recommit and refuses a commit past the prefix
+[ TEST ] threaded-server-test.c++:5747: two commits of one region at once leave its charge equal to its accessible prefix
+[ TEST ] threaded-server-test.c++:5802: pages committed twice by SetPermissions and RecommitPages in any order are charged once
+[ TEST ] threaded-server-test.c++:5847: the budget's page allocator defines each virtual function of V8's PageAllocator
+[ TEST ] threaded-server-test.c++:5873: page-allocator-virtuals.awk reads each form of declaration
+[ TEST ] threaded-server-test.c++:5894: each call that makes a backing store is one the list names
+[ TEST ] threaded-server-test.c++:5915: a resizable buffer kept past its isolate returns its charge when freed on another thread
+[ TEST ] threaded-server-test.c++:5954: page commits and frees from several threads keep the charge exact
+[ TEST ] threaded-server-test.c++:5998: a loop that only resizes a buffer ends at a 32 MiB limit
+[ TEST ] threaded-server-test.c++:6004: a builtin-only loop of resizes and allocations ends at a 32 MiB limit
+[ TEST ] threaded-server-test.c++:6012: resizable growth with a function call per step ends at a 32 MiB limit
+[ TEST ] threaded-server-test.c++:6020: a growable SharedArrayBuffer is charged as it grows
+[ TEST ] threaded-server-test.c++:6029: a 16 MiB resizable buffer under a 128 MiB limit is charged exactly at the host boundary
+[ TEST ] threaded-server-test.c++:6062: an external string is not charged to the process twice
+[ TEST ] threaded-server-test.c++:6152: a string copied in a loaded Worker's isolate is charged to the Worker as it is made
+[ TEST ] threaded-server-test.c++:6179: an empty Worker's load charges it no external string
+[ TEST ] threaded-server-test.c++:6195: a copied string is charged as it is made and given back once dropped and collected
+[ TEST ] threaded-server-test.c++:6239: a copied string the budget refuses makes no string and is not charged
+[ TEST ] threaded-server-test.c++:6287: a copied string the budget refuses leaves nothing pending
+[ TEST ] threaded-server-test.c++:6339: a copied string larger than the whole limit makes no string and decides MEMORY
+[ TEST ] threaded-server-test.c++:6374: a WebAssembly memory grown past a 32 MiB limit in one turn ends at the refused commit
+[ TEST ] threaded-server-test.c++:6389: memory.grow in WebAssembly past a 32 MiB limit in one turn ends at the refused commit
+[ TEST ] threaded-server-test.c++:6438: a WebAssembly memory is charged its length around 64 MiB, not V8's estimate
+[ TEST ] threaded-server-test.c++:6463: WebAssembly memories of 63 MiB and of 65 MiB, grown or created, fit a 128 MiB limit
+[ TEST ] threaded-server-test.c++:6524: a refused WebAssembly memory growth collects a dropped memory and succeeds
+[ TEST ] threaded-server-test.c++:6585: a refused WebAssembly memory commit gets one round of collection and retry
+[ TEST ] threaded-server-test.c++:6605: a shared and an ordinary WebAssembly memory are charged their lengths together
+[ TEST ] threaded-server-test.c++:6625: a WebAssembly memory kept past its isolate returns its charge when freed on another thread
+[ TEST ] threaded-server-test.c++:6698: a settle that brings the count under the limit lets the call go on after one collection
+[ TEST ] threaded-server-test.c++:6718: a settle whose collections free nothing decides MEMORY after two collections
+[ TEST ] threaded-server-test.c++:6736: a settle whose first collection only lets go of a store frees it with the second
+[ TEST ] threaded-server-test.c++:6765: a settle whose count keeps falling but stays at the limit stops after seven collections
+[ TEST ] threaded-server-test.c++:6793: a settle goes on while each collection frees a holder the one before let go
+[ TEST ] threaded-server-test.c++:6860: other external memory read without the isolate's lock is the value last observed
+[ TEST ] threaded-server-test.c++:6914: a host boundary before the interrupt check answers the settle an epilogue asked for
+[ TEST ] threaded-server-test.c++:6935: the collections of a settle only record, and the settle decides once
+[ TEST ] threaded-server-test.c++:6954: a collection that finds a settle unanswered ends the call when the heap alone is at the limit
+[ TEST ] threaded-server-test.c++:6992: a collection that finds a settle unanswered leaves the stores of dead buffers to it
+[ TEST ] threaded-server-test.c++:7039: a collection that finds a settle unanswered reads the other external memory as the count does
+[ TEST ] threaded-server-test.c++:7086: the observation that ends an allocator refusal answers a settle asked for before it
+[ TEST ] threaded-server-test.c++:7115: a nested call scope keeps the settle its outer call asked for
+[ TEST ] threaded-server-test.c++:7139: bytes the runtime wraps as an ArrayBuffer count in the budget's own memory
+[ TEST ] threaded-server-test.c++:7168: bytes the runtime wraps past the limit end the call with MEMORY and are not counted
+[ TEST ] threaded-server-test.c++:7268: a store the budget refuses fails a Rust binding's call with a RangeError, uncounted
+[ TEST ] threaded-server-test.c++:7292: the Rust bindings' catch hands back no exception while a termination is requested
+[ TEST ] threaded-server-test.c++:7345: a refused allocation or growth ends the call before a catch block or the code after it
+[ TEST ] threaded-server-test.c++:7389: a refused store runs no prototype trap after the decision
+[ TEST ] threaded-server-test.c++:7406: failures that decide nothing are still caught inside a call
+[ TEST ] threaded-server-test.c++:7448: a store the runtime makes past the limit ends the call with MEMORY
+[ TEST ] threaded-server-test.c++:7501: a stream read whose buffer is refused ends the call with the process cause
+[ TEST ] threaded-server-test.c++:7585: a throw inside try/catch while a CPU termination is pending ends the call with CPU
+[ TEST ] threaded-server-test.c++:7648: a nested scope leaves a call's pending termination in place
+[ TEST ] threaded-server-test.c++:7706: a cause decided for the call while a nested scope ends still ends the call
+[ TEST ] threaded-server-test.c++:7756: each collection refreshes process heap during a turn
+[ TEST ] threaded-server-test.c++:7788: backing-store retry records end with their scope and nested stores preserve the outer record
+[ TEST ] threaded-server-test.c++:7878: a direct refusal leaves no request for later full collections or a settle
+[ TEST ] threaded-server-test.c++:7881: a direct refusal leaves no request before the finish process-pressure collection
+[ TEST ] threaded-server-test.c++:7885: young heap limit remains active after a direct allocator refusal
+[ TEST ] threaded-server-test.c++:7936: a refused isolate group is retried, not kept as the Worker's failure
+[ TEST ] threaded-server-test.c++:7964: a startup that put the Worker over its own limit stays the Worker's failure under process pressure; one that ended for the process is retried as a capacity error
+[ TEST ] threaded-server-test.c++:8010: a refused isolate group lowers the process's resident limit to its residents
+[ TEST ] threaded-server-test.c++:8037: single large heap allocation preserves the process
+[ TEST ] threaded-server-test.c++:8040: continuous heap growth preserves the process
+[ TEST ] threaded-server-test.c++:8368: child body: simultaneous near-GiB heap allocations, selected by a parent test
+[ TEST ] threaded-server-test.c++:8535: child body: V8 fatal callbacks, selected by a parent test
+[ TEST ] threaded-server-test.c++:8583: the isolate's registered V8 fatal callback records the invocation and V8's reason
+[ TEST ] threaded-server-test.c++:8592: the ordinary role registers the process-wide V8 fatal callback, durable roles do not
+[ TEST ] threaded-server-test.c++:8605: 126 MiB live then one near-GiB object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:8613: 126 MiB live in 86 KiB objects then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:8621: 126 MiB live in objects near 128 KiB then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:8627: a 500 MB young object then one near-GiB object preserves the process
+[ TEST ] threaded-server-test.c++:8639: the raised heap ceiling counts from the heap in use and later stays within the process budget
+[ TEST ] threaded-server-test.c++:8704: with a sandbox per isolate, a raised ceiling stays within the isolate's own cage
+[ TEST ] threaded-server-test.c++:8733: JSON.parse of 120 million objects ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:8736: JSON.parse of an array past the largest one ends with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:8739: straight-line code making 500 MB strings one after another preserves the process
+[ TEST ] threaded-server-test.c++:8742: a structured clone of four maximum strings preserves the process
+[ TEST ] threaded-server-test.c++:8745: replaceAll of 250 million matches ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:8748: splitting into 120 million strings ends at the memory limit and preserves the process
+[ TEST ] threaded-server-test.c++:8751: splits past the largest array end with a RangeError or the limit
+[ TEST ] threaded-server-test.c++:8755: JSON.parse one element past the largest array, with a reviver, or past the largest object
+[ TEST ] threaded-server-test.c++:8761: a short CPU limit ends JSON.parse loops that allocate nothing
+[ TEST ] threaded-server-test.c++:8766: sort of an array-like object or a string, global replace with a function and global match
+[ TEST ] threaded-server-test.c++:8779: one near-GiB heap object preserves the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:8790: four simultaneous near-GiB heap objects preserve the process and a neighboring Worker
+[ TEST ] threaded-server-test.c++:8817: facet WebSocket startup props round-trip nested binding channels and object identity
+[ TEST ] threaded-server-test.c++:8870: deadline decimal spelling and native refusal mappings
+[ TEST ] threaded-server-test.c++:8912: legacy named HTTP entrypoints select the global handler
+[ TEST ] threaded-server-test.c++:8919: bridge and decode failures retain their distinct trial stages
+[ TEST ] threaded-server-test.c++:8931: the naive ordering counterexample inherits the parent order
+[ TEST ] threaded-server-test.c++:8939: descriptor preflight raises a low soft limit and rejects a low hard limit
+[ TEST ] threaded-server-test.c++:8959: validation reports retain the original JavaScript exception
+[ TEST ] threaded-server-test.c++:8974: source JSON failures preserve the actual Worker decoder exception
+[ TEST ] threaded-server-test.c++:8987: compatibility refusals are tenant validation before package decoding
+[ TEST ] threaded-server-test.c++:9005: waitUntil drain outlives child-call authority and ends 30 seconds after the response
+[ TEST ] threaded-server-test.c++:9041: waitUntil's 30 seconds start when the response ends, not when the handler returns
+[ TEST ] threaded-server-test.c++:9069: a nested Worker drain ends when the ingress lease ends
+[ TEST ] threaded-server-test.c++:9090: an invocation drain cancels its own background work and leaves its neighbor
+[ TEST ] threaded-server-test.c++:9186: a thread home cancels actor tasks and closes SQLite before releasing the WAL Home
+[ TEST ] threaded-server-test.c++:9268: durable copy recovery waits for attempts, actors and WAL registrations
+[ TEST ] threaded-server-test.c++:9468: a reclaim requested during maintenance never waits for that pass
+[ TEST ] threaded-server-test.c++:9510: HTTP entry evidence comes from delivered requests, not canceled probes
+[ TEST ] threaded-server-test.c++:9699: an ES module Worker loads and serves on the registry its date and flags select
+[ TEST ] threaded-server-test.c++:9706: a CommonJS module and its require() load on both registries
+[ TEST ] threaded-server-test.c++:9715: a text module loads on both registries
+[ TEST ] threaded-server-test.c++:9723: a data module loads on both registries
+[ TEST ] threaded-server-test.c++:9734: a JSON module loads on both registries
+[ TEST ] threaded-server-test.c++:9747: a WebAssembly module loads on both registries
+[ TEST ] threaded-server-test.c++:9758: a dynamic import() loads a module once on both registries
+[ TEST ] threaded-server-test.c++:9776: import.meta.url is the module's URL under file:///bundle/ on the new registry only
+[ TEST ] threaded-server-test.c++:9807: the registries differ in query specifiers and in the text of a missing module
+[ TEST ] threaded-server-test.c++:9832: two modules with one name fail the load at the package stage on the new registry
+[ TEST ] threaded-server-test.c++:9859: two isolate copies of a Worker each build a registry and keep their own module state
+[ TEST ] threaded-server-test.c++:9898: a wrapped D1 binding loads on both registries
+[ TEST ] threaded-server-test.c++:9922: on the new registry the request's CPU limit ends a dynamically imported top level
+[ TEST ] threaded-server-test.c++:9941: the startup CPU limit ends a statically imported top level on both registries
+[ TEST ] threaded-server-test.c++:9957: a module source larger than the Worker's memory limit fails the trial load by name
+[ TEST ] threaded-server-test.c++:9975: neither registry has a code cache for a Worker's modules
+[ TEST ] threaded-server-test.c++:10015: on the new registry a loaded module's source is charged to the Worker
+[ TEST ] threaded-server-test.c++:10038: a Durable Object class loads in a durable home on both registries

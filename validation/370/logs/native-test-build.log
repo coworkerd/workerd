@@ -1,0 +1,45 @@
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Computing main repo mapping: 
+Loading: 
+Loading: 10 packages loaded
+Analyzing: 2 targets (15 packages loaded, 6 targets configured)
+Analyzing: 2 targets (15 packages loaded, 6 targets configured)
+
+Analyzing: 2 targets (100 packages loaded, 8 targets configured)
+
+Analyzing: 2 targets (125 packages loaded, 502 targets configured)
+
+Analyzing: 2 targets (192 packages loaded, 4364 targets configured)
+
+Analyzing: 2 targets (227 packages loaded, 4617 targets configured)
+
+
+Bazel caught interrupt signal; cancelling pending invocation.
+
+WARNING: Download from https://github.com/sqlite/sqlite/tarball/refs/tags/version-3.54.1 failed: class java.net.SocketException Closed by interrupt
+ERROR: build interrupted
+INFO: Elapsed time: 29.855s, Critical Path: 0.04s
+INFO: 1 process: 1 internal.
+ERROR: Build did NOT complete successfully
+FAILED: 

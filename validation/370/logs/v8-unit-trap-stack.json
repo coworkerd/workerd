@@ -1,0 +1,33 @@
+{
+  "owner": "cow-b-370",
+  "issue": 370,
+  "pid": 7608,
+  "status": "released",
+  "resource": "v8-unit-trap-stack",
+  "started": "2026-12-10T08:55:09.847835+00:00",
+  "command": [
+    "podman",
+    "exec",
+    "-w",
+    "/work/bazel/fdb29664a03306914fe702fc52c14d15/execroot/_main/bazel-out/aarch64-opt/bin/external/+v8_archive+v8/coworkerd_array_buffer_unit.runfiles/_main",
+    "cow-b-370-kernel",
+    "gdb",
+    "-q",
+    "-batch",
+    "-ex",
+    "set disable-randomization off",
+    "-ex",
+    "set print thread-events off",
+    "-ex",
+    "set debuginfod enabled off",
+    "-ex",
+    "run",
+    "-ex",
+    "bt 16",
+    "--args",
+    "/work/bazel/fdb29664a03306914fe702fc52c14d15/execroot/_main/bazel-out/aarch64-opt/bin/external/+v8_archive+v8/coworkerd_array_buffer_unit"
+  ],
+  "cwd": "/Users/maslow/codes/workerd-370-refusal-lifetime",
+  "exit": 1,
+  "finished": "2026-12-10T08:55:10.262938+00:00"
+}

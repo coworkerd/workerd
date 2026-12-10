@@ -1,0 +1,9 @@
+Note: Google Test filter = ResizableArrayBufferPagesTest.BackingStoreRetryScopeExcludesAlwaysAllocate
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from ResizableArrayBufferPagesTest
+[ RUN      ] ResizableArrayBufferPagesTest.BackingStoreRetryScopeExcludesAlwaysAllocate
+[       OK ] ResizableArrayBufferPagesTest.BackingStoreRetryScopeExcludesAlwaysAllocate
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran.
+[  PASSED  ] 1 test.

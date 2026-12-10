@@ -1,0 +1,13 @@
+Verified exited JVM zombie only: ['Zs']
+RUN podman stop --time 10 cow-b-370-kernel
+cow-b-370-kernel
+RUN podman machine stop podman-applehv
+Machine "podman-applehv" stopped successfully
+RUN podman machine set --memory 12288 podman-applehv
+RUN launchctl kickstart gui/501/local.cow-b.podman-start
+VM memory bytes 12495253504
+RUN podman start cow-b-370-kernel
+cow-b-370-kernel
+RUN podman update --memory 10g --memory-swap 10g cow-b-370-kernel
+cow-b-370-kernel
+PASS runtime limits 10737418240 400000 100000

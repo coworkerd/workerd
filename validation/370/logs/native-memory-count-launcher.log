@@ -1,0 +1,17 @@
+Computing main repo mapping: 
+Loading: 
+Loading: 1 packages loaded
+Analyzing: target //src/workerd/threaded:memory-count-test_binary (1 packages loaded, 0 targets configured)
+Analyzing: target //src/workerd/threaded:memory-count-test_binary (1 packages loaded, 0 targets configured)
+
+Analyzing: target //src/workerd/threaded:memory-count-test_binary (1 packages loaded, 6955 targets configured, 11 aspect applications)
+
+INFO: Analyzed target //src/workerd/threaded:memory-count-test_binary (1 packages loaded, 7068 targets configured, 11 aspect applications).
+[3,878 / 7,873] checking cached actions
+[10,405 / 10,406] [Prepa] runfiles for //src/workerd/threaded:memory-count-test_binary
+INFO: Found 1 target...
+Target //src/workerd/threaded:memory-count-test_binary up-to-date:
+  bazel-bin/src/workerd/threaded/memory-count-test_binary
+INFO: Elapsed time: 7.301s, Critical Path: 0.12s
+INFO: 4 processes: 10359 action cache hit, 4 internal.
+INFO: Build completed successfully, 4 total actions
