@@ -8409,8 +8409,15 @@ ChildResult runTestChild(uint line, kj::String selector) {
   KJ_REQUIRE(childEvents >= 0);
   auto eventFd = kj::str("COWORKERD_EVENT_FD=", childEvents);
   kj::Vector<char*> env;
-  for (char** at = environ; *at != nullptr; ++at)
-    if (!kj::StringPtr(*at).startsWith("COWORKERD_EVENT_FD=")) env.add(*at);
+  // The parent belongs to a shard; the child must run its one explicitly selected case.
+  // Reapplying a nonzero shard index to that single case would silently skip it.
+  for (char** at = environ; *at != nullptr; ++at) {
+    auto entry = kj::StringPtr(*at);
+    if (!entry.startsWith("COWORKERD_EVENT_FD=") && !entry.startsWith("TEST_TOTAL_SHARDS=") &&
+        !entry.startsWith("TEST_SHARD_INDEX=") && !entry.startsWith("TEST_SHARD_STATUS_FILE=")) {
+      env.add(*at);
+    }
+  }
   env.add(selector.begin());
   env.add(eventFd.begin());
   env.add(nullptr);
