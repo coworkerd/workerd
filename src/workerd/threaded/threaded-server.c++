@@ -5260,6 +5260,24 @@ struct ThreadedServer {
     }
   }
 
+  void detachDurableForeground(ThreadState &state,
+      server::DurableAdmission::Ticket ticket,
+      std::optional<server::DurableAdmission::Resources> &foreground,
+      server::DurableIdleLifecycle::Time now = durableIdleNow()) {
+    if (foreground) return;
+    auto root = state.durableRoots.find(ticket.tree);
+    if (root == state.durableRoots.end() || root->second.resetting || root->second.closeRequested)
+      return;
+    std::lock_guard lock(durableRoutingMutex);
+    foreground = durableAdmission->detachForeground(ticket, state.durableHome);
+    if (!foreground) return;
+    state.durableRetainedAttemptBytes += foreground->memory;
+    root->second.idle->eventFinished(now);
+    wakeDurableTree(ticket.tree);
+    if (settlingPlacements.contains(state.durableHome))
+      wake(durableHomes.at(state.durableHome)->wake);
+  }
+
   static kj::Promise<void> holdAnsweredForTest(kj::Timer& timer) {
     const auto deadline = timer.now() + 10 * kj::SECONDS;
     while (timer.now() < deadline && readDurableLifecycleSetting("hold-response-session") != 0)
@@ -8231,7 +8249,17 @@ class DurableSocketHttp final: public kj::HttpService {
     co_await manager.dispatchNodeSocket(*entry, kj::mv(event.socketId), event.position,
         event.lastAutoResponse, kj::mv(KJ_ASSERT_NONNULL(params)));
     co_await event.actor->getOutputGate().wait(nullptr);
+    answer(response, headers, execution.get());
+  }
+
+  static void answer(
+      Response &response, const kj::HttpHeaderTable &headers, ExecutionStart *execution) {
     response.send(204, "No Content", kj::HttpHeaders(headers), uint64_t{0});
+    if (execution) {
+      KJ_IF_SOME(detach, execution->detachDurableForeground) {
+        detach();
+      }
+    }
   }
 
  private:
@@ -11493,21 +11521,11 @@ public:
       releaseHome();
       const auto ticket = *reserved;
       std::shared_ptr<std::optional<Admission::Resources>> foreground;
-      if (!database && !alarm && !field(input, "durableSocket").isObject()) {
+      if (!database && !alarm) {
         foreground = std::make_shared<std::optional<Admission::Resources>>();
-        record->start->detachDurableForeground = kj::Function<void()>(
-            [&server = server, &state = state, ticket, foreground] {
-          if (*foreground) return;
-          auto root = state.durableRoots.find(ticket.tree);
-          if (root == state.durableRoots.end() || root->second.resetting || root->second.closeRequested) return;
-          std::lock_guard lock(server.durableRoutingMutex);
-          *foreground = server.durableAdmission->detachForeground(ticket, state.durableHome);
-          if (!*foreground) return;
-          server.durableRetainedAttemptBytes += (**foreground).memory;
-          root->second.idle->eventFinished(durableIdleNow());
-          server.wakeDurableTree(ticket.tree);
-          if (server.settlingPlacements.contains(state.durableHome))
-            server.wake(server.durableHomes.at(state.durableHome)->wake);
+        record->start->detachDurableForeground =
+            kj::Function<void()>([&server = server, &state = state, ticket, foreground] {
+          server.detachDurableForeground(state, ticket, *foreground);
         });
       }
       work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database, foreground] {

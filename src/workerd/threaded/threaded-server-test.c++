@@ -1990,6 +1990,74 @@ struct ObjectAdmissionFixture {
   }
 };
 
+KJ_TEST(
+    "an answered socket event releases its mailbox place and retains its charged background bytes") {
+  using Admission = server::DurableAdmission;
+  using Idle = server::DurableIdleLifecycle;
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  const auto route = test.route("socket-background");
+  const auto ticket =
+      table.queueForHome(route.key, route.open, 1, 7, test.lease, test.now, true).ticket;
+  KJ_REQUIRE(ticket);
+  KJ_REQUIRE(table.publishHome(ticket->tree, 1));
+  KJ_REQUIRE(
+      table.begin(*ticket, 1, route.key, route.open, test.now) == Admission::Delivery::ACCEPTED);
+  const auto before = table.state().reserved;
+  KJ_REQUIRE(table.state().active == 1);
+
+  ThreadState state;
+  state.durableHome = 1;
+  auto idle = std::make_shared<Idle>(test.now, std::chrono::seconds(70));
+  state.durableRoots.emplace(ticket->tree, ThreadState::DurableRoot{.idle = idle});
+  KJ_DEFER(state.durableRoots.clear());
+  const auto pending = idle->pendingStarted(test.now);
+  const auto answeredAt = test.now + std::chrono::seconds(2);
+  std::optional<Admission::Resources> foreground;
+  struct Response final: kj::HttpService::Response {
+    bool sent = false;
+    kj::Own<kj::AsyncOutputStream> send(
+        uint status, kj::StringPtr, const kj::HttpHeaders&, kj::Maybe<uint64_t> size) override {
+      KJ_EXPECT(status == 204 && size == uint64_t{0});
+      sent = true;
+      return kj::heap<kj::NullStream>();
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+      KJ_UNREACHABLE;
+    }
+  } response;
+  ExecutionStart execution;
+  execution.detachDurableForeground = [&] {
+    KJ_EXPECT(response.sent, "the event is answered before its foreground is detached");
+    server.detachDurableForeground(state, *ticket, foreground, answeredAt);
+  };
+  DurableSocketHttp::answer(response, *state.headers, &execution);
+  KJ_REQUIRE(foreground);
+  KJ_EXPECT(table.state().active == 0 && table.state().waitingBytes == 0);
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_EXPECT(foreground->memory > 0 && state.durableRetainedAttemptBytes == foreground->memory);
+  KJ_EXPECT(idle->idleSince() == answeredAt);
+  server.detachDurableForeground(state, *ticket, foreground, answeredAt + std::chrono::seconds(1));
+  KJ_EXPECT(
+      state.durableRetainedAttemptBytes == foreground->memory && idle->idleSince() == answeredAt);
+  const auto next = table.queueForHome(route.key, route.open, 1, 0, test.lease, answeredAt).ticket;
+  KJ_REQUIRE(next);
+  KJ_EXPECT(
+      table.begin(*next, 1, route.key, route.open, answeredAt) == Admission::Delivery::ACCEPTED);
+  KJ_EXPECT(table.complete(*next, 1));
+  KJ_EXPECT(idle->check(test.now + std::chrono::minutes(15) - std::chrono::seconds(1), false,
+                false) == Idle::Decision::WAIT);
+  KJ_EXPECT(idle->check(test.now + std::chrono::minutes(15), false, false) ==
+      Idle::Decision::CANCEL_PENDING);
+  idle->pendingFinished(pending, answeredAt);
+  KJ_EXPECT(
+      idle->check(answeredAt + Admission::IDLE_DELAY, false, false) == Idle::Decision::RETIRE);
+  table.releaseAuxiliary(*foreground);
+  state.durableRetainedAttemptBytes -= foreground->memory;
+  KJ_EXPECT(state.durableRetainedAttemptBytes == 0);
+}
+
 KJ_TEST("a registered first open keeps its home while later registrations see the reserved slots") {
   using Admission = ObjectAdmissionFixture::Admission;
   using Placement = ThreadedServer::HomePlacement;
