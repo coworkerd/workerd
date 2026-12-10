@@ -324,11 +324,108 @@ index 0000000000000000000000000000000000000000..64a56eef90f3c62985764e94faf62362
 +  worker.terminateAndWait();
 +  assertTrue(Atomics.load(progress, 0) < last, kind);
 +}
+diff --git a/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js b/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2a47a7af46c32849f456912e515d8fbcab6a063
+--- /dev/null
++++ b/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js
+@@ -0,0 +1,91 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// Flags: --allow-natives-syntax
++
++d8.file.execute('test/mjsunit/wasm/wasm-module-builder.js');
++
++// Three loops with a small iteration count inside each other, with a cheap
++// body. Each loop tests its counter in its header and stays in the loop when
++// the test holds, the form whose iteration count the optimizing compiler
++// computes. Optimized code keeps the stack checks of the two outer loops, so
++// terminating the worker that runs the nest ends it. Without them the nest
++// goes on after the termination to its last iteration (seconds on an optimized
++// release build), and the test sees the value that iteration writes.
++//
++// int nest(int lim) {
++//   for (i = 0; i < 4999; i++) {
++//     if (i > lim) break;
++//     for (j = 0; j < 4999; j++) {
++//       if (j > lim) break;
++//       for (k = 0; k < 4999; k++) {
++//         if (k > lim) break;
++//         sum += k;
++//       }
++//       memory[0] = i * 5000 + j;
++//     }
++//   }
++//   return sum;
++// }
++const builder = new WasmModuleBuilder();
++builder.addImportedMemory('m', 'memory', 1, 1, 'shared');
++const kLim = 0, kI = 1, kJ = 2, kK = 3, kSum = 4;
++// (block (loop (if (v < 4999) (then (br_if 2 (v > lim)) body (v += 1) (br 1)))))
++function loop(v, body) {
++  return [
++    kExprBlock, kWasmVoid, kExprLoop, kWasmVoid,
++      kExprLocalGet, v, ...wasmI32Const(4999), kExprI32LtS,
++      kExprIf, kWasmVoid,
++        kExprLocalGet, v, kExprLocalGet, kLim, kExprI32GtS, kExprBrIf, 2,
++        ...body,
++        kExprLocalGet, v, ...wasmI32Const(1), kExprI32Add, kExprLocalSet, v,
++        kExprBr, 1,
++      kExprEnd,
++    kExprEnd, kExprEnd,
++  ];
++}
++builder.addFunction('nest', kSig_i_i)
++    .addLocals(kWasmI32, 4)
++    .addBody([
++      ...loop(kI, [
++        ...wasmI32Const(0), kExprLocalSet, kJ,
++        ...loop(kJ, [
++          ...wasmI32Const(0), kExprLocalSet, kK,
++          ...loop(kK, [
++            kExprLocalGet, kSum, kExprLocalGet, kK, kExprI32Add,
++            kExprLocalSet, kSum,
++          ]),
++          ...wasmI32Const(0),
++          kExprLocalGet, kI, ...wasmI32Const(5000), kExprI32Mul,
++          kExprLocalGet, kJ, kExprI32Add,
++          kExprI32StoreMem, 2, 0,
++        ]),
++      ]),
++      kExprLocalGet, kSum,
++    ])
++    .exportFunc();
++const module = builder.toModule();
++
++function workerCode() {
++  onmessage = function({data: {module, memory}}) {
++    const nest = new WebAssembly.Instance(module, {m: {memory}}).exports.nest;
++    nest(10);
++    %WasmTierUpFunction(nest);
++    postMessage('started');
++    nest(2000);
++  };
++}
++
++const memory = new WebAssembly.Memory({initial: 1, maximum: 1, shared: true});
++const worker = new Worker(workerCode, {type: 'function'});
++worker.postMessage({module, memory});
++assertEquals('started', worker.getMessage());
++// Let the optimized nest run for a while before terminating the worker.
++const progress = new Int32Array(memory.buffer);
++const deadline = Date.now() + 60000;
++while (Atomics.load(progress, 0) < 100000) {
++  assertTrue(Date.now() < deadline);
++}
++worker.terminateAndWait();
++assertTrue(Atomics.load(progress, 0) < 2000 * 5000 + 2000);
 diff --git a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
-index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de425feac5b 100644
+index 122d542d797c27f76109737281615d541d2533a1..45357eb136bcded70469ccfc2a5e262f7319abc9 100644
 --- a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
 +++ b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
-@@ -34,6 +34,26 @@ const Block& GetFirstLoop(const Graph& graph) {
+@@ -34,6 +34,31 @@ const Block& GetFirstLoop(const Graph& graph) {
    UNREACHABLE();
  }
  
@@ -344,10 +441,15 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
 +std::vector<OpIndex> GetLoopStackChecks(const Graph& graph) {
 +  std::vector<OpIndex> checks;
 +  for (OpIndex index : graph.AllOperationIndices()) {
-+    const JSStackCheckOp* check = graph.Get(index).TryCast<JSStackCheckOp>();
-+    if (check != nullptr && check->kind == JSStackCheckOp::Kind::kLoop) {
-+      checks.push_back(index);
++    const Operation& op = graph.Get(index);
++    if (const JSStackCheckOp* check = op.TryCast<JSStackCheckOp>()) {
++      if (check->kind == JSStackCheckOp::Kind::kLoop) checks.push_back(index);
 +    }
++#ifdef V8_ENABLE_WEBASSEMBLY
++    if (const WasmStackCheckOp* check = op.TryCast<WasmStackCheckOp>()) {
++      if (check->kind == WasmStackCheckOp::Kind::kLoop) checks.push_back(index);
++    }
++#endif
 +  }
 +  return checks;
 +}
@@ -355,7 +457,7 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
  #define BUILTIN_CMP_LIST(V) \
    V(Uint32LessThan)         \
    V(Uint32LessThanOrEqual)  \
-@@ -319,8 +339,10 @@ TEST_P(LoopUnrollingAnalyzerSmallLoopTest, ExactLoopIterCount) {
+@@ -319,8 +344,10 @@ TEST_P(LoopUnrollingAnalyzerSmallLoopTest, ExactLoopIterCount) {
    auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
  
    const Block& loop = GetFirstLoop(test.graph());
@@ -367,7 +469,7 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
  
    IterationCount iter_count = analyzer.GetIterationCount(&loop);
    ASSERT_TRUE(iter_count.IsExact());
-@@ -358,11 +380,13 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
+@@ -358,11 +385,13 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
    auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
  
    const Block& loop = GetFirstLoop(test.graph());
@@ -382,7 +484,7 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
  
      IterationCount iter_count = analyzer.GetIterationCount(&loop);
      ASSERT_TRUE(iter_count.IsApprox());
-@@ -370,7 +394,7 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
+@@ -370,7 +399,7 @@ TEST_P(LoopUnrollingAnalyzerLargeLoopTest, LargeLoopIterCount) {
          LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval));
    } else {
      EXPECT_EQ(0u, stack_checks_to_remove.size());
@@ -391,7 +493,7 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
  
      IterationCount iter_count = analyzer.GetIterationCount(&loop);
      ASSERT_TRUE(iter_count.IsApprox());
-@@ -410,8 +434,10 @@ TEST_P(LoopUnrollingAnalyzerOverflowTest, LargeLoopIterCount) {
+@@ -410,8 +439,10 @@ TEST_P(LoopUnrollingAnalyzerOverflowTest, LargeLoopIterCount) {
    auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
  
    const Block& loop = GetFirstLoop(test.graph());
@@ -403,7 +505,7 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
  
    IterationCount iter_count = analyzer.GetIterationCount(&loop);
    EXPECT_TRUE(iter_count.IsUnknown());
-@@ -421,6 +447,207 @@ INSTANTIATE_TEST_SUITE_P(LoopUnrollingAnalyzerTest,
+@@ -421,7 +452,258 @@ INSTANTIATE_TEST_SUITE_P(LoopUnrollingAnalyzerTest,
                           LoopUnrollingAnalyzerOverflowTest,
                           ::testing::ValuesIn(kUnderOverflowBoundedLoops));
  
@@ -609,5 +711,56 @@ index 122d542d797c27f76109737281615d541d2533a1..4b898bf41f2eb5d9c4c0cfd1b21d2de4
 +}
 +
  #ifdef V8_ENABLE_WEBASSEMBLY
++// The same rule in WebAssembly, whose loop stack checks are at the start of
++// the loops: in a nest of two loops with small iteration counts, only the
++// inner loop's stack check goes.
++TEST_F(LoopUnrollingAnalyzerTest,
++       WasmSmallLoopAroundSmallLoopKeepsItsStackCheck) {
++  constexpr std::array kReps = {RegisterRepresentation::Word32()};
++  auto test = CreateFromGraph(base::VectorOf(kReps), [](TestInstance& Asm) {
++    using AssemblerT = std::remove_reference_t<decltype(Asm)>::assembler_t;
++
++    ScopedVar<Word32, AssemblerT> outer(&Asm, 0);
++    WHILE(EmitCmp(Asm, Cmp::kInt32LessThan, outer, 1000)) {
++      __ WasmStackCheck(WasmStackCheckOp::Kind::kLoop);
++      // Computed before the inner loop: after it, {outer} is the inner loop's
++      // phi for it, and the outer loop's iteration count would be unknown.
++      V<Word32> next = EmitBinop(Asm, Binop::kWord32Add, outer, 1);
++      ScopedVar<Word32, AssemblerT> inner(&Asm, 0);
++      WHILE(EmitCmp(Asm, Cmp::kInt32LessThan, inner, 1000)) {
++        __ WasmStackCheck(WasmStackCheckOp::Kind::kLoop);
++        inner = EmitBinop(Asm, Binop::kWord32Add, inner, 1);
++      }
++      outer = next;
++    }
++
++    __ Return(outer);
++  });
++
++  constexpr bool is_wasm = true;
++  LoopUnrollingAnalyzer analyzer(test.zone(), &test.graph(), is_wasm);
++  std::vector<const Block*> loops = GetLoops(test.graph());
++  ASSERT_EQ(2u, loops.size());
++  for (const Block* loop : loops) {
++    EXPECT_TRUE(analyzer.GetIterationCount(loop).IsSmallerThan(
++        LoopUnrollingAnalyzer::kMaxIterForStackCheckRemoval));
++  }
++  EXPECT_FALSE(analyzer.CanRemoveLoopStackChecks(loops[0]));
++  EXPECT_TRUE(analyzer.CanRemoveLoopStackChecks(loops[1]));
++
++  // In graph order: the outer loop's check, then the inner loop's.
++  std::vector<OpIndex> checks = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(2u, checks.size());
++  auto stack_checks_to_remove = test.graph().stack_checks_to_remove();
++  ASSERT_EQ(1u, stack_checks_to_remove.size());
++  EXPECT_TRUE(stack_checks_to_remove.contains(checks[1].id()));
++
++  test.Run<LoopStackCheckElisionReducer>();
++  std::vector<OpIndex> remaining = GetLoopStackChecks(test.graph());
++  ASSERT_EQ(1u, remaining.size());
++  EXPECT_EQ(checks[0], test.graph().operation_origins()[remaining[0]]);
++}
++
  struct BoundedPartialLoop {
    int init;
+   Cmp cmp;
