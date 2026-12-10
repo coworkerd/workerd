@@ -251,8 +251,11 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
       auto collision = fixture.makeWorkerEntrypoint(
           outboundEnvironment(R"({"BASE":"replacement"})"), kj::str(name));
       TestResponse refused;
-      collision->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, refused)
-          .wait(fixture.getWaitScope());
+      {
+        KJ_EXPECT_LOG(ERROR, "outbound environment collides with an existing binding");
+        collision->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, refused)
+            .wait(fixture.getWaitScope());
+      }
       KJ_EXPECT(refused.statusCode == 500);
       KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
 
@@ -261,9 +264,19 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
         auto invalidCall =
             fixture.makeWorkerEntrypoint(outboundEnvironment(invalid), kj::str(name));
         TestResponse invalidResponse;
-        invalidCall
-            ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, invalidResponse)
-            .wait(fixture.getWaitScope());
+        auto invoke = [&]() {
+          invalidCall
+              ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, invalidResponse)
+              .wait(fixture.getWaitScope());
+        };
+        if (invalid == "{bad JSON}") {
+          invoke();
+        } else {
+          KJ_EXPECT_LOG(ERROR,
+              invalid.startsWith("{") ? "outbound parameters contain the reserved source binding"
+                                      : "outbound environment must be an object");
+          invoke();
+        }
         KJ_EXPECT(invalidResponse.statusCode == 500);
         KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
       }
@@ -297,17 +310,25 @@ KJ_TEST("outbound environment refusal carries a native code distinct from handle
         kj::none, TestFixture::ExceptionMode::TUNNEL);
     TestResponse response;
     bool caught = false;
-    try {
-      entrypoint->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, response)
-          .wait(fixture.getWaitScope());
-    } catch (const kj::Exception& error) {
-      caught = true;
-      auto code = error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID);
-      if (collision) {
-        KJ_EXPECT(kj::str(KJ_ASSERT_NONNULL(code).asChars()) == "OUTBOUND_UNAVAILABLE");
-      } else {
-        KJ_EXPECT(code == kj::none);
+    auto invoke = [&]() {
+      try {
+        entrypoint->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, response)
+            .wait(fixture.getWaitScope());
+      } catch (const kj::Exception& error) {
+        caught = true;
+        auto code = error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID);
+        if (collision) {
+          KJ_EXPECT(kj::str(KJ_ASSERT_NONNULL(code).asChars()) == "OUTBOUND_UNAVAILABLE");
+        } else {
+          KJ_EXPECT(code == kj::none);
+        }
       }
+    };
+    if (collision) {
+      KJ_EXPECT_LOG(ERROR, "outbound environment collides with an existing binding");
+      invoke();
+    } else {
+      invoke();
     }
     KJ_EXPECT(caught);
     KJ_EXPECT(getJsEvents(fixture) == (collision ? "" : "handler;"));

@@ -9793,8 +9793,10 @@ KJ_TEST("nested call envelopes do not inherit the outbound parameter or source o
       R"("invocationId":"policy-call","requiresChildSequence":true,"orderSequence":7,)",
       R"("lease":{"expiresAtMonotonicMs":30000},)",
       outboundPolicyField("{\"customer\":\"private\"}"), R"("unused":null})");
+  auto slot = std::make_shared<Slot>();
+  slot->reservation = std::make_shared<ResourceReservation>(worker.server.resources, 128);
   auto channels =
-      kj::refcounted<Channels>(worker.state, worker.server, nullptr, withoutOutboundPolicy(parent));
+      kj::refcounted<Channels>(worker.state, worker.server, slot, withoutOutboundPolicy(parent));
   KJ_EXPECT(field(channels->input(), "outboundPolicy").isNull());
   KJ_EXPECT(!channels->document.original.asPtr().contains("private"));
   JsonDoc service(R"({"workerId":"platform/helper","versionId":"v2",
