@@ -5663,6 +5663,37 @@ KJ_TEST("a CPU limit ends an optimized nest of short loops") {
       1000);
 }
 
+// The same nest in WebAssembly, run as optimized code after 2,000 short calls (which make V8
+// compile it with its optimizing compiler); it runs for about 20 seconds when nothing ends it. The
+// module:
+// (module
+//   (memory (export "memory") 1)
+//   (func (export "nest") (param $lim i32) (result i32) (local $i i32) (local $j i32)
+//       (local $k i32) (local $sum i32)
+//     ;; Each loop, in the form whose iteration count V8 computes (the header's branch stays in
+//     ;; the loop when its condition holds):
+//     ;; (block (loop (if (i32.lt_s $x 4999) (then (br_if 2 (i32.gt_s $x $lim))
+//     ;;   ...body... (local.set $x (i32.add $x 1)) (br 1)))))
+//     ;; $i's body: $j = 0, $j's loop. $j's body: $k = 0, $k's loop, then
+//     ;; (i32.store (i32.const 0) (i32.add (i32.mul $i 5000) $j)). $k's body: $sum += $k.
+//     (local.get $sum)))
+KJ_TEST("a CPU limit ends an optimized WebAssembly nest of short loops") {
+  expectCpuLimitEnds("wasmNest"_kj, R"(
+    const nest = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 1, 127, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 17, 2,
+    4, 110, 101, 115, 116, 0, 0, 6, 109, 101, 109, 111, 114, 121, 2, 0, 10, 131, 1, 1, 128, 1, 1, 4,
+    127, 2, 64, 3, 64, 32, 1, 65, 135, 39, 72, 4, 64, 32, 1, 32, 0, 74, 13, 2, 65, 0, 33, 2, 2, 64,
+    3, 64, 32, 2, 65, 135, 39, 72, 4, 64, 32, 2, 32, 0, 74, 13, 2, 65, 0, 33, 3, 2, 64, 3, 64, 32,
+    3, 65, 135, 39, 72, 4, 64, 32, 3, 32, 0, 74, 13, 2, 32, 4, 32, 3, 106, 33, 4, 32, 3, 65, 1, 106,
+    33, 3, 12, 1, 11, 11, 11, 65, 0, 32, 1, 65, 136, 39, 108, 32, 2, 106, 54, 2, 0, 32, 2, 65, 1,
+    106, 33, 2, 12, 1, 11, 11, 11, 32, 1, 65, 1, 106, 33, 1, 12, 1, 11, 11, 11, 32, 4, 11
+    ]))).exports.nest;
+    for (let n = 0; n < 2000; n++) nest(20);
+    nest(2600);
+  )"_kj,
+      1000);
+}
+
 // MemoryBudget::ResizablePages, the page allocator V8 takes a resizable buffer's pages from:
 // reserving charges nothing, a commit at the end of the accessible prefix charges what it adds
 // or is refused, decommitting the end of the prefix returns its charge, freeing returns the rest.
