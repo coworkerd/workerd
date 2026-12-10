@@ -9000,6 +9000,16 @@ class LocalActorClass final: public IoChannelFactory::ActorClassChannel {
   Frankenvalue props;
 };
 
+// Channels retain the invocation descriptor for nested calls and tracing. The
+// environment has its own owner; retain neither its text nor its decoded copy
+// here. Preserve every other field's wire spelling, including exact deadlines.
+kj::String withoutOutboundPolicy(kj::StringPtr input) {
+  auto raw = std::string_view(input.begin(), input.size());
+  auto policy = threaded::rawField(raw, "outboundPolicy");
+  auto begin = static_cast<size_t>(policy.data() - raw.data());
+  return kj::str(input.slice(0, begin), "null", input.slice(begin + policy.size()));
+}
+
 struct Channels final: IoChannelFactory, InvocationLogBuffer {
   Channels(
       ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input)
@@ -9619,7 +9629,12 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   KJ_IF_SOME(name, localActorClass) {
     entrypoint.assign(name.begin(), name.size());
   }
-  auto channels = kj::rc<Channels>(state, server, slot, raw);
+  auto channels = [&]() {
+    if (outboundEnvironment != kj::none) {
+      return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw));
+    }
+    return kj::rc<Channels>(state, server, slot, raw);
+  }();
   channels->budgetLifetime = budgetLifetime;
   auto tracer = kj::rc<TenantTracer>(channels.addRef());
   auto identity = kj::str("\"workerId\":", encode(field(input, "workerId")),

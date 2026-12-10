@@ -9793,7 +9793,10 @@ KJ_TEST("nested call envelopes do not inherit the outbound parameter or source o
       R"("invocationId":"policy-call","requiresChildSequence":true,"orderSequence":7,)",
       R"("lease":{"expiresAtMonotonicMs":30000},)",
       outboundPolicyField("{\"customer\":\"private\"}"), R"("unused":null})");
-  auto channels = kj::refcounted<Channels>(worker.state, worker.server, nullptr, parent);
+  auto channels =
+      kj::refcounted<Channels>(worker.state, worker.server, nullptr, withoutOutboundPolicy(parent));
+  KJ_EXPECT(field(channels->input(), "outboundPolicy").isNull());
+  KJ_EXPECT(!channels->document.original.asPtr().contains("private"));
   JsonDoc service(R"({"workerId":"platform/helper","versionId":"v2",
     "contentHash":"other-content","definitionHash":"other-definition"})");
   for (bool ownExport: {false, true}) {
@@ -9806,6 +9809,25 @@ KJ_TEST("nested call envelopes do not inherit the outbound parameter or source o
     KJ_EXPECT(
         text(nested.get(), "workerId") == (ownExport ? "platform/policy" : "platform/helper"));
     KJ_EXPECT(text(nested.get(), "entrypoint") == (ownExport ? "Policy" : "default"));
+  }
+}
+
+KJ_TEST("outbound channel descriptors release parameters without rounding inherited fields") {
+  auto params = kj::heapString(64 * 1024);
+  memset(params.begin(), 'x', params.size());
+  for (auto literal: {"123456789.12345679", "123456789.12345678", "9007199254740991",
+         "1.2345678901234567e+12", "1e+09", "0.00100"}) {
+    auto original = kj::str("{", outboundPolicyField(params),
+        R"("orderSequence":18446744073709551615,"lease":{"expiresAtMonotonicMs":)", literal,
+        "},\"tail\":\"retained\"}");
+    JsonDoc channels(withoutOutboundPolicy(original));
+    KJ_EXPECT(channels.original.size() < 256);
+    KJ_EXPECT(field(channels.get(), "outboundPolicy").isNull());
+    KJ_EXPECT(text(channels.get(), "tail") == "retained");
+    KJ_EXPECT(
+        threaded::rawPath(channels.original.cStr(), {"lease", "expiresAtMonotonicMs"}) == literal);
+    KJ_EXPECT(
+        threaded::rawField(channels.original.cStr(), "orderSequence") == "18446744073709551615");
   }
 }
 
