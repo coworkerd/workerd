@@ -1515,11 +1515,6 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     refusedSize.store(0);
     refusedFullCollections.store(0);
   }
-  void clearUnscopedRefusal() {
-    // A page-commit retry can leave its record when process pressure ends it.
-    // Ordinary stores end their own records before returning to the host.
-    if (backingStoreRetries.size() == 0) clearRefusal();
-  }
   bool processPressure() const {
     return pendingPressure.load() ||
         (currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY);
@@ -1589,7 +1584,9 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // decides, after settling if it must, and so
   // answers a settle an epilogue asked for; a settle's own collections ask for none.
   void observeAt(bool settled, bool fromHost) {
-    if (fromHost && !settled) clearUnscopedRefusal();
+    // A host boundary is outside the ordinary-store retry scope. Clear any
+    // page-commit record left by a retry that ended under process pressure.
+    if (fromHost && !settled) clearRefusal();
     if (fromHost || !settled) settleRequested = false;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
@@ -1958,7 +1955,9 @@ struct CpuExecution {
     // remove() synchronizes with the watchdog before a new invocation can take
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
-      memory->clearUnscopedRefusal();
+      // Ordinary-store retries have returned; a page-commit retry ended under
+      // process pressure can still have a record at this host boundary.
+      memory->clearRefusal();
       // An isolate whose call ended for a cause that is not its own memory stays in use. The call
       // collects when process pressure ended it, and when it ended for another such cause with the
       // ceiling raised (a call that CPU ended can have been through a last-resort collection too).
