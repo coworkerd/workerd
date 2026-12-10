@@ -356,5 +356,97 @@ KJ_TEST("Transpiled bundle module bodies outlive the WorkerSource (VULN-136997)"
   });
 }
 
+KJ_TEST("Bundle modules sharing a path do not fail directory materialization") {
+  TestFixture fixture;
+
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    // 1. File "a" before child "a/b": first module wins, "a" is a file and "other.txt" works.
+    {
+      kj::Vector<WorkerSource::Module> modules(3);
+      modules.add(WorkerSource::Module{
+        .name = "a"_kj,
+        .content = WorkerSource::TextModule{.body = "file-a"_kj},
+      });
+      modules.add(WorkerSource::Module{
+        .name = "a/b"_kj,
+        .content = WorkerSource::TextModule{.body = "child-ab"_kj},
+      });
+      modules.add(WorkerSource::Module{
+        .name = "other.txt"_kj,
+        .content = WorkerSource::TextModule{.body = "other"_kj},
+      });
+      auto config = WorkerSource(WorkerSource::ModulesSource{
+        .mainModule = "a"_kj, .modules = modules.releaseAsArray()});
+      auto dir = getBundleDirectory(config);
+      auto fileA = KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"a"}))).get<kj::Rc<File>>();
+      KJ_EXPECT(fileA->readAllText(env.js).get<jsg::JsString>() == env.js.str("file-a"_kj));
+      KJ_EXPECT(dir->tryOpen(env.js, kj::Path({"a", "b"})) == kj::none);
+      auto other =
+          KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"other.txt"}))).get<kj::Rc<File>>();
+      KJ_EXPECT(other->readAllText(env.js).get<jsg::JsString>() == env.js.str("other"_kj));
+    }
+
+    // 2. Child "a/b" before file "a": first module wins, "a" is a directory with "b".
+    {
+      kj::Vector<WorkerSource::Module> modules(3);
+      modules.add(WorkerSource::Module{
+        .name = "a/b"_kj,
+        .content = WorkerSource::TextModule{.body = "child-ab"_kj},
+      });
+      modules.add(WorkerSource::Module{
+        .name = "a"_kj,
+        .content = WorkerSource::TextModule{.body = "file-a"_kj},
+      });
+      modules.add(WorkerSource::Module{
+        .name = "other.txt"_kj,
+        .content = WorkerSource::TextModule{.body = "other"_kj},
+      });
+      auto config = WorkerSource(WorkerSource::ModulesSource{
+        .mainModule = "a/b"_kj, .modules = modules.releaseAsArray()});
+      auto dir = getBundleDirectory(config);
+      auto fileAB =
+          KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"a", "b"}))).get<kj::Rc<File>>();
+      KJ_EXPECT(fileAB->readAllText(env.js).get<jsg::JsString>() == env.js.str("child-ab"_kj));
+      KJ_EXPECT(KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"a"}))).is<kj::Rc<Directory>>());
+    }
+
+    // 3. Query-string collision "a" vs "a?x" in both orders: plain path "a" always wins.
+    for (bool queryFirst: {false, true}) {
+      kj::Vector<WorkerSource::Module> modules(3);
+      if (queryFirst) {
+        modules.add(WorkerSource::Module{
+          .name = "a?x"_kj,
+          .content = WorkerSource::TextModule{.body = "query-a"_kj},
+        });
+        modules.add(WorkerSource::Module{
+          .name = "a"_kj,
+          .content = WorkerSource::TextModule{.body = "plain-a"_kj},
+        });
+      } else {
+        modules.add(WorkerSource::Module{
+          .name = "a"_kj,
+          .content = WorkerSource::TextModule{.body = "plain-a"_kj},
+        });
+        modules.add(WorkerSource::Module{
+          .name = "a?x"_kj,
+          .content = WorkerSource::TextModule{.body = "query-a"_kj},
+        });
+      }
+      modules.add(WorkerSource::Module{
+        .name = "other.txt"_kj,
+        .content = WorkerSource::TextModule{.body = "other"_kj},
+      });
+      auto config = WorkerSource(WorkerSource::ModulesSource{
+        .mainModule = "other.txt"_kj, .modules = modules.releaseAsArray()});
+      auto dir = getBundleDirectory(config);
+      auto fileA = KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"a"}))).get<kj::Rc<File>>();
+      KJ_EXPECT(fileA->readAllText(env.js).get<jsg::JsString>() == env.js.str("plain-a"_kj));
+      auto other =
+          KJ_ASSERT_NONNULL(dir->tryOpen(env.js, kj::Path({"other.txt"}))).get<kj::Rc<File>>();
+      KJ_EXPECT(other->readAllText(env.js).get<jsg::JsString>() == env.js.str("other"_kj));
+    }
+  });
+}
+
 }  // namespace
 }  // namespace workerd
