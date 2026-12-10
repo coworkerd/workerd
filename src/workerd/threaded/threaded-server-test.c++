@@ -52,6 +52,17 @@ void customizeEntered(IsolateLimits& limits, v8::Isolate* isolate) {
   limits.customizeIsolate(isolate);
 }
 
+// Component tests which stop between attempts explicitly enter V8's retry boundary.
+struct BackingStoreRetryForTest {
+  MemoryBudget& budget;
+  explicit BackingStoreRetryForTest(MemoryBudget& budget): budget(budget) {
+    budget.EnterBackingStoreRetry();
+  }
+  ~BackingStoreRetryForTest() noexcept(false) {
+    budget.LeaveBackingStoreRetry();
+  }
+};
+
 KJ_TEST("interleaved calls on a loaded stateless isolate retain separate CPU totals") {
   constexpr auto source = R"(
     const entered = new Set();
@@ -4975,6 +4986,7 @@ KJ_TEST("in a call that process pressure ended, a pending refusal decides nothin
     auto* kept = memory.Allocate(40ull << 20);
     KJ_ASSERT(kept != nullptr);
     KJ_DEFER(memory.Free(kept, 40ull << 20));
+    BackingStoreRetryForTest retry(memory);
     KJ_ASSERT(memory.Allocate(32ull << 20) == nullptr);
     KJ_ASSERT(memory.refusedSize.load() == (32ull << 20), memory.refusedSize.load());
     memory.pressure();
@@ -5192,6 +5204,7 @@ KJ_TEST("at the limit the allocator grants a store of the on-heap view size, cou
     const uint64_t heldSize = roomUnderLimit(memory) - 32;
     auto* held = memory.Allocate(heldSize);
     KJ_ASSERT(held != nullptr);
+    BackingStoreRetryForTest retry(memory);
     KJ_ASSERT(memory.Allocate(4096) == nullptr);
     KJ_ASSERT(memory.refusedSize.load() == 4096, memory.refusedSize.load());
     KJ_ASSERT(!memory.settleRequested);
@@ -7081,6 +7094,7 @@ KJ_TEST("the observation that ends an allocator refusal answers a settle asked f
         isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
     auto* held = limits.memory->Allocate(12ull << 20);
     KJ_ASSERT(held != nullptr);
+    BackingStoreRetryForTest retry(*limits.memory);
     KJ_ASSERT(limits.memory->Allocate(24ull << 20) == nullptr);
     KJ_ASSERT(
         limits.memory->refusedSize.load() == (24ull << 20), limits.memory->refusedSize.load());
@@ -7769,7 +7783,51 @@ KJ_TEST("each collection refreshes process heap during a turn") {
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
 }
 
-enum class RefusalBoundaryForTest { OBSERVE, FINISH_COLLECTION };
+KJ_TEST(
+    "backing-store retry records end with their scope and nested stores preserve the outer record") {
+  initializeV8();
+  auto state = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  auto budget = std::make_shared<MemoryBudget>(1, state, nullptr, newGroup());
+  constexpr size_t HELD = 768 << 10;
+  auto* held = budget->Allocate(HELD);
+  KJ_ASSERT(held != nullptr);
+  KJ_DEFER(budget->Free(held, HELD));
+  for (bool initialized: {false, true}) {
+    auto allocate = [&](size_t size) {
+      return initialized ? budget->Allocate(size) : budget->AllocateUninitialized(size);
+    };
+    KJ_EXPECT(allocate(512 << 10) == nullptr);
+    KJ_EXPECT(budget->refusedSize.load() == 0);
+    {
+      BackingStoreRetryForTest outer(*budget);
+      KJ_ASSERT(allocate(512 << 10) == nullptr);
+      KJ_ASSERT(budget->refusedSize.load() == (512 << 10));
+      // An outer retry has completed one collection before a nested store starts.
+      budget->refusedFullCollections.store(1);
+      {
+        BackingStoreRetryForTest inner(*budget);
+        KJ_EXPECT(budget->refusedSize.load() == 0);
+        KJ_EXPECT(budget->refusedFullCollections.load() == 0);
+        KJ_EXPECT(allocate(384 << 10) == nullptr);
+        KJ_EXPECT(budget->refusedSize.load() == (384 << 10));
+      }
+      KJ_EXPECT(budget->refusedSize.load() == (512 << 10));
+      KJ_EXPECT(budget->refusedFullCollections.load() == 1);
+      BudgetStringAllocator strings(budget);
+      KJ_EXPECT(strings.allocate(512 << 10) == nullptr);
+      auto* text = strings.allocate(16);
+      KJ_ASSERT(text != nullptr);
+      strings.deallocate(text, 16);
+      KJ_EXPECT(budget->refusedSize.load() == (512 << 10));
+      KJ_EXPECT(budget->refusedFullCollections.load() == 1);
+    }
+    KJ_EXPECT(budget->refusedSize.load() == 0);
+    KJ_EXPECT(budget->refusedFullCollections.load() == 0);
+    KJ_EXPECT(state->load() == LimitCause::NONE);
+  }
+}
+
+enum class RefusalBoundaryForTest { COLLECTIONS_AND_SETTLE, FINISH_COLLECTION };
 void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   initializeV8();
   IsolateLimits limits(
@@ -7788,10 +7846,15 @@ void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   CpuExecution execution(
       isolate, cause, limits.memoryState, limits.memory, 0, 10000, 32, limits.identity);
   KJ_ASSERT(limits.memory->Allocate(12ull << 20) == nullptr);
-  KJ_ASSERT(limits.memory->refusedSize.load() != 0);
-  if (boundary == RefusalBoundaryForTest::OBSERVE) {
-    limits.memory->observe();
+  KJ_ASSERT(limits.memory->refusedSize.load() == 0);
+  KJ_ASSERT(limits.memory->AllocateUninitialized(12ull << 20) == nullptr);
+  KJ_ASSERT(limits.memory->refusedSize.load() == 0);
+  if (boundary == RefusalBoundaryForTest::COLLECTIONS_AND_SETTLE) {
+    isolate->LowMemoryNotification();
+    isolate->LowMemoryNotification();
+    limits.memory->observe(true);
     KJ_EXPECT(limits.memory->refusedSize.load() == 0);
+    KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
   } else {
     struct Check {
       MemoryBudget* memory;
@@ -7811,14 +7874,14 @@ void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   execution.finish();
 }
 
-KJ_TEST("observe clears a direct refusal without relying on execution finish") {
-  refusalBoundaryComponent(RefusalBoundaryForTest::OBSERVE);
+KJ_TEST("a direct refusal leaves no request for later full collections or a settle") {
+  refusalBoundaryComponent(RefusalBoundaryForTest::COLLECTIONS_AND_SETTLE);
 }
-KJ_TEST("finish clears a refusal before its process-pressure collection") {
+KJ_TEST("a direct refusal leaves no request before the finish process-pressure collection") {
   refusalBoundaryComponent(RefusalBoundaryForTest::FINISH_COLLECTION);
 }
 
-KJ_TEST("young heap limit remains active while an allocator refusal is pending") {
+KJ_TEST("young heap limit remains active after a direct allocator refusal") {
   initializeV8();
   IsolateLimits limits(
       10000, 128, kj::str("\"workerId\":\"a/pending-heap\","), nullptr, newGroup());
@@ -7838,7 +7901,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   pending.isolate = isolate;
   pending.observe();
   KJ_ASSERT(pending.Allocate(32ull << 20) == nullptr);
-  KJ_ASSERT(pending.refusedSize.load() != 0);
+  KJ_ASSERT(pending.refusedSize.load() == 0);
   KJ_ASSERT(state->load() == LimitCause::NONE);
   auto check = v8::Function::New(context,
       [](const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -7863,7 +7926,7 @@ KJ_TEST("young heap limit remains active while an allocator refusal is pending")
   KJ_EXPECT(script->Run(context).IsEmpty());
   KJ_EXPECT(caught.HasTerminated());
   KJ_EXPECT(state->load() == LimitCause::MEMORY);
-  KJ_EXPECT(pending.refusedSize.load() != 0);
+  KJ_EXPECT(pending.refusedSize.load() == 0);
   KJ_EXPECT(pending.peakUsedBytes.load() <= (96ull << 20));
   caught.Reset();
   isolate->CancelTerminateExecution();

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Coworkerd contributors <contributors@coworkerd.invalid>
+Date: Thu, 10 Dec 2026 15:53:42 +0800
+Subject: Bracket retryable backing-store allocations for embedder accounting
+
+
+diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
+index 68f9ad4fbc342511e4a150cf3e7cea387677089c..56b93c0af2e9f811f4ef74a28f0092a31e56c617 100644
+--- a/include/v8-array-buffer.h
++++ b/include/v8-array-buffer.h
+@@ -274,6 +274,16 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
+      */
+     virtual void* AllocateUninitialized(size_t length) = 0;
+ 
++    /**
++     * Bracket an ordinary backing-store allocation which V8 may retry after
++     * collecting garbage. Enter is called before the first attempt, and Leave
++     * before returning its result. Calls can nest during a collection. Neither
++     * callback may call back into V8. Direct allocator calls and allocations
++     * which V8 cannot retry are not bracketed.
++     */
++    virtual void EnterBackingStoreRetry() {}
++    virtual void LeaveBackingStoreRetry() {}
++
+     /**
+      * Free the memory block of size |length|, pointed to by |data|.
+      * That memory is guaranteed to be previously allocated by |Allocate|.
+diff --git a/src/heap/heap.cc b/src/heap/heap.cc
+index a43ebcc141b54f426604526e36b4ea2538b6149d..c2222604f4b3bbc482bcb14bdca82116f2591f9d 100644
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -2850,6 +2850,25 @@ void* Heap::AllocateExternalBackingStore(
+                      GarbageCollectionReason::kExternalMemoryPressure);
+     }
+   }
++  // A completed, non-retried failure must not leave the embedder waiting for
++  // a collection on its behalf. Runtime stores made while a retry collects
++  // come through V8 and open nested scopes of their own. A direct allocator
++  // call inside this scope would share its record: the enclosing store's next
++  // attempt replaces it, and leaving the scope discards it.
++  class RetryScope {
++   public:
++    explicit RetryScope(v8::ArrayBuffer::Allocator* allocator)
++        : allocator_(allocator) {
++      if (allocator_) allocator_->EnterBackingStoreRetry();
++    }
++    ~RetryScope() {
++      if (allocator_) allocator_->LeaveBackingStoreRetry();
++    }
++
++   private:
++    v8::ArrayBuffer::Allocator* allocator_;
++  } retry_scope(always_allocate() ? nullptr
++                                  : isolate()->array_buffer_allocator());
+   void* result = allocate(byte_length);
+   if (result || always_allocate()) {
+     return result;
+diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
+index 649e6b29995fd82e9b59d8bff8494015e4097735..0713c233858ae4e1f45c14222f896343f21098a5 100644
+--- a/test/unittests/api/v8-array-buffer-unittest.cc
++++ b/test/unittests/api/v8-array-buffer-unittest.cc
+@@ -20,6 +20,7 @@
+ #include "include/v8-script.h"
+ #include "src/api/api-inl.h"
+ #include "src/execution/isolate.h"
++#include "src/heap/heap-inl.h"
+ #include "src/init/v8.h"
+ #include "src/objects/backing-store.h"
+ #include "src/utils/allocation.h"
+@@ -205,6 +206,94 @@ class PageLimitingAllocator final : public ArrayBuffer::Allocator {
+ 
+ using ResizableArrayBufferPagesTest = TestWithPlatform;
+ 
++class RetryTrackingAllocator final : public ArrayBuffer::Allocator {
++ public:
++  RetryTrackingAllocator()
++      : inner_(ArrayBuffer::Allocator::NewDefaultAllocator()) {}
++  void* Allocate(size_t length) override { return inner_->Allocate(length); }
++  void* AllocateUninitialized(size_t length) override {
++    return inner_->AllocateUninitialized(length);
++  }
++  void Free(void* data, size_t length) override { inner_->Free(data, length); }
++  void EnterBackingStoreRetry() override {
++    ++depth;
++    ++entered;
++  }
++  void LeaveBackingStoreRetry() override {
++    EXPECT_GT(depth, 0u);
++    --depth;
++  }
++  unsigned depth = 0;
++  unsigned entered = 0;
++
++ private:
++  std::unique_ptr<ArrayBuffer::Allocator> inner_;
++};
++
++TEST_F(ResizableArrayBufferPagesTest,
++       BackingStoreRetryScopeExcludesAlwaysAllocate) {
++  RetryTrackingAllocator allocator;
++  Isolate::CreateParams create_params;
++  create_params.array_buffer_allocator = &allocator;
++  Isolate* isolate = Isolate::New(create_params);
++  {
++    Isolate::Scope isolate_scope(isolate);
++    HandleScope handle_scope(isolate);
++    auto* heap = reinterpret_cast<i::Isolate*>(isolate)->heap();
++    char result;
++    auto immediate = [&](size_t) -> void* {
++      EXPECT_EQ(allocator.depth, 1u);
++      return &result;
++    };
++    EXPECT_EQ(heap->AllocateExternalBackingStore(immediate, 1), &result);
++    EXPECT_EQ(allocator.depth, 0u);
++    unsigned attempts = 0;
++    auto retry = [&](size_t) -> void* {
++      EXPECT_EQ(allocator.depth, 1u);
++      return ++attempts == 1 ? nullptr : &result;
++    };
++    EXPECT_EQ(heap->AllocateExternalBackingStore(retry, 1), &result);
++    EXPECT_EQ(attempts, 2u);
++    EXPECT_EQ(allocator.depth, 0u);
++    auto nested = [&](size_t) -> void* {
++      EXPECT_EQ(allocator.depth, 1u);
++      auto inner = [&](size_t) -> void* {
++        EXPECT_EQ(allocator.depth, 2u);
++        return &result;
++      };
++      EXPECT_EQ(heap->AllocateExternalBackingStore(inner, 1), &result);
++      EXPECT_EQ(allocator.depth, 1u);
++      return &result;
++    };
++    EXPECT_EQ(heap->AllocateExternalBackingStore(nested, 1), &result);
++    EXPECT_EQ(allocator.depth, 0u);
++    attempts = 0;
++    auto refuse_retry = [&](size_t) -> void* {
++      EXPECT_EQ(allocator.depth, 1u);
++      ++attempts;
++      return nullptr;
++    };
++    EXPECT_EQ(heap->AllocateExternalBackingStore(refuse_retry, 1), nullptr);
++    EXPECT_GE(attempts, 2u);
++    EXPECT_EQ(allocator.depth, 0u);
++    {
++      i::AlwaysAllocateScopeForTesting always(heap);
++      const auto before = allocator.entered;
++      attempts = 0;
++      auto refuse = [&](size_t) -> void* {
++        EXPECT_EQ(allocator.depth, 0u);
++        ++attempts;
++        return nullptr;
++      };
++      EXPECT_EQ(heap->AllocateExternalBackingStore(refuse, 1), nullptr);
++      EXPECT_EQ(attempts, 1u);
++      EXPECT_EQ(allocator.entered, before);
++      EXPECT_EQ(allocator.depth, 0u);
++    }
++  }
++  isolate->Dispose();
++}
++
+ TEST_F(ResizableArrayBufferPagesTest, TakesPagesFromTheEmbedderPageAllocator) {
+   PageLimitingAllocator allocator;
+   CommitLimitingPageAllocator& pages = allocator.pages();

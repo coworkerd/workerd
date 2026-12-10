@@ -1082,6 +1082,7 @@ v8::ArrayBuffer::Allocator *newGroupAllocator(const v8::IsolateGroup &group) {
 }
 
 struct MemoryBudget final: v8::ArrayBuffer::Allocator {
+  enum class RefusalRecord { NONE, RETRY };
   // `group` is the isolate's group; the budget allocates in its sandbox and keeps it.
   MemoryBudget(uint32_t mib,
       LimitState cause,
@@ -1277,7 +1278,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     void *track(size_t length, Permission access, Allocate &&allocate) {
       const uint64_t committed =
           access == kNoAccess || access == kNoAccessWillJitLater ? 0 : length;
-      if (committed != 0 && !budget.reserve(committed)) return nullptr;
+      if (committed != 0 && !budget.reserve(committed, RefusalRecord::RETRY)) return nullptr;
       void *address = allocate();
       if (address == nullptr) {
         budget.releaseExternal(committed);
@@ -1308,7 +1309,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
       }
       if (grown == 0) return commitPages();
       if (beforeChargeForTest) beforeChargeForTest();
-      if (!budget.reserve(grown)) return false;
+      if (!budget.reserve(grown, RefusalRecord::RETRY)) return false;
       if (!commitPages()) {
         budget.releaseExternal(grown);
         return false;
@@ -1379,6 +1380,24 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // clears it; incremental and young collections cannot settle a full sweep.
   std::atomic<uint64_t> refusedSize{0};
   std::atomic<uint32_t> refusedFullCollections{0};
+  struct RefusalState {
+    uint64_t size;
+    uint32_t fullCollections;
+  };
+  // V8 opens these scopes on the isolate's thread. A nested store's collections
+  // see its own request; returning restores the enclosing request unchanged.
+  kj::Vector<RefusalState> backingStoreRetries;
+  void EnterBackingStoreRetry() override {
+    backingStoreRetries.add(RefusalState{refusedSize.load(), refusedFullCollections.load()});
+    clearRefusal();
+  }
+  void LeaveBackingStoreRetry() override {
+    KJ_REQUIRE(backingStoreRetries.size() != 0);
+    const auto previous = backingStoreRetries.back();
+    backingStoreRetries.removeLast();
+    refusedSize.store(previous.size);
+    refusedFullCollections.store(previous.fullCollections);
+  }
   bool settlingObservation = false;
   // An epilogue found the count at or above the limit and asked for a settle at V8's next
   // interrupt check (requestSettle()); a later epilogue that finds it still asked for reads it as
@@ -1415,7 +1434,7 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   // room for it either, the store is charged to the Worker's reservation all the same and process
   // pressure is raised as at a refusal (pressure()): it ends the current call, or the next one
   // when there is none. A call already ending for the process waits for no reclaim.
-  bool reserve(size_t size, bool always = false) {
+  bool reserve(size_t size, RefusalRecord record = RefusalRecord::NONE, bool always = false) {
     if (!always && currentCause && currentCause->load() == LimitCause::PROCESS_MEMORY) return false;
     auto used = external.load();
     // The heap as last observed and the other external memory now.
@@ -1433,14 +1452,15 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
         ++allocationRefusals;
 #endif
-        if (refusedSize.exchange(size) == 0) refusedFullCollections.store(0);
+        if (record == RefusalRecord::RETRY && refusedSize.exchange(size) == 0)
+          refusedFullCollections.store(0);
         return false;
       }
       if (external.compare_exchange_weak(used, used + size)) break;
     }
     if (atLimit) {
       if (isolate && v8::Locker::IsLocked(isolate)) requestSettle();
-    } else {
+    } else if (record == RefusalRecord::RETRY) {
       refusedSize.store(0);
       refusedFullCollections.store(0);
     }
@@ -1472,13 +1492,17 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     if (reservation) reservation->freeExternal(size);
   }
   void *Allocate(size_t size) override {
-    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
+    if (!reserve(size, backingStoreRetries.size() == 0 ? RefusalRecord::NONE : RefusalRecord::RETRY,
+            size <= ON_HEAP_VIEW_BYTES))
+      return nullptr;
     auto result = inner->Allocate(size);
     if (result == nullptr) releaseExternal(size);
     return result;
   }
   void *AllocateUninitialized(size_t size) override {
-    if (!reserve(size, size <= ON_HEAP_VIEW_BYTES)) return nullptr;
+    if (!reserve(size, backingStoreRetries.size() == 0 ? RefusalRecord::NONE : RefusalRecord::RETRY,
+            size <= ON_HEAP_VIEW_BYTES))
+      return nullptr;
     auto result = inner->AllocateUninitialized(size);
     if (result == nullptr) releaseExternal(size);
     return result;
@@ -1490,6 +1514,11 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
   void clearRefusal() {
     refusedSize.store(0);
     refusedFullCollections.store(0);
+  }
+  void clearUnscopedRefusal() {
+    // A page-commit retry can leave its record when process pressure ends it.
+    // Ordinary stores end their own records before returning to the host.
+    if (backingStoreRetries.size() == 0) clearRefusal();
   }
   bool processPressure() const {
     return pendingPressure.load() ||
@@ -1555,12 +1584,12 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     observeAt(settled, true);
   }
   // `fromHost`: called by the host, not by a settle an epilogue asked for (requestSettle()) or by
-  // the end of a settle. An unsettled one is a host boundary, which ends an allocator retry
-  // episode even if no subsequent allocation succeeded (direct calls and V8 always_allocate are
-  // examples). Each observation but the end of a settle decides, after settling if it must, and so
+  // the end of a settle. An unsettled one is a host boundary, which clears an unscoped page-commit
+  // refusal, including a retry ended by process pressure. Each observation but the end of a settle
+  // decides, after settling if it must, and so
   // answers a settle an epilogue asked for; a settle's own collections ask for none.
   void observeAt(bool settled, bool fromHost) {
-    if (fromHost && !settled) clearRefusal();
+    if (fromHost && !settled) clearUnscopedRefusal();
     if (fromHost || !settled) settleRequested = false;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
@@ -1929,7 +1958,7 @@ struct CpuExecution {
     // remove() synchronizes with the watchdog before a new invocation can take
     // this isolate lock. A late termination must not leak into that invocation.
     if (memory) {
-      memory->clearRefusal();
+      memory->clearUnscopedRefusal();
       // An isolate whose call ended for a cause that is not its own memory stays in use. The call
       // collects when process pressure ended it, and when it ended for another such cause with the
       // ceiling raised (a call that CPU ended can have been through a last-resort collection too).
@@ -1984,11 +2013,7 @@ class BudgetStringAllocator final: public jsg::ExternalStringAllocator {
  public:
   explicit BudgetStringAllocator(std::shared_ptr<MemoryBudget> budget): budget(std::move(budget)) {}
   void *allocate(size_t size) override {
-    if (!budget->reserve(size)) {
-      // Nothing retries a refused copy.
-      budget->clearRefusal();
-      return nullptr;
-    }
+    if (!budget->reserve(size)) return nullptr;
     auto *result = ::operator new(size, std::nothrow);
     if (result == nullptr) budget->releaseExternal(size);
     return result;
