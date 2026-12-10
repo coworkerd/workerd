@@ -9767,7 +9767,7 @@ KJ_TEST("outbound descriptors deliver parameters and source only to the selected
   }
 }
 
-KJ_TEST("outbound descriptor parameters are bounded and cannot supply the source binding") {
+KJ_TEST("outbound descriptors bound parameter bytes and validate source identity") {
   auto read = [](kj::StringPtr params) {
     JsonDoc descriptor(kj::str("{", outboundPolicyField(params), "\"unused\":null}"));
     return readOutboundPolicyEnvironment(descriptor.get());
@@ -9775,20 +9775,38 @@ KJ_TEST("outbound descriptor parameters are bounded and cannot supply the source
   JsonDoc ordinary("{}");
   KJ_EXPECT(readOutboundPolicyEnvironment(ordinary.get()) == kj::none);
   KJ_EXPECT(read("{}") != kj::none);
-  KJ_EXPECT_THROW_MESSAGE("outbound parameters must be an object", read("[]"));
-  KJ_EXPECT_THROW_MESSAGE("reserved source binding", read(R"({"COWORKERD_OUTBOUND_SOURCE":{}})"));
   auto large = kj::heapString(64 * 1024 + 1);
   memset(large.begin(), ' ', large.size());
   KJ_EXPECT_THROW_MESSAGE("outbound parameters exceed 64 KiB", read(large));
-  auto nested = kj::str("0");
-  for (uint i = 0; i < 64; ++i) nested = kj::str("{\"value\":", nested, "}");
-  KJ_EXPECT(read(nested) != kj::none);
-  KJ_EXPECT_THROW_MESSAGE(
-      "outbound parameters exceed 64 nesting levels", read(kj::str("{\"value\":", nested, "}")));
   JsonDoc invalidSource(R"({"outboundPolicy":{"paramsJson":"{}",
     "source":{"tenant":"customer","worker":"other/api","version":"v7"}}})");
   KJ_EXPECT_THROW_MESSAGE(
       "invalid outbound source identity", readOutboundPolicyEnvironment(invalidSource.get()));
+}
+
+KJ_TEST("nested call envelopes do not inherit the outbound parameter or source object") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default {fetch() {return new Response('OK')}}")};
+  PackageServer worker(modules, kj::str(""));
+  auto parent = kj::str(R"({"workerId":"platform/policy","versionId":"v1",)",
+      R"("contentHash":"content","definitionHash":"definition","treeId":"tree",)",
+      R"("invocationId":"policy-call","requiresChildSequence":true,"orderSequence":7,)",
+      R"("lease":{"expiresAtMonotonicMs":30000},)",
+      outboundPolicyField("{\"customer\":\"private\"}"), R"("unused":null})");
+  auto channels = kj::refcounted<Channels>(worker.state, worker.server, nullptr, parent);
+  JsonDoc service(R"({"workerId":"platform/helper","versionId":"v2",
+    "contentHash":"other-content","definitionHash":"other-definition"})");
+  for (bool ownExport: {false, true}) {
+    auto target = ownExport ? channels->input() : service.get();
+    JsonDoc nested(channels->envelope(target, ownExport ? "Policy" : "default", false));
+    KJ_EXPECT(field(nested.get(), "outboundPolicy").isNull());
+    KJ_EXPECT(field(nested.get(), "paramsJson").isNull());
+    KJ_EXPECT(field(nested.get(), "source").isNull());
+    KJ_EXPECT(text(nested.get(), "parentInvocationId") == "policy-call");
+    KJ_EXPECT(
+        text(nested.get(), "workerId") == (ownExport ? "platform/policy" : "platform/helper"));
+    KJ_EXPECT(text(nested.get(), "entrypoint") == (ownExport ? "Policy" : "default"));
+  }
 }
 
 // Loads `modules` on each selection, checks that the trial load accepts the Worker, and expects

@@ -71,7 +71,7 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
       Persistent fromPersistentStub,
       kj::Maybe<kj::String> clientAddress,
-      kj::Maybe<Frankenvalue> outboundEnvironment);
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment);
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -106,7 +106,7 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
   bool isDynamicDispatch;
   kj::Maybe<kj::String> entrypointName;
   Frankenvalue props;
-  kj::Maybe<Frankenvalue> outboundEnvironment;
+  kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment;
   kj::Maybe<kj::String> cfBlobJson;
   kj::Maybe<Worker::VersionInfo> versionInfo;
 
@@ -253,7 +253,7 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
     kj::Maybe<kj::String> clientAddress,
-    kj::Maybe<Frankenvalue> outboundEnvironment) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::construct()");
 
   // If this request came from a stored ("persistent") stub, re-verify that the target worker still
@@ -517,7 +517,8 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
             [this, method, url, &headers, &requestBody, &wrappedResponse = *wrappedResponse,
                 entrypointName = entrypointName.clone(), access = incomingRequest->getAccess(),
                 metrics = kj::addRef(incomingRequest->getMetrics()),
-                &request = *incomingRequest](Worker::Lock& lock, IoContext& context) mutable {
+                &request = *incomingRequest](
+                    Worker::Lock& lock, IoContext& context) mutable {
           TRACE_EVENT_END("workerd", PERFETTO_TRACK_FROM_POINTER(&context));
           TRACE_EVENT(
               "workerd", "WorkerEntrypoint::request() run", PERFETTO_FLOW_FROM_POINTER(this));
@@ -538,9 +539,10 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
 
           // Getting the handler finishes actor construction, so the claim sees a constructed actor
           // but still precedes the choice and invocation of the fetch handler.
+          auto environment = kj::mv(outboundEnvironment);
+          outboundEnvironment = kj::none;
           auto handler = lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-              context.getActor(), kj::mv(access), isDynamicDispatch,
-              outboundEnvironment.map([](Frankenvalue& value) -> Frankenvalue& { return value; }));
+              context.getActor(), kj::mv(access), isDynamicDispatch, kj::mv(environment));
           auto retryable = IsRetryableHandler::NO;
           KJ_IF_SOME(h, handler) {
             retryable = h->isFetchRetryable(lock);
@@ -755,6 +757,7 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
     ConnectResponse& response,
     kj::HttpConnectSettings settings) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::connect()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "connect() can only be called once"));
   this->incomingRequest = kj::none;
@@ -936,6 +939,7 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
 kj::Promise<void> WorkerEntrypoint::prewarm(kj::StringPtr url) {
   // Nothing to do, the worker is already loaded.
   TRACE_EVENT("workerd", "WorkerEntrypoint::prewarm()", "url", url.cStr());
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "prewarm() can only be called once"));
   incomingRequest->getMetrics().setIsPrewarm();
@@ -952,6 +956,7 @@ kj::Promise<void> WorkerEntrypoint::prewarm(kj::StringPtr url) {
 kj::Promise<WorkerInterface::ScheduledResult> WorkerEntrypoint::runScheduled(
     kj::Date scheduledTime, kj::StringPtr cron) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::runScheduled()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "runScheduled() can only be called once"));
   this->incomingRequest = kj::none;
@@ -1127,6 +1132,7 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
 kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarm(
     kj::Date scheduledTime, uint32_t retryCount) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::runAlarm()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "runAlarm() can only be called once"));
   this->incomingRequest = kj::none;
@@ -1142,6 +1148,7 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarm(
 
 kj::Promise<kj::Maybe<kj::Date>> WorkerEntrypoint::abandonAlarm(kj::Date scheduledTime) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::abandonAlarm()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   // This does not require running the user's alarm handler -- it's a pure actor-state cleanup.
   // Access the actor directly from the IoContext without going through the JS dispatch machinery.
   auto& req =
@@ -1156,6 +1163,7 @@ kj::Promise<kj::Maybe<kj::Date>> WorkerEntrypoint::abandonAlarm(kj::Date schedul
 kj::Promise<void> WorkerEntrypoint::bench(
     bench::BenchParams::Reader params, bench::BenchReport::Group::Builder report) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::bench()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "bench() can only be called once"));
   this->incomingRequest = kj::none;
@@ -1190,6 +1198,7 @@ kj::Promise<void> WorkerEntrypoint::bench(
 
 kj::Promise<bool> WorkerEntrypoint::test() {
   TRACE_EVENT("workerd", "WorkerEntrypoint::test()");
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "test() can only be called once"));
   this->incomingRequest = kj::none;
@@ -1208,6 +1217,7 @@ kj::Promise<bool> WorkerEntrypoint::test() {
 kj::Promise<WorkerInterface::CustomEvent::Result> WorkerEntrypoint::customEvent(
     kj::Own<CustomEvent> event) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::customEvent()", "type", event->getType());
+  KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "customEvent() can only be called once"));
   this->incomingRequest = kj::none;
@@ -1253,7 +1263,7 @@ kj::Own<WorkerInterface> newWorkerEntrypoint(ThreadContext& threadContext,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
     kj::Maybe<kj::String> clientAddress,
-    kj::Maybe<Frankenvalue> outboundEnvironment) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
   return WorkerEntrypoint::construct(threadContext, kj::mv(worker), kj::mv(entrypointName),
       kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), kj::mv(ioContextDependency),
       kj::mv(ioChannelFactory), kj::mv(metrics), waitUntilTasks, tunnelExceptions,

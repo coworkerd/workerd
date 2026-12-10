@@ -44,6 +44,13 @@ class V8Inspector;
 
 namespace workerd {
 
+// Owned JSON values for a single outbound-policy fetch. The node validates the attachment;
+// the isolate checks its object shape, reserved source name and binding collisions.
+struct OutboundPolicyEnvironment {
+  Frankenvalue parameters;
+  Frankenvalue source;
+};
+
 WD_STRONG_BOOL(StructuredLogging);
 WD_STRONG_BOOL(ProcessStdioPrefixed);
 
@@ -924,7 +931,7 @@ class Worker::Lock {
       kj::Maybe<Worker::Actor&> actor,
       kj::Maybe<IncomingRequestAccess> access,
       bool isDynamicDispatch = false,
-      kj::Maybe<Frankenvalue&> outboundEnvironment = kj::none);
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none);
 
   // Get the C++ object representing the global scope.
   api::ServiceWorkerGlobalScope& getGlobalScope();
@@ -1147,12 +1154,8 @@ class Worker::Actor final: public kj::Refcounted {
     virtual kj::Own<WaitUntilTaskHandle> registerTask() = 0;
 
     // Hosts with timed actor retirement may track pending I/O on the same home.
-    virtual kj::Own<void> registerPendingIo() {
-      return {};
-    }
-    virtual bool tracksSocketTransportSeparately() const {
-      return false;
-    }
+    virtual kj::Own<void> registerPendingIo() { return {}; }
+    virtual bool tracksSocketTransportSeparately() const { return false; }
   };
 
   // Create a new Actor hosted by this Worker. Note that this Actor object may only be manipulated

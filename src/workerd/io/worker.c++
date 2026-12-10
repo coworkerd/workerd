@@ -2955,7 +2955,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     kj::Maybe<Worker::Actor&> actor,
     kj::Maybe<IncomingRequestAccess> access,
     bool isDynamicDispatch,
-    kj::Maybe<Frankenvalue&> outboundEnvironment) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
   KJ_REQUIRE(actor == kj::none || outboundEnvironment == kj::none,
       "an outbound policy must be a stateless entrypoint");
   KJ_IF_SOME(a, actor) {
@@ -2973,10 +2973,14 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     auto base = KJ_ASSERT_NONNULL(worker.impl->env).getHandle(js);
     KJ_ASSERT(base->IsObject());
     auto target = jsg::JsObject(base.As<v8::Object>()->Clone());
-    auto value = overlay.toJs(js);
+    auto value = overlay.parameters.toJs(js);
     KJ_REQUIRE(!value.isArray(), "outbound environment must be an object");
     auto source = KJ_REQUIRE_NONNULL(
         value.tryCast<jsg::JsObject>(), "outbound environment must be an object");
+    auto sourceName = js.str("COWORKERD_OUTBOUND_SOURCE");
+    KJ_REQUIRE(!source.has(js, sourceName, jsg::JsObject::HasOption::OWN),
+        "outbound parameters contain the reserved source binding");
+    source.createDataProperty(js, sourceName, overlay.source.toJs(js));
     auto keys = source.getPropertyNames(js, jsg::KeyCollectionFilter::OWN_ONLY,
         jsg::PropertyFilter::ONLY_ENUMERABLE, jsg::IndexFilter::INCLUDE_INDICES);
     for (auto i: kj::zeroTo(keys.size())) {
@@ -5078,8 +5082,7 @@ kj::Rc<NonHibernatableWebSocketCount> Worker::Actor::getNonHibernatableWebSocket
   return impl->nonHibernatableWebSocketCount.addRef();
 }
 
-kj::Own<Worker::Actor::WaitUntilTaskHandle> Worker::Actor::addedWaitUntilTask(
-    bool localSocketTransport) {
+kj::Own<Worker::Actor::WaitUntilTaskHandle> Worker::Actor::addedWaitUntilTask(bool localSocketTransport) {
   KJ_IF_SOME(tracker, waitUntilTaskTracker) {
     if (localSocketTransport && tracker->tracksSocketTransportSeparately()) return {};
     return tracker->registerTask();

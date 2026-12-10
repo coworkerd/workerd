@@ -9555,40 +9555,15 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
   return kj::refcounted<RequestObserver>();
 }
 
-void validateOutboundParameters(Json::Reader value, uint depth) {
-  if (value.isArray()) {
-    KJ_REQUIRE(depth <= 64, "outbound parameters exceed 64 nesting levels");
-    for (auto item: value.getArray()) validateOutboundParameters(item, depth + 1);
-  } else if (value.isObject()) {
-    KJ_REQUIRE(depth <= 64, "outbound parameters exceed 64 nesting levels");
-    for (auto entry: value.getObject()) {
-      KJ_REQUIRE(depth != 1 || entry.getName() != "COWORKERD_OUTBOUND_SOURCE",
-          "outbound parameters contain the reserved source binding");
-      validateOutboundParameters(entry.getValue(), depth + 1);
-    }
-  } else {
-    KJ_REQUIRE(value.isNull() || value.isBoolean() || value.isString() || value.isNumber(),
-        "outbound parameters require JSON values");
-  }
-}
-
 // The admitting node supplies this descriptor only for a policy invocation. The source object
 // is environment data, not authority: the node retains the outbound role and accounting owner
 // with the invocation lease, independently of any properties the Worker changes in its env.
-kj::Maybe<Frankenvalue> readOutboundPolicyEnvironment(Json::Reader input) {
+kj::Maybe<OutboundPolicyEnvironment> readOutboundPolicyEnvironment(Json::Reader input) {
   auto policy = field(input, "outboundPolicy");
   if (policy.isNull()) return kj::none;
   KJ_REQUIRE(policy.isObject(), "outboundPolicy must be an object");
   auto params = text(policy, "paramsJson");
   KJ_REQUIRE(params.size() <= 64 * 1024, "outbound parameters exceed 64 KiB");
-  capnp::MallocMessageBuilder arena;
-  auto parsed = arena.initRoot<Json>();
-  capnp::JsonCodec codec;
-  codec.setMaxNestingDepth(72);
-  codec.decodeRaw(params.asArray(), parsed);
-  KJ_REQUIRE(parsed.isObject(), "outbound parameters must be an object");
-  validateOutboundParameters(parsed, 1);
-
   auto source = field(policy, "source");
   KJ_REQUIRE(source.isObject(), "outbound source must be an object");
   auto tenant = text(source, "tenant");
@@ -9604,10 +9579,8 @@ kj::Maybe<Frankenvalue> readOutboundPolicyEnvironment(Json::Reader input) {
   auto metadata = kj::str("{\"tenant\":", encode(field(source, "tenant")),
       ",\"worker\":", encode(field(source, "worker")),
       ",\"version\":", encode(field(source, "version")), "}");
-  auto environment = Frankenvalue::fromJson(kj::mv(params));
-  environment.setProperty(
-      kj::str("COWORKERD_OUTBOUND_SOURCE"), Frankenvalue::fromJson(kj::mv(metadata)));
-  return kj::mv(environment);
+  return OutboundPolicyEnvironment{
+    Frankenvalue::fromJson(kj::mv(params)), Frankenvalue::fromJson(kj::mv(metadata))};
 }
 
 PreparedInvocation prepareInvocation(ThreadState &state,

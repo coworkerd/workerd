@@ -65,6 +65,6 @@ kj::Own<WorkerInterface> newWorkerEntrypoint(ThreadContext& threadContext,
     kj::Maybe<kj::String> clientAddress = kj::none,
     // Invocation-owned, JSON-backed values for the outbound policy's fetch env. The embedding
     // node validates the policy parameters and supplies the trusted source identity.
-    kj::Maybe<Frankenvalue> outboundEnvironment = kj::none);
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none);
 
 }  // namespace workerd

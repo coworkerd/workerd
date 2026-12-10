@@ -609,7 +609,8 @@ TestFixture::Response TestFixture::runRequest(
 }
 
 kj::Own<WorkerInterface> TestFixture::makeWorkerEntrypoint(
-    kj::Maybe<Frankenvalue> outboundEnvironment, kj::Maybe<kj::String> entrypointName) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment,
+    kj::Maybe<kj::String> entrypointName) {
   kj::Rc<IoChannelFactory> channelFactory;
   KJ_IF_SOME(factory, ioChannelFactory) {
     channelFactory = factory(*timerChannel);

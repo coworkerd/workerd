@@ -170,7 +170,7 @@ struct TestFixture {
 
   // Constructs the same WorkerEntrypoint wrapper used in production.
   kj::Own<WorkerInterface> makeWorkerEntrypoint(
-      kj::Maybe<Frankenvalue> outboundEnvironment = kj::none,
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none,
       kj::Maybe<kj::String> entrypointName = kj::none);
 
   // Whether the calling thread is inside the startup CPU limit scope (enterStartupJs() or

@@ -143,6 +143,12 @@ kj::String getJsEvents(TestFixture& fixture) {
   return events;
 }
 
+OutboundPolicyEnvironment outboundEnvironment(kj::StringPtr parameters) {
+  return {Frankenvalue::fromJson(kj::str(parameters)),
+    Frankenvalue::fromJson(
+        kj::str(R"({"tenant":"customer","worker":"customer/api","version":"v7"})"))};
+}
+
 KJ_TEST("outbound fetch environments remain invocation-owned across overlapping handlers") {
   constexpr auto source = R"SCRIPT(
     import { WorkerEntrypoint } from "cloudflare:workers";
@@ -189,11 +195,9 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
       KJ_EXPECT(getJsEvents(fixture) == "ordinary:false;");
 
       auto first = fixture.makeWorkerEntrypoint(
-          Frankenvalue::fromJson(kj::str(R"({"customer":"a","params":{"value":"A"}})")),
-          kj::str(name));
+          outboundEnvironment(R"({"customer":"a","params":{"value":"A"}})"), kj::str(name));
       auto second = fixture.makeWorkerEntrypoint(
-          Frankenvalue::fromJson(kj::str(R"({"customer":"b","params":{"value":"B"}})")),
-          kj::str(name));
+          outboundEnvironment(R"({"customer":"b","params":{"value":"B"}})"), kj::str(name));
       auto firstBody = kj::newOneWayPipe();
       auto secondBody = kj::newOneWayPipe();
       TestResponse firstResponse, secondResponse;
@@ -210,6 +214,16 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
       auto started = getJsEvents(fixture);
       KJ_REQUIRE(started.contains("start:a:A;") && started.contains("start:b:B;"), started);
       KJ_EXPECT(!started.contains("end:"), started);
+
+      auto overlappingOrdinary = fixture.makeWorkerEntrypoint();
+      TestResponse overlappingResponse;
+      kj::HttpHeaders ordinaryHeaders(table);
+      overlappingOrdinary
+          ->request(
+              kj::HttpMethod::GET, "https://fixture/", ordinaryHeaders, empty, overlappingResponse)
+          .wait(fixture.getWaitScope());
+      KJ_EXPECT(overlappingResponse.statusCode == 200);
+      KJ_EXPECT(getJsEvents(fixture).endsWith("ordinary:false;"));
 
       firstBody.out->write("x", 1).wait(fixture.getWaitScope());
       firstBody.out = nullptr;
@@ -234,12 +248,24 @@ KJ_TEST("outbound fetch environments remain invocation-owned across overlapping 
       // The target's ordinary binding survives; a policy cannot replace it.
       auto beforeRefusal = getJsEvents(fixture);
       auto collision = fixture.makeWorkerEntrypoint(
-          Frankenvalue::fromJson(kj::str(R"({"BASE":"replacement"})")), kj::str(name));
+          outboundEnvironment(R"({"BASE":"replacement"})"), kj::str(name));
       TestResponse refused;
       collision->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, refused)
           .wait(fixture.getWaitScope());
       KJ_EXPECT(refused.statusCode == 500);
       KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
+
+      for (auto invalid: {"[]"_kj, "null"_kj, "{bad JSON}"_kj,
+             R"({"COWORKERD_OUTBOUND_SOURCE":{"tenant":"forged"}})"_kj}) {
+        auto invalidCall =
+            fixture.makeWorkerEntrypoint(outboundEnvironment(invalid), kj::str(name));
+        TestResponse invalidResponse;
+        invalidCall
+            ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, invalidResponse)
+            .wait(fixture.getWaitScope());
+        KJ_EXPECT(invalidResponse.statusCode == 500);
+        KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
+      }
     }
   }
 }
@@ -468,6 +494,39 @@ class FailingCustomEvent final: public WorkerInterface::CustomEvent {
     return tracing::CustomEventInfo();
   }
 };
+
+KJ_TEST("outbound policy environments refuse every non-fetch event before execution") {
+  TestFixture fixture({.mainModuleSource = R"SCRIPT(
+    globalThis.events = "";
+    export default {
+      fetch() { globalThis.events += "fetch;"; return new Response("OK"); },
+      scheduled() { globalThis.events += "scheduled;"; },
+      test() { globalThis.events += "test;"; },
+    };
+  )SCRIPT"_kj});
+  auto fresh = [&]() { return fixture.makeWorkerEntrypoint(outboundEnvironment("{}")); };
+  auto& wait = fixture.getWaitScope();
+  const auto error = "an outbound policy accepts only fetch events"_kj;
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->prewarm("https://fixture/").wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->runScheduled(kj::UNIX_EPOCH, "*").wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->runAlarm(kj::UNIX_EPOCH, 0).wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->abandonAlarm(kj::UNIX_EPOCH).wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->test().wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->customEvent(kj::heap<FailingCustomEvent>()).wait(wait));
+  capnp::MallocMessageBuilder params, report;
+  KJ_EXPECT_THROW_MESSAGE(error,
+      fresh()
+          ->bench(
+              params.initRoot<bench::BenchParams>(), report.initRoot<bench::BenchReport::Group>())
+          .wait(wait));
+  kj::HttpHeaderTable table;
+  kj::HttpHeaders headers(table);
+  kj::NullStream stream;
+  TestConnectResponse response;
+  KJ_EXPECT_THROW_MESSAGE(
+      error, fresh()->connect("fixture:443", headers, stream, response, {}).wait(wait));
+  KJ_EXPECT(getJsEvents(fixture) == "");
+}
 
 class RecordingObserver final: public RequestObserver, public WorkerInterface {
  public:
