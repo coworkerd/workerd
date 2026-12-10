@@ -8803,7 +8803,10 @@ class EgressWorker final: public WorkerInterface {
   EgressWorker(ThreadState &state, kj::Own<kj::NetworkAddress> address, kj::String identity)
       : state(state),
         address(kj::mv(address)),
-        client(kj::newHttpClient(state.io.provider->getTimer(), *state.headers, *this->address)),
+        client(kj::newHttpClient(state.io.provider->getTimer(),
+            *state.headers,
+            *this->address,
+            {.entropySource = state.entropy})),
         service(kj::newHttpService(*client)),
         identity(kj::mv(identity)) {}
   kj::Promise<void> request(kj::HttpMethod method,

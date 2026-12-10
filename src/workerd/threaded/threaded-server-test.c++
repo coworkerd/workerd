@@ -9721,6 +9721,56 @@ class PackageServer {
   uint calls = 0;
 };
 
+KJ_TEST("outbound egress WebSocket client supplies entropy and relays frames and close") {
+  initializeV8();
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  struct Echo final: kj::HttpService {
+    explicit Echo(ThreadState& state): state(state) {}
+    kj::Promise<void> request(kj::HttpMethod method,
+        kj::StringPtr,
+        const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&,
+        Response& response) override {
+      KJ_EXPECT(method == kj::HttpMethod::GET && headers.isWebSocket());
+      KJ_EXPECT(KJ_ASSERT_NONNULL(headers.get(state.egressSource)) == "fixture-source");
+      KJ_EXPECT(KJ_ASSERT_NONNULL(headers.get(kj::HttpHeaderId::SEC_WEBSOCKET_KEY)).size() > 0);
+      auto socket = response.acceptWebSocket(kj::HttpHeaders(*state.headers));
+      auto message = co_await socket->receive();
+      KJ_ASSERT(message.is<kj::String>());
+      co_await socket->send(message.get<kj::String>());
+      auto ended = co_await socket->receive();
+      KJ_ASSERT(ended.is<kj::WebSocket::Close>());
+      auto& close = ended.get<kj::WebSocket::Close>();
+      KJ_EXPECT(close.code == 1000 && close.reason == "done");
+      co_await socket->close(close.code, close.reason);
+      done.fulfiller->fulfill();
+    }
+    ThreadState& state;
+    kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
+  } echo(state);
+  auto& network = state.io.provider->getNetwork();
+  auto listener = network.parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  kj::HttpServer server(state.io.provider->getTimer(), *state.headers, echo);
+  auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  EgressWorker worker(state, network.parseAddress("127.0.0.1", listener->getPort()).wait(wait),
+      kj::str("fixture-source"));
+  auto client = kj::newHttpClient(worker);
+  auto opened =
+      client->openWebSocket("http://fixture.invalid/", kj::HttpHeaders(*state.headers)).wait(wait);
+  KJ_ASSERT(opened.statusCode == 101);
+  auto socket = kj::mv(opened.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+  socket->send("hello"_kj).wait(wait);
+  auto message = socket->receive().wait(wait);
+  KJ_ASSERT(message.is<kj::String>());
+  KJ_EXPECT(message.get<kj::String>() == "hello");
+  socket->close(1000, "done").wait(wait);
+  auto close = socket->receive().wait(wait);
+  KJ_ASSERT(close.is<kj::WebSocket::Close>());
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  echo.done.promise.wait(wait);
+}
+
 kj::String outboundPolicyField(kj::StringPtr params) {
   return kj::str(R"("outboundPolicy":{"paramsJson":)", jsonText(params),
       R"(,"source":{"tenant":"customer","worker":"customer/api","version":"v7"}},)");
