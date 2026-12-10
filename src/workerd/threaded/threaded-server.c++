@@ -13,6 +13,7 @@
 #include <workerd/api/worker-rpc.h>
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/actor-sqlite.h>
+#include <workerd/io/bundle-fs.h>
 #include <workerd/io/compatibility-date.h>
 #include <workerd/io/features.h>
 #include <workerd/io/io-channels.h>
@@ -7310,7 +7311,10 @@ struct ThreadedServer {
     slot.loadStage = threaded::LoadStage::EVALUATION;
     auto extracted = server::WorkerdApi::extractSource(name, config, flags.asReader(), reporter);
     reporter.requireValid();
-    auto files = newWorkerFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl());
+    // Module names and bodies live in slot.configArena, which outlives slot.worker (the same
+    // invariant buildModuleRegistry() relies on); transpiled ownBody entries are copied by
+    // getBundleDirectory() into File-owned buffers.
+    auto files = newWorkerFileSystem(kj::heap<FsMap>(), getBundleDirectory(extracted));
     auto registry =
         buildModuleRegistry(slot, extracted, flags.asReader(), python, files->getBundleRoot());
     auto compiled = kj::atomicRefcounted<Worker::Script>(kj::mv(isolate), name, extracted,
