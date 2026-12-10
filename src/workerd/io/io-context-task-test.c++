@@ -10,6 +10,41 @@
 namespace workerd {
 namespace {
 
+KJ_TEST("actor outgoing ownership moves from running events to the actor after drain") {
+  TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("outgoing-owner-test"))});
+  auto context = fixture.newIoContext();
+  KJ_EXPECT(context->getRunningActorIoChannelFactory() == kj::none);
+  auto first = fixture.newIncomingRequest(*context);
+  auto* firstChannels = &KJ_ASSERT_NONNULL(context->getRunningActorIoChannelFactory());
+  auto second = fixture.newIncomingRequest(*context);
+  auto* secondChannels = &KJ_ASSERT_NONNULL(context->getRunningActorIoChannelFactory());
+  KJ_EXPECT(firstChannels != secondChannels);
+
+  struct Errors final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& error) override {
+      KJ_FAIL_ASSERT(error);
+    }
+  } errors;
+  kj::TaskSet background(errors);
+  auto pending = kj::newPromiseAndFulfiller<void>();
+  context->addWaitUntil(kj::mv(pending.promise));
+  second->drain(background, kj::mv(second));
+  KJ_EXPECT(&KJ_ASSERT_NONNULL(context->getRunningActorIoChannelFactory()) == firstChannels,
+      "a completed newer event does not replace an event still running");
+  first->drain(background, kj::mv(first));
+  KJ_EXPECT(context->hasCurrentIncomingRequest());
+  KJ_EXPECT(context->getRunningActorIoChannelFactory() == kj::none,
+      "a request retained for background tasks is not a running event");
+  pending.fulfiller->fulfill();
+  background.onEmpty().wait(fixture.getWaitScope());
+  KJ_EXPECT(!context->hasCurrentIncomingRequest());
+
+  auto ordinary = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*ordinary);
+  KJ_EXPECT(ordinary->getRunningActorIoChannelFactory() == kj::none);
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
 struct TaskState final: public kj::Refcounted {
   uint activeTasks = 0;
   uint attempts = 0;

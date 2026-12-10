@@ -1449,6 +1449,12 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
     return *getIncomingRequestForIoChannels().ioChannelFactory;
   }
 
+  // An actor's outgoing operation belongs to its governing event while that
+  // event is running, then to the newest running event. No result means the
+  // actor itself owns the operation. A drained request may still be retained
+  // for timers and tracing, but does not grant a new event lease.
+  kj::Maybe<IoChannelFactory&> getRunningActorIoChannelFactory();
+
   void pumpMessageLoop();
 
  private:

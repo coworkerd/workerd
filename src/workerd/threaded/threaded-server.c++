@@ -9151,12 +9151,27 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   kj::Own<WorkerInterface> startRequest(
       uint channel, SubrequestMetadata metadata, kj::Maybe<Frankenvalue> props) {
     if (channel < IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT) {
-      auto identity =
-          kj::str(server.egressToken.c_str(), " {\"workerId\":", encode(field(input(), "workerId")),
-              ",\"versionId\":", encode(field(input(), "versionId")),
-              ",\"invocationId\":", encode(field(input(), "invocationId")), "}");
+      auto source = addRefToThis();
+      bool actorOwned = false;
+      if (state.durableHome != 0) {
+        auto &context = IoContext::current();
+        KJ_REQUIRE(context.getActor() != kj::none, "durable egress requires an actor context");
+        KJ_IF_SOME(factory, context.getRunningActorIoChannelFactory()) {
+          auto *current = dynamic_cast<Channels *>(&factory);
+          KJ_REQUIRE(current != nullptr && current->slot == slot && &current->state == &state,
+              "actor egress event belongs to a different home");
+          source = current->addRefToThis();
+        } else {
+          actorOwned = true;
+        }
+      }
+      auto identity = kj::str(server.egressToken.c_str(),
+          " {\"workerId\":", encode(field(source->input(), "workerId")),
+          ",\"versionId\":", encode(field(source->input(), "versionId")), ",\"invocationId\":",
+          actorOwned ? kj::str("\"\"") : encode(field(source->input(), "invocationId")),
+          ",\"actorOwned\":", actorOwned ? "true" : "false", "}");
       return newPromisedWorkerInterface(
-          queuedRequest(true, kj::mv(identity)).attach(kj::addRef(*this)));
+          source->queuedRequest(true, kj::mv(identity)).attach(kj::mv(source)));
     }
     auto serviceCount = count(services());
     auto objectCount = count(objects());
