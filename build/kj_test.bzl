@@ -14,6 +14,8 @@ def kj_test(
         target_compatible_with = None,
         generate_all_autogates_variant = True,
         all_autogates_variant_excludes = [],
+        name = None,
+        event_port = "tokio",
         **kwargs):
     """Defines a KJ test as `name@` and, unless generate_all_autogates_variant is False, as
     `name@all-autogates`, which runs with every autogate on but those named, without the
@@ -21,8 +23,15 @@ def kj_test(
 
     Pass generate_all_autogates_variant = False for a test that sets the autogates itself, where
     the second variant would only repeat the first.
+
+    Set name to build another variant of the same source. event_port selects the sole provider
+    of kj::setupAsyncIo(): "tokio" by default, or "native" for KJ's OS event port. Dependencies
+    must not bring in the other provider.
     """
-    test_name = src.removesuffix(".c++")
+    if event_port not in ["tokio", "native"]:
+        fail("event_port must be tokio or native")
+    setup_provider = "//src/workerd/util:setup-async-io" if event_port == "tokio" else "@capnp-cpp//src/kj:kj-async-os"
+    test_name = name if name != None else src.removesuffix(".c++")
     binary_name = test_name + "_binary"
     cc_binary(
         name = binary_name,
@@ -31,10 +40,8 @@ def kj_test(
         deps = [
             "@capnp-cpp//src/kj:kj-test",
             "//build/deps:linkopts_default",
-            # The tokio kj::setupAsyncIo() is linked per BINARY: every test binary links it here, and
-            # no library carries it, so a binary can never end up with two event-loop
-            # implementations in its link.
-            "//src/workerd/util:setup-async-io",
+            # Select the event port per binary, never in a shared library.
+            setup_provider,
         ] + deps,
         linkstatic = CC_TEST_LINKSTATIC,
         data = data,
