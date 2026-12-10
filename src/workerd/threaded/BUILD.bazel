@@ -167,6 +167,16 @@ wd_cc_library(
     deps = THREADED_TEST_DEPS,
 )
 
+wd_cc_library(
+    name = "server-source-native",
+    testonly = True,
+    textual_hdrs = [
+        "threaded-server.c++",
+        "protocol.h",
+    ],
+    deps = THREADED_DEPS,
+)
+
 # The names of the virtual functions that V8's header declares in class PageAllocator, for the
 # test that MemoryBudget's page allocator defines each of them.
 genrule(
@@ -314,6 +324,23 @@ kj_test(
         ":isolate-thread-metadata-for-test",
         ":page-allocator-virtuals",
         ":server-source",
+        "//src/rust/jsg:ffi",
+    ],
+)
+
+kj_test(
+    # The full suite also runs on the shipped executable's native event port.
+    name = "threaded-server-native-test",
+    size = "large",
+    src = "threaded-server-test.c++",
+    event_port = "native",
+    malloc = "//src/workerd/server:malloc",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":backing-store-sites-check",
+        ":isolate-thread-metadata-for-test",
+        ":page-allocator-virtuals",
+        ":server-source-native",
         "//src/rust/jsg:ffi",
     ],
 )
