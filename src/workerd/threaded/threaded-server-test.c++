@@ -9125,6 +9125,33 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   KJ_EXPECT(drain.poll(waitScope), "the nested invocation must not get a new 30-second drain");
 }
 
+KJ_TEST("actor background work outlives the ordinary backstop and settles on actor drain") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  Errors errors;
+  kj::TaskSet tasks(errors);
+  auto completed = kj::newPromiseAndFulfiller<void>();
+  bool released = false;
+  tasks.add(kj::mv(completed.promise).attach(kj::defer([&] { released = true; })));
+  auto settled = settleBackground(clock, tasks, clock.now(), BackgroundLifetime::ACTOR);
+  clock.advanceTo(clock.now() + BACKGROUND_BACKSTOP + kj::SECONDS);
+  KJ_EXPECT(!settled.poll(waitScope) && !released);
+  completed.fulfiller->fulfill();
+  settled.wait(waitScope);
+  KJ_EXPECT(released && tasks.isEmpty());
+
+  // IncomingRequest's actor drain also ends on shutdown or event takeover.
+  auto shutdown = kj::newPromiseAndFulfiller<void>();
+  released = false;
+  tasks.add(kj::mv(shutdown.promise).attach(kj::defer([&] { released = true; })));
+  auto stopped = settleBackground(clock, tasks, clock.now(), BackgroundLifetime::ACTOR);
+  KJ_EXPECT(!stopped.poll(waitScope));
+  shutdown.fulfiller->fulfill();
+  stopped.wait(waitScope);
+  KJ_EXPECT(released && tasks.isEmpty());
+}
+
 KJ_TEST("an invocation drain cancels its own background work and leaves its neighbor") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

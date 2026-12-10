@@ -2624,10 +2624,15 @@ struct Errors final: kj::TaskSet::ErrorHandler {
   }
 };
 
-// The drain limit above normally ends every waitUntil task. After an invocation
-// ends, this backstop cancels only its own background tasks.
-kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks,
-    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now()) {
+enum class BackgroundLifetime { REQUEST, ACTOR };
+
+// Ordinary waitUntil work has a bounded drain. Actor drains instead end when
+// their work finishes, another event takes over, or the actor shuts down.
+kj::Promise<void> settleBackground(kj::Timer &timer,
+    kj::TaskSet &tasks,
+    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now(),
+    BackgroundLifetime lifetime = BackgroundLifetime::REQUEST) {
+  if (lifetime == BackgroundLifetime::ACTOR) return tasks.onEmpty();
   return timer.timeoutAt(threaded::deadlineAfter(BACKGROUND_BACKSTOP, liveNow), tasks.onEmpty())
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
 }
@@ -11053,7 +11058,9 @@ public:
     if (state.stopping) return;
     state.tasks.add(kj::evalLater([work = kj::mv(work)]() mutable {
       auto& timer = work->state.io.provider->getTimer();
-      auto settled = settleBackground(timer, work->background);
+      auto settled = settleBackground(timer, work->background,
+          kj::systemPreciseMonotonicClock().now(),
+          work->state.durableHome == 0 ? BackgroundLifetime::REQUEST : BackgroundLifetime::ACTOR);
       if (work->start->holdAnsweredForTest)
         settled = kj::mv(settled).then([&timer] { return ThreadedServer::holdAnsweredForTest(timer); });
       return kj::mv(settled).attach(kj::mv(work));
