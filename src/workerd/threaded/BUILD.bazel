@@ -14,6 +14,7 @@ THREADED_DEPS = [
     "//src/workerd/api:memory-cache",
     "//src/workerd/io",
     "//src/workerd/io:actor",
+    "//src/workerd/io:bundle-fs",
     "//src/workerd/io:compatibility-date",
     "//src/workerd/io:worker-entrypoint",
     "//src/workerd/jsg",
