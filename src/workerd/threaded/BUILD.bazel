@@ -41,6 +41,13 @@ THREADED_DEPS = [
     "@tcmalloc//tcmalloc:malloc_extension",
 ]
 
+# kj_test supplies the Tokio event port. Its included server source needs the
+# common async interfaces without the native event port linked by the executable.
+THREADED_TEST_DEPS = [dep for dep in THREADED_DEPS if dep != "@capnp-cpp//src/kj:kj-async"] + [
+    "@capnp-cpp//src/kj:kj-async-core",
+    "@capnp-cpp//src/kj:kj-async-io",
+]
+
 wd_cc_library(
     name = "native-web-socket",
     hdrs = ["native-js-value.h", "native-web-socket.h", "native-wire-trace.h"],
@@ -157,7 +164,7 @@ wd_cc_library(
         "threaded-server.c++",
         "protocol.h",
     ],
-    deps = THREADED_DEPS,
+    deps = THREADED_TEST_DEPS,
 )
 
 # The names of the virtual functions that V8's header declares in class PageAllocator, for the

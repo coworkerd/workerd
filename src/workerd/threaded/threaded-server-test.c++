@@ -64,7 +64,8 @@ KJ_TEST("interleaved calls on a loaded stateless isolate retain separate CPU tot
         if (entered.size !== 2) return new Response('calls did not interleave', { status: 500 });
         if (call === 'b') await scheduler.wait(25);
         let result = 13;
-        const iterations = call === 'a' ? 50_000 : 4_000_000;
+        // The long call's work dominates request and compilation overhead even with sanitizers.
+        const iterations = call === 'a' ? 50_000 : 40_000_000;
         for (let i = 0; i < iterations; ++i) result = Math.imul(result ^ i, 1664525) | 0;
         return new Response(String(result));
       },
@@ -8316,6 +8317,9 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
   };
   // The CPU shapes have a 50 ms limit and a 1 GiB heap.
   const ChildLimits cpu{.memoryMiB = 1024, .cpuMs = 50};
+  // JSON memory/range cases need CPU headroom for sanitizer instrumentation.
+  // Their memory limits and outcomes remain independent of the CPU-only shapes.
+  const ChildLimits jsonMemory{.cpuMs = 60000};
   // `raised` only for one isolate: -1 is not checked.
   const Shape shapes[] = {
     {"string"_kj, NEAR_GIB_STRING, 0, Outcome::MEMORY},
@@ -8333,11 +8337,12 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     {"split-many"_kj, SPLIT_TOO_MANY, -1, Outcome::MEMORY_OR_RANGE},
     {"split-chars"_kj, SPLIT_CHARACTERS, -1, Outcome::MEMORY_OR_RANGE},
     {"replace-all"_kj, REPLACE_ALL, -1, Outcome::MEMORY},
-    {"json-mixed"_kj, JSON_MIXED, -1, Outcome::MEMORY_OR_RANGE},
-    {"json-reviver"_kj, JSON_REVIVER, -1, Outcome::MEMORY_OR_RANGE},
-    {"json-properties"_kj, JSON_PROPERTIES, -1, Outcome::RANGE},
-    {"json-properties-reviver"_kj, JSON_PROPERTIES_REVIVER, -1, Outcome::RANGE},
-    {"cpu-json-numbers"_kj, CPU_JSON_NUMBERS, -1, Outcome::CPU, {.memoryMiB = 1024, .cpuMs = 20}, CPU_JSON_NUMBERS_SETUP},
+    {"json-mixed"_kj, JSON_MIXED, -1, Outcome::MEMORY_OR_RANGE, jsonMemory},
+    {"json-reviver"_kj, JSON_REVIVER, -1, Outcome::MEMORY_OR_RANGE, jsonMemory},
+    {"json-properties"_kj, JSON_PROPERTIES, -1, Outcome::RANGE, jsonMemory},
+    {"json-properties-reviver"_kj, JSON_PROPERTIES_REVIVER, -1, Outcome::RANGE, jsonMemory},
+    {"cpu-json-numbers"_kj, CPU_JSON_NUMBERS, -1, Outcome::CPU, {.memoryMiB = 1024, .cpuMs = 20},
+      CPU_JSON_NUMBERS_SETUP},
     {"cpu-json-slow"_kj, CPU_JSON_SLOW, -1, Outcome::CPU, cpu, CPU_JSON_SLOW_SETUP},
     // The 50 ms allowance ends inside parsing at 52-64 ms thread CPU locally.
     // Without parser interruption, parsing this preflattened input alone took
@@ -8345,18 +8350,21 @@ KJ_TEST("child body: simultaneous near-GiB heap allocations, selected by a paren
     // allows four times the CPU budget for scheduler delay but rejects a late interruption
     // at the first callback without using wall time.
     {"cpu-json-reviver"_kj, CPU_JSON_REVIVER, -1, Outcome::CPU,
-        {.memoryMiB = 1024, .cpuMs = 50, .maxCpuMs = 200}, CPU_JSON_SLOW_SETUP},
+      {.memoryMiB = 1024, .cpuMs = 50, .maxCpuMs = 200}, CPU_JSON_SLOW_SETUP},
     {"sort-string"_kj, SORT_STRING, -1, Outcome::MEMORY},
     // The matches' collection takes interrupts: it ends near the limit (about 135 MB), not after the builder's
     // last doubling past 1 GB.
     {"replace-function"_kj, REPLACE_FUNCTION, -1, Outcome::MEMORY, {.maxPeakBytes = 512ull << 20}},
     // About 8.5 s of CPU to collect 2^27 matches: a CPU limit well above it, so that only the RangeError ends it
     // (a busy machine took it past the default 10 s once).
-    {"replace-function-high"_kj, REPLACE_FUNCTION, -1, Outcome::RANGE, {.memoryMiB = 1024, .cpuMs = 60000}},
+    {"replace-function-high"_kj, REPLACE_FUNCTION, -1, Outcome::RANGE,
+      {.memoryMiB = 1024, .cpuMs = 60000}},
     {"match-atom"_kj, MATCH_ATOM, -1, Outcome::MEMORY_OR_RANGE},
     {"sort-string-90m"_kj, SORT_STRING_90M, -1, Outcome::ANY, {.memoryMiB = 1024, .cpuMs = 60000}},
-    {"to-sorted-string-90m"_kj, TO_SORTED_STRING_90M, -1, Outcome::ANY, {.memoryMiB = 1024, .cpuMs = 60000}},
-    {"sort-string-past-largest"_kj, SORT_STRING_PAST_LARGEST, -1, Outcome::RANGE, {.memoryMiB = 2048, .cpuMs = 60000}},
+    {"to-sorted-string-90m"_kj, TO_SORTED_STRING_90M, -1, Outcome::ANY,
+      {.memoryMiB = 1024, .cpuMs = 60000}},
+    {"sort-string-past-largest"_kj, SORT_STRING_PAST_LARGEST, -1, Outcome::RANGE,
+      {.memoryMiB = 2048, .cpuMs = 60000}},
     {"sort-length-range"_kj, SORT_LENGTH_RANGE, -1, Outcome::RANGE},
     {"cpu-sort-length"_kj, CPU_SORT_LENGTH, -1, Outcome::CPU, cpu},
     {"cpu-to-sorted-length"_kj, CPU_TO_SORTED_LENGTH, -1, Outcome::CPU, cpu},
