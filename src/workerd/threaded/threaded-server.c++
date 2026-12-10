@@ -11070,6 +11070,7 @@ struct ExecutionAttemptResources {
   }
   ThreadState& state;
   kj::TaskSet background;
+  BackgroundLifetime backgroundLifetime = BackgroundLifetime::REQUEST;
   kj::Maybe<kj::Function<void()>> settle;
   // Keep the exported lease alive until the ordinary attempt's background
   // tasks and accounting settle. Dropping the last import ends its cancel watch.
@@ -11091,7 +11092,7 @@ public:
       auto& timer = work->state.io.provider->getTimer();
       auto settled = settleBackground(timer, work->background,
           kj::systemPreciseMonotonicClock().now(),
-          work->state.durableHome == 0 ? BackgroundLifetime::REQUEST : BackgroundLifetime::ACTOR);
+          work->backgroundLifetime);
       if (work->start->holdAnsweredForTest)
         settled = kj::mv(settled).then([&timer] { return ThreadedServer::holdAnsweredForTest(timer); });
       return kj::mv(settled).attach(kj::mv(work));
@@ -11269,6 +11270,8 @@ public:
           "native durable route names a different attempt");
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
+      // Platform database sessions keep their existing background bound.
+      if (!database) work->backgroundLifetime = BackgroundLifetime::ACTOR;
       const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
       const bool alarm = field(input, "durableAlarm").isObject();
       const auto budgetTicket = params.getBudgetTicket();
