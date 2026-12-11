@@ -10,6 +10,52 @@
 namespace workerd {
 namespace {
 
+KJ_TEST("answered actor work retains its governing event and ignores another running event") {
+  IoContext::IncomingRequest* governing = nullptr;
+  TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("outgoing-owner-test")),
+    .actorEventRequest = kj::Function<kj::Maybe<IoContext::IncomingRequest&>()>(
+        [&]() -> kj::Maybe<IoContext::IncomingRequest&> {
+    if (governing != nullptr) return *governing;
+    return kj::none;
+  })});
+  auto context = fixture.newIoContext();
+  KJ_EXPECT(context->getActorOutgoingContext().event == kj::none);
+  KJ_EXPECT(context->getActorOutgoingContext().actorOwned);
+  auto first = fixture.newIncomingRequest(*context);
+  governing = first.get();
+  auto* firstChannels = &KJ_ASSERT_NONNULL(context->getActorOutgoingContext().event);
+  KJ_EXPECT(!context->getActorOutgoingContext().actorOwned);
+  auto second = fixture.newIncomingRequest(*context);
+  governing = second.get();
+  auto* secondChannels = &KJ_ASSERT_NONNULL(context->getActorOutgoingContext().event);
+  KJ_EXPECT(firstChannels != secondChannels);
+
+  struct Errors final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& error) override {
+      KJ_FAIL_ASSERT(error);
+    }
+  } errors;
+  kj::TaskSet background(errors);
+  auto pending = kj::newPromiseAndFulfiller<void>();
+  context->addWaitUntil(kj::mv(pending.promise));
+  governing = second.get();
+  second->drain(background, kj::mv(second));
+  const auto answered = context->getActorOutgoingContext();
+  KJ_EXPECT(answered.actorOwned && &KJ_ASSERT_NONNULL(answered.event) == secondChannels,
+      "an answered event keeps its own identity while another event is running");
+  governing = first.get();
+  KJ_EXPECT(!context->getActorOutgoingContext().actorOwned);
+  KJ_EXPECT(&KJ_ASSERT_NONNULL(context->getActorOutgoingContext().event) == firstChannels);
+  governing = nullptr;
+  KJ_EXPECT(context->getActorOutgoingContext().event == kj::none);
+  KJ_EXPECT(context->getActorOutgoingContext().actorOwned,
+      "work without a governing event cannot borrow a running event");
+  first->drain(background, kj::mv(first));
+  pending.fulfiller->fulfill();
+  background.onEmpty().wait(fixture.getWaitScope());
+  KJ_EXPECT(!context->hasCurrentIncomingRequest());
+}
+
 struct TaskState final: public kj::Refcounted {
   uint activeTasks = 0;
   uint attempts = 0;

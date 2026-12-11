@@ -6,6 +6,7 @@
 
 #include <workerd/io/bench.capnp.h>
 #include <workerd/io/legacy-hibernation-manager.h>
+#include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/util.h>
 #include <workerd/tests/test-fixture.h>
 #include <workerd/util/exception.h>
@@ -141,6 +142,197 @@ kj::String getJsEvents(TestFixture& fixture) {
     });
   });
   return events;
+}
+
+OutboundPolicyEnvironment outboundEnvironment(kj::StringPtr parameters) {
+  return {Frankenvalue::fromJson(kj::str(parameters)),
+    Frankenvalue::fromJson(
+        kj::str(R"({"tenant":"customer","worker":"customer/api","version":"v7"})"))};
+}
+
+KJ_TEST("outbound fetch environments remain invocation-owned across overlapping handlers") {
+  constexpr auto source = R"SCRIPT(
+    import { WorkerEntrypoint } from "cloudflare:workers";
+    globalThis.events = "";
+    let ordinaryEnv;
+    async function handle(request, env) {
+      if (!env.customer) {
+        ordinaryEnv = env;
+        env.BASE = "binding";
+        globalThis.events += "ordinary:" + ("customer" in env) + ";";
+        return new Response("ordinary");
+      }
+      const before = env.customer + ":" + env.params.value;
+      if (env.BASE !== "binding" || "customer" in ordinaryEnv) throw new Error("shared env changed");
+      globalThis.events += "start:" + before + ";";
+      await request.text();
+      const after = env.customer + ":" + env.params.value;
+      globalThis.events += "end:" + after + ";";
+      if (before !== after) throw new Error("another invocation replaced the environment");
+      env.params.value = "mutated";
+      return new Response(after);
+    }
+    export default { fetch: handle };
+    export class Policy extends WorkerEntrypoint {
+      fetch(request) { return handle(request, this.env); }
+    }
+  )SCRIPT"_kj;
+
+  for (bool reuseContext: {false, true}) {
+    for (auto name: {"default"_kj, "Policy"_kj}) {
+      KJ_CONTEXT(reuseContext, name);
+      capnp::MallocMessageBuilder arena;
+      auto flags = arena.initRoot<CompatibilityFlags>();
+      flags.setReuseCtxAcrossNonclassEvents(reuseContext);
+      TestFixture fixture({.featureFlags = flags.asReader(), .mainModuleSource = source});
+      kj::HttpHeaderTable table;
+      kj::HttpHeaders headers(table);
+      kj::NullStream empty;
+      auto ordinary = fixture.makeWorkerEntrypoint();
+      TestResponse ordinaryResponse;
+      ordinary->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, ordinaryResponse)
+          .wait(fixture.getWaitScope());
+      KJ_REQUIRE(ordinaryResponse.statusCode == 200);
+      KJ_EXPECT(getJsEvents(fixture) == "ordinary:false;");
+
+      auto first = fixture.makeWorkerEntrypoint(
+          outboundEnvironment(R"({"customer":"a","params":{"value":"A"}})"), kj::str(name));
+      auto second = fixture.makeWorkerEntrypoint(
+          outboundEnvironment(R"({"customer":"b","params":{"value":"B"}})"), kj::str(name));
+      auto firstBody = kj::newOneWayPipe();
+      auto secondBody = kj::newOneWayPipe();
+      TestResponse firstResponse, secondResponse;
+      headers.set(kj::HttpHeaderId::CONTENT_LENGTH, "1");
+      auto firstCall = first
+                           ->request(kj::HttpMethod::POST, "https://fixture/", headers,
+                               *firstBody.in, firstResponse)
+                           .eagerlyEvaluate(nullptr);
+      auto secondCall = second
+                            ->request(kj::HttpMethod::POST, "https://fixture/", headers,
+                                *secondBody.in, secondResponse)
+                            .eagerlyEvaluate(nullptr);
+      fixture.pollEventLoop();
+      auto started = getJsEvents(fixture);
+      KJ_REQUIRE(started.contains("start:a:A;") && started.contains("start:b:B;"), started);
+      KJ_EXPECT(!started.contains("end:"), started);
+
+      auto overlappingOrdinary = fixture.makeWorkerEntrypoint();
+      TestResponse overlappingResponse;
+      kj::HttpHeaders ordinaryHeaders(table);
+      overlappingOrdinary
+          ->request(
+              kj::HttpMethod::GET, "https://fixture/", ordinaryHeaders, empty, overlappingResponse)
+          .wait(fixture.getWaitScope());
+      KJ_EXPECT(overlappingResponse.statusCode == 200);
+      KJ_EXPECT(getJsEvents(fixture).endsWith("ordinary:false;"));
+
+      firstBody.out->write("x"_kj.asBytes()).wait(fixture.getWaitScope());
+      firstBody.out = nullptr;
+      firstCall.wait(fixture.getWaitScope());
+      KJ_REQUIRE(firstResponse.statusCode == 200);
+      KJ_EXPECT(!getJsEvents(fixture).contains("end:b:"));
+      secondBody.out->write("y"_kj.asBytes()).wait(fixture.getWaitScope());
+      secondBody.out = nullptr;
+      secondCall.wait(fixture.getWaitScope());
+      KJ_REQUIRE(secondResponse.statusCode == 200);
+      auto completed = getJsEvents(fixture);
+      KJ_EXPECT(completed.contains("end:a:A;") && completed.contains("end:b:B;"), completed);
+
+      auto plain = fixture.makeWorkerEntrypoint();
+      TestResponse plainResponse;
+      headers.unset(kj::HttpHeaderId::CONTENT_LENGTH);
+      plain->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, plainResponse)
+          .wait(fixture.getWaitScope());
+      KJ_EXPECT(plainResponse.statusCode == 200);
+      KJ_EXPECT(getJsEvents(fixture).endsWith("ordinary:false;"));
+
+      // The target's ordinary binding survives; a policy cannot replace it.
+      auto beforeRefusal = getJsEvents(fixture);
+      auto collision = fixture.makeWorkerEntrypoint(
+          outboundEnvironment(R"({"BASE":"replacement"})"), kj::str(name));
+      TestResponse refused;
+      {
+        KJ_EXPECT_LOG(ERROR, "outbound environment collides with an existing binding");
+        collision->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, refused)
+            .wait(fixture.getWaitScope());
+      }
+      KJ_EXPECT(refused.statusCode == 500);
+      KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
+
+      for (auto invalid: {"[]"_kj, "null"_kj, "{bad JSON}"_kj,
+             R"({"COWORKERD_OUTBOUND_SOURCE":{"tenant":"forged"}})"_kj}) {
+        auto invalidCall =
+            fixture.makeWorkerEntrypoint(outboundEnvironment(invalid), kj::str(name));
+        TestResponse invalidResponse;
+        auto invoke = [&]() {
+          invalidCall
+              ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, invalidResponse)
+              .wait(fixture.getWaitScope());
+        };
+        if (invalid == "{bad JSON}") {
+          invoke();
+        } else {
+          KJ_EXPECT_LOG(ERROR,
+              invalid.startsWith("{") ? "outbound parameters contain the reserved source binding"
+                                      : "outbound environment must be an object");
+          invoke();
+        }
+        KJ_EXPECT(invalidResponse.statusCode == 500);
+        KJ_EXPECT(getJsEvents(fixture) == beforeRefusal);
+      }
+    }
+  }
+}
+
+KJ_TEST("outbound environment refusal carries a native code distinct from handler errors") {
+  TestFixture fixture({.mainModuleSource = R"SCRIPT(
+    globalThis.events = "";
+    export default {
+      fetch(request, env) {
+        if (!env.customer) { env.BASE = "binding"; return new Response("ordinary"); }
+        globalThis.events += "handler;";
+        throw Object.assign(new Error("OUTBOUND_UNAVAILABLE"), {code: "OUTBOUND_UNAVAILABLE"});
+      }
+    };
+  )SCRIPT"_kj});
+  kj::HttpHeaderTable table;
+  kj::HttpHeaders headers(table);
+  kj::NullStream empty;
+  TestResponse ordinaryResponse;
+  fixture.makeWorkerEntrypoint()
+      ->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, ordinaryResponse)
+      .wait(fixture.getWaitScope());
+  KJ_REQUIRE(ordinaryResponse.statusCode == 200);
+
+  for (bool collision: {true, false}) {
+    auto entrypoint = fixture.makeWorkerEntrypoint(
+        outboundEnvironment(collision ? R"({"BASE":"replacement"})"_kj : R"({"customer":"a"})"_kj),
+        kj::none, TestFixture::ExceptionMode::TUNNEL);
+    TestResponse response;
+    bool caught = false;
+    auto invoke = [&]() {
+      try {
+        entrypoint->request(kj::HttpMethod::GET, "https://fixture/", headers, empty, response)
+            .wait(fixture.getWaitScope());
+      } catch (const kj::Exception& error) {
+        caught = true;
+        auto code = error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID);
+        if (collision) {
+          KJ_EXPECT(kj::str(KJ_ASSERT_NONNULL(code).asChars()) == "OUTBOUND_UNAVAILABLE");
+        } else {
+          KJ_EXPECT(code == kj::none);
+        }
+      }
+    };
+    if (collision) {
+      KJ_EXPECT_LOG(ERROR, "outbound environment collides with an existing binding");
+      invoke();
+    } else {
+      invoke();
+    }
+    KJ_EXPECT(caught);
+    KJ_EXPECT(getJsEvents(fixture) == (collision ? "" : "handler;"));
+  }
 }
 
 // Records whether the claim follows delivery, and the script's events when the claim fires.
@@ -367,6 +559,39 @@ class FailingCustomEvent final: public WorkerInterface::CustomEvent {
     return tracing::CustomEventInfo();
   }
 };
+
+KJ_TEST("outbound policy environments refuse every non-fetch event before execution") {
+  TestFixture fixture({.mainModuleSource = R"SCRIPT(
+    globalThis.events = "";
+    export default {
+      fetch() { globalThis.events += "fetch;"; return new Response("OK"); },
+      scheduled() { globalThis.events += "scheduled;"; },
+      test() { globalThis.events += "test;"; },
+    };
+  )SCRIPT"_kj});
+  auto fresh = [&]() { return fixture.makeWorkerEntrypoint(outboundEnvironment("{}")); };
+  auto& wait = fixture.getWaitScope();
+  const auto error = "an outbound policy accepts only fetch events"_kj;
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->prewarm("https://fixture/").wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->runScheduled(kj::UNIX_EPOCH, "*").wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->runAlarm(kj::UNIX_EPOCH, 0).wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->abandonAlarm(kj::UNIX_EPOCH).wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->test().wait(wait));
+  KJ_EXPECT_THROW_MESSAGE(error, fresh()->customEvent(kj::heap<FailingCustomEvent>()).wait(wait));
+  capnp::MallocMessageBuilder params, report;
+  KJ_EXPECT_THROW_MESSAGE(error,
+      fresh()
+          ->bench(
+              params.initRoot<bench::BenchParams>(), report.initRoot<bench::BenchReport::Group>())
+          .wait(wait));
+  kj::HttpHeaderTable table;
+  kj::HttpHeaders headers(table);
+  kj::NullStream stream;
+  TestConnectResponse response;
+  KJ_EXPECT_THROW_MESSAGE(
+      error, fresh()->connect("fixture:443", headers, stream, response, {}).wait(wait));
+  KJ_EXPECT(getJsEvents(fixture) == "");
+}
 
 class RecordingObserver final: public RequestObserver, public WorkerInterface {
  public:

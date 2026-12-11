@@ -44,6 +44,13 @@ class V8Inspector;
 
 namespace workerd {
 
+// Owned JSON values for a single outbound-policy fetch. The node validates the attachment;
+// the isolate checks its object shape, reserved source name and binding collisions.
+struct OutboundPolicyEnvironment {
+  Frankenvalue parameters;
+  Frankenvalue source;
+};
+
 WD_STRONG_BOOL(StructuredLogging);
 WD_STRONG_BOOL(ProcessStdioPrefixed);
 
@@ -914,13 +921,17 @@ class Worker::Lock {
   // Workflows engine via dynamic dispatch) rather than baked into the pipeline at config time. When
   // true, a missing entrypoint is surfaced as a JSG TypeError to the caller rather than being
   // logged as an internal error, since the mismatch is attributable to user configuration.
+  // `outboundEnvironment` is supplied only for an outbound-policy invocation. Its own properties
+  // are added to a fresh shallow copy of the Worker's env, without replacing existing bindings.
+  // Neither the cached handler nor the module-global env receives these invocation values.
   kj::Maybe<kj::Own<api::ExportedHandler>> getExportedHandler(
       kj::Maybe<kj::StringPtr> entrypointName,
       kj::Maybe<VersionInfo> versionInfo,
       Frankenvalue props,
       kj::Maybe<Worker::Actor&> actor,
       kj::Maybe<IncomingRequestAccess> access,
-      bool isDynamicDispatch = false);
+      bool isDynamicDispatch = false,
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none);
 
   // Get the C++ object representing the global scope.
   api::ServiceWorkerGlobalScope& getGlobalScope();

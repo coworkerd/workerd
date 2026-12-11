@@ -1449,6 +1449,15 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
     return *getIncomingRequestForIoChannels().ioChannelFactory;
   }
 
+  struct ActorOutgoingContext {
+    kj::Maybe<IoChannelFactory&> event;
+    bool actorOwned = true;
+  };
+  // Keep the async context's governing event for budget accounting. Once that
+  // event is answered, the actor owns the operation's deadline and cancellation.
+  // A newer unrelated request never takes it over.
+  ActorOutgoingContext getActorOutgoingContext();
+
   void pumpMessageLoop();
 
  private:

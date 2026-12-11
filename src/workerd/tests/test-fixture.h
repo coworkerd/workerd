@@ -86,6 +86,8 @@ struct TestFixture {
         waitUntilTaskTrackerFactory;
     // If set, incremented whenever the fixture's limit enforcer checks a new subrequest.
     kj::Maybe<uint&> checkedSubrequestCount;
+    // If set, selects the incoming request governing the current actor work.
+    kj::Maybe<kj::Function<kj::Maybe<IoContext::IncomingRequest&>()>> actorEventRequest;
     // If set, the fixture's limit enforcer delegates tryReserveActorCallReplayMemory() to this.
     // Otherwise it refuses every reservation.
     kj::Maybe<ActorCallReplayMemoryReserver> actorCallReplayMemoryReserver;
@@ -168,8 +170,13 @@ struct TestFixture {
   // Performs HTTP request on the default module handler, and waits for full response.
   Response runRequest(kj::HttpMethod method, kj::StringPtr url, kj::StringPtr body);
 
+  enum class ExceptionMode { REPORT, TUNNEL };
+
   // Constructs the same WorkerEntrypoint wrapper used in production.
-  kj::Own<WorkerInterface> makeWorkerEntrypoint();
+  kj::Own<WorkerInterface> makeWorkerEntrypoint(
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment = kj::none,
+      kj::Maybe<kj::String> entrypointName = kj::none,
+      ExceptionMode exceptions = ExceptionMode::REPORT);
 
   // Whether the calling thread is inside the startup CPU limit scope (enterStartupJs() or
   // enterStartupPython()) of a fixture's isolate.
@@ -362,6 +369,7 @@ struct TestFixture {
   kj::Maybe<kj::Function<kj::Own<Worker::Actor::WaitUntilTaskTracker>()>>
       waitUntilTaskTrackerFactory;
   kj::Maybe<uint&> checkedSubrequestCount;
+  kj::Maybe<kj::Function<kj::Maybe<IoContext::IncomingRequest&>()>> actorEventRequest;
   kj::Maybe<ActorCallReplayMemoryReserver> actorCallReplayMemoryReserver;
   kj::Maybe<EventOutcome> limitsExceeded;
   kj::Maybe<EventOutcome> limitsExceededOnLeavingJs;

@@ -2624,10 +2624,15 @@ struct Errors final: kj::TaskSet::ErrorHandler {
   }
 };
 
-// The drain limit above normally ends every waitUntil task. After an invocation
-// ends, this backstop cancels only its own background tasks.
-kj::Promise<void> settleBackground(kj::Timer &timer, kj::TaskSet &tasks,
-    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now()) {
+enum class BackgroundLifetime { REQUEST, ACTOR };
+
+// Ordinary waitUntil work has a bounded drain. Actor drains instead end when
+// their work finishes, another event takes over, or the actor shuts down.
+kj::Promise<void> settleBackground(kj::Timer &timer,
+    kj::TaskSet &tasks,
+    kj::TimePoint liveNow = kj::systemPreciseMonotonicClock().now(),
+    BackgroundLifetime lifetime = BackgroundLifetime::REQUEST) {
+  if (lifetime == BackgroundLifetime::ACTOR) return tasks.onEmpty();
   return timer.timeoutAt(threaded::deadlineAfter(BACKGROUND_BACKSTOP, liveNow), tasks.onEmpty())
       .catch_([&tasks](kj::Exception &&) { tasks.clear(); });
 }
@@ -5253,6 +5258,24 @@ struct ThreadedServer {
         root->second.idle->eventFinished(now);
       }
     }
+  }
+
+  void detachDurableForeground(ThreadState &state,
+      server::DurableAdmission::Ticket ticket,
+      std::optional<server::DurableAdmission::Resources> &foreground,
+      server::DurableIdleLifecycle::Time now = durableIdleNow()) {
+    if (foreground) return;
+    auto root = state.durableRoots.find(ticket.tree);
+    if (root == state.durableRoots.end() || root->second.resetting || root->second.closeRequested)
+      return;
+    std::lock_guard lock(durableRoutingMutex);
+    foreground = durableAdmission->detachForeground(ticket, state.durableHome);
+    if (!foreground) return;
+    durableRetainedAttemptBytes += foreground->memory;
+    root->second.idle->eventFinished(now);
+    wakeDurableTree(ticket.tree);
+    if (settlingPlacements.contains(state.durableHome))
+      wake(durableHomes.at(state.durableHome)->wake);
   }
 
   static kj::Promise<void> holdAnsweredForTest(kj::Timer& timer) {
@@ -8226,7 +8249,17 @@ class DurableSocketHttp final: public kj::HttpService {
     co_await manager.dispatchNodeSocket(*entry, kj::mv(event.socketId), event.position,
         event.lastAutoResponse, kj::mv(KJ_ASSERT_NONNULL(params)));
     co_await event.actor->getOutputGate().wait(nullptr);
+    answer(response, headers, execution.get());
+  }
+
+  static void answer(
+      Response &response, const kj::HttpHeaderTable &headers, ExecutionStart *execution) {
     response.send(204, "No Content", kj::HttpHeaders(headers), uint64_t{0});
+    if (execution) {
+      KJ_IF_SOME(detach, execution->detachDurableForeground) {
+        detach();
+      }
+    }
   }
 
  private:
@@ -8803,7 +8836,10 @@ class EgressWorker final: public WorkerInterface {
   EgressWorker(ThreadState &state, kj::Own<kj::NetworkAddress> address, kj::String identity)
       : state(state),
         address(kj::mv(address)),
-        client(kj::newHttpClient(state.io.provider->getTimer(), *state.headers, *this->address)),
+        client(kj::newHttpClient(state.io.provider->getTimer(),
+            *state.headers,
+            *this->address,
+            {.entropySource = state.entropy})),
         service(kj::newHttpService(*client)),
         identity(kj::mv(identity)) {}
   kj::Promise<void> request(kj::HttpMethod method,
@@ -9000,6 +9036,16 @@ class LocalActorClass final: public IoChannelFactory::ActorClassChannel {
   Frankenvalue props;
 };
 
+// Channels retain the invocation descriptor for nested calls and tracing. The
+// environment has its own owner; retain neither its text nor its decoded copy
+// here. Preserve every other field's wire spelling, including exact deadlines.
+kj::String withoutOutboundPolicy(kj::StringPtr input) {
+  auto raw = std::string_view(input.begin(), input.size());
+  auto policy = threaded::rawField(raw, "outboundPolicy");
+  auto begin = static_cast<size_t>(policy.data() - raw.data());
+  return kj::str(input.slice(0, begin), "null", input.slice(begin + policy.size()));
+}
+
 struct Channels final: IoChannelFactory, InvocationLogBuffer {
   Channels(
       ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input)
@@ -9138,12 +9184,30 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   kj::Own<WorkerInterface> startRequest(
       uint channel, SubrequestMetadata metadata, kj::Maybe<Frankenvalue> props) {
     if (channel < IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT) {
-      auto identity =
-          kj::str(server.egressToken.c_str(), " {\"workerId\":", encode(field(input(), "workerId")),
-              ",\"versionId\":", encode(field(input(), "versionId")),
-              ",\"invocationId\":", encode(field(input(), "invocationId")), "}");
+      auto source = addRefToThis();
+      bool actorOwned = false;
+      bool hasEvent = true;
+      if (state.durableHome != 0) {
+        auto &context = IoContext::current();
+        KJ_REQUIRE(context.getActor() != kj::none, "durable egress requires an actor context");
+        const auto outgoing = context.getActorOutgoingContext();
+        actorOwned = outgoing.actorOwned;
+        hasEvent = false;
+        KJ_IF_SOME(factory, outgoing.event) {
+          auto *current = dynamic_cast<Channels *>(&factory);
+          KJ_REQUIRE(current != nullptr && current->slot == slot && &current->state == &state,
+              "actor egress event belongs to a different home");
+          source = current->addRefToThis();
+          hasEvent = true;
+        }
+      }
+      auto identity = kj::str(server.egressToken.c_str(),
+          " {\"workerId\":", encode(field(source->input(), "workerId")),
+          ",\"versionId\":", encode(field(source->input(), "versionId")), ",\"invocationId\":",
+          hasEvent ? encode(field(source->input(), "invocationId")) : kj::str("\"\""),
+          ",\"actorOwned\":", actorOwned ? "true" : "false", "}");
       return newPromisedWorkerInterface(
-          queuedRequest(true, kj::mv(identity)).attach(kj::addRef(*this)));
+          source->queuedRequest(true, kj::mv(identity)).attach(kj::mv(source)));
     }
     auto serviceCount = count(services());
     auto objectCount = count(objects());
@@ -9555,6 +9619,34 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
   return kj::refcounted<RequestObserver>();
 }
 
+// The admitting node supplies this descriptor only for a policy invocation. The source object
+// is environment data, not authority: the node retains the outbound role and accounting owner
+// with the invocation lease, independently of any properties the Worker changes in its env.
+kj::Maybe<OutboundPolicyEnvironment> readOutboundPolicyEnvironment(Json::Reader input) {
+  auto policy = field(input, "outboundPolicy");
+  if (policy.isNull()) return kj::none;
+  KJ_REQUIRE(policy.isObject(), "outboundPolicy must be an object");
+  auto params = text(policy, "paramsJson");
+  KJ_REQUIRE(params.size() <= 64 * 1024, "outbound parameters exceed 64 KiB");
+  auto source = field(policy, "source");
+  KJ_REQUIRE(source.isObject(), "outbound source must be an object");
+  auto tenant = text(source, "tenant");
+  auto worker = text(source, "worker");
+  auto version = text(source, "version");
+  for (auto value: {tenant.asPtr(), worker.asPtr(), version.asPtr()}) {
+    KJ_REQUIRE(value.size() > 0 && memchr(value.begin(), 0, value.size()) == nullptr,
+        "invalid outbound source identity");
+  }
+  KJ_REQUIRE(tenant.size() <= 63 && worker.size() <= 319 && version.size() <= 255 &&
+          worker.startsWith(kj::str(tenant, "/")) && worker.size() > tenant.size() + 1,
+      "invalid outbound source identity");
+  auto metadata = kj::str("{\"tenant\":", encode(field(source, "tenant")),
+      ",\"worker\":", encode(field(source, "worker")),
+      ",\"version\":", encode(field(source, "version")), "}");
+  return OutboundPolicyEnvironment{
+    Frankenvalue::fromJson(kj::mv(params)), Frankenvalue::fromJson(kj::mv(metadata))};
+}
+
 PreparedInvocation prepareInvocation(ThreadState &state,
     kj::TaskSet& background,
     ThreadedServer &server,
@@ -9569,6 +9661,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
     kj::Maybe<kj::StringPtr> localActorClass = kj::none,
     std::shared_ptr<SqlExecutionBudget> sqlDeadline = {}) {
+  auto outboundEnvironment = readOutboundPolicyEnvironment(input);
   if (!preparation) preparation = server.prepareSlot(slot);
   auto invocation = kj::refcounted<InvocationState>(slot, std::move(tenant));
   invocation->measurement.preparation = std::move(preparation);
@@ -9590,7 +9683,12 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   KJ_IF_SOME(name, localActorClass) {
     entrypoint.assign(name.begin(), name.size());
   }
-  auto channels = kj::rc<Channels>(state, server, slot, raw);
+  auto channels = [&]() {
+    if (outboundEnvironment != kj::none) {
+      return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw));
+    }
+    return kj::rc<Channels>(state, server, slot, raw);
+  }();
   channels->budgetLifetime = budgetLifetime;
   auto tracer = kj::rc<TenantTracer>(channels.addRef());
   auto identity = kj::str("\"workerId\":", encode(field(input, "workerId")),
@@ -9616,7 +9714,9 @@ PreparedInvocation prepareInvocation(ThreadState &state,
           ? kj::Maybe<kj::String>(kj::none)
           : kj::Maybe<kj::String>(kj::str(entrypoint.c_str())),
       kj::mv(props), kj::mv(actor), kj::mv(limits), kj::addRef(*invocation), kj::mv(channels),
-      kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none);
+      kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none, kj::none,
+      IsDynamicDispatch::NO, kj::none, kj::none, Persistent::NO, kj::none,
+      kj::mv(outboundEnvironment));
   return {kj::mv(entry), kj::mv(invocation)};
 }
 
@@ -10970,6 +11070,7 @@ struct ExecutionAttemptResources {
   }
   ThreadState& state;
   kj::TaskSet background;
+  BackgroundLifetime backgroundLifetime = BackgroundLifetime::REQUEST;
   kj::Maybe<kj::Function<void()>> settle;
   // Keep the exported lease alive until the ordinary attempt's background
   // tasks and accounting settle. Dropping the last import ends its cancel watch.
@@ -10989,7 +11090,9 @@ public:
     if (state.stopping) return;
     state.tasks.add(kj::evalLater([work = kj::mv(work)]() mutable {
       auto& timer = work->state.io.provider->getTimer();
-      auto settled = settleBackground(timer, work->background);
+      auto settled = settleBackground(timer, work->background,
+          kj::systemPreciseMonotonicClock().now(),
+          work->backgroundLifetime);
       if (work->start->holdAnsweredForTest)
         settled = kj::mv(settled).then([&timer] { return ThreadedServer::holdAnsweredForTest(timer); });
       return kj::mv(settled).attach(kj::mv(work));
@@ -11167,6 +11270,8 @@ public:
           "native durable route names a different attempt");
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
+      // Platform database sessions keep their existing background bound.
+      if (!database) work->backgroundLifetime = BackgroundLifetime::ACTOR;
       const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
       const bool alarm = field(input, "durableAlarm").isObject();
       const auto budgetTicket = params.getBudgetTicket();
@@ -11422,21 +11527,11 @@ public:
       releaseHome();
       const auto ticket = *reserved;
       std::shared_ptr<std::optional<Admission::Resources>> foreground;
-      if (!database && !alarm && !field(input, "durableSocket").isObject()) {
+      if (!database && !alarm) {
         foreground = std::make_shared<std::optional<Admission::Resources>>();
-        record->start->detachDurableForeground = kj::Function<void()>(
-            [&server = server, &state = state, ticket, foreground] {
-          if (*foreground) return;
-          auto root = state.durableRoots.find(ticket.tree);
-          if (root == state.durableRoots.end() || root->second.resetting || root->second.closeRequested) return;
-          std::lock_guard lock(server.durableRoutingMutex);
-          *foreground = server.durableAdmission->detachForeground(ticket, state.durableHome);
-          if (!*foreground) return;
-          server.durableRetainedAttemptBytes += (**foreground).memory;
-          root->second.idle->eventFinished(durableIdleNow());
-          server.wakeDurableTree(ticket.tree);
-          if (server.settlingPlacements.contains(state.durableHome))
-            server.wake(server.durableHomes.at(state.durableHome)->wake);
+        record->start->detachDurableForeground =
+            kj::Function<void()>([&server = server, &state = state, ticket, foreground] {
+          server.detachDurableForeground(state, ticket, *foreground);
         });
       }
       work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database, foreground] {

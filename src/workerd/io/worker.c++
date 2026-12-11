@@ -27,6 +27,7 @@
 #include <workerd/io/worker-source-stats.h>
 #include <workerd/io/worker.h>
 #include <workerd/jsg/async-context.h>
+#include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/inspector.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
@@ -2948,13 +2949,24 @@ static inline kj::Own<T> fakeOwn(T& ref) {
   return kj::Own<T>(&ref, kj::NullDisposer::instance);
 }
 
+// This detail is produced before selecting or entering the policy handler. A
+// JavaScript exception's message or `code` property is not this native detail.
+[[noreturn]] static void rejectOutboundEnvironment(kj::StringPtr reason) {
+  kj::throwFatalException(
+      jsg::tagCoworkerdRpcError(KJ_EXCEPTION(FAILED, reason), "OUTBOUND_UNAVAILABLE"));
+}
+
 kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     kj::Maybe<kj::StringPtr> name,
     kj::Maybe<VersionInfo> versionInfo,
     Frankenvalue props,
     kj::Maybe<Worker::Actor&> actor,
     kj::Maybe<IncomingRequestAccess> access,
-    bool isDynamicDispatch) {
+    bool isDynamicDispatch,
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
+  if (actor != kj::none && outboundEnvironment != kj::none) {
+    rejectOutboundEnvironment("an outbound policy must be a stateless entrypoint");
+  }
   KJ_IF_SOME(a, actor) {
     KJ_IF_SOME(h, a.getHandler()) {
       return fakeOwn(h);
@@ -2964,6 +2976,42 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
   kj::StringPtr n = name.orDefault("default"_kj);
   auto& ioctx = IoContext::current();
 
+  kj::Maybe<jsg::Value> invocationEnv;
+  KJ_IF_SOME(overlay, outboundEnvironment) {
+    jsg::Lock& js = *this;
+    auto base = KJ_ASSERT_NONNULL(worker.impl->env).getHandle(js);
+    KJ_ASSERT(base->IsObject());
+    auto target = jsg::JsObject(base.As<v8::Object>()->Clone());
+    auto value = overlay.parameters.toJs(js);
+    auto object = value.tryCast<jsg::JsObject>();
+    if (value.isArray() || object == kj::none) {
+      rejectOutboundEnvironment("outbound environment must be an object");
+    }
+    auto source = KJ_ASSERT_NONNULL(object);
+    auto sourceName = js.str("COWORKERD_OUTBOUND_SOURCE"_kj);
+    if (source.has(js, sourceName, jsg::JsObject::HasOption::OWN)) {
+      rejectOutboundEnvironment("outbound parameters contain the reserved source binding");
+    }
+    source.createDataProperty(js, sourceName, overlay.source.toJs(js));
+    auto keys = source.getPropertyNames(js, jsg::KeyCollectionFilter::OWN_ONLY,
+        jsg::PropertyFilter::ONLY_ENUMERABLE, jsg::IndexFilter::INCLUDE_INDICES);
+    for (auto i: kj::zeroTo(keys.size())) {
+      auto key = keys.get(js, i);
+      if (target.has(js, key, jsg::JsObject::HasOption::OWN)) {
+        rejectOutboundEnvironment("outbound environment collides with an existing binding");
+      }
+      target.createDataProperty(js, key, source.get(js, key));
+    }
+    invocationEnv = js.v8Ref(static_cast<v8::Local<v8::Object>>(target).As<v8::Value>());
+  }
+
+  auto handlerEnv = [&]() {
+    KJ_IF_SOME(env, invocationEnv) {
+      return env.addRef(*this);
+    }
+    return KJ_ASSERT_NONNULL(worker.impl->env).addRef(*this);
+  };
+
   auto getHandlerFromEntrypointClass =
       [&](EntrypointClass& cls) -> kj::Maybe<kj::Own<api::ExportedHandler>> {
     jsg::Lock& js = *this;
@@ -2971,7 +3019,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
         worker.getIsolate().getApi().newExecutionContext(js,
             jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
             kj::mv(versionInfo), kj::mv(access)),
-        KJ_ASSERT_NONNULL(worker.impl->env).addRef(js)));
+        handlerEnv()));
 
     // HACK: We set handler.env and handler.ctx to undefined because we already passed the real
     //   env and ctx into the constructor, and we want the handler methods to act like they take
@@ -2986,8 +3034,11 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
 
   KJ_IF_SOME(h, worker.impl->namedHandlers.find(n)) {
     jsg::Lock& js = *this;
-    if (!FeatureFlags::get(js).getReuseCtxAcrossNonclassEvents()) {
+    if (invocationEnv != kj::none || !FeatureFlags::get(js).getReuseCtxAcrossNonclassEvents()) {
       api::ExportedHandler constructedHandler = h.clone(js);
+      KJ_IF_SOME(env, invocationEnv) {
+        constructedHandler.env = env.addRef(js);
+      }
       constructedHandler.ctx = worker.getIsolate().getApi().newExecutionContext(js,
           jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
           kj::mv(versionInfo), kj::mv(access));
@@ -3001,6 +3052,9 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
   } else KJ_IF_SOME(cls, worker.impl->workflowClasses.find(n)) {
     return getHandlerFromEntrypointClass(cls);
   } else if (name == kj::none) {
+    if (outboundEnvironment != kj::none) {
+      rejectOutboundEnvironment("an outbound policy must export a module handler");
+    }
     // If the default export was requested, and we didn't find a handler for it, we'll fall back
     // to addEventListener().
     //
@@ -3010,6 +3064,9 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     //   Workers in production relying on this so we are stuck with it.
     return kj::none;
   } else {
+    if (outboundEnvironment != kj::none) {
+      rejectOutboundEnvironment("the outbound policy entrypoint is unavailable");
+    }
     if (worker.impl->actorClasses.find(n) != kj::none) {
       if (isDynamicDispatch) {
         JSG_FAIL_REQUIRE(TypeError, "The entrypoint name ", n,

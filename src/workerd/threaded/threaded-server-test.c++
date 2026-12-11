@@ -1990,6 +1990,74 @@ struct ObjectAdmissionFixture {
   }
 };
 
+KJ_TEST(
+    "an answered socket event releases its mailbox place and retains its charged background bytes") {
+  using Admission = server::DurableAdmission;
+  using Idle = server::DurableIdleLifecycle;
+  ObjectAdmissionFixture test(0, 2048);
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  const auto route = test.route("socket-background");
+  const auto ticket =
+      table.queueForHome(route.key, route.open, 1, 7, test.lease, test.now, true).ticket;
+  KJ_REQUIRE(ticket.has_value());
+  KJ_REQUIRE(table.publishHome(ticket->tree, 1));
+  KJ_REQUIRE(
+      table.begin(*ticket, 1, route.key, route.open, test.now) == Admission::Delivery::ACCEPTED);
+  const auto before = table.state().reserved;
+  KJ_REQUIRE(table.state().active == 1);
+
+  ThreadState state;
+  state.durableHome = 1;
+  auto idle = std::make_shared<Idle>(test.now, std::chrono::seconds(70));
+  state.durableRoots.emplace(ticket->tree, ThreadState::DurableRoot{.idle = idle});
+  KJ_DEFER(state.durableRoots.clear());
+  const auto pending = idle->pendingStarted(test.now);
+  const auto answeredAt = test.now + std::chrono::seconds(2);
+  std::optional<Admission::Resources> foreground;
+  struct Response final: kj::HttpService::Response {
+    bool sent = false;
+    kj::Own<kj::AsyncOutputStream> send(
+        uint status, kj::StringPtr, const kj::HttpHeaders&, kj::Maybe<uint64_t> size) override {
+      KJ_EXPECT(status == 204 && size == uint64_t{0});
+      sent = true;
+      return kj::heap<kj::NullStream>();
+    }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+      KJ_UNREACHABLE;
+    }
+  } response;
+  ExecutionStart execution;
+  execution.detachDurableForeground = [&] {
+    KJ_EXPECT(response.sent, "the event is answered before its foreground is detached");
+    server.detachDurableForeground(state, *ticket, foreground, answeredAt);
+  };
+  DurableSocketHttp::answer(response, *state.headers, &execution);
+  KJ_REQUIRE(foreground.has_value());
+  KJ_EXPECT(table.state().active == 0 && table.state().waitingBytes == 0);
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_EXPECT(foreground->memory > 0 && server.durableRetainedAttemptBytes == foreground->memory);
+  KJ_EXPECT(idle->idleSince() == answeredAt);
+  server.detachDurableForeground(state, *ticket, foreground, answeredAt + std::chrono::seconds(1));
+  KJ_EXPECT(
+      server.durableRetainedAttemptBytes == foreground->memory && idle->idleSince() == answeredAt);
+  const auto next = table.queueForHome(route.key, route.open, 1, 0, test.lease, answeredAt).ticket;
+  KJ_REQUIRE(next.has_value());
+  KJ_EXPECT(
+      table.begin(*next, 1, route.key, route.open, answeredAt) == Admission::Delivery::ACCEPTED);
+  KJ_EXPECT(table.complete(*next, 1));
+  KJ_EXPECT(idle->check(test.now + std::chrono::minutes(15) - std::chrono::seconds(1), false,
+                false) == Idle::Decision::WAIT);
+  KJ_EXPECT(idle->check(test.now + std::chrono::minutes(15), false, false) ==
+      Idle::Decision::CANCEL_PENDING);
+  idle->pendingFinished(pending, answeredAt);
+  KJ_EXPECT(
+      idle->check(answeredAt + Admission::IDLE_DELAY, false, false) == Idle::Decision::RETIRE);
+  table.releaseAuxiliary(*foreground);
+  server.durableRetainedAttemptBytes -= foreground->memory;
+  KJ_EXPECT(server.durableRetainedAttemptBytes == 0);
+}
+
 KJ_TEST("a registered first open keeps its home while later registrations see the reserved slots") {
   using Admission = ObjectAdmissionFixture::Admission;
   using Placement = ThreadedServer::HomePlacement;
@@ -4788,7 +4856,7 @@ LimitCause nearLimitDecision(kj::Maybe<LimitCause> ending, NearLimitFigure figur
       KJ_EXPECT(resources.lent > 0);
       // The next call begins ending for the pressure; its finish() gives back what the raise lent.
       CpuExecution execution(
-          isolate, cause, limits.memoryState, limits.memory, 0, 10000, 64, limits.identity);
+          isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
       KJ_EXPECT(cause.load() == LimitCause::PROCESS_MEMORY, unsigned(cause.load()));
       execution.finish();
     }
@@ -9125,6 +9193,33 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   KJ_EXPECT(drain.poll(waitScope), "the nested invocation must not get a new 30-second drain");
 }
 
+KJ_TEST("actor background work outlives the ordinary backstop and settles on actor drain") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  Errors errors;
+  kj::TaskSet tasks(errors);
+  auto completed = kj::newPromiseAndFulfiller<void>();
+  bool released = false;
+  tasks.add(kj::mv(completed.promise).attach(kj::defer([&] { released = true; })));
+  auto settled = settleBackground(clock, tasks, clock.now(), BackgroundLifetime::ACTOR);
+  clock.advanceTo(clock.now() + BACKGROUND_BACKSTOP + kj::SECONDS);
+  KJ_EXPECT(!settled.poll(waitScope) && !released);
+  completed.fulfiller->fulfill();
+  settled.wait(waitScope);
+  KJ_EXPECT(released && tasks.isEmpty());
+
+  // IncomingRequest's actor drain also ends on shutdown or event takeover.
+  auto shutdown = kj::newPromiseAndFulfiller<void>();
+  released = false;
+  tasks.add(kj::mv(shutdown.promise).attach(kj::defer([&] { released = true; })));
+  auto stopped = settleBackground(clock, tasks, clock.now(), BackgroundLifetime::ACTOR);
+  KJ_EXPECT(!stopped.poll(waitScope));
+  shutdown.fulfiller->fulfill();
+  stopped.wait(waitScope);
+  KJ_EXPECT(released && tasks.isEmpty());
+}
+
 KJ_TEST("an invocation drain cancels its own background work and leaves its neighbor") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -9720,6 +9815,168 @@ class PackageServer {
   kj::TaskSet background;
   uint calls = 0;
 };
+
+KJ_TEST("outbound egress WebSocket client supplies entropy and relays frames and close") {
+  initializeV8();
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  struct Echo final: kj::HttpService {
+    explicit Echo(ThreadState& state): state(state) {}
+    kj::Promise<void> request(kj::HttpMethod method,
+        kj::StringPtr,
+        const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&,
+        Response& response) override {
+      KJ_EXPECT(method == kj::HttpMethod::GET && headers.isWebSocket());
+      KJ_EXPECT(KJ_ASSERT_NONNULL(headers.get(state.egressSource)) == "fixture-source");
+      KJ_EXPECT(KJ_ASSERT_NONNULL(headers.get(kj::HttpHeaderId::SEC_WEBSOCKET_KEY)).size() > 0);
+      auto socket = response.acceptWebSocket(kj::HttpHeaders(*state.headers));
+      auto message = co_await socket->receive();
+      KJ_ASSERT(message.is<kj::String>());
+      co_await socket->send(message.get<kj::String>());
+      auto ended = co_await socket->receive();
+      KJ_ASSERT(ended.is<kj::WebSocket::Close>());
+      auto& close = ended.get<kj::WebSocket::Close>();
+      KJ_EXPECT(close.code == 1000 && close.reason == "done");
+      co_await socket->close(close.code, close.reason);
+      done.fulfiller->fulfill();
+    }
+    ThreadState& state;
+    kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
+  } echo(state);
+  auto& network = state.io.provider->getNetwork();
+  auto listener = network.parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  kj::HttpServer server(state.io.provider->getTimer(), *state.headers, echo);
+  auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  EgressWorker worker(state, network.parseAddress("127.0.0.1", listener->getPort()).wait(wait),
+      kj::str("fixture-source"));
+  auto client = kj::newHttpClient(worker);
+  auto opened =
+      client->openWebSocket("http://fixture.invalid/", kj::HttpHeaders(*state.headers)).wait(wait);
+  KJ_ASSERT(opened.statusCode == 101);
+  auto socket = kj::mv(opened.webSocketOrBody.get<kj::Own<kj::WebSocket>>());
+  socket->send("hello"_kj).wait(wait);
+  auto message = socket->receive().wait(wait);
+  KJ_ASSERT(message.is<kj::String>());
+  KJ_EXPECT(message.get<kj::String>() == "hello");
+  socket->close(1000, "done").wait(wait);
+  auto close = socket->receive().wait(wait);
+  KJ_ASSERT(close.is<kj::WebSocket::Close>());
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  echo.done.promise.wait(wait);
+}
+
+kj::String outboundPolicyField(kj::StringPtr params) {
+  return kj::str(R"("outboundPolicy":{"paramsJson":)", jsonText(params),
+      R"(,"source":{"tenant":"customer","worker":"customer/api","version":"v7"}},)");
+}
+
+KJ_TEST("outbound descriptors deliver parameters and source only to the selected invocation") {
+  constexpr auto source = R"SCRIPT(
+    import { WorkerEntrypoint } from "cloudflare:workers";
+    let ordinary;
+    function serve(env) {
+      if (!env.customer) ordinary = env;
+      if (ordinary && "customer" in ordinary) throw new Error("ordinary environment changed");
+      const source = env.COWORKERD_OUTBOUND_SOURCE;
+      return new Response([env.BASE, env.customer ?? "ordinary",
+        source ? [source.tenant, source.worker, source.version].join(":") : "none"].join("|"));
+    }
+    export default { fetch(request, env) { return serve(env); } };
+    export class Policy extends WorkerEntrypoint {
+      constructor(ctx, env) { super(ctx, env); this.customer = env.customer; }
+      fetch() {
+        if (this.customer !== this.env.customer) throw new Error("constructor environment changed");
+        return serve(this.env);
+      }
+    }
+  )SCRIPT"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  for (auto& selection: REGISTRY_SELECTIONS) {
+    for (auto entrypoint: {"default"_kj, "Policy"_kj}) {
+      KJ_CONTEXT(selection.date, selection.flag, entrypoint);
+      auto ordinaryFields = kj::str(compatibilityFields(selection),
+          R"("variables":[{"name":"BASE","type":"text","value":"binding"}],)");
+      PackageServer worker(modules, kj::str(ordinaryFields));
+      KJ_EXPECT(worker.get() == "binding|ordinary|none");
+      for (auto customer: {"a"_kj, "b"_kj}) {
+        worker.fields = kj::str(ordinaryFields, "\"entrypoint\":", jsonText(entrypoint), ",",
+            outboundPolicyField(kj::str("{\"customer\":", jsonText(customer), "}")));
+        KJ_EXPECT(worker.get() == kj::str("binding|", customer, "|customer:customer/api:v7"));
+      }
+      worker.fields = kj::str(ordinaryFields);
+      KJ_EXPECT(worker.get() == "binding|ordinary|none");
+      KJ_EXPECT(worker.sourceService.fetches == 1);
+      KJ_EXPECT(worker.server.compilations.load() == 1);
+    }
+  }
+}
+
+KJ_TEST("outbound descriptors bound parameter bytes and validate source identity") {
+  auto read = [](kj::StringPtr params) {
+    JsonDoc descriptor(kj::str("{", outboundPolicyField(params), "\"unused\":null}"));
+    return readOutboundPolicyEnvironment(descriptor.get());
+  };
+  JsonDoc ordinary("{}");
+  KJ_EXPECT(readOutboundPolicyEnvironment(ordinary.get()) == kj::none);
+  KJ_EXPECT(read("{}") != kj::none);
+  auto large = kj::heapString(64 * 1024 + 1);
+  memset(large.begin(), ' ', large.size());
+  KJ_EXPECT_THROW_MESSAGE("outbound parameters exceed 64 KiB", read(large));
+  JsonDoc invalidSource(R"({"outboundPolicy":{"paramsJson":"{}",
+    "source":{"tenant":"customer","worker":"other/api","version":"v7"}}})");
+  KJ_EXPECT_THROW_MESSAGE(
+      "invalid outbound source identity", readOutboundPolicyEnvironment(invalidSource.get()));
+}
+
+KJ_TEST("nested call envelopes do not inherit the outbound parameter or source object") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default {fetch() {return new Response('OK')}}")};
+  PackageServer worker(modules, kj::str(""));
+  auto parent = kj::str(R"({"workerId":"platform/policy","versionId":"v1",)",
+      R"("contentHash":"content","definitionHash":"definition","treeId":"tree",)",
+      R"("invocationId":"policy-call","requiresChildSequence":true,"orderSequence":7,)",
+      R"("lease":{"expiresAtMonotonicMs":30000},)",
+      outboundPolicyField("{\"customer\":\"private\"}"), R"("unused":null})");
+  auto slot = std::make_shared<Slot>();
+  slot->reservation = std::make_shared<ResourceReservation>(worker.server.resources, 128);
+  auto channels =
+      kj::refcounted<Channels>(worker.state, worker.server, slot, withoutOutboundPolicy(parent));
+  KJ_EXPECT(field(channels->input(), "outboundPolicy").isNull());
+  KJ_EXPECT(!channels->document.original.asPtr().contains("private"));
+  JsonDoc service(R"({"workerId":"platform/helper","versionId":"v2",
+    "contentHash":"other-content","definitionHash":"other-definition"})");
+  for (bool ownExport: {false, true}) {
+    auto target = ownExport ? channels->input() : service.get();
+    JsonDoc nested(channels->envelope(target, ownExport ? "Policy" : "default", false));
+    KJ_EXPECT(field(nested.get(), "outboundPolicy").isNull());
+    KJ_EXPECT(field(nested.get(), "paramsJson").isNull());
+    KJ_EXPECT(field(nested.get(), "source").isNull());
+    KJ_EXPECT(text(nested.get(), "parentInvocationId") == "policy-call");
+    KJ_EXPECT(
+        text(nested.get(), "workerId") == (ownExport ? "platform/policy" : "platform/helper"));
+    KJ_EXPECT(text(nested.get(), "entrypoint") == (ownExport ? "Policy" : "default"));
+  }
+}
+
+KJ_TEST("outbound channel descriptors release parameters without rounding inherited fields") {
+  auto params = kj::heapString(64 * 1024);
+  memset(params.begin(), 'x', params.size());
+  for (auto literal: {"123456789.12345679", "123456789.12345678", "9007199254740991",
+         "1.2345678901234567e+12", "1e+09", "0.00100"}) {
+    auto original = kj::str("{", outboundPolicyField(params),
+        R"("orderSequence":18446744073709551615,"lease":{"expiresAtMonotonicMs":)", literal,
+        "},\"tail\":\"retained\"}");
+    JsonDoc channels(withoutOutboundPolicy(original));
+    KJ_EXPECT(channels.original.size() < 256);
+    KJ_EXPECT(field(channels.get(), "outboundPolicy").isNull());
+    KJ_EXPECT(text(channels.get(), "tail") == "retained");
+    KJ_EXPECT(
+        threaded::rawPath(channels.original.cStr(), {"lease", "expiresAtMonotonicMs"}) == literal);
+    KJ_EXPECT(
+        threaded::rawField(channels.original.cStr(), "orderSequence") == "18446744073709551615");
+  }
+}
 
 // Loads `modules` on each selection, checks that the trial load accepts the Worker, and expects
 // the main module's answer to a GET to be the registry's name, a colon and `expected`.

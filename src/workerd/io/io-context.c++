@@ -1667,6 +1667,15 @@ jsg::Value IoContext::makeUserTraceScopeValue(
   return js.v8Ref(contextHandle);
 }
 
+IoContext::ActorOutgoingContext IoContext::getActorOutgoingContext() {
+  if (actor != kj::none) {
+    KJ_IF_SOME(request, limitEnforcer->getActorEventRequest()) {
+      return {*request.ioChannelFactory, request.waitedForWaitUntil};
+    }
+  }
+  return {};
+}
+
 IoContext::IncomingRequest& IoContext::getIncomingRequestForIoChannels() {
   KJ_IF_SOME(request, limitEnforcer->getActorEventRequest()) {
     return request;
