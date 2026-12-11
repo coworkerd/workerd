@@ -6508,12 +6508,13 @@ struct ThreadedServer {
             const auto resource = registrationResource(refusal);
             if (promoted || !settlingHome || resource == RegistrationResource::UNSPECIFIED ||
                 durableAdmission->auxiliaryRefusalAfterRelease(withHome, HOME_RESERVATION) != nullptr) {
-              traceRegistrationDiagnostic("no-settling-wait", endpoint, promoted, settlingPlacements.size());
+              traceRegistrationDiagnostic(promoted ? "promoted-registration-refused" : "no-settling-wait",
+                  endpoint, 0, settlingPlacements.size());
               return resource;
             }
             const auto victim = selectSettlingObjectHome(now, true);
             if (!victim) {
-              traceRegistrationDiagnostic("no-settling-victim", endpoint, durableHomes.size(), settlingPlacements.size());
+              traceRegistrationDiagnostic("no-settling-victim", endpoint, 0, settlingPlacements.size());
               return resource;
             }
             auto selected = *victim;
