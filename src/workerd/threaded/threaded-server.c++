@@ -1588,7 +1588,6 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     // A host boundary is outside the ordinary-store retry scope. Clear any
     // page-commit record left by a retry that ended under process pressure.
     if (fromHost && !settled) clearRefusal();
-    if (fromHost || !settled) settleRequested = false;
     v8::HeapStatistics stats;
     isolate->GetHeapStatistics(&stats);
     auto used = stats.used_heap_size();
