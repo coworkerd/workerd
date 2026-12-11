@@ -9871,7 +9871,6 @@ struct BindingRouteSink final: kj::HttpService {
 };
 
 KJ_TEST("registered node owners keep callback routes across interleaved Worker and object events") {
-  KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
   constexpr auto source = R"JS(
     import { DurableObject } from 'cloudflare:workers';
     async function call(env) {
@@ -9889,6 +9888,10 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
   auto package = makePackage(modules);
   for (bool durable: {false, true}) {
     KJ_CONTEXT(durable);
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
     state.durableHome = durable ? 1 : 0;
