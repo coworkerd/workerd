@@ -7075,20 +7075,28 @@ v8::Local<v8::ArrayBuffer> liveCountAtLimit(v8::Isolate* isolate, v8::Local<v8::
   return buffer;
 }
 
+v8::Local<v8::Script> makeNoSettleProbe(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  auto source = v8::String::NewFromUtf8Literal(
+      isolate, "{ let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum }");
+  auto probe = v8::Script::Compile(context, source).ToLocalChecked();
+  KJ_ASSERT(!probe->Run(context).IsEmpty());
+  return probe;
+}
+
 // The decision is cleared here (the server retires such an isolate) only to look for an interrupt
-// still asked for: JavaScript that reaches V8's interrupt checks, and allocates almost nothing,
-// must run without a collection or a decision.
+// still asked for: JavaScript that reaches V8's interrupt checks, and allocates nothing, must run
+// without a collection or a decision. The caller makes and warms the probe before the count is at
+// the limit: a collection caused by compiling it would rightly ask for a fresh settle.
 void expectNoSettleInJavaScript(
-    IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context, Collections& counted) {
+    IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context, Collections& counted,
+    v8::Local<v8::Script> probe) {
   isolate->CancelTerminateExecution();
   limits.memoryState->store(LimitCause::NONE);
   const auto decisions = limits.memory->memoryDecisions;
   const auto settles = limits.memory->settles;
   counted.full = 0;
-  auto source = v8::String::NewFromUtf8Literal(
-      isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum");
   v8::TryCatch caught(isolate);
-  auto result = v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  auto result = probe->Run(context);
   KJ_EXPECT(!result.IsEmpty() && !caught.HasTerminated(), caught.HasTerminated());
   KJ_EXPECT(counted.full == 0, counted.full);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
@@ -7103,6 +7111,7 @@ KJ_TEST("a host boundary before the interrupt check answers the settle an epilog
   // the interrupt then finds nothing asked.
   settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
                           v8::Local<v8::Context> context, Collections& counted) {
+    auto probe = makeNoSettleProbe(isolate, context);
     auto buffer = liveCountAtLimit(isolate, context);
     isolate->LowMemoryNotification();
     KJ_EXPECT(limits.memory->settleRequested);
@@ -7113,7 +7122,7 @@ KJ_TEST("a host boundary before the interrupt check answers the settle an epilog
     KJ_EXPECT(!limits.memory->settleRequested);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
     KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
-    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    expectNoSettleInJavaScript(limits, isolate, context, counted, probe);
     KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
   });
 }
@@ -7123,6 +7132,7 @@ KJ_TEST("the collections of a settle only record, and the settle decides once") 
   // settle and decides nothing; the settle decides after its collections.
   settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
                           v8::Local<v8::Context> context, Collections& counted) {
+    auto probe = makeNoSettleProbe(isolate, context);
     auto buffer = liveCountAtLimit(isolate, context);
     KJ_ASSERT(!limits.memory->settleRequested);
     const auto settles = limits.memory->settles;
@@ -7132,7 +7142,7 @@ KJ_TEST("the collections of a settle only record, and the settle decides once") 
     KJ_EXPECT(!limits.memory->settleRequested);
     KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
     KJ_EXPECT(limits.memory->memoryDecisions == 1, limits.memory->memoryDecisions);
-    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    expectNoSettleInJavaScript(limits, isolate, context, counted, probe);
     KJ_EXPECT(buffer->ByteLength() == (24ull << 20));
   });
 }
@@ -7276,6 +7286,7 @@ KJ_TEST("the observation that ends an allocator refusal answers a settle asked f
   // answers the settle: the call goes on, and no JavaScript settles later.
   settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
                           v8::Local<v8::Context> context, Collections& counted) {
+    auto probe = makeNoSettleProbe(isolate, context);
     std::atomic<LimitCause> cause{LimitCause::NONE};
     CpuExecution execution(
         isolate, cause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
@@ -7294,7 +7305,7 @@ KJ_TEST("the observation that ends an allocator refusal answers a settle asked f
     KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE,
         unsigned(limits.memoryState->load()));
     execution.finish();
-    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    expectNoSettleInJavaScript(limits, isolate, context, counted, probe);
   });
 }
 
@@ -7305,6 +7316,7 @@ KJ_TEST("a nested call scope keeps the settle its outer call asked for") {
   // when JavaScript runs after the outer call.
   settleComponent(32, [](IsolateLimits& limits, v8::Isolate* isolate,
                           v8::Local<v8::Context> context, Collections& counted) {
+    auto probe = makeNoSettleProbe(isolate, context);
     std::atomic<LimitCause> outerCause{LimitCause::NONE};
     CpuExecution outer(
         isolate, outerCause, limits.memoryState, limits.memory, 0, 0, 0, limits.identity);
@@ -7318,7 +7330,7 @@ KJ_TEST("a nested call scope keeps the settle its outer call asked for") {
     }
     KJ_EXPECT(!limits.memory->settleRequested);
     outer.finish();
-    expectNoSettleInJavaScript(limits, isolate, context, counted);
+    expectNoSettleInJavaScript(limits, isolate, context, counted, probe);
   });
 }
 
