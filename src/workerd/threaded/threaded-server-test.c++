@@ -9928,11 +9928,12 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
           R"(","expiresMonotonicNs":")", nowNs() + 30'000'000'000, "\"}") : kj::str("");
       return kj::str(R"({"workerId":"test/routes","versionId":"v1","format":"v2",)",
           R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{},)",
+          R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
           R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
           R"(","processId":"process","processGeneration":1,"nodeOwner":99,"invocationId":"route-)",
-          sequence, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition",)",
+          sequence, R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition",)",
           R"("serviceBindings":[{"metadata":{"name":"SINK"},"target":{"props":{"assets":true}}}]},)",
-          R"("rootSelection":{"dispatchChecked":true,"namespaceId":")", space.c_str(),
+          R"("rootSelection":{"kind":"plain","dispatchChecked":true,"namespaceId":")", space.c_str(),
           R"(","objectId":")", object.c_str(), R"(","dataEpoch":"1"})", route, "}");
     };
     ThreadedServer::OrdinaryOwner* owner = nullptr;
