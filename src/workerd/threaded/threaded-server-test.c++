@@ -9909,6 +9909,7 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
     BindingRouteSink control(state), first(state), second(state);
+    KJ_CONTEXT("callback endpoints", first.calls, second.calls, control.calls);
     auto addresses = kj::str("[", jsonText(control.address()), ",", jsonText(first.address()),
         ",", jsonText(second.address()), "]");
     std::optional<std::string> previous;

@@ -9221,7 +9221,8 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
       bool egress, kj::String descriptor, PropsMessage props = {}) {
     // Latch the governing event's route before admission can suspend this call.
-    auto bindingAddress = egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(bindingNodeOwner()));
+    auto bindingAddress =
+        egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(bindingNodeOwner()));
     uint64_t bytes = 16 * 1024 + 2 * descriptor.size();
     if (props.get() != nullptr) {
       for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
@@ -10625,18 +10626,21 @@ kj::Promise<kj::Rc<LocalFacet>> LocalFacet::openSocketFacet(uint id, kj::StringP
 
 kj::Promise<std::pair<kj::Own<WorkerInterface>, kj::Own<Worker::Actor>>> LocalFacet::openSocket(
     kj::String descriptor, BudgetLifetime budgetLifetime, uint64_t nodeOwner) {
-  auto entry = co_await open(kj::mv(descriptor), kj::heap<Invocation>(*this), kj::mv(budgetLifetime), nodeOwner);
+  auto entry = co_await open(
+      kj::mv(descriptor), kj::heap<Invocation>(*this), kj::mv(budgetLifetime), nodeOwner);
   co_return std::make_pair(kj::mv(entry), kj::addRef(*KJ_ASSERT_NONNULL(actor).value));
 }
 
 kj::Promise<kj::Own<WorkerInterface>> LocalFacet::open(
-    kj::String descriptor, kj::Own<Invocation> invocation, BudgetLifetime budgetLifetime, uint64_t nodeOwner) {
+    kj::String descriptor, kj::Own<Invocation> invocation, BudgetLifetime budgetLifetime,
+    uint64_t nodeOwner) {
   co_await ensureStarted(descriptor);
   auto slot = tree->slot.lock();
   KJ_REQUIRE(slot != nullptr, "durable test facet lost its isolate copy");
   JsonDoc input(descriptor);
   auto prepared = prepareInvocation(tree->state, tree->state.tasks, tree->server, std::move(slot), input.get(),
-      descriptor, kj::mv(budgetLifetime), Frankenvalue(), nullptr, nullptr, nodeOwner, kj::refcounted<RequestObserver>(),
+      descriptor, kj::mv(budgetLifetime), Frankenvalue(), nullptr, nullptr, nodeOwner,
+      kj::refcounted<RequestObserver>(),
       kj::addRef(*KJ_ASSERT_NONNULL(actor).value), className.asPtr());
   co_return kj::mv(prepared.entry).attach(kj::mv(invocation));
 }
