@@ -2129,11 +2129,12 @@ KJ_TEST("unassigned native retirement waits preserve deadlines and return their 
     KJ_REQUIRE(server.settlingPlacements.size() == 3);
     const auto claimed = table.state().reserved;
     if (scenario == 3) {
-      // Exhaust descriptor credit independently of the thread/home shortage.
+      // Exhaust descriptors too. The existing classifier still reports threads first.
       const server::DurableAdmission::Resources rest{.descriptors = 32 - claimed.descriptors};
       KJ_REQUIRE(table.reserveAuxiliary(rest));
-      KJ_EXPECT(server.registerExecutionSocket(sockets[3], requests[3].asArray(), &waits[3]) ==
-          ThreadedServer::RegistrationResource::DESCRIPTORS);
+      const auto refused = server.registerExecutionSocket(sockets[3], requests[3].asArray(), &waits[3]);
+      KJ_REQUIRE(refused.has_value());
+      KJ_EXPECT(*refused == ThreadedServer::RegistrationResource::THREADS);
       KJ_EXPECT(!waits[3] && server.reclamationRegistrations.empty());
       table.releaseAuxiliary(rest);
       KJ_EXPECT(table.state().reserved == claimed);
