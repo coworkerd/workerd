@@ -2054,7 +2054,7 @@ KJ_TEST("a new native peer reaches the exact closing Durable home without admitt
   };
   auto [stale, stalePeer] = socket();
   auto wrong = preface(2);
-  KJ_EXPECT(server.registerExecutionSocket(stale, wrong.asArray()) == RegistrationResource::UNSPECIFIED);
+  KJ_EXPECT(server.registerExecutionSocket(stale, wrong.asArray()) == ThreadedServer::RegistrationResource::UNSPECIFIED);
   KJ_EXPECT(stale.get() >= 0 && table.state().reserved == before);
 
   auto [child, peer] = socket();
