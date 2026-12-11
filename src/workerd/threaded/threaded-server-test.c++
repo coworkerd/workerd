@@ -7080,15 +7080,65 @@ v8::Local<v8::ArrayBuffer> liveCountAtLimit(v8::Isolate* isolate, v8::Local<v8::
 // must run without a collection or a decision.
 void expectNoSettleInJavaScript(
     IsolateLimits& limits, v8::Isolate* isolate, v8::Local<v8::Context> context, Collections& counted) {
+  // Fixed storage keeps observation out of V8 and emits only after JavaScript returns.
+  struct Trace {
+    MemoryBudget& memory;
+    struct Event {
+      unsigned phase, kind, type, flags, requested, settling, cause;
+      uint64_t decisions, settles, heap, external;
+    } events[64];
+    unsigned phase = 0, used = 0, overflow = 0;
+    void record(unsigned kind, unsigned type = 0, unsigned flags = 0) {
+      if (used == 64) {
+        ++overflow;
+        return;
+      }
+      events[used++] = {phase, kind, type, flags, unsigned(memory.settleRequested),
+        unsigned(memory.settlingObservation), unsigned(memory.cause->load()),
+        memory.memoryDecisions, memory.settles, memory.heapUsed.load(), memory.external.load()};
+    }
+  } trace{*limits.memory};
+  auto prologue = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    static_cast<Trace*>(data)->record(1, unsigned(type), unsigned(flags));
+  };
+  auto epilogue = +[](v8::Isolate*, v8::GCType type, v8::GCCallbackFlags flags, void* data) {
+    static_cast<Trace*>(data)->record(2, unsigned(type), unsigned(flags));
+  };
+  isolate->AddGCPrologueCallback(prologue, &trace);
+  isolate->AddGCEpilogueCallback(epilogue, &trace);
+  KJ_DEFER({
+    isolate->RemoveGCEpilogueCallback(epilogue, &trace);
+    isolate->RemoveGCPrologueCallback(prologue, &trace);
+    fprintf(stderr, "SETTLE_HELPER_TRACE events=%u overflow=%u\n", trace.used, trace.overflow);
+    for (unsigned i = 0; i < trace.used; ++i) {
+      const auto& e = trace.events[i];
+      fprintf(stderr,
+          "SETTLE_HELPER_EVENT index=%u phase=%u kind=%u type=%u flags=%u requested=%u "
+          "settling=%u cause=%u decisions=%llu settles=%llu heap=%llu external=%llu\n",
+          i, e.phase, e.kind, e.type, e.flags, e.requested, e.settling, e.cause,
+          static_cast<unsigned long long>(e.decisions), static_cast<unsigned long long>(e.settles),
+          static_cast<unsigned long long>(e.heap), static_cast<unsigned long long>(e.external));
+    }
+  });
+  trace.record(0);
   isolate->CancelTerminateExecution();
   limits.memoryState->store(LimitCause::NONE);
   const auto decisions = limits.memory->memoryDecisions;
   const auto settles = limits.memory->settles;
   counted.full = 0;
+  trace.phase = 1;
+  trace.record(0);
   auto source = v8::String::NewFromUtf8Literal(
       isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum");
   v8::TryCatch caught(isolate);
-  auto result = v8::Script::Compile(context, source).ToLocalChecked()->Run(context);
+  trace.phase = 2;
+  trace.record(0);
+  auto script = v8::Script::Compile(context, source).ToLocalChecked();
+  trace.phase = 3;
+  trace.record(0);
+  auto result = script->Run(context);
+  trace.phase = 4;
+  trace.record(0);
   KJ_EXPECT(!result.IsEmpty() && !caught.HasTerminated(), caught.HasTerminated());
   KJ_EXPECT(counted.full == 0, counted.full);
   KJ_EXPECT(limits.memoryState->load() == LimitCause::NONE);
