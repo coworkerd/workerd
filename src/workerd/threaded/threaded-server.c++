@@ -6450,7 +6450,10 @@ struct ThreadedServer {
         settlingHome->reset();
         if (!promoted) return refusal;
       }
-      auto homeId = durableAdmission->assignedHome(route.key, route.open);
+      // A new peer can arrive while this exact tree is retiring. Route it to
+      // that same home; native Open retains the existing bounded retirement
+      // wait and still rejects a changed open or an unavailable home.
+      auto homeId = durableAdmission->registrationHome(route.key, route.open);
       const bool unassigned = !homeId;
       const server::DurableAdmission::Resources amount{.descriptors = 1, .memory = bytes};
       auto total = amount;
