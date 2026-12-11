@@ -9874,9 +9874,10 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
   constexpr auto source = R"JS(
     import { DurableObject } from 'cloudflare:workers';
     async function call(env) {
-      try { await env.SINK.fetch('http://sink/'); } catch (e) {}
-      try { await env.SINK.ping(); } catch (e) {}
-      return new Response('two callbacks');
+      const errors = [];
+      try { await env.SINK.fetch('http://sink/'); } catch (e) { errors.push(String(e)); }
+      try { await env.SINK.ping(); } catch (e) { errors.push(String(e)); }
+      return new Response('two callbacks|' + JSON.stringify(errors));
     }
     export default { fetch(request, env) { return call(env); } };
     export class Store extends DurableObject {
@@ -9974,18 +9975,27 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
       auto client = kj::newHttpClient(*http);
       auto response = co_await client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response;
       KJ_EXPECT(response.statusCode == 200);
-      co_return co_await response.body->readAllText();
+      auto body = co_await response.body->readAllText();
+      KJ_REQUIRE((nodeOwner == 1 ? first.calls : second.calls) > 0,
+          "Worker completed before its callback CONNECT", body);
+      co_return body;
     };
-    auto a = run(1).eagerlyEvaluate(nullptr);
+    auto a = run(1).catch_([&](kj::Exception&& error) -> kj::Promise<kj::String> {
+      if (first.entered.fulfiller->isWaiting()) first.entered.fulfiller->reject(error.clone());
+      return kj::mv(error);
+    }).eagerlyEvaluate(nullptr);
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(first.entered.promise)).wait(wait);
-    auto b = run(2).eagerlyEvaluate(nullptr);
+    auto b = run(2).catch_([&](kj::Exception&& error) -> kj::Promise<kj::String> {
+      if (second.entered.fulfiller->isWaiting()) second.entered.fulfiller->reject(error.clone());
+      return kj::mv(error);
+    }).eagerlyEvaluate(nullptr);
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(second.entered.promise)).wait(wait);
     KJ_EXPECT(!a.poll(wait) && !b.poll(wait));
     second.released.fulfiller->fulfill();
-    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(b)).wait(wait) == "two callbacks");
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(b)).wait(wait).startsWith("two callbacks|"));
     KJ_EXPECT(first.calls == 1 && second.calls == 2 && control.calls == 0);
     first.released.fulfiller->fulfill();
-    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(a)).wait(wait) == "two callbacks");
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(a)).wait(wait).startsWith("two callbacks|"));
     KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 0);
     KJ_EXPECT(sourceService.fetches == 1);
   }
