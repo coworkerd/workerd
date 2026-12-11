@@ -63,6 +63,30 @@ struct BackingStoreRetryForTest {
   }
 };
 
+KJ_TEST("binding addresses retain single-address routing and index multiple node owners") {
+  BindingAddresses absent(nullptr, nullptr);
+  KJ_EXPECT(absent.forOwner(0) == "");
+  BindingAddresses legacy("unix:/control", nullptr);
+  KJ_EXPECT(legacy.forOwner(0) == "unix:/control");
+  KJ_EXPECT(legacy.forOwner(UINT64_MAX) == "unix:/control");
+  BindingAddresses single("unix:/unused", R"(["unix:/only"])"_kj.cStr());
+  KJ_EXPECT(single.forOwner(2) == "unix:/only");
+  BindingAddresses routes(nullptr, R"(["unix:/control","unix:/first","unix:/second"])"_kj.cStr());
+  KJ_EXPECT(routes.forOwner(2) == "unix:/second");
+  KJ_EXPECT(routes.forOwner(0) == "unix:/control");
+  KJ_EXPECT(routes.forOwner(1) == "unix:/first");
+  KJ_EXPECT_THROW_MESSAGE("node owner has no binding address", routes.forOwner(3));
+  KJ_EXPECT_THROW_MESSAGE("node owner has no binding address", routes.forOwner(UINT64_MAX));
+}
+
+KJ_TEST("invalid multiple binding addresses do not fall back to the single endpoint") {
+  for (auto list: {"[]"_kj, "{}"_kj, "[null]"_kj, "[\"\"]"_kj, "[\"bad\\u0000address\"]"_kj}) {
+    KJ_CONTEXT(list);
+    KJ_EXPECT(kj::runCatchingExceptions([&] { BindingAddresses addresses("unix:/control", list.cStr()); })
+        != kj::none);
+  }
+}
+
 KJ_TEST("interleaved calls on a loaded stateless isolate retain separate CPU totals") {
   constexpr auto source = R"(
     const entered = new Set();
@@ -9815,6 +9839,206 @@ class PackageServer {
   kj::TaskSet background;
   uint calls = 0;
 };
+
+// Reject each real callback CONNECT after an explicit barrier. The Worker catches
+// the refusal, so the next HTTP/JS RPC callback still exercises the production route.
+struct BindingRouteSink final: kj::HttpService {
+  explicit BindingRouteSink(ThreadState& state)
+      : state(state), listener(state.io.provider->getNetwork().parseAddress("127.0.0.1", 0)
+            .wait(state.io.waitScope)->listen()),
+        http(state.io.provider->getTimer(), *state.headers, *this),
+        listening(http.listenHttp(*listener).eagerlyEvaluate(nullptr)) {}
+
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response&) override { KJ_FAIL_REQUIRE("expected binding CONNECT"); }
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders&,
+      kj::AsyncIoStream&, ConnectResponse& response, kj::HttpConnectSettings) override {
+    KJ_EXPECT(host == "coworkerd-server");
+    if (++calls == 1) {
+      entered.fulfiller->fulfill();
+      co_await kj::mv(released.promise);
+    }
+    if (calls == 2) secondEntered.fulfiller->fulfill();
+    auto body = response.reject(503, "routing fixture", kj::HttpHeaders(*state.headers), uint64_t{0});
+  }
+  kj::String address() { return kj::str("127.0.0.1:", listener->getPort()); }
+  ThreadState& state;
+  kj::Own<kj::ConnectionReceiver> listener;
+  kj::HttpServer http;
+  kj::Promise<void> listening;
+  kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> released = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> secondEntered = kj::newPromiseAndFulfiller<void>();
+  uint calls = 0;
+};
+
+KJ_TEST("registered node owners keep callback routes across interleaved Worker and object events") {
+  constexpr auto source = R"JS(
+    import { DurableObject } from 'cloudflare:workers';
+    async function call(env) {
+      const errors = [];
+      try { await env.SINK.fetch('http://sink/'); } catch (e) { errors.push(String(e)); }
+      try { await env.SINK.ping(); } catch (e) { errors.push(String(e)); }
+      return new Response('two callbacks|' + JSON.stringify(errors));
+    }
+    export default { fetch(request, env) { return call(env); } };
+    export class Store extends DurableObject {
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === '/timer') {
+          this.timerDone = false;
+          setTimeout(() => { call(this.env).then(() => { this.timerDone = true; }); }, 50);
+          return new Response('timer scheduled');
+        }
+        if (path === '/timer-status') return new Response(this.timerDone ? 'timer done' : 'timer pending');
+        return call(this.env);
+      }
+    }
+  )JS"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  auto package = makePackage(modules);
+  for (bool durable: {false, true}) {
+    KJ_CONTEXT(durable);
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+    std::unique_ptr<ThreadedServer> serverStorage;
+    ThreadState state;
+    state.durableHome = durable ? 1 : 0;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    BindingRouteSink control(state), first(state), second(state);
+    KJ_CONTEXT("callback endpoints", first.calls, second.calls, control.calls);
+    auto addresses = kj::str("[", jsonText(control.address()), ",", jsonText(first.address()),
+        ",", jsonText(second.address()), "]");
+    std::optional<std::string> previous;
+    if (const char* value = getenv("COWORKERD_THREADED_BINDING_ADDRESSES")) previous = value;
+    KJ_ASSERT(setenv("COWORKERD_THREADED_BINDING_ADDRESSES", addresses.cStr(), 1) == 0);
+    KJ_DEFER(if (previous) {
+      setenv("COWORKERD_THREADED_BINDING_ADDRESSES", previous->c_str(), 1);
+    } else {
+      unsetenv("COWORKERD_THREADED_BINDING_ADDRESSES");
+    });
+    PackageServer::SourceService sourceService(*state.headers,
+        kj::str(R"({"workerId":"test/routes","versionId":"v1","contentHash":")",
+            package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+    auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto address = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, address.cStr(), durable ? "d0:1" : "p0:1", -1,
+      kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    server.ordinaryRssSampledAt = nowNs();
+    server.ordinaryRssBytes = 1;
+    const auto space = digest("callback-space"_kj.asBytes());
+    const auto object = digest("callback-object"_kj.asBytes());
+    auto describe = [&](uint64_t sequence) {
+      auto route = durable ? kj::str(R"(,"durableTestRoute":{"namespaceId":")", space.c_str(),
+          R"(","objectId":")", object.c_str(), R"(","storageId":")", object.c_str(),
+          R"(","uniqueKey":"coworkerd-do-root-v1-)", space.c_str(),
+          R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",)",
+          R"("definition":"definition","className":"Store","invocationId":"route-)", sequence,
+          R"(","expiresMonotonicNs":")", nowNs() + 30'000'000'000, "\"}") : kj::str("");
+      return kj::str(R"({"workerId":"test/routes","versionId":"v1","format":"v2",)",
+          R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{"expiresAtMonotonicMs":)",
+          nowNs() / 1'000'000 + 30'000, R"(},"treeId":"callback-tree","orderSequence":0,)",
+          R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
+          R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
+          R"(","processId":"process","processGeneration":1,"nodeOwner":99,"invocationId":"route-)",
+          sequence, R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition",)",
+          R"("serviceBindings":[{"metadata":{"name":"SINK"},"target":{"props":{"assets":true,"entrypoint":""}}}]},)",
+          R"("rootSelection":{"kind":"plain","dispatchChecked":true,"namespaceId":")", space.c_str(),
+          R"(","objectId":")", object.c_str(), R"(","dataEpoch":"1"})", route, "}");
+    };
+    ThreadedServer::OrdinaryOwner* owner = nullptr;
+    kj::AutoCloseFd homeWake;
+    if (durable) {
+      auto home = std::make_unique<ThreadedServer::Thread>();
+      homeWake = kj::AutoCloseFd(home->wake);
+      home->homeId = 1;
+      home->home.emplace();
+      server.durableHomes.emplace(1, std::move(home));
+    } else {
+      JsonDoc descriptor(describe(0));
+      auto item = std::make_unique<ThreadedServer::OrdinaryOwner>(ordinaryRouteKey(descriptor.get()) + "/1");
+      item->published = item->loaded = true;
+      item->executionOwner = item->instance = item->generation = 1;
+      int pair[2];
+      KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+      item->notify = kj::AutoCloseFd(pair[0]);
+      item->mailbox = kj::AutoCloseFd(pair[1]);
+      state.ordinaryCopy = item->key;
+      owner = item.get();
+      auto key = item->key;
+      server.ordinaryOwners.emplace(std::move(key), std::move(item));
+    }
+    uint64_t nextInvocation = 0;
+    auto run = [&](uint64_t nodeOwner, kj::StringPtr url = "http://test/") -> kj::Promise<kj::String> {
+      const auto invocation = ++nextInvocation;
+      const ExecutionEndpoint endpoint{nodeOwner, "fixture-epoch", 1, 1, 1, invocation};
+      threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+          server, state, owner, endpoint, std::make_shared<ExecutionAbort>());
+      auto request = session.openRequest();
+      auto attempt = request.initAttempt();
+      endpoint.write(attempt.initEndpoint());
+      attempt.setSequence(1);
+      attempt.setInvocationId(kj::str("route-", invocation));
+      request.setCfBlobJson(describe(invocation));
+      auto reply = co_await request.send();
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto dispatcher = reply.getResult().getPrepared().getDispatcher();
+      auto service = (co_await dispatcher.getHttpServiceRequest().send()).getHttp();
+      auto http = state.http.capnpToKj(kj::mv(service));
+      auto client = kj::newHttpClient(*http);
+      auto response = co_await client->request(kj::HttpMethod::GET, url, kj::HttpHeaders(*state.headers)).response;
+      KJ_EXPECT(response.statusCode == 200);
+      auto body = co_await response.body->readAllText();
+      KJ_REQUIRE((nodeOwner == 1 ? first.calls : second.calls) > 0,
+          "Worker completed before its callback CONNECT", body);
+      co_return body;
+    };
+    auto a = run(1).catch_([&](kj::Exception&& error) -> kj::Promise<kj::String> {
+      if (first.entered.fulfiller->isWaiting()) first.entered.fulfiller->reject(error.clone());
+      return kj::mv(error);
+    }).eagerlyEvaluate(nullptr);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(first.entered.promise)).wait(wait);
+    auto b = run(2).catch_([&](kj::Exception&& error) -> kj::Promise<kj::String> {
+      if (second.entered.fulfiller->isWaiting()) second.entered.fulfiller->reject(error.clone());
+      return kj::mv(error);
+    }).eagerlyEvaluate(nullptr);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(second.entered.promise)).wait(wait);
+    KJ_EXPECT(!a.poll(wait) && !b.poll(wait));
+    second.released.fulfiller->fulfill();
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(b)).wait(wait).startsWith("two callbacks|"));
+    KJ_EXPECT(first.calls == 1 && second.calls == 2 && control.calls == 0);
+    first.released.fulfiller->fulfill();
+    KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(a)).wait(wait).startsWith("two callbacks|"));
+    KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 0);
+    if (durable) {
+      KJ_CONTEXT("object timer callbacks", first.calls, second.calls, control.calls);
+      KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+      KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+      KJ_EXPECT(run(1, "http://test/timer").wait(wait) == "timer scheduled");
+      wait.poll();
+      timer.timeoutAfter(5 * kj::SECONDS, kj::mv(control.entered.promise)).wait(wait);
+      KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 1);
+      control.released.fulfiller->fulfill();
+      timer.timeoutAfter(5 * kj::SECONDS, kj::mv(control.secondEntered.promise)).wait(wait);
+      auto finished = [&]() -> kj::Promise<void> {
+        while (co_await run(2, "http://test/timer-status") != "timer done") {
+          co_await timer.afterDelay(1 * kj::MILLISECONDS);
+        }
+      };
+      timer.timeoutAfter(5 * kj::SECONDS, finished()).wait(wait);
+      KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 2);
+    }
+    KJ_EXPECT(sourceService.fetches == 1);
+  }
+}
+
 
 KJ_TEST("outbound egress WebSocket client supplies entropy and relays frames and close") {
   initializeV8();

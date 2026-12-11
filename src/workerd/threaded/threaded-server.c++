@@ -3054,6 +3054,40 @@ struct JsonDoc {
   }
 };
 
+// Node owners are routing indices, not invocation authority. Index zero is CONTROL.
+class BindingAddresses {
+ public:
+  BindingAddresses(const char* single, const char* multiple) {
+    if (multiple == nullptr) {
+      addresses = kj::heapArray<kj::String>(1);
+      addresses[0] = kj::str(single == nullptr ? "" : single);
+      return;
+    }
+    KJ_REQUIRE(strlen(multiple) <= 64 * 1024, "binding address list exceeds 64 KiB");
+    JsonDoc document(multiple);
+    auto list = document.get();
+    KJ_REQUIRE(list.isArray() && list.getArray().size() > 0,
+        "binding addresses must be a nonempty JSON array");
+    addresses = kj::heapArray<kj::String>(list.getArray().size());
+    for (auto i: kj::indices(addresses)) {
+      auto value = list.getArray()[i];
+      KJ_REQUIRE(value.isString() && value.getString().size() > 0 &&
+              memchr(value.getString().begin(), 0, value.getString().size()) == nullptr,
+          "invalid node binding address");
+      addresses[i] = kj::str(value.getString());
+    }
+  }
+
+  kj::StringPtr forOwner(uint64_t owner) const {
+    if (addresses.size() == 1) return addresses[0];
+    KJ_REQUIRE(owner < addresses.size(), "node owner has no binding address", owner);
+    return addresses[owner];
+  }
+
+ private:
+  kj::Array<kj::String> addresses;
+};
+
 constexpr auto DATABASE_SQL_WALL_LIMIT = 30 * kj::SECONDS;
 
 struct DurableRoute {
@@ -3436,6 +3470,7 @@ struct InvocationState: kj::Refcounted {
 };
 
 struct ExecutionStart {
+  uint64_t nodeOwner = 0;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
   bool canceled = false;
@@ -3770,9 +3805,8 @@ struct ThreadedServer {
   std::atomic<uint64_t> durablePendingCommits{0};
   std::atomic<bool> refuseDurableGroupForTest{false};
   const uint64_t durableCommitDelayMs;
-  const std::string bindingAddress = getenv("COWORKERD_THREADED_BINDING_ADDRESS") == nullptr
-      ? ""
-      : getenv("COWORKERD_THREADED_BINDING_ADDRESS");
+  const BindingAddresses bindingAddresses{getenv("COWORKERD_THREADED_BINDING_ADDRESS"),
+    getenv("COWORKERD_THREADED_BINDING_ADDRESSES")};
   const std::string egressAddress = getenv("COWORKERD_THREADED_EGRESS_ADDRESS") == nullptr
       ? ""
       : getenv("COWORKERD_THREADED_EGRESS_ADDRESS");
@@ -9048,16 +9082,19 @@ kj::String withoutOutboundPolicy(kj::StringPtr input) {
 
 struct Channels final: IoChannelFactory, InvocationLogBuffer {
   Channels(
-      ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input)
+      ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input,
+      uint64_t nodeOwner = 0)
       : document(input),
         state(state),
         server(server),
-        slot(std::move(slot)) {}
+        slot(std::move(slot)),
+        nodeOwner(nodeOwner) {}
   JsonDoc document;
   ThreadState &state;
   ThreadedServer &server;
   std::shared_ptr<Slot> slot;
   std::weak_ptr<void> budgetLifetime;
+  const uint64_t nodeOwner;
   uint64_t sequence = 0;
   std::shared_ptr<InvocationSubrequestSlots> subrequests = std::make_shared<InvocationSubrequestSlots>();
   threaded::InvocationLogBudget logBudget;
@@ -9164,8 +9201,28 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         "}");
     return envelope(input(), "", false, kj::mv(object));
   }
+  uint64_t bindingNodeOwner() const {
+    if (state.durableHome == 0) return nodeOwner;
+    KJ_IF_SOME(context, IoContext::tryCurrent()) {
+      const auto outgoing = context.getActorOutgoingContext();
+      // Answered events can remain attached for budget accounting. Their
+      // actor-owned continuations no longer have a delivering node event.
+      if (outgoing.actorOwned) return 0;
+      KJ_IF_SOME(factory, outgoing.event) {
+        auto* event = dynamic_cast<Channels*>(&factory);
+        KJ_REQUIRE(event != nullptr && event->slot == slot && &event->state == &state,
+            "actor binding event belongs to a different home");
+        return event->nodeOwner;
+      }
+    }
+    return 0;
+  }
+
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
       bool egress, kj::String descriptor, PropsMessage props = {}) {
+    // Latch the governing event's route before admission can suspend this call.
+    auto bindingAddress =
+        egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(bindingNodeOwner()));
     uint64_t bytes = 16 * 1024 + 2 * descriptor.size();
     if (props.get() != nullptr) {
       for (auto segment: props->getSegmentsForOutput()) bytes += 2 * segment.asBytes().size();
@@ -9175,7 +9232,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto target = egress
         ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server)
         : co_await openBinding(
-              state, kj::str(server.bindingAddress.c_str()), kj::mv(descriptor), kj::mv(props), &server);
+              state, kj::mv(bindingAddress), kj::mv(descriptor), kj::mv(props), &server);
     co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target));
   }
   kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) override {
@@ -9657,6 +9714,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     Frankenvalue props,
     std::shared_ptr<ResourcePreparation> preparation,
     std::shared_ptr<TenantPermit> tenant,
+    uint64_t nodeOwner = 0,
     kj::Own<RequestObserver> observer = kj::refcounted<RequestObserver>(),
     kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
     kj::Maybe<kj::StringPtr> localActorClass = kj::none,
@@ -9685,9 +9743,9 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   }
   auto channels = [&]() {
     if (outboundEnvironment != kj::none) {
-      return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw));
+      return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw), nodeOwner);
     }
-    return kj::rc<Channels>(state, server, slot, raw);
+    return kj::rc<Channels>(state, server, slot, raw, nodeOwner);
   }();
   channels->budgetLifetime = budgetLifetime;
   auto tracer = kj::rc<TenantTracer>(channels.addRef());
@@ -10204,7 +10262,7 @@ class LocalFacet final: public IoChannelFactory::ActorChannel {
   void stop(const kj::Exception &reason);
   kj::Promise<kj::Rc<LocalFacet>> openSocketFacet(uint id, kj::StringPtr descriptor);
   kj::Promise<std::pair<kj::Own<WorkerInterface>, kj::Own<Worker::Actor>>> openSocket(
-      kj::String descriptor, BudgetLifetime budgetLifetime);
+      kj::String descriptor, BudgetLifetime budgetLifetime, uint64_t nodeOwner);
 
  private:
   struct Invocation {
@@ -10220,7 +10278,7 @@ class LocalFacet final: public IoChannelFactory::ActorChannel {
   kj::Promise<void> initialize(kj::String descriptor);
   kj::Promise<void> ensureStarted(kj::StringPtr descriptor);
   kj::Promise<kj::Own<WorkerInterface>> open(kj::String descriptor, kj::Own<Invocation> invocation,
-      BudgetLifetime budgetLifetime);
+      BudgetLifetime budgetLifetime, uint64_t nodeOwner);
 
   std::shared_ptr<DurableTreeContext> tree;
   std::shared_ptr<DurableFacetReservation> reservation;
@@ -10453,7 +10511,7 @@ kj::Own<WorkerInterface> LocalFacet::startRequest(IoChannelFactory::SubrequestMe
   KJ_REQUIRE(tree->slot.lock() == channels.slot, "facet request must stay on the original home");
   return newPromisedWorkerInterface(
       open(kj::str(channels.document.original), kj::heap<Invocation>(*this),
-          channels.budgetLifetime.lock()));
+          channels.budgetLifetime.lock(), channels.bindingNodeOwner()));
 }
 
 kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
@@ -10567,19 +10625,22 @@ kj::Promise<kj::Rc<LocalFacet>> LocalFacet::openSocketFacet(uint id, kj::StringP
 }
 
 kj::Promise<std::pair<kj::Own<WorkerInterface>, kj::Own<Worker::Actor>>> LocalFacet::openSocket(
-    kj::String descriptor, BudgetLifetime budgetLifetime) {
-  auto entry = co_await open(kj::mv(descriptor), kj::heap<Invocation>(*this), kj::mv(budgetLifetime));
+    kj::String descriptor, BudgetLifetime budgetLifetime, uint64_t nodeOwner) {
+  auto entry = co_await open(
+      kj::mv(descriptor), kj::heap<Invocation>(*this), kj::mv(budgetLifetime), nodeOwner);
   co_return std::make_pair(kj::mv(entry), kj::addRef(*KJ_ASSERT_NONNULL(actor).value));
 }
 
 kj::Promise<kj::Own<WorkerInterface>> LocalFacet::open(
-    kj::String descriptor, kj::Own<Invocation> invocation, BudgetLifetime budgetLifetime) {
+    kj::String descriptor, kj::Own<Invocation> invocation, BudgetLifetime budgetLifetime,
+    uint64_t nodeOwner) {
   co_await ensureStarted(descriptor);
   auto slot = tree->slot.lock();
   KJ_REQUIRE(slot != nullptr, "durable test facet lost its isolate copy");
   JsonDoc input(descriptor);
   auto prepared = prepareInvocation(tree->state, tree->state.tasks, tree->server, std::move(slot), input.get(),
-      descriptor, kj::mv(budgetLifetime), Frankenvalue(), nullptr, nullptr, kj::refcounted<RequestObserver>(),
+      descriptor, kj::mv(budgetLifetime), Frankenvalue(), nullptr, nullptr, nodeOwner,
+      kj::refcounted<RequestObserver>(),
       kj::addRef(*KJ_ASSERT_NONNULL(actor).value), className.asPtr());
   co_return kj::mv(prepared.entry).attach(kj::mv(invocation));
 }
@@ -10885,7 +10946,7 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
   if (state.wal) {
     auto& root = found->second;
     if (!root.nodeSockets) {
-      auto sockets = std::make_shared<DurableNodeSockets>(state, kj::str(server.bindingAddress.c_str()),
+      auto sockets = std::make_shared<DurableNodeSockets>(state, kj::str(server.bindingAddresses.forOwner(0)),
           route, root.rootOpenId(), root.idle);
       root.tree->nodeSockets = sockets;
       root.parkSockets = [tree = root.tree] { return tree->parkSockets(); };
@@ -10974,7 +11035,8 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     auto socketActor = kj::addRef(*root.actor);
     if (facetId != 0) {
       auto facet = co_await root.hooks->getSocketFacet(facetId, descriptor);
-      auto opened = co_await facet->openSocket(kj::str(descriptor), kj::mv(budgetLifetime));
+      auto opened = co_await facet->openSocket(kj::str(descriptor), kj::mv(budgetLifetime),
+          execution ? execution->nodeOwner : 0);
       entry = kj::mv(opened.first);
       socketActor = kj::mv(opened.second);
     }
@@ -10983,7 +11045,8 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
   if (entry.get() == nullptr) {
     checkSqlDeadline();
     entry = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props), std::move(preparation),
-        nullptr, kj::refcounted<RequestObserver>(), kj::addRef(*root.actor), kj::none, std::move(sqlDeadline))
+        nullptr, execution ? execution->nodeOwner : 0, kj::refcounted<RequestObserver>(),
+        kj::addRef(*root.actor), kj::none, std::move(sqlDeadline))
                 .entry;
   }
   auto identity = invocationIdentity(*slot, input);
@@ -11172,6 +11235,7 @@ public:
       co_return;
     }
     auto record = std::make_shared<ExecutionAttemptRecord>(attempt.getInvocationId());
+    record->start->nodeOwner = endpoint.nodeOwner;
     record->start->bulk = bulk;
     auto revocation = kj::refcounted<ExecutionRevocation>(session, record->abort);
     auto work = kj::heap<ExecutionAttemptResources>(state);
@@ -11928,7 +11992,7 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
     kj::throwRecoverableException(error.clone());
   }
   auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
-      std::move(preparation), std::move(tenant));
+      std::move(preparation), std::move(tenant), execution ? execution->nodeOwner : 0);
   watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
   auto identity = invocationIdentity(*slot, input);
   if (execution) execution->begin();
@@ -12076,7 +12140,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     co_return;
   }
   auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
-      std::move(preparation), std::move(tenant),
+      std::move(preparation), std::move(tenant), execution ? execution->nodeOwner : 0,
       httpEntryObserver(input, entrypoint.c_str(), headers, state.placementCallId));
   auto &invocation = prepared.invocation;
   auto &entry = prepared.entry;
