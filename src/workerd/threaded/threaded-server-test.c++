@@ -2016,6 +2016,72 @@ struct ObjectAdmissionFixture {
   }
 };
 
+KJ_TEST("concurrent native registrations wait for an already claimed Durable retirement") {
+  ObjectAdmissionFixture test(0, 16ull << 20, "d0:1");
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  for (const auto* name: {"old-one", "old-two", "old-three"}) {
+    test.finish(test.start(test.route(name)), test.now);
+    KJ_REQUIRE(table.reserveAuxiliary(ThreadedServer::HOME_RESERVATION));
+  }
+  const auto before = table.state().reserved;
+  const auto trees = table.state().trees;
+  const auto namespaceId = digest("retirement-wait-namespace"_kj.asBytes());
+  const auto expires = std::chrono::duration_cast<std::chrono::nanoseconds>(test.lease.time_since_epoch()).count();
+  kj::Vector<kj::AutoCloseFd> sockets, peers;
+  kj::Vector<kj::String> requests;
+  std::array<std::optional<uint64_t>, 4> waits;
+  for (unsigned i = 0; i < 4; ++i) {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    sockets.add(kj::AutoCloseFd(descriptors[0]));
+    peers.add(kj::AutoCloseFd(descriptors[1]));
+    const auto objectId = digest(kj::str("incoming-", i).asBytes());
+    capnp::MallocMessageBuilder registration;
+    auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity("d0:1");
+    offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+    ExecutionEndpoint{uint64_t(i + 1), "retirement-wait-epoch", 1, 0, 0, 0}.write(offer.initEndpoint());
+    offer.setReuseRegisteredSession(true);
+    offer.setDurableRouteJson(kj::str(R"({"namespaceId":")", namespaceId.c_str(),
+        R"(","objectId":")", objectId.c_str(), R"(","storageId":")", objectId.c_str(),
+        R"(","uniqueKey":"retirement-wait-key","invocationId":"retirement-wait-call-)", i,
+        R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+        "definition":"incoming-definition","className":"Counter","expiresMonotonicNs":")",
+        expires, "\"}"));
+    requests.add(capnp::JsonCodec().encode(offer.asReader()));
+    const auto refusal = server.registerExecutionSocket(sockets[i], requests[i].asArray(), &waits[i]);
+    KJ_REQUIRE(!refusal, "an existing retirement must not refuse a concurrent registration", i,
+        refusal.has_value());
+    KJ_REQUIRE(waits[i].has_value());
+    KJ_EXPECT(sockets[i].get() >= 0);
+    KJ_EXPECT(table.state().active == 0 && table.state().trees == trees);
+  }
+  KJ_REQUIRE(server.settlingPlacements.size() == 3);
+  KJ_EXPECT(*waits[3] == 0, "the fourth socket owns no exclusive home claim");
+  KJ_EXPECT(table.state().reserved.descriptors == before.descriptors + 4);
+  const auto pending = table.state().reserved;
+  // Retrying before progress neither creates another claim nor duplicates credits.
+  KJ_REQUIRE(!server.registerExecutionSocket(sockets[3], requests[3].asArray(), &waits[3]));
+  KJ_EXPECT(table.state().reserved == pending && server.settlingPlacements.size() == 3);
+  const auto releasedHome = *waits[0];
+  server.cancelSettlingPlacement(releasedHome, sockets[0].get());
+  sockets[0] = kj::AutoCloseFd();
+  waits[0].reset();
+  KJ_REQUIRE(!server.registerExecutionSocket(sockets[3], requests[3].asArray(), &waits[3]));
+  KJ_EXPECT(*waits[3] == releasedHome, "the unassigned waiter can claim the released victim");
+  KJ_EXPECT(server.settlingPlacements.size() == 3);
+  KJ_EXPECT(table.state().reserved.descriptors == before.descriptors + 3);
+  for (unsigned i = 1; i < 4; ++i) {
+    server.cancelSettlingPlacement(*waits[i], sockets[i].get());
+    sockets[i] = kj::AutoCloseFd();
+  }
+  KJ_EXPECT(server.settlingPlacements.empty());
+  KJ_EXPECT(!server.settlingPlacementDeadline());
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_EXPECT(table.state().active == 0 && table.state().trees == trees);
+}
+
 KJ_TEST("a new native peer reaches the exact closing Durable home without admitting an event") {
   using Admission = server::DurableAdmission;
   ObjectAdmissionFixture test(0, 8ull << 20, "d0:1");
