@@ -9932,7 +9932,7 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
           R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
           R"(","processId":"process","processGeneration":1,"nodeOwner":99,"invocationId":"route-)",
           sequence, R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition",)",
-          R"("serviceBindings":[{"metadata":{"name":"SINK"},"target":{"props":{"assets":true}}}]},)",
+          R"("serviceBindings":[{"metadata":{"name":"SINK"},"target":{"props":{"assets":true,"entrypoint":""}}}]},)",
           R"("rootSelection":{"kind":"plain","dispatchChecked":true,"namespaceId":")", space.c_str(),
           R"(","objectId":")", object.c_str(), R"(","dataEpoch":"1"})", route, "}");
     };
