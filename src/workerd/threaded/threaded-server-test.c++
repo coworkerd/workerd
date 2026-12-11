@@ -9858,6 +9858,7 @@ struct BindingRouteSink final: kj::HttpService {
       entered.fulfiller->fulfill();
       co_await kj::mv(released.promise);
     }
+    if (calls == 2) secondEntered.fulfiller->fulfill();
     auto body = response.reject(503, "routing fixture", kj::HttpHeaders(*state.headers), uint64_t{0});
   }
   kj::String address() { return kj::str("127.0.0.1:", listener->getPort()); }
@@ -9867,6 +9868,7 @@ struct BindingRouteSink final: kj::HttpService {
   kj::Promise<void> listening;
   kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> released = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> secondEntered = kj::newPromiseAndFulfiller<void>();
   uint calls = 0;
 };
 
@@ -9881,7 +9883,16 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
     }
     export default { fetch(request, env) { return call(env); } };
     export class Store extends DurableObject {
-      fetch() { return call(this.env); }
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === '/timer') {
+          this.timerDone = false;
+          setTimeout(() => { call(this.env).then(() => { this.timerDone = true; }); }, 50);
+          return new Response('timer scheduled');
+        }
+        if (path === '/timer-status') return new Response(this.timerDone ? 'timer done' : 'timer pending');
+        return call(this.env);
+      }
     }
   )JS"_kj;
   PackageModule modules[] = {packageModule("index.js", "esm", source)};
@@ -9963,23 +9974,25 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
       auto key = item->key;
       server.ordinaryOwners.emplace(std::move(key), std::move(item));
     }
-    auto run = [&](uint64_t nodeOwner) -> kj::Promise<kj::String> {
-      const ExecutionEndpoint endpoint{nodeOwner, "fixture-epoch", 1, 1, 1, nodeOwner};
+    uint64_t nextInvocation = 0;
+    auto run = [&](uint64_t nodeOwner, kj::StringPtr url = "http://test/") -> kj::Promise<kj::String> {
+      const auto invocation = ++nextInvocation;
+      const ExecutionEndpoint endpoint{nodeOwner, "fixture-epoch", 1, 1, 1, invocation};
       threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
           server, state, owner, endpoint, std::make_shared<ExecutionAbort>());
       auto request = session.openRequest();
       auto attempt = request.initAttempt();
       endpoint.write(attempt.initEndpoint());
       attempt.setSequence(1);
-      attempt.setInvocationId(kj::str("route-", nodeOwner));
-      request.setCfBlobJson(describe(nodeOwner));
+      attempt.setInvocationId(kj::str("route-", invocation));
+      request.setCfBlobJson(describe(invocation));
       auto reply = co_await request.send();
       KJ_REQUIRE(reply.getResult().isPrepared());
       auto dispatcher = reply.getResult().getPrepared().getDispatcher();
       auto service = (co_await dispatcher.getHttpServiceRequest().send()).getHttp();
       auto http = state.http.capnpToKj(kj::mv(service));
       auto client = kj::newHttpClient(*http);
-      auto response = co_await client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response;
+      auto response = co_await client->request(kj::HttpMethod::GET, url, kj::HttpHeaders(*state.headers)).response;
       KJ_EXPECT(response.statusCode == 200);
       auto body = co_await response.body->readAllText();
       KJ_REQUIRE((nodeOwner == 1 ? first.calls : second.calls) > 0,
@@ -10003,6 +10016,23 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
     first.released.fulfiller->fulfill();
     KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(a)).wait(wait).startsWith("two callbacks|"));
     KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 0);
+    if (durable) {
+      KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+      KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
+      KJ_EXPECT(run(1, "http://test/timer").wait(wait) == "timer scheduled");
+      wait.poll();
+      timer.timeoutAfter(5 * kj::SECONDS, kj::mv(control.entered.promise)).wait(wait);
+      KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 1);
+      control.released.fulfiller->fulfill();
+      timer.timeoutAfter(5 * kj::SECONDS, kj::mv(control.secondEntered.promise)).wait(wait);
+      auto finished = [&]() -> kj::Promise<void> {
+        while (co_await run(2, "http://test/timer-status") != "timer done") {
+          co_await timer.afterDelay(1 * kj::MILLISECONDS);
+        }
+      };
+      timer.timeoutAfter(5 * kj::SECONDS, finished()).wait(wait);
+      KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 2);
+    }
     KJ_EXPECT(sourceService.fetches == 1);
   }
 }
