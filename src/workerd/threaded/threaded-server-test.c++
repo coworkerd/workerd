@@ -63,6 +63,30 @@ struct BackingStoreRetryForTest {
   }
 };
 
+KJ_TEST("binding addresses retain single-address routing and index multiple node owners") {
+  BindingAddresses absent(nullptr, nullptr);
+  KJ_EXPECT(absent.forOwner(0) == "");
+  BindingAddresses legacy("unix:/control", nullptr);
+  KJ_EXPECT(legacy.forOwner(0) == "unix:/control");
+  KJ_EXPECT(legacy.forOwner(UINT64_MAX) == "unix:/control");
+  BindingAddresses single("unix:/unused", R"(["unix:/only"])"_kj.cStr());
+  KJ_EXPECT(single.forOwner(2) == "unix:/only");
+  BindingAddresses routes(nullptr, R"(["unix:/control","unix:/first","unix:/second"])"_kj.cStr());
+  KJ_EXPECT(routes.forOwner(2) == "unix:/second");
+  KJ_EXPECT(routes.forOwner(0) == "unix:/control");
+  KJ_EXPECT(routes.forOwner(1) == "unix:/first");
+  KJ_EXPECT_THROW_MESSAGE("node owner has no binding address", routes.forOwner(3));
+  KJ_EXPECT_THROW_MESSAGE("node owner has no binding address", routes.forOwner(UINT64_MAX));
+}
+
+KJ_TEST("invalid multiple binding addresses do not fall back to the single endpoint") {
+  for (auto list: {"[]"_kj, "{}"_kj, "[null]"_kj, "[\"\"]"_kj, "[\"bad\\u0000address\"]"_kj}) {
+    KJ_CONTEXT(list);
+    KJ_EXPECT(kj::runCatchingExceptions([&] { BindingAddresses addresses("unix:/control", list.cStr()); })
+        != kj::none);
+  }
+}
+
 KJ_TEST("interleaved calls on a loaded stateless isolate retain separate CPU totals") {
   constexpr auto source = R"(
     const entered = new Set();
