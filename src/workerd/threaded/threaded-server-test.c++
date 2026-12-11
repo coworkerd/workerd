@@ -1957,14 +1957,16 @@ struct ObjectAdmissionFixture {
 
   const Time now = Admission::Clock::now();
   const Time lease = now + std::chrono::seconds(5);
-  ThreadedServer server{3, "", "", -1, {}, {}, &initializeV8(),
+  const std::string identity;
+  ThreadedServer server{3, "", identity, -1, {}, {}, &initializeV8(),
     server::DurablePlacementLimits{
       .treesPerCopy = 2,
       .placementBytes = 64,
       .busyThreshold = std::chrono::seconds(3),
     }};
 
-  explicit ObjectAdmissionFixture(uint32_t target = 2, uint64_t memory = 256) {
+  explicit ObjectAdmissionFixture(uint32_t target = 2, uint64_t memory = 256,
+      std::string identity = ""): identity(std::move(identity)) {
     server.durableAdmission.emplace(Admission::Limits{
       .capacity = {.threads = 3, .descriptors = 32, .memory = memory},
       .tree = {.descriptors = 3, .memory = 16},
@@ -2013,6 +2015,67 @@ struct ObjectAdmissionFixture {
     KJ_REQUIRE(server.finishDurable(ticket, false, lastUse));
   }
 };
+
+KJ_TEST("a new native peer reaches the exact closing Durable home without admitting an event") {
+  using Admission = server::DurableAdmission;
+  ObjectAdmissionFixture test(0, 8ull << 20, "d0:1");
+  auto& server = test.server;
+  auto& table = *server.durableAdmission;
+  const auto namespaceId = digest("closing-peer-namespace"_kj.asBytes());
+  const auto objectId = digest("closing-peer-object"_kj.asBytes());
+  const DurableRoute route{{namespaceId, objectId}, {1, 1, 1, 1, "closing-peer-definition", "Counter"}};
+  const auto first = test.start(route);
+  const auto home = *table.homeFor(first.tree);
+  test.finish(first, test.now);
+  KJ_REQUIRE(table.stopIdleTree(first.tree, home));
+  KJ_REQUIRE(!table.assignedHome(route.key, route.open));
+  const auto before = table.state().reserved;
+  const auto expires = std::chrono::duration_cast<std::chrono::nanoseconds>(test.lease.time_since_epoch()).count();
+  const ExecutionEndpoint requested{7, "closing-peer-epoch", 1, 0, 0, 0};
+  auto preface = [&](uint64_t openId) {
+    capnp::MallocMessageBuilder registration;
+    auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
+    offer.setProcessIdentity("d0:1");
+    offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+    requested.write(offer.initEndpoint());
+    offer.setReuseRegisteredSession(true);
+    offer.setDurableRouteJson(kj::str(R"({"namespaceId":")", namespaceId.c_str(),
+        R"(","objectId":")", objectId.c_str(), R"(","storageId":")", objectId.c_str(),
+        R"(","uniqueKey":"closing-peer-key","invocationId":"closing-peer-call",
+        "generation":"1","dataEpoch":"1","shardEpoch":"1","openId":")", openId,
+        R"(","definition":"closing-peer-definition","className":"Counter","expiresMonotonicNs":")",
+        expires, "\"}"));
+    return capnp::JsonCodec().encode(offer.asReader());
+  };
+  auto socket = [] {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
+  };
+  auto [stale, stalePeer] = socket();
+  auto wrong = preface(2);
+  KJ_EXPECT(server.registerExecutionSocket(stale, wrong.asArray()) == RegistrationResource::UNSPECIFIED);
+  KJ_EXPECT(stale.get() >= 0 && table.state().reserved == before);
+
+  auto [child, peer] = socket();
+  auto request = preface(1);
+  const auto refusal = server.registerExecutionSocket(child, request.asArray());
+  KJ_REQUIRE(!refusal, "an exact closing route must reach its existing home", refusal.has_value());
+  KJ_EXPECT(child.get() < 0);
+  auto& incoming = server.durableHomes.at(home)->home->executionSockets;
+  KJ_REQUIRE(incoming.size() == 1);
+  KJ_EXPECT(incoming.front().endpoint.nodeOwner == requested.nodeOwner);
+  KJ_EXPECT(incoming.front().endpoint.owner == home);
+  KJ_EXPECT(incoming.front().durableRegistration.get() == nullptr);
+  KJ_EXPECT(table.state().active == 0 && table.state().trees == 1);
+  KJ_EXPECT(!table.assignedHome(route.key, route.open));
+  KJ_EXPECT(table.queueForHome(route.key, route.open, home, 0, test.lease, test.now, true).status ==
+      Admission::Status::RETIRING, "registration does not resume a closing tree or admit execution");
+  incoming.clear();
+  KJ_EXPECT(table.state().reserved == before);
+  KJ_EXPECT(server.durableNativeSocketReserved.descriptors == 0);
+  KJ_EXPECT(server.durableNativeSocketReserved.memory == 0);
+}
 
 KJ_TEST(
     "an answered socket event releases its mailbox place and retains its charged background bytes") {
