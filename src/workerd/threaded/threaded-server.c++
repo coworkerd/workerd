@@ -9205,6 +9205,9 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     if (state.durableHome == 0) return nodeOwner;
     KJ_IF_SOME(context, IoContext::tryCurrent()) {
       const auto outgoing = context.getActorOutgoingContext();
+      // Answered events can remain attached for budget accounting. Their
+      // actor-owned continuations no longer have a delivering node event.
+      if (outgoing.actorOwned) return 0;
       KJ_IF_SOME(factory, outgoing.event) {
         auto* event = dynamic_cast<Channels*>(&factory);
         KJ_REQUIRE(event != nullptr && event->slot == slot && &event->state == &state,

@@ -10017,6 +10017,7 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
     KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(a)).wait(wait).startsWith("two callbacks|"));
     KJ_EXPECT(first.calls == 2 && second.calls == 2 && control.calls == 0);
     if (durable) {
+      KJ_CONTEXT("object timer callbacks", first.calls, second.calls, control.calls);
       KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
       KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
       KJ_EXPECT(run(1, "http://test/timer").wait(wait) == "timer scheduled");
