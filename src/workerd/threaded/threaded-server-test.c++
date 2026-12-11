@@ -9927,7 +9927,8 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
           R"("definition":"definition","className":"Store","invocationId":"route-)", sequence,
           R"(","expiresMonotonicNs":")", nowNs() + 30'000'000'000, "\"}") : kj::str("");
       return kj::str(R"({"workerId":"test/routes","versionId":"v1","format":"v2",)",
-          R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{},)",
+          R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{"expiresAtMonotonicMs":)",
+          nowNs() / 1'000'000 + 30'000, R"(},"treeId":"callback-tree","orderSequence":0,)",
           R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
           R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
           R"(","processId":"process","processGeneration":1,"nodeOwner":99,"invocationId":"route-)",
