@@ -9871,6 +9871,7 @@ struct BindingRouteSink final: kj::HttpService {
 };
 
 KJ_TEST("registered node owners keep callback routes across interleaved Worker and object events") {
+  KJ_EXPECT_LOG(ERROR, "node binding CONNECT failed");
   constexpr auto source = R"JS(
     import { DurableObject } from 'cloudflare:workers';
     async function call(env) {
