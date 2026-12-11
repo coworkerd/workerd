@@ -7128,6 +7128,11 @@ void expectNoSettleInJavaScript(
   counted.full = 0;
   trace.phase = 1;
   trace.record(0);
+  if (std::getenv("COWORKERD_SETTLE_EPILOGUE_CONTROL") != nullptr) {
+    trace.record(3, unsigned(v8::kGCTypeScavenge));
+    limits.memory->afterCollection(v8::kGCTypeScavenge);
+    trace.record(4, unsigned(v8::kGCTypeScavenge));
+  }
   auto source = v8::String::NewFromUtf8Literal(
       isolate, "let sum = 0; for (let i = 0; i < 100000; i++) sum = (sum + i) | 0; sum");
   v8::TryCatch caught(isolate);
