@@ -9858,7 +9858,7 @@ struct BindingRouteSink final: kj::HttpService {
       entered.fulfiller->fulfill();
       co_await kj::mv(released.promise);
     }
-    auto body = response.reject(503, "routing fixture", kj::HttpHeaders(*state.headers), 0);
+    auto body = response.reject(503, "routing fixture", kj::HttpHeaders(*state.headers), uint64_t{0});
   }
   kj::String address() { return kj::str("127.0.0.1:", listener->getPort()); }
   ThreadState& state;
