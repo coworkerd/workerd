@@ -6395,6 +6395,17 @@ struct ThreadedServer {
     }));
   }
 
+  static void traceRegistrationDiagnostic(const char* reason, const ExecutionEndpoint& endpoint,
+      uint64_t home = 0, size_t claims = 0) {
+    static std::atomic<uint32_t> remaining{64};
+    auto before = remaining.load(std::memory_order_relaxed);
+    while (before != 0 && !remaining.compare_exchange_weak(before, before - 1, std::memory_order_relaxed)) {}
+    if (before == 0) return;
+    fprintf(stderr, "[registration-diagnostic] reason=%s nodeOwner=%llu generation=%llu home=%llu claims=%zu\n",
+        reason, (unsigned long long)endpoint.nodeOwner, (unsigned long long)endpoint.processGeneration,
+        (unsigned long long)home, claims);
+  }
+
   std::optional<RegistrationResource> registerExecutionSocket(kj::AutoCloseFd& socket,
       kj::ArrayPtr<const char> preface, std::optional<uint64_t>* settlingHome = nullptr,
       std::optional<PendingOrdinaryRegistration>* ordinaryWait = nullptr,
@@ -6457,16 +6468,28 @@ struct ThreadedServer {
       DurableRegistration* binding = nullptr;
       AdmissionTime lease;
       if (unassigned) {
-        if (durableAdmission->hasTree(route.key)) return RegistrationResource::UNSPECIFIED;
+        if (durableAdmission->hasTree(route.key)) {
+          bool closing = false;
+          for (const auto& [id, _]: durableHomes)
+            closing |= durableAdmission->closingTreeForHome(route.key, route.open, id).has_value();
+          traceRegistrationDiagnostic(closing ? "tree-closing" : "tree-not-assignable", endpoint);
+          return RegistrationResource::UNSPECIFIED;
+        }
         const auto expires = durableNumber(routeDocument.get(), "expiresMonotonicNs");
         KJ_REQUIRE(expires <= uint64_t(INT64_MAX), "invalid registration lease");
         lease = AdmissionTime(std::chrono::duration_cast<AdmissionTime::duration>(
             std::chrono::nanoseconds(expires)));
-        if (lease <= now) return RegistrationResource::UNSPECIFIED;
+        if (lease <= now) {
+          traceRegistrationDiagnostic("registration-lease-expired", endpoint);
+          return RegistrationResource::UNSPECIFIED;
+        }
         total.memory += DURABLE_REGISTRATION_HOLDER_BYTES;
         binding = findDurableRegistration(route.key, now);
         if (binding) {
-          if (binding->open != route.open) return RegistrationResource::UNSPECIFIED;
+          if (binding->open != route.open) {
+            traceRegistrationDiagnostic("binding-open-mismatch", endpoint, binding->home);
+            return RegistrationResource::UNSPECIFIED;
+          }
           homeId = binding->home;
         } else {
           // The binding outlives its lookup socket. Account for its route and index.
@@ -6484,10 +6507,15 @@ struct ThreadedServer {
           if (refusal || !canStartDurableHome(database, now, refusal)) {
             const auto resource = registrationResource(refusal);
             if (promoted || !settlingHome || resource == RegistrationResource::UNSPECIFIED ||
-                durableAdmission->auxiliaryRefusalAfterRelease(withHome, HOME_RESERVATION) != nullptr)
+                durableAdmission->auxiliaryRefusalAfterRelease(withHome, HOME_RESERVATION) != nullptr) {
+              traceRegistrationDiagnostic("no-settling-wait", endpoint, promoted, settlingPlacements.size());
               return resource;
+            }
             const auto victim = selectSettlingObjectHome(now, true);
-            if (!victim) return resource;
+            if (!victim) {
+              traceRegistrationDiagnostic("no-settling-victim", endpoint, durableHomes.size(), settlingPlacements.size());
+              return resource;
+            }
             auto selected = *victim;
             selected.forDatabase = database;
             const bool wasSettling = !canReclaimHome(*durableHomes.at(selected.home));
@@ -6509,10 +6537,17 @@ struct ThreadedServer {
         }
       }
       auto found = durableHomes.find(*homeId);
-      if (found == durableHomes.end()) return RegistrationResource::UNSPECIFIED;
+      if (found == durableHomes.end()) {
+        traceRegistrationDiagnostic("home-absent", endpoint, *homeId);
+        return RegistrationResource::UNSPECIFIED;
+      }
       auto& thread = *found->second;
       auto& home = *thread.home;
-      if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) return RegistrationResource::UNSPECIFIED;
+      if (home.stopping || home.reclaiming || home.releaseWarmCopy || home.pressure.resetting()) {
+        traceRegistrationDiagnostic(home.stopping ? "home-stopping" : home.reclaiming ? "home-reclaiming" :
+            home.releaseWarmCopy ? "home-releasing-copy" : "home-resetting", endpoint, *homeId);
+        return RegistrationResource::UNSPECIFIED;
+      }
       if (auto blocked = durableAdmission->auxiliaryRefusal(total)) return registrationResource(blocked);
       credit = kj::heap<ExecutionTransportCredit>([this, amount] {
         std::lock_guard releaseLock(durableRoutingMutex);
@@ -11788,6 +11823,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       if (registration) {
         const auto placement = registration->stage(confirmed.sessionIncarnation);
         if (placement == Result::UNAVAILABLE) {
+          traceRegistrationDiagnostic("handoff-stage-unavailable", endpoint, state.durableHome);
           const auto refusal = registrationUnavailableReceipt();
           co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
           co_return false;
@@ -11832,6 +11868,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         const bool published = co_await at->second.published.addBranch().exclusiveJoin(kj::mv(disconnected));
         auto current = state.executionPeers.find(peer);
         if (!published || current == state.executionPeers.end() || current->second.endpoint != existing) {
+          traceRegistrationDiagnostic("existing-peer-unpublished", endpoint, state.durableHome);
           const auto refusal = registrationUnavailableReceipt();
           co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
           co_return;
@@ -11841,6 +11878,7 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
         co_await sendEndpoint('H', existing);
         co_return;
       }
+      traceRegistrationDiagnostic("existing-peer-reuse-disabled", endpoint, state.durableHome);
       const auto refusal = registrationUnavailableReceipt();
       co_await stream->write(kj::arrayPtr(refusal.data(), refusal.size()));
       co_return;
