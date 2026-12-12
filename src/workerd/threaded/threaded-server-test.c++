@@ -4578,10 +4578,13 @@ KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
   buffer.queuedLogBytes = 7;
   buffer.inFlightLogBytes = 11;
   buffer.inFlightLogLines = 1;
+  buffer.queuedLogCharge = 300;
+  buffer.inFlightLogCharge = 400;
   buffer.flushing = true;
   buffer.resetAfterFlushFailure();
   KJ_EXPECT(buffer.lines.size() == 0 && buffer.queuedLogBytes == 0 &&
-      buffer.inFlightLogBytes == 0 && buffer.inFlightLogLines == 0 && !buffer.flushing);
+      buffer.inFlightLogBytes == 0 && buffer.inFlightLogLines == 0 &&
+      buffer.queuedLogCharge == 0 && buffer.inFlightLogCharge == 0 && !buffer.flushing);
   buffer.lines.add(kj::str("recovered"));
   KJ_EXPECT(buffer.lines.size() == 1);
 }
@@ -11257,6 +11260,484 @@ KJ_TEST("a Durable Object reads its bundle modules under /bundle in a durable ho
       KJ_EXPECT(text(root, "tmp") == "ok");
     }
     wait.poll();
+  }
+}
+
+KJ_TEST("a console line written as an ordinary invocation's lease ends still flushes to /v1/log") {
+  constexpr auto source = R"JS(
+    export default {
+      fetch(request, env, ctx) {
+        const path = new URL(request.url).pathname;
+        if (path === '/sync-last') {
+          console.log('sync-last-line');
+          return new Response('done');
+        }
+        if (path === '/wait-until-and-log') {
+          console.log('before-hanging-wait-until');
+          ctx.waitUntil(scheduler.wait(60_000));
+          return new Response('ok');
+        }
+        console.log('binding-stream-started');
+        const producer = new AbortController();
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('binding-started'));
+            try { await scheduler.wait(60_000, { signal: producer.signal }); }
+            catch (error) { if (!producer.signal.aborted) throw error; }
+            if (!producer.signal.aborted) controller.close();
+          },
+          cancel() {
+            producer.abort();
+            console.log('binding-stream-canceled');
+          },
+        }));
+      },
+    };
+  )JS"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  auto package = makePackage(modules);
+
+  struct RecordedLog {
+    kj::String invocationId;
+    kj::String level;
+    kj::String message;
+  };
+  struct SourceAndLogService final: kj::HttpService {
+    SourceAndLogService(const kj::HttpHeaderTable& headers, kj::String sourceReply)
+        : headers(headers), sourceReply(kj::mv(sourceReply)) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+        kj::AsyncInputStream& body, Response& response) override {
+      if (method == kj::HttpMethod::GET && url.contains("/v1/source?")) {
+        auto output = response.send(200, "OK", kj::HttpHeaders(headers), sourceReply.size());
+        co_await output->write(sourceReply.asBytes());
+        co_return;
+      }
+      KJ_REQUIRE(method == kj::HttpMethod::POST && url.contains("/v1/log?"), url);
+      if (hangPosts) {
+        if (postArrived != kj::none && KJ_ASSERT_NONNULL(postArrived)->isWaiting()) {
+          KJ_ASSERT_NONNULL(postArrived)->fulfill();
+        }
+        co_await kj::Promise<void>(kj::NEVER_DONE);
+      }
+      if (holdNextPost) {
+        holdNextPost = false;
+        auto gate = kj::newPromiseAndFulfiller<void>();
+        releasePost = kj::mv(gate.fulfiller);
+        if (postArrived != kj::none && KJ_ASSERT_NONNULL(postArrived)->isWaiting()) {
+          KJ_ASSERT_NONNULL(postArrived)->fulfill();
+        }
+        co_await kj::mv(gate.promise);
+      }
+      auto payload = co_await body.readAllText(1u << 20);
+      JsonDoc parsed(payload);
+      auto root = parsed.get();
+      auto invocationId = text(root, "invocationId");
+      auto entries = field(root, "lines");
+      KJ_REQUIRE(entries.isArray());
+      for (auto entry: entries.getArray()) {
+        recorded.add(RecordedLog{
+          kj::str(invocationId), text(entry, "level"), text(entry, "message")});
+      }
+      if (onRecorded != kj::none && KJ_ASSERT_NONNULL(onRecorded)->isWaiting()) {
+        KJ_ASSERT_NONNULL(onRecorded)->fulfill();
+      }
+      auto reply = kj::str("{\"ok\":true}");
+      auto output = response.send(200, "OK", kj::HttpHeaders(headers), reply.size());
+      co_await output->write(reply.asBytes());
+    }
+    bool hasMessage(kj::StringPtr invocationId, kj::StringPtr needle) const {
+      for (const auto& item: recorded) {
+        if (item.invocationId == invocationId && item.message.contains(needle)) return true;
+      }
+      return false;
+    }
+    bool hasAnyMessageContaining(kj::StringPtr needle) const {
+      for (const auto& item: recorded) {
+        if (item.message.contains(needle)) return true;
+      }
+      return false;
+    }
+    const kj::HttpHeaderTable& headers;
+    kj::String sourceReply;
+    kj::Vector<RecordedLog> recorded;
+    bool holdNextPost = false;
+    bool hangPosts = false;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> postArrived;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> releasePost;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onRecorded;
+  };
+  class ControllableLease final: public threaded::rpc::NativeLeaseControl::Server {
+  public:
+    explicit ControllableLease(kj::ForkedPromise<void> ended): ended(kj::mv(ended)) {}
+    kj::Promise<void> whenEnded(WhenEndedContext) override { return ended.addBranch(); }
+  private:
+    kj::ForkedPromise<void> ended;
+  };
+
+  std::unique_ptr<ThreadedServer> serverStorage;
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  SourceAndLogService sourceService(*state.headers,
+      kj::str(R"({"workerId":"test/lease-log","versionId":"v1","contentHash":")",
+          package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+  auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+  auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  auto address = kj::str("127.0.0.1:", listener->getPort());
+  serverStorage.reset(new ThreadedServer{1, address.cStr(), "p0:1", -1, {}, {}, &initializeV8()});
+  auto& server = *serverStorage;
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+
+  auto describe = [&](kj::StringPtr invocationId) {
+    return kj::str(R"({"workerId":"test/lease-log","versionId":"v1","format":"v2",)",
+        R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{"expiresAtMonotonicMs":)",
+        nowNs() / 1'000'000 + 30'000, R"(},"treeId":"lease-log-tree","orderSequence":0,)",
+        R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
+        R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
+        R"(","processId":"p0","processGeneration":1,"invocationId":")", invocationId,
+        R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition"},)",
+        R"("rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
+        R"("nativeNamespaces":[]})");
+  };
+  JsonDoc descriptor(describe("seed"));
+  auto ownerItem = std::make_unique<ThreadedServer::OrdinaryOwner>(ordinaryRouteKey(descriptor.get()) + "/1");
+  ownerItem->published = ownerItem->loaded = true;
+  ownerItem->executionOwner = ownerItem->instance = ownerItem->generation = 1;
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+  ownerItem->notify = kj::AutoCloseFd(pair[0]);
+  ownerItem->mailbox = kj::AutoCloseFd(pair[1]);
+  state.ordinaryCopy = ownerItem->key;
+  state.ordinaryResident = &ownerItem->resident;
+  state.ordinaryLoaded = &ownerItem->loaded;
+  auto* owner = ownerItem.get();
+  state.publishOrdinaryWorker = [owner](uint64_t instance) {
+    owner->instance.store(instance);
+    owner->loaded.store(true, std::memory_order_release);
+  };
+  auto key = ownerItem->key;
+  server.ordinaryOwners.emplace(std::move(key), std::move(ownerItem));
+
+  const ExecutionEndpoint endpoint{1, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+      server, state, owner, endpoint, std::make_shared<ExecutionAbort>());
+
+  auto openAttempt = [&](uint64_t sequence, kj::StringPtr invocationId,
+      kj::Own<kj::PromiseFulfiller<void>>& leaseFulfiller) {
+    auto lease = kj::newPromiseAndFulfiller<void>();
+    leaseFulfiller = kj::mv(lease.fulfiller);
+    auto request = session.openRequest();
+    auto attempt = request.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId(invocationId);
+    request.setCfBlobJson(describe(invocationId));
+    request.setLease(kj::heap<ControllableLease>(lease.promise.fork()));
+    auto reply = timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    return reply.getResult().getPrepared().getDispatcher();
+  };
+
+  // Case 1: streaming response canceled at the same time its request lease ends
+  // (the held-socket-close sequence).
+  {
+    auto startedLogged = kj::newPromiseAndFulfiller<void>();
+    sourceService.onRecorded = kj::mv(startedLogged.fulfiller);
+    kj::Own<kj::PromiseFulfiller<void>> endLease;
+    auto dispatcher = openAttempt(1, "lease-stream-1", endLease);
+    auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(kj::HttpMethod::GET, "http://test/stream", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_REQUIRE(response.statusCode == 200);
+    char chunk[64];
+    auto got = timer.timeoutAfter(5 * kj::SECONDS,
+        response.body->tryRead(chunk, 1, sizeof(chunk))).wait(wait);
+    KJ_REQUIRE(kj::StringPtr(chunk, got) == "binding-started");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(startedLogged.promise)).wait(wait);
+    KJ_REQUIRE(sourceService.hasMessage("lease-stream-1", "binding-stream-started"));
+
+    sourceService.onRecorded = kj::none;
+    endLease->fulfill();
+    auto cancelReq = session.cancelRequest();
+    auto attempt = cancelReq.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(1);
+    attempt.setInvocationId("lease-stream-1");
+    (void)timer.timeoutAfter(5 * kj::SECONDS, cancelReq.send()).wait(wait);
+    response.body = nullptr;
+    client = nullptr;
+    http = nullptr;
+    dispatcher = nullptr;
+
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(owner->inFlight == 0);
+    KJ_EXPECT(sourceService.hasMessage("lease-stream-1", "binding-stream-canceled"),
+        "final console line from ReadableStream.cancel() must reach /v1/log after lease end");
+    KJ_EXPECT(!sourceService.hasAnyMessageContaining("waitUntil() tasks did not complete"),
+        "log flushing must not trigger a waitUntil cancellation warning");
+    KJ_EXPECT(server.logFlushFailures.load() == 0 && server.logDroppedLines.load() == 0);
+    KJ_REQUIRE(owner->resident != nullptr);
+    {
+      std::lock_guard lock(owner->resident->reservation->mutex);
+      KJ_EXPECT(owner->resident->reservation->logs == 0);
+    }
+  }
+
+  // Case 2: synchronous final console.log() while /v1/log is still in flight when the lease ends.
+  {
+    auto postArrived = kj::newPromiseAndFulfiller<void>();
+    sourceService.holdNextPost = true;
+    sourceService.postArrived = kj::mv(postArrived.fulfiller);
+    kj::Own<kj::PromiseFulfiller<void>> endLease;
+    auto dispatcher = openAttempt(2, "lease-sync-2", endLease);
+    auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(kj::HttpMethod::GET, "http://test/sync-last", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_REQUIRE(response.statusCode == 200);
+    auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait);
+    KJ_REQUIRE(body == "done");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived.promise)).wait(wait);
+
+    endLease->fulfill();
+    client = nullptr;
+    http = nullptr;
+    dispatcher = nullptr;
+    wait.poll();
+    KJ_ASSERT_NONNULL(sourceService.releasePost)->fulfill();
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(owner->inFlight == 0);
+    KJ_EXPECT(sourceService.hasMessage("lease-sync-2", "sync-last-line"),
+        "in-flight /v1/log post from a completed invocation must finish after lease end");
+    KJ_EXPECT(!sourceService.hasAnyMessageContaining("waitUntil() tasks did not complete"));
+    KJ_EXPECT(server.logFlushFailures.load() == 0 && server.logDroppedLines.load() == 0);
+    {
+      std::lock_guard lock(owner->resident->reservation->mutex);
+      KJ_EXPECT(owner->resident->reservation->logs == 0);
+    }
+  }
+
+  // Case 3: user waitUntil() still cancels promptly when the lease ends, while
+  // the console line written before it still reaches /v1/log.
+  {
+    kj::Own<kj::PromiseFulfiller<void>> endLease;
+    auto dispatcher = openAttempt(3, "lease-waituntil-3", endLease);
+    auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(kj::HttpMethod::GET, "http://test/wait-until-and-log", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_REQUIRE(response.statusCode == 200);
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait) == "ok");
+    client = nullptr;
+    http = nullptr;
+    dispatcher = nullptr;
+    wait.poll();
+    KJ_EXPECT(owner->inFlight == 1, "hanging user waitUntil keeps the invocation draining until lease end");
+    endLease->fulfill();
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(owner->inFlight == 0);
+    KJ_EXPECT(sourceService.hasMessage("lease-waituntil-3", "before-hanging-wait-until"));
+    KJ_EXPECT(sourceService.hasMessage("lease-waituntil-3", "waitUntil() tasks did not complete"));
+    KJ_EXPECT(server.logFlushFailures.load() == 0 && server.logDroppedLines.load() == 0);
+  }
+
+  // Case 4: hung /v1/log times out at server.logFlushTimeout without holding the
+  // invocation, releases retained log memory, accounts for drops, and recovers.
+  {
+    server.logFlushTimeout = 100 * kj::MILLISECONDS;
+    auto postArrived = kj::newPromiseAndFulfiller<void>();
+    sourceService.hangPosts = true;
+    sourceService.postArrived = kj::mv(postArrived.fulfiller);
+    kj::Own<kj::PromiseFulfiller<void>> endLease;
+    auto dispatcher = openAttempt(4, "lease-timeout-4", endLease);
+    auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(service));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(kj::HttpMethod::GET, "http://test/sync-last", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_REQUIRE(response.statusCode == 200);
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait) == "done");
+    client = nullptr;
+    http = nullptr;
+    dispatcher = nullptr;
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived.promise)).wait(wait);
+    // Invocation settlement completes without waiting for the hung log post.
+    KJ_EXPECT(owner->inFlight == 0);
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(server.logFlushFailures.load() == 1);
+    KJ_EXPECT(server.logDroppedLines.load() == 1);
+    KJ_EXPECT(server.logDroppedBytes.load() > 0);
+    {
+      std::lock_guard lock(owner->resident->reservation->mutex);
+      KJ_EXPECT(owner->resident->reservation->logs == 0);
+    }
+
+    // Recovery after /v1/log responds again, plus serialized FIFO across two queued invocations.
+    sourceService.hangPosts = false;
+    server.logFlushTimeout = LOG_FLUSH_TIMEOUT;
+    sourceService.holdNextPost = true;
+    auto firstArrived = kj::newPromiseAndFulfiller<void>();
+    sourceService.postArrived = kj::mv(firstArrived.fulfiller);
+    auto runSync = [&](uint64_t seq, kj::StringPtr id) {
+      kj::Own<kj::PromiseFulfiller<void>> lease;
+      auto d = openAttempt(seq, id, lease);
+      auto svc = d.getHttpServiceRequest().send().wait(wait).getHttp();
+      auto h = state.http.capnpToKj(kj::mv(svc));
+      auto c = kj::newHttpClient(*h);
+      auto req = c->request(kj::HttpMethod::GET, "http://test/sync-last", kj::HttpHeaders(*state.headers));
+      auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+      KJ_REQUIRE(resp.statusCode == 200);
+      KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "done");
+      lease->fulfill();
+    };
+    runSync(5, "lease-recover-5");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(firstArrived.promise)).wait(wait);
+    runSync(6, "lease-recover-6");
+    KJ_EXPECT(state.hasPendingLogFlushes());
+    auto idle = state.whenLogFlushesIdle();
+    KJ_ASSERT_NONNULL(sourceService.releasePost)->fulfill();
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(idle)).wait(wait);
+    KJ_EXPECT(!state.hasPendingLogFlushes());
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(sourceService.hasMessage("lease-recover-5", "sync-last-line"));
+    KJ_EXPECT(sourceService.hasMessage("lease-recover-6", "sync-last-line"));
+    KJ_EXPECT(server.logFlushFailures.load() == 1 && server.logDroppedLines.load() == 1);
+    {
+      std::lock_guard lock(owner->resident->reservation->mutex);
+      KJ_EXPECT(owner->resident->reservation->logs == 0);
+    }
+  }
+}
+
+KJ_TEST("ThreadState teardown cancels queued and in-flight log flushes and releases reservations") {
+  constexpr auto source = R"JS(
+    export default {
+      fetch() {
+        console.log('teardown-pending-line');
+        return new Response('ok');
+      },
+    };
+  )JS"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  auto package = makePackage(modules);
+
+  struct HangingLogService final: kj::HttpService {
+    HangingLogService(const kj::HttpHeaderTable& headers, kj::String sourceReply)
+        : headers(headers), sourceReply(kj::mv(sourceReply)) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
+        kj::AsyncInputStream&, Response& response) override {
+      if (method == kj::HttpMethod::GET && url.contains("/v1/source?")) {
+        auto output = response.send(200, "OK", kj::HttpHeaders(headers), sourceReply.size());
+        co_await output->write(sourceReply.asBytes());
+        co_return;
+      }
+      KJ_REQUIRE(method == kj::HttpMethod::POST && url.contains("/v1/log?"), url);
+      if (postArrived != kj::none && KJ_ASSERT_NONNULL(postArrived)->isWaiting()) {
+        KJ_ASSERT_NONNULL(postArrived)->fulfill();
+      }
+      co_await kj::Promise<void>(kj::NEVER_DONE);
+    }
+    const kj::HttpHeaderTable& headers;
+    kj::String sourceReply;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> postArrived;
+  };
+
+  std::unique_ptr<ThreadedServer> serverStorage;
+  std::shared_ptr<ResourceReservation> reservation;
+  {
+    ThreadState state;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    HangingLogService sourceService(*state.headers,
+        kj::str(R"({"workerId":"test/teardown-log","versionId":"v1","contentHash":")",
+            package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+    auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+    kj::HttpServer sourceServer(timer, *state.headers, sourceService);
+    auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+    auto address = kj::str("127.0.0.1:", listener->getPort());
+    serverStorage.reset(new ThreadedServer{1, address.cStr(), "p0:1", -1, {}, {}, &initializeV8()});
+    auto& server = *serverStorage;
+    server.ready = true;
+    server.ordinaryRssSampledAt = nowNs();
+    server.ordinaryRssBytes = 1;
+
+    auto describe = [&](kj::StringPtr id) {
+      return kj::str(R"({"workerId":"test/teardown-log","versionId":"v1","format":"v2",)",
+          R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{"expiresAtMonotonicMs":)",
+          nowNs() / 1'000'000 + 30'000, R"(},"treeId":"teardown-tree","orderSequence":0,)",
+          R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
+          R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
+          R"(","processId":"p0","processGeneration":1,"invocationId":")", id,
+          R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition"},)",
+          R"("rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
+          R"("nativeNamespaces":[]})");
+    };
+    JsonDoc descriptor(describe("seed"));
+    auto ownerItem = std::make_unique<ThreadedServer::OrdinaryOwner>(ordinaryRouteKey(descriptor.get()) + "/1");
+    ownerItem->published = ownerItem->loaded = true;
+    ownerItem->executionOwner = ownerItem->instance = ownerItem->generation = 1;
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+    ownerItem->notify = kj::AutoCloseFd(pair[0]);
+    ownerItem->mailbox = kj::AutoCloseFd(pair[1]);
+    state.ordinaryCopy = ownerItem->key;
+    state.ordinaryResident = &ownerItem->resident;
+    state.ordinaryLoaded = &ownerItem->loaded;
+    auto* owner = ownerItem.get();
+    state.publishOrdinaryWorker = [owner](uint64_t instance) {
+      owner->instance.store(instance);
+      owner->loaded.store(true, std::memory_order_release);
+    };
+    auto key = ownerItem->key;
+    server.ordinaryOwners.emplace(std::move(key), std::move(ownerItem));
+
+    const ExecutionEndpoint endpoint{1, "fixture-epoch", 1, 1, 1, 1};
+    threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, owner, endpoint, std::make_shared<ExecutionAbort>());
+    auto invoke = [&](uint64_t seq, kj::StringPtr id) {
+      auto open = session.openRequest();
+      auto attempt = open.initAttempt();
+      endpoint.write(attempt.initEndpoint());
+      attempt.setSequence(seq);
+      attempt.setInvocationId(id);
+      open.setCfBlobJson(describe(id));
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS, open.send()).wait(wait);
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto dispatcher = reply.getResult().getPrepared().getDispatcher();
+      auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+      auto http = state.http.capnpToKj(kj::mv(svc));
+      auto client = kj::newHttpClient(*http);
+      auto req = client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers));
+      auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+      KJ_REQUIRE(resp.statusCode == 200);
+      KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "ok");
+    };
+
+    auto firstInFlight = kj::newPromiseAndFulfiller<void>();
+    sourceService.postArrived = kj::mv(firstInFlight.fulfiller);
+    invoke(1, "teardown-1");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(firstInFlight.promise)).wait(wait);
+    // Second invocation queues behind the in-flight first flush.
+    invoke(2, "teardown-2");
+    wait.poll();
+    KJ_REQUIRE(owner->resident != nullptr);
+    reservation = owner->resident->reservation;
+    KJ_EXPECT(state.hasPendingLogFlushes());
+    // Destroy ThreadState with one flush in flight and one flush queued.
+  }
+  KJ_EXPECT(serverStorage->logFlushFailures.load() == 2);
+  KJ_EXPECT(serverStorage->logDroppedLines.load() == 2);
+  KJ_EXPECT(serverStorage->logDroppedBytes.load() > 0);
+  {
+    std::lock_guard lock(reservation->mutex);
+    KJ_EXPECT(reservation->logs == 0);
   }
 }
 

@@ -251,6 +251,9 @@ using LimitState = std::shared_ptr<std::atomic<LimitCause>>;
 constexpr kj::Duration WAIT_UNTIL_LIMIT = 30 * kj::SECONDS;
 constexpr kj::Duration BACKGROUND_BACKSTOP = WAIT_UNTIL_LIMIT + 5 * kj::SECONDS;
 constexpr kj::Duration ORDINARY_OWNER_HANDOFF_LIMIT = 750 * kj::MILLISECONDS;
+// The node's /v1/log handler caps its own append at 2 s; bound each queued
+// batch here so an unresponsive log endpoint cannot pin a thread or reservation.
+constexpr kj::Duration LOG_FLUSH_TIMEOUT = 5 * kj::SECONDS;
 constexpr auto DATABASE_FIRST_OPEN_LIMIT = std::chrono::milliseconds(250);
 constexpr uint64_t MAX_FIXED_ARRAY_ELEMENTS = 128ull * 1024 * 1024;
 constexpr uint64_t MAX_SINGLE_HEAP_OBJECT =
@@ -2997,8 +3000,82 @@ struct ThreadState {
     server::DurableAdmission::Time deadline;
   };
   std::map<uint64_t, AdmissionWalClose> admissionWalClosing;
+  struct PendingLogFlush {
+    kj::TimePoint queuedAt;
+    kj::Function<kj::Promise<bool>(kj::TimePoint)> flushOneBatch;
+    kj::Function<void()> fail;
+  };
   bool stopping = false;
+  std::deque<PendingLogFlush> pendingLogFlushes;
+  bool logFlushRunning = false;
+  kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> logFlushWaiters;
   kj::TaskSet tasks{errors};
+
+  bool hasPendingLogFlushes() const {
+    return logFlushRunning || !pendingLogFlushes.empty();
+  }
+
+  kj::Promise<void> whenLogFlushesIdle() {
+    if (!hasPendingLogFlushes()) return kj::READY_NOW;
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    logFlushWaiters.add(kj::mv(pair.fulfiller));
+    return kj::mv(pair.promise);
+  }
+
+  void notifyLogFlushesIdle() {
+    auto waiters = logFlushWaiters.releaseAsArray();
+    for (auto& waiter: waiters) {
+      if (waiter->isWaiting()) waiter->fulfill();
+    }
+  }
+
+  void cancelPendingLogFlushes() {
+    while (!pendingLogFlushes.empty()) {
+      auto entry = std::move(pendingLogFlushes.front());
+      pendingLogFlushes.pop_front();
+      entry.fail();
+    }
+  }
+
+  void enqueueLogFlush(PendingLogFlush entry) {
+    KJ_ASSERT(!stopping);
+    pendingLogFlushes.push_back(std::move(entry));
+    if (!logFlushRunning) {
+      logFlushRunning = true;
+      tasks.add(kj::evalLater([this]() { return pumpLogFlushes(); }));
+    }
+  }
+
+  kj::Promise<void> pumpLogFlushes() {
+    KJ_DEFER({
+      logFlushRunning = false;
+      if (stopping) cancelPendingLogFlushes();
+      if (!hasPendingLogFlushes()) notifyLogFlushesIdle();
+    });
+    while (!pendingLogFlushes.empty()) {
+      auto entry = std::move(pendingLogFlushes.front());
+      pendingLogFlushes.pop_front();
+      bool completed = false;
+      KJ_DEFER({
+        if (!completed) entry.fail();
+      });
+      bool hasMore = false;
+      try {
+        hasMore = co_await entry.flushOneBatch(entry.queuedAt);
+        completed = true;
+      } catch (const kj::Exception&) {
+        // `completed` remains false; the scope guard above accounts for the failed batch.
+      }
+      if (completed && hasMore) {
+        if (stopping) {
+          entry.fail();
+        } else {
+          entry.queuedAt = kj::systemPreciseMonotonicClock().now();
+          pendingLogFlushes.push_back(std::move(entry));
+        }
+      }
+    }
+  }
 
   ~ThreadState() noexcept(false) {
     // Cancel sessions while the roots and indexes are live. Dropping the roots can enqueue
@@ -3007,8 +3084,12 @@ struct ThreadState {
     KJ_DEFER({
       durableRoots.clear();
       tasks.clear();
+      cancelPendingLogFlushes();
+      logFlushRunning = false;
+      notifyLogFlushesIdle();
     });
     tasks.clear();
+    cancelPendingLogFlushes();
   }
 };
 
@@ -4010,6 +4091,7 @@ struct ThreadedServer {
   std::atomic<uint64_t> acceptFailures{0};
   std::atomic<uint64_t> logAccepted{0}, logDroppedLines{0}, logDroppedBytes{0}, logFlushFailures{0};
   std::atomic<uint64_t> logPeakQueuedBytes{0};
+  kj::Duration logFlushTimeout = LOG_FLUSH_TIMEOUT;
   std::atomic<bool> delayedSourceForTest{false};
   std::thread manager;
   std::thread ordinarySampler;
@@ -7080,7 +7162,7 @@ struct ThreadedServer {
       // The node stops opening calls when it receives the notice. It keeps
       // the socket while any submitted open, reply or invocation still owns it.
       KJ_IF_SOME(deadline, drainBy) {
-        if (state.executionPeers.empty() || timer.now() >= deadline) break;
+        if ((state.executionPeers.empty() && !state.hasPendingLogFlushes()) || timer.now() >= deadline) break;
       }
       for (auto& socket: executionSockets) state.tasks.add(serveExecutionSocket(state, std::move(socket), &owner));
       for (auto& call: incoming) {
@@ -7096,6 +7178,9 @@ struct ThreadedServer {
       auto wait = signal->tryRead(notifications, 1, sizeof(notifications)).ignoreResult();
       KJ_IF_SOME(deadline, drainBy) {
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
+        if (state.executionPeers.empty()) {
+          wait = kj::mv(wait).exclusiveJoin(state.whenLogFlushesIdle());
+        }
       } else KJ_IF_SOME(deadline, idleDeadline) {
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
       }
@@ -7133,8 +7218,11 @@ struct ThreadedServer {
       kj::byte notifications[sizeof(uint64_t)];
       auto wait = signal->read(kj::arrayPtr(notifications));
       KJ_IF_SOME(deadline, drainBy) {
-        if (state.executionPeers.empty() || timer.now() >= deadline) break;
+        if ((state.executionPeers.empty() && !state.hasPendingLogFlushes()) || timer.now() >= deadline) break;
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(deadline));
+        if (state.executionPeers.empty()) {
+          wait = kj::mv(wait).exclusiveJoin(state.whenLogFlushesIdle());
+        }
       } else {
         wait = kj::mv(wait).exclusiveJoin(timer.atTime(threaded::deadlineAfter(250 * kj::MILLISECONDS)));
       }
@@ -9094,10 +9182,12 @@ class SubrequestWorker final: public WorkerInterface {
 struct InvocationLogBuffer {
   kj::Vector<kj::String> lines;
   uint64_t queuedLogBytes = 0, inFlightLogLines = 0, inFlightLogBytes = 0;
+  uint64_t queuedLogCharge = 0, inFlightLogCharge = 0;
   bool flushing = false;
   void resetAfterFlushFailure() {
     lines.clear();
     queuedLogBytes = inFlightLogLines = inFlightLogBytes = 0;
+    queuedLogCharge = inFlightLogCharge = 0;
     flushing = false;
   }
 };
@@ -9433,11 +9523,29 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     unsupported("local actor");
   }
   ~Channels() noexcept(false) {
-    slot->reservation->releaseLogs(logCharge);
+    if (logCharge != 0) slot->reservation->releaseLogs(logCharge);
   }
   uint64_t logCharge = 0;
+  void releaseLogCharge(uint64_t bytes) {
+    if (bytes == 0) return;
+    KJ_ASSERT(bytes <= logCharge);
+    logCharge -= bytes;
+    slot->reservation->releaseLogs(bytes);
+  }
+  void failPendingLogFlush() {
+    if (!flushing) return;
+    server.logFlushFailures.fetch_add(1);
+    dropLog(lines.size() + inFlightLogLines, queuedLogBytes + inFlightLogBytes);
+    const auto remainingCharge = queuedLogCharge + inFlightLogCharge;
+    resetAfterFlushFailure();
+    releaseLogCharge(remainingCharge);
+  }
   void log(kj::StringPtr level, kj::StringPtr message) {
     auto row = consoleLogRow(level, message);
+    if (state.stopping) {
+      dropLog(1, row.size());
+      return;
+    }
     if (!logBudget.accept(row.size())) {
       dropLog(1, row.size());
       return;
@@ -9448,6 +9556,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       return;
     }
     logCharge += charge;
+    queuedLogCharge += charge;
     lines.add(kj::mv(row));
     queuedLogBytes += lines.back().size();
     server.logAccepted.fetch_add(1);
@@ -9456,15 +9565,18 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         !server.logPeakQueuedBytes.compare_exchange_weak(peak, queuedLogBytes)) {}
     if (!flushing) {
       flushing = true;
-      auto& context = IoContext::current();
-      auto flush = kj::evalLater(
-          [self = kj::addRef(*this)]() mutable { return self->flushLogs().attach(kj::mv(self)); });
-      // A stateless context can reach its idle check while a log post is still in flight.
-      // Track that I/O until the flush finishes or the drain cancels it.
-      if (context.getActor() == kj::none && context.getAbortReason() == kj::none) {
-        flush = flush.attach(context.registerPendingEvent());
-      }
-      context.addWaitUntil(kj::mv(flush));
+      // Flush tenant console lines on the thread loop rather than the invocation's
+      // waitUntil task set, so lease end, drain timeout, or context abort cannot
+      // drop lines the Worker already wrote.
+      state.enqueueLogFlush({
+        .queuedAt = kj::systemPreciseMonotonicClock().now(),
+        .flushOneBatch = [self = kj::addRef(*this)](kj::TimePoint queuedAt) mutable {
+          return self->flushOneLogBatch(queuedAt).attach(kj::addRef(*self));
+        },
+        .fail = [self = kj::addRef(*this)]() mutable {
+          self->failPendingLogFlush();
+        },
+      });
     }
   }
 
@@ -9472,41 +9584,46 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     server.logDroppedLines.fetch_add(count);
     server.logDroppedBytes.fetch_add(bytes);
   }
-  kj::Promise<void> flushLogs() {
-    bool success = false;
-    KJ_DEFER({
+  kj::Promise<void> postLogBatch(kj::String body) {
+    auto address =
+        co_await state.io.provider->getNetwork().parseAddress(server.sourceAddress.c_str());
+    auto client = kj::newHttpClient(state.io.provider->getTimer(), *state.headers, *address);
+    auto generation = field(input(), "processGeneration");
+    auto url = kj::str("/v1/log?processId=", text(input(), "processId"), "&processGeneration=",
+        generation.isString() ? kj::str(generation.getString()) : encode(generation));
+    kj::HttpHeaders headers(*state.headers);
+    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+    auto request = client->request(kj::HttpMethod::POST, url, headers, body.size());
+    co_await request.body->write(body.asBytes());
+    auto response = co_await request.response;
+    KJ_REQUIRE(response.statusCode == 200, "tenant log flush failed");
+    co_await response.body->readAllBytes(1u << 20);
+  }
+  kj::Promise<bool> flushOneLogBatch(kj::TimePoint queuedAt) {
+    if (lines.size() == 0) {
       flushing = false;
-      if (!success) {
-        server.logFlushFailures.fetch_add(1);
-        dropLog(lines.size() + inFlightLogLines, queuedLogBytes + inFlightLogBytes);
-        resetAfterFlushFailure();
-      }
-    });
-    while (lines.size() != 0) {
-      auto batch = lines.releaseAsArray();
-      inFlightLogLines = batch.size();
-      inFlightLogBytes = queuedLogBytes;
-      queuedLogBytes = 0;
-      auto body = kj::str("{\"workerId\":", encode(field(input(), "workerId")),
-          ",\"versionId\":", encode(field(input(), "versionId")),
-          ",\"invocationId\":", encode(field(input(), "invocationId")), ",\"lines\":[",
-          kj::strArray(batch, ","), "]}");
-      auto address =
-          co_await state.io.provider->getNetwork().parseAddress(server.sourceAddress.c_str());
-      auto client = kj::newHttpClient(state.io.provider->getTimer(), *state.headers, *address);
-      auto generation = field(input(), "processGeneration");
-      auto url = kj::str("/v1/log?processId=", text(input(), "processId"), "&processGeneration=",
-          generation.isString() ? kj::str(generation.getString()) : encode(generation));
-      kj::HttpHeaders headers(*state.headers);
-      headers.set(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
-      auto request = client->request(kj::HttpMethod::POST, url, headers, body.size());
-      co_await request.body->write(body.asBytes());
-      auto response = co_await request.response;
-      KJ_REQUIRE(response.statusCode == 200, "tenant log flush failed");
-      co_await response.body->readAllBytes(1u << 20);
-      inFlightLogLines = inFlightLogBytes = 0;
+      co_return false;
     }
-    success = true;
+    const auto now = kj::systemPreciseMonotonicClock().now();
+    const auto deadline = queuedAt + server.logFlushTimeout;
+    KJ_REQUIRE(now < deadline, "tenant log flush timed out while queued");
+    auto batch = lines.releaseAsArray();
+    inFlightLogLines = batch.size();
+    inFlightLogBytes = queuedLogBytes;
+    queuedLogBytes = 0;
+    inFlightLogCharge = queuedLogCharge;
+    queuedLogCharge = 0;
+    auto body = kj::str("{\"workerId\":", encode(field(input(), "workerId")),
+        ",\"versionId\":", encode(field(input(), "versionId")),
+        ",\"invocationId\":", encode(field(input(), "invocationId")), ",\"lines\":[",
+        kj::strArray(batch, ","), "]}");
+    co_await state.io.provider->getTimer().timeoutAt(deadline, postLogBatch(kj::mv(body)));
+    inFlightLogLines = inFlightLogBytes = 0;
+    const auto flushedCharge = std::exchange(inFlightLogCharge, 0);
+    releaseLogCharge(flushedCharge);
+    if (lines.size() != 0) co_return true;
+    flushing = false;
+    co_return false;
   }
 };
 
