@@ -593,6 +593,11 @@ KJ_TEST("durable admission retains a closing tree until its home acknowledges re
   KJ_EXPECT(table.cancel(old) == Cancellation::RELEASED);
   KJ_EXPECT(!table.stopIdleTree(old.tree, 2));
   KJ_EXPECT(table.stopIdleTree(old.tree, 1));
+  KJ_EXPECT(!table.assignedHome(first, open));
+  KJ_EXPECT(table.registrationHome(first, open) == 1);
+  auto mismatched = open;
+  ++mismatched.openId;
+  KJ_EXPECT(!table.registrationHome(first, mismatched));
   KJ_EXPECT(table.queue(first, open, 30, deadline, now).status == Status::RETIRING);
   KJ_EXPECT(!table.resumeIdleTree(old.tree, 2));
   KJ_ASSERT(table.resumeIdleTree(old.tree, 1));
@@ -604,6 +609,7 @@ KJ_TEST("durable admission retains a closing tree until its home acknowledges re
   KJ_EXPECT(table.state().trees == 1);
   KJ_EXPECT((table.state().reserved == limits.tree));
   KJ_EXPECT(table.releaseTree(old.tree, 1));
+  KJ_EXPECT(!table.registrationHome(first, open));
   KJ_EXPECT((table.state().reserved == Admission::Resources{}));
 
   auto nextOpen = open;

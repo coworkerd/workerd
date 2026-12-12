@@ -209,6 +209,14 @@ std::optional<uint64_t> DurableAdmission::assignedHome(const Key& key, const Ope
   return tree.home;
 }
 
+std::optional<uint64_t> DurableAdmission::registrationHome(const Key& key, const Open& open) const {
+  const auto object = objects.find(key);
+  if (object == objects.end()) return std::nullopt;
+  const auto& tree = trees.at(object->second);
+  if (tree.open != open || tree.home == 0) return std::nullopt;
+  return tree.home;
+}
+
 std::optional<uint64_t> DurableAdmission::closingTreeForHome(
     const Key& key, const Open& open, uint64_t home) const {
   const auto object = objects.find(key);
