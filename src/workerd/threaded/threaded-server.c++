@@ -3779,6 +3779,15 @@ struct ThreadedServer {
     Phase phase = Phase::WAITING;
   };
   std::map<uint64_t, SettlingPlacement> settlingPlacements;
+  // Home IDs start at one. A zero wait handle owns only its socket/preface
+  // reservation while an existing exclusive home claim makes progress.
+  static constexpr uint64_t UNASSIGNED_SETTLING_HOME = 0;
+  struct ReclamationRegistration {
+    AdmissionTime deadline;
+    server::DurableAdmission::Resources waiter;
+    RegistrationResource refusal;
+  };
+  std::map<int, ReclamationRegistration> reclamationRegistrations;
   kj::AutoCloseFd settlingWake;
   const char* lastHomeRefusal = nullptr;
   const char* lastDurableRefusal = nullptr;
@@ -4949,6 +4958,7 @@ struct ThreadedServer {
     if (claim->second.phase == SettlingPlacement::Phase::AVAILABLE)
       durableAdmission->releaseAuxiliary(HOME_RESERVATION);
     settlingPlacements.erase(claim);
+    notifySettlingPlacement();
   }
 
   void invalidateSettlingPlacementLocked(uint64_t home) {
@@ -4961,6 +4971,14 @@ struct ThreadedServer {
 
   void cancelSettlingPlacement(uint64_t home, int fd) {
     std::lock_guard lock(durableRoutingMutex);
+    if (home == UNASSIGNED_SETTLING_HOME) {
+      auto waiting = reclamationRegistrations.find(fd);
+      if (waiting != reclamationRegistrations.end()) {
+        durableAdmission->releaseAuxiliary(waiting->second.waiter);
+        reclamationRegistrations.erase(waiting);
+      }
+      return;
+    }
     auto claim = settlingPlacements.find(home);
     if (claim != settlingPlacements.end() && claim->second.fd == fd)
       releaseSettlingPlacementLocked(claim);
@@ -4972,6 +4990,9 @@ struct ThreadedServer {
     for (const auto& [_, claim]: settlingPlacements) {
       auto deadline = claim.phase == SettlingPlacement::Phase::WAITING ? claim.home.deadline : claim.deadline;
       if (!earliest || deadline < *earliest) earliest = deadline;
+    }
+    for (const auto& [_, waiting]: reclamationRegistrations) {
+      if (!earliest || waiting.deadline < *earliest) earliest = waiting.deadline;
     }
     return earliest;
   }
@@ -6435,6 +6456,17 @@ struct ThreadedServer {
       const auto now = server::DurableAdmission::Clock::now();
       reapDurableHomes(now);
       bool promoted = false;
+      std::optional<AdmissionTime> reclamationDeadline;
+      if (settlingHome && *settlingHome == UNASSIGNED_SETTLING_HOME) {
+        auto waiting = reclamationRegistrations.find(socket.get());
+        KJ_REQUIRE(waiting != reclamationRegistrations.end(), "native reclamation waiter lost its socket");
+        reclamationDeadline = waiting->second.deadline;
+        const auto refusal = waiting->second.refusal;
+        durableAdmission->releaseAuxiliary(waiting->second.waiter);
+        reclamationRegistrations.erase(waiting);
+        settlingHome->reset();
+        if (now >= *reclamationDeadline) return refusal;
+      }
       if (settlingHome && *settlingHome) {
         auto claim = settlingPlacements.find(**settlingHome);
         KJ_REQUIRE(claim != settlingPlacements.end() && claim->second.fd == socket.get(),
@@ -6490,12 +6522,29 @@ struct ThreadedServer {
                 durableAdmission->auxiliaryRefusalAfterRelease(withHome, HOME_RESERVATION) != nullptr)
               return resource;
             const auto victim = selectSettlingObjectHome(now, true);
-            if (!victim) return resource;
+            if (!victim) {
+              const bool retiring = std::ranges::any_of(settlingPlacements, [&](const auto& entry) {
+                const auto& claim = entry.second;
+                return claim.phase != SettlingPlacement::Phase::LOST && now < claim.deadline;
+              });
+              if (!retiring) return resource;
+              const auto deadline = std::min(lease,
+                  reclamationDeadline.value_or(now + std::chrono::seconds(2)));
+              const server::DurableAdmission::Resources waiter{
+                .descriptors = amount.descriptors, .memory = amount.memory + preface.size() + 4096};
+              if (auto blocked = durableAdmission->auxiliaryRefusal(waiter)) return registrationResource(blocked);
+              KJ_ASSERT(reclamationRegistrations.emplace(socket.get(),
+                  ReclamationRegistration{deadline, waiter, resource}).second);
+              KJ_ASSERT(durableAdmission->reserveAuxiliary(waiter));
+              *settlingHome = UNASSIGNED_SETTLING_HOME;
+              return std::nullopt;
+            }
             auto selected = *victim;
             selected.forDatabase = database;
             const bool wasSettling = !canReclaimHome(*durableHomes.at(selected.home));
-            selected.deadline = std::min(selected.deadline, lease);
-            const auto deadline = std::min(lease, now + std::chrono::seconds(2));
+            const auto deadline = std::min(lease,
+                reclamationDeadline.value_or(now + std::chrono::seconds(2)));
+            selected.deadline = std::min(selected.deadline, deadline);
             const server::DurableAdmission::Resources waiter{
               .descriptors = amount.descriptors, .memory = amount.memory + preface.size() + 4096};
             if (auto blocked = durableAdmission->auxiliaryRefusal(waiter)) return registrationResource(blocked);
