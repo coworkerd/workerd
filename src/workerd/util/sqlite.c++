@@ -745,6 +745,7 @@ struct SqliteDatabase::WalAdmission {
   bool published = false;
   bool closing = false;
   bool recoveryRequired = false;
+  bool unconfirmedCommit = false;
 
   static int admit(void* arg,
       sqlite3_file* file,
@@ -756,7 +757,9 @@ struct SqliteDatabase::WalAdmission {
     auto& self = *static_cast<WalAdmission*>(arg);
     // Finalizing a partially consumed RETURNING statement during close()
     // can ask the pager to commit. Shutdown must only roll it back.
-    if (self.closing || self.recoveryRequired) return SQLITE_ABORT_WAL_ADMISSION;
+    if (self.closing || self.recoveryRequired || self.unconfirmedCommit) {
+      return SQLITE_ABORT_WAL_ADMISSION;
+    }
     int rc = SQLITE_OK;
     self.refusal = kj::runCatchingExceptions([&] {
       KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
@@ -806,15 +809,24 @@ struct SqliteDatabase::WalAdmission {
 int SqliteDatabase::step(sqlite3_stmt* statement) {
   if (!hasWalAdmission()) return sqlite3_step(statement);
   KJ_REQUIRE(!walAdmission->recoveryRequired, "WAL recovery required");
+  KJ_REQUIRE(!walAdmission->unconfirmedCommit, "WAL committed without owner confirmation");
   walAdmission->published = false;
   int rc = sqlite3_step(statement);
   if (rc != SQLITE_DONE && rc != SQLITE_ROW && walAdmission->published) {
     // OR FAIL can commit part of a statement. A WAL hook may also fail
     // after publication. Retire the transaction without invoking rollback
     // callbacks and preserve the separate diagnostics returned by SQLite.
+    const bool finishingTransaction = inTransaction || !savepoints.empty();
     inTransaction = false;
     savepoints.clear();
     rollbackCallbacks.clear();
+    if (retireOnPublishedError && finishingTransaction) {
+      // Settlement is final. Stop the owner before control returns to a
+      // caller that can catch the error and continue using local state.
+      walAdmission->unconfirmedCommit = true;
+      failWalConnection(KJ_EXCEPTION(FAILED, "WAL committed without owner confirmation",
+          dbErrorMessage(rc, *this)));
+    }
     if (rc == SQLITE_INTERRUPT) {
       // An execution limit normally implies an aborted statement. Preserve
       // the SQLite error without advertising this write as safe to retry.
@@ -1241,20 +1253,23 @@ void SqliteDatabase::notifyWrite(bool allowUnconfirmed) {
   }
 }
 
+void SqliteDatabase::failWalConnection(kj::Exception failure) {
+  criticalErrorOccurred = true;
+  // The actor must also stop serving cached values and fail pending
+  // output, even if the application catches the failed RELEASE.
+  KJ_IF_SOME(cb, onCriticalErrorCallback) {
+    cb(failure.getDescription(), failure.clone());
+  }
+  kj::throwException(kj::mv(failure));
+}
+
 void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     kj::StringPtr errorMessage,
     kj::Maybe<const kj::Exception&> maybeException) {
   KJ_IF_SOME(code, errorCode) {
     if (code == SQLITE_OK) return;
     if (hasWalAdmission() && walAdmission->recoveryRequired) {
-      criticalErrorOccurred = true;
-      auto failure = KJ_EXCEPTION(FAILED, "WAL recovery required", errorMessage);
-      // The actor must also stop serving cached values and fail pending
-      // output, even if the application catches the failed RELEASE.
-      KJ_IF_SOME(cb, onCriticalErrorCallback) {
-        cb(failure.getDescription(), failure.clone());
-      }
-      kj::throwException(kj::mv(failure));
+      failWalConnection(KJ_EXCEPTION(FAILED, "WAL recovery required", errorMessage));
     }
     if ((code == SQLITE_ABORT || code == SQLITE_ABORT_WAL_ADMISSION) && hasWalAdmission()) {
       KJ_IF_SOME(reason, walAdmission->refusal) {
@@ -1705,8 +1720,10 @@ void SqliteDatabase::close() noexcept {
       listener.beforeSqliteClose(CloseReason::CLOSE);
     }
 
-    // Do not checkpoint away evidence needed to reconcile an uncertain write.
-    if (hasWalAdmission() && walAdmission->recoveryRequired) {
+    // A fresh owner needs the WAL both for uncertain writes and for local
+    // commits whose confirmation never started.
+    if (hasWalAdmission() &&
+        (walAdmission->recoveryRequired || walAdmission->unconfirmedCommit)) {
       sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
     }
 

@@ -54,7 +54,9 @@ ActorSqlite::ActorSqlite(kj::Own<SqliteDatabase> dbParam,
       blockTasks(*this),
       debugAlarmSync(debugAlarmSyncParam) {
   db->onWrite(KJ_BIND_METHOD(*this, onWrite));
-  db->onCriticalError(KJ_BIND_METHOD(*this, onCriticalError));
+  // A root RELEASE can throw after the WAL is published but before
+  // ExplicitTxn locks the output gate or starts replication.
+  db->onCriticalError(KJ_BIND_METHOD(*this, onCriticalError), /*retireOnPublishedError=*/true);
   db->onObjectSqlRollback([this](bool needsFailedOutput, const kj::Exception& exception) {
     bool alarmTouched = false;
     KJ_IF_SOME(implicit, currentTxn.tryGet<ImplicitTxn*>()) {

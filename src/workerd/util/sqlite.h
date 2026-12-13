@@ -303,13 +303,17 @@ class SqliteDatabase {
     onWriteCallback = kj::mv(callback);
   }
 
-  // Invokes the given callback when a "critical error" causes an automatic rollback during a
-  // transaction.
+  // Report an unexpected automatic rollback or a WAL failure requiring recovery.
+  // An owner that confirms transactions after COMMIT or root RELEASE can also
+  // request retirement if SQLite publishes the WAL but returns an error before
+  // the owner can start confirmation. Standalone connections stay usable.
   //
   // See: https://www.sqlite.org/lang_transaction.html#response_to_errors_within_a_transaction
   void onCriticalError(
       kj::Function<void(kj::StringPtr errorMessage, kj::Maybe<kj::Exception> maybeException)>
-          callback) {
+          callback,
+      bool retireOnPublishedError = false) {
+    this->retireOnPublishedError = retireOnPublishedError;
     onCriticalErrorCallback = kj::mv(callback);
   }
 
@@ -323,7 +327,8 @@ class SqliteDatabase {
 
   SqliteMemoryScope enterMemoryScope();
 
-  // Returns true if a transaction was automatically rolled due to a critical error.
+  // Returns true after a critical error, including retirement after publication.
+  // A critical error alone does not establish whether the write committed.
   bool observedCriticalError();
   WalTransactionLimit* getWalTransactionLimit() const;
 
@@ -617,6 +622,7 @@ class SqliteDatabase {
   kj::Maybe<sqlite3_stmt&> currentStatement;
 
   bool criticalErrorOccurred = false;
+  bool retireOnPublishedError = false;
   SqliteMemoryScope::LimitRefusal* objectSqlRefusal = nullptr;
   SqliteMemoryScope::LimitRefusal objectSqlTransactionRefusal =
       SqliteMemoryScope::LimitRefusal::NONE;
@@ -679,6 +685,7 @@ class SqliteDatabase {
   // state.
   void applyChange(const StateChange& change);
   void clearRolledBackTransaction();
+  [[noreturn]] void failWalConnection(kj::Exception failure);
 
   void handleCriticalError(kj::Maybe<int> errorCode,
       kj::StringPtr errorMessage,

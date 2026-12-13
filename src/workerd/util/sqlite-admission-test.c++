@@ -875,5 +875,77 @@ KJ_TEST("a progress interrupt after COMMIT or RELEASE cannot undo a published WA
   }
 }
 
+KJ_TEST("a published root RELEASE that throws retires the actor before the caller can respond") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool interrupted: {false, true}) {
+    for (bool lost: {false, true}) {
+      if (!interrupted && !lost) continue;
+      auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+      Node node;
+      uint replicated = 0;
+      uint rollbacks = 0;
+      auto confirm = [&](SpanParent) -> kj::Promise<void> {
+        ++replicated;
+        return kj::READY_NOW;
+      };
+      {
+        Db::WalTransactionLimit limit(128 * FRAME);
+        limit.setPageSize(PAGE);
+        Db::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+        OutputGate gate;
+        auto db = node.open(vfs);
+        db->run("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+        auto& connection = *db;
+        // Require retirement itself to preserve the WAL across close.
+        KJ_REQUIRE(sqlite3_db_config(connection, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0, nullptr) ==
+            SQLITE_OK);
+        ActorSqlite actor(kj::mv(db), gate, confirm);
+        node.action = lost ? Node::LOSE_REPLY : Node::ACCEPT;
+        limit.begin();
+        {
+          auto txn = KJ_REQUIRE_NONNULL(
+              actor.startTransaction().tryGet<kj::Own<ActorCacheInterface::Transaction>>());
+          connection.run("INSERT INTO t VALUES(1)");
+          connection.onRollback([&] { ++rollbacks; });
+          if (interrupted) {
+            sqlite3_progress_handler(connection, 1,
+                [](void* arg) { return static_cast<Node*>(arg)->committed == 2 ? 1 : 0; }, &node);
+          }
+          auto error = kj::runCatchingExceptions([&] { txn->commit(); });
+          sqlite3_progress_handler(connection, 0, nullptr, nullptr);
+          auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+          KJ_EXPECT(message.contains("SQLITE_INTERRUPT"_kj) == interrupted, message);
+          KJ_EXPECT(message.contains("not confirmed"_kj) == lost, message);
+          KJ_EXPECT(connection.observedCriticalError(), interrupted, lost);
+          KJ_EXPECT_THROW_MESSAGE("broken.outputGateBroken", actor.getAlarm({}));
+        }
+        limit.abandon(connection);
+        // Catching the error and dropping the transaction must not expose
+        // the local write before the normal replication callback has run.
+        KJ_EXPECT_THROW_MESSAGE("broken.outputGateBroken", actor.startTransaction());
+        KJ_EXPECT_THROW_MESSAGE("WAL committed", connection.run("SELECT x FROM t"));
+        KJ_EXPECT_THROW_MESSAGE("broken.outputGateBroken", gate.wait(nullptr).wait(ws));
+        KJ_EXPECT(gate.isBroken() && replicated == 0, interrupted, lost);
+        KJ_EXPECT(node.committed == 2 && node.published == 2 && node.uncertain == 0);
+        KJ_EXPECT(rollbacks == 0 && node.rolledBack == 0);
+      }
+      // Recover from the WAL with a fresh index and resume on a new actor.
+      KJ_REQUIRE(dir->exists(kj::Path({"data-wal"})));
+      node.action = Node::ACCEPT;
+      Db::Vfs fresh(*dir);
+      OutputGate gate;
+      auto db = node.open(fresh);
+      auto& connection = *db;
+      ActorSqlite actor(kj::mv(db), gate, confirm);
+      KJ_EXPECT(connection.run("SELECT x FROM t").getInt(0) == 1);
+      connection.run("INSERT INTO t VALUES(2)");
+      gate.wait(nullptr).wait(ws);
+      KJ_EXPECT(replicated == 1 && node.published == 3 && node.committed == 3);
+      KJ_EXPECT(connection.run("SELECT sum(x) FROM t").getInt(0) == 3);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace workerd
