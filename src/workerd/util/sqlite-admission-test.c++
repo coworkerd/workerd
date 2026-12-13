@@ -34,6 +34,7 @@ struct Node {
   kj::StringPtr namespaceId = "namespace"_kj;
   uint number = 0;
   uint requests = 0, issued = 0, committed = 0, rolledBack = 0, published = 0;
+  uint uncertain = 0;
   uint before = 0, after = 0, first = 0, count = 0, end = 0;
   uint64_t bytes = 0;
   Db::WalAttempt last{};
@@ -56,8 +57,10 @@ struct Node {
       settled = true;
       if (outcome == Db::WalOutcome::COMMITTED)
         ++node.committed;
-      else
+      else if (outcome == Db::WalOutcome::ROLLED_BACK)
         ++node.rolledBack;
+      else
+        ++node.uncertain;
     }
   };
 
@@ -523,6 +526,123 @@ KJ_TEST("a veto during RETURNING cleanup preserves the exception and the SQLite 
   KJ_EXPECT(db->run("SELECT sum(id) FROM t").getInt(0) == 2);
   db->close();
   KJ_EXPECT(db->getSqliteMemoryBytes() == 0);
+}
+
+// Fail the write after SQLite has written a complete first commit frame.
+// Use the real WAL file and leave the database and WAL index IO untouched.
+struct WalFault: sqlite3_io_methods {
+  const sqlite3_io_methods* original;
+  sqlite3_int64 start = 0;
+  mutable uint markers = 0;
+  mutable bool failed = false;
+  enum Failure { QUOTA, SPILL, WRITE, WRITE_AND_TRUNCATE, WRITE_AND_SYNC };
+  Failure failure;
+
+  WalFault(sqlite3_file* file, Failure failure)
+      : sqlite3_io_methods(*file->pMethods),
+        original(file->pMethods),
+        failure(failure) {
+    xWrite = [](sqlite3_file* file, const void* data, int size, sqlite3_int64 offset) {
+      auto& fault = *static_cast<const WalFault*>(file->pMethods);
+      if (offset == fault.start && size == 24) ++fault.markers;
+      if (fault.failure != QUOTA && fault.failure != SPILL && offset >= fault.start + 4120) {
+        fault.failed = true;
+        return SQLITE_IOERR_WRITE;
+      }
+      return fault.original->xWrite(file, data, size, offset);
+    };
+    xTruncate = [](sqlite3_file* file, sqlite3_int64 size) {
+      auto& fault = *static_cast<const WalFault*>(file->pMethods);
+      if (fault.failure == WRITE_AND_TRUNCATE) return SQLITE_IOERR_TRUNCATE;
+      return fault.original->xTruncate(file, size);
+    };
+    xSync = [](sqlite3_file* file, int flags) {
+      auto& fault = *static_cast<const WalFault*>(file->pMethods);
+      if (fault.failed && fault.failure == WRITE_AND_SYNC) return SQLITE_IOERR_FSYNC;
+      return fault.original->xSync(file, flags);
+    };
+    file->pMethods = this;
+  }
+};
+
+KJ_TEST("WAL padding failures report rollback only after removing the commit marker") {
+  constexpr uint PAGE_SIZE = 4096;
+  using enum WalFault::Failure;
+  for (auto failure: {QUOTA, SPILL, WRITE, WRITE_AND_TRUNCATE, WRITE_AND_SYNC}) {
+    const bool capped = failure == QUOTA || failure == SPILL;
+    const bool uncertain = failure == WRITE_AND_TRUNCATE || failure == WRITE_AND_SYNC;
+    for (bool restart: {true, false}) {
+      constexpr uint FRAME_SIZE = PAGE_SIZE + 24;
+      SqliteSpillBudget process(4 * FRAME_SIZE);
+      Db::WalTransactionLimit limit(failure == QUOTA ? FRAME_SIZE : 4 * FRAME_SIZE, process,
+          failure == SPILL ? FRAME_SIZE + 32 : 4 * FRAME_SIZE);
+      limit.setPageSize(PAGE_SIZE);
+      auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+      Node node;
+      uint calls = 0, rollbacks = 0;
+      {
+        Db::Vfs vfs(*dir, {.deviceCharacteristics = 0, .walTransactionLimit = &limit});
+        Db db(vfs, kj::Path({"data"}), CREATE);
+        db.run("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+        // An uncertain writer must preserve the WAL on close by itself.
+        if (!uncertain) {
+          KJ_REQUIRE(
+              sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+        }
+        db.run("CREATE TABLE t(id INTEGER)");
+        if (restart) KJ_REQUIRE(db.run("PRAGMA wal_checkpoint(RESTART)").getInt(0) == 0);
+        sqlite3_file* file = nullptr;
+        KJ_REQUIRE(
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
+        WalFault fault(file, failure);
+        KJ_DEFER(file->pMethods = fault.original);
+        db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+            [&](const Db::WalProposal& p) -> Db::WalDecision {
+          KJ_EXPECT((p.firstFrame == 1) == restart && p.frameCount == 2 && p.pageSize == PAGE_SIZE);
+          fault.start = 32 + (p.firstFrame - 1) * 4120;
+          return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Node::Hold>(node))};
+        });
+        db.setWalHook([](void* arg, sqlite3*, const char*, int) {
+          ++*static_cast<uint*>(arg);
+          return SQLITE_OK;
+        }, &calls);
+        limit.begin();
+        db.run("BEGIN; INSERT INTO t VALUES(1)");
+        db.onRollback([&] { ++rollbacks; });
+        auto write = [&] { db.run("COMMIT"); };
+        if (uncertain) {
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", write());
+          KJ_EXPECT(node.issued == 1 && node.uncertain == 1 && node.rolledBack == 0);
+          KJ_EXPECT(node.committed == 0 && calls == 0 && db.observedCriticalError());
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", db.run("INSERT INTO t VALUES(2)"));
+        } else {
+          KJ_EXPECT_THROW(FAILED, write());
+          KJ_EXPECT(limit.wasRefused() == (failure == QUOTA));
+          KJ_EXPECT(limit.wasSpillRefused() == (failure == SPILL));
+          KJ_EXPECT(node.issued == 1 && node.rolledBack == 1 && node.committed == 0 && calls == 0);
+        }
+        db.rollbackWalTransaction();
+        limit.end(db, true);
+        if (!uncertain) KJ_EXPECT(db.run("SELECT count(*) FROM t").getInt(0) == 0);
+        KJ_EXPECT(rollbacks == (uncertain ? 0 : 1));
+        KJ_EXPECT(process.getUsed() == 0);
+        KJ_EXPECT(fault.markers == (capped ? 0 : 1) && fault.failed == !capped);
+      }
+      // Keep both files, discard the WAL index and force frame recovery.
+      KJ_REQUIRE(dir->exists(kj::Path({"data-wal"})));
+      Db::Vfs fresh(*dir);
+      Db reopened(fresh, kj::Path({"data"}), CREATE);
+      // Both images are possible after an uncertain result. A failed truncate
+      // left the marker. A failed sync here left a shorter, readable file.
+      const int recovered = failure == WRITE_AND_TRUNCATE ? 1 : 0;
+      KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == recovered, restart, failure);
+      KJ_EXPECT(node.issued == 1 && node.rolledBack + node.uncertain == 1 && calls == 0);
+      if (!uncertain) {
+        reopened.run("INSERT INTO t VALUES(2)");
+        KJ_EXPECT(reopened.run("SELECT sum(id) FROM t").getInt(0) == 2);
+      }
+    }
+  }
 }
 
 }  // namespace

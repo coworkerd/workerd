@@ -6,24 +6,35 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
  #ifndef SQLITE_OMIT_WAL
    Wal *pWal;                  /* Write-ahead log used by "journal_mode=wal" */
 +  sqlite3_wal_admission admission;
-+  u8 admitted;                /* xCheck succeeded for this invocation */
++  i64 admittedOffset;         /* First possible commit marker, or zero */
    char *zWal;                 /* File name for write-ahead log */
  #endif
  #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
-@@ -3273,6 +3275,12 @@
+@@ -3273,6 +3275,23 @@
    rc = sqlite3WalFrames(pPager->pWal,
        pPager->pageSize, pList, nTruncate, isCommit, pPager->walSyncFlags
    );
 +  /* walFrames publishes the wal-index only on success. Settle here, even
 +  ** if SQLite never gets as far as calling the connection's WAL hook. */
-+  if( pPager->admitted ){
-+    pPager->admitted = 0;
-+    pPager->admission.xFinish(pPager->admission.pArg, rc);
++  if( pPager->admittedOffset ){
++    int cleanup = SQLITE_OK;
++    if( rc!=SQLITE_OK ){
++      /* A padding, sync or index error can leave a valid commit frame
++      ** even inside a reused extent. Remove it under the write lock
++      ** before reporting rollback. Never trim a published transaction. */
++      sqlite3_file *fd = sqlite3WalFile(pPager->pWal);
++      int flags = WAL_SYNC_FLAGS(pPager->walSyncFlags);
++      cleanup = sqlite3OsTruncate(fd, pPager->admittedOffset);
++      if( cleanup==SQLITE_OK && flags ) cleanup = sqlite3OsSync(fd, flags);
++    }
++    pPager->admittedOffset = 0;
++    pPager->admission.xFinish(pPager->admission.pArg, rc, cleanup);
++    if( cleanup!=SQLITE_OK ) rc = cleanup;
 +  }
    if( rc==SQLITE_OK && pPager->pBackup ){
      for(p=pList; p; p=p->pDirty){
        sqlite3BackupUpdate(pPager->pBackup, p->pgno, (u8 *)p->pData);
-@@ -7614,6 +7622,35 @@
+@@ -7614,6 +7633,36 @@
    return rc;
  }
 
@@ -44,22 +55,23 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
 +  return rc;
 +}
 +
-+int sqlite3PagerAdmitWal(Pager *pPager, u32 iFirst, u32 iLast, u32 nPage){
++int sqlite3PagerAdmitWal(Pager *pPager, u32 iFirst, u32 iLast, u32 nPage, i64 iOffset){
 +  sqlite3_wal_admission *p = &pPager->admission;
 +  if( !p->xCheck ) return SQLITE_OK;
 +  if( iFirst==0 || iLast<iFirst ) return SQLITE_FULL;
-+  if( p->xCheck(p->pArg, pPager->pageSize, pPager->dbOrigSize,
-+                nPage, iFirst, iLast-iFirst+1) ){
-+    return SQLITE_ABORT_WAL_ADMISSION;
++  {
++    int rc = p->xCheck(p->pArg, sqlite3WalFile(pPager->pWal), pPager->pageSize,
++                       pPager->dbOrigSize, nPage, iFirst, iLast-iFirst+1);
++    if( rc ) return rc;
 +  }
-+  pPager->admitted = 1;
++  pPager->admittedOffset = iOffset;
 +  return SQLITE_OK;
 +}
 +
  int sqlite3PagerWalCallback(Pager *pPager){
    return sqlite3WalCallback(pPager->pWal);
  }
-@@ -7747,6 +7784,7 @@
+@@ -7747,6 +7796,7 @@
    int rc = SQLITE_OK;
 
    assert( pPager->journalMode==PAGER_JOURNALMODE_WAL );
@@ -74,7 +86,7 @@ diff -u3 -r sqlite-src-pristine/src/pager.h sqlite-src-modified/src/pager.h
    int sqlite3PagerCheckpoint(Pager *pPager, sqlite3*, int, int*, int*);
    int sqlite3PagerWalSupported(Pager *pPager);
    int sqlite3PagerWalCallback(Pager *pPager);
-+  int sqlite3PagerAdmitWal(Pager*,u32,u32,u32);
++  int sqlite3PagerAdmitWal(Pager*,u32,u32,u32,i64);
    int sqlite3PagerOpenWal(Pager *pPager, int *pisOpen);
    int sqlite3PagerCloseWal(Pager *pPager, sqlite3*);
  # ifdef SQLITE_ENABLE_SNAPSHOT
@@ -95,13 +107,13 @@ diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h
 
 +/* Workerd main-database WAL admission. Install once, in WAL mode and
 +** outside a write transaction. SQLite copies the callbacks. Neither may
-+** re-enter SQLite. A non-zero xCheck vetoes the commit. Each zero return
++** re-enter SQLite. An xCheck error vetoes the commit. Each SQLITE_OK
 +** is paired with exactly one xFinish before the WAL hook runs. */
 +typedef struct sqlite3_wal_admission {
 +  void *pArg;
-+  int (*xCheck)(void*, unsigned pageSize, unsigned previousPages,
++  int (*xCheck)(void*, sqlite3_file*, unsigned pageSize, unsigned previousPages,
 +                unsigned finalPages, unsigned firstFrame, unsigned frameCount);
-+  void (*xFinish)(void*, int rc);
++  void (*xFinish)(void*, int rc, int cleanupRc);
 +} sqlite3_wal_admission;
 +int sqlite3_wal_admission_hook(sqlite3*, const sqlite3_wal_admission*);
 +
@@ -189,7 +201,7 @@ diff -u3 -r sqlite-src-pristine/src/wal.c sqlite-src-modified/src/wal.c
 +        i64 pad = ((end+sector-1)/sector)*sector - end;
 +        iLast += (u32)((pad+szFrame-1)/szFrame);
 +      }
-+      rc = sqlite3PagerAdmitWal(p->pPager, pLive->mxFrame+1, iLast, nTruncate);
++      rc = sqlite3PagerAdmitWal(p->pPager, pLive->mxFrame+1, iLast, nTruncate, iOffset);
 +      if( rc ) return rc;
 +    }
      rc = walWriteOneFrame(&w, p, nDbSize, iOffset);

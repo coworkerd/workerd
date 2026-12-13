@@ -738,18 +738,26 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
 struct SqliteDatabase::WalAdmission {
   WalDatabase database;
   WalCheck check;
+  WalTransactionLimit* limit;
   WalAttempt attempt;
   kj::Own<WalReservation> pending;
   kj::Maybe<kj::Exception> refusal;
   bool published = false;
   bool closing = false;
+  bool recoveryRequired = false;
 
-  static int admit(
-      void* arg, uint pageSize, uint before, uint after, uint first, uint count) noexcept {
+  static int admit(void* arg,
+      sqlite3_file* file,
+      uint pageSize,
+      uint before,
+      uint after,
+      uint first,
+      uint count) noexcept {
     auto& self = *static_cast<WalAdmission*>(arg);
     // Finalizing a partially consumed RETURNING statement during close()
     // can ask the pager to commit. Shutdown must only roll it back.
-    if (self.closing) return 1;
+    if (self.closing || self.recoveryRequired) return SQLITE_ABORT_WAL_ADMISSION;
+    int rc = SQLITE_OK;
     self.refusal = kj::runCatchingExceptions([&] {
       KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
       ++self.attempt.sequence;
@@ -762,25 +770,39 @@ struct SqliteDatabase::WalAdmission {
         kj::throwException(kj::mv(error));
       }
       KJ_REQUIRE(self.pending.get() != nullptr, "missing WAL admission decision");
+      // A FULL-sync padding frame carries the same commit mark as the first.
+      // Reserve the entire span before either one can make the write replayable.
+      if (self.limit != nullptr && self.limit->isActive()) {
+        const uint64_t stride = pageSize + 24;
+        rc = self.limit->checkWrite(file, 32 + (first - 1) * stride, count * stride);
+        if (rc != SQLITE_OK) return;
+      }
       self.pending->checkLive();
     });
-    if (self.refusal == kj::none) return 0;
+    if (self.refusal != kj::none) rc = SQLITE_ABORT_WAL_ADMISSION;
+    if (rc == SQLITE_OK) return rc;
     // SQLite only calls finish() after acceptance. A late or canceled
     // positive reply still owns its reservation and must release it here.
-    if (self.pending.get() != nullptr) finish(arg, SQLITE_ABORT);
-    return 1;
+    if (self.pending.get() != nullptr) finish(arg, rc, SQLITE_OK);
+    return rc;
   }
 
-  static void finish(void* arg, int rc) noexcept {
+  static void finish(void* arg, int rc, int cleanupRc) noexcept {
     auto& self = *static_cast<WalAdmission*>(arg);
     self.published = rc == SQLITE_OK;
     auto reservation = kj::mv(self.pending);
-    reservation->settle(rc == SQLITE_OK ? WalOutcome::COMMITTED : WalOutcome::ROLLED_BACK);
+    if (cleanupRc != SQLITE_OK) {
+      self.recoveryRequired = true;
+      reservation->settle(WalOutcome::RECOVERY_REQUIRED);
+    } else {
+      reservation->settle(rc == SQLITE_OK ? WalOutcome::COMMITTED : WalOutcome::ROLLED_BACK);
+    }
   }
 };
 
 int SqliteDatabase::step(sqlite3_stmt* statement) {
   if (!hasWalAdmission()) return sqlite3_step(statement);
+  KJ_REQUIRE(!walAdmission->recoveryRequired, "WAL recovery required");
   walAdmission->published = false;
   int rc = sqlite3_step(statement);
   if (rc != SQLITE_DONE && rc != SQLITE_ROW && walAdmission->published) {
@@ -797,8 +819,8 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
 
 void SqliteDatabase::setWalAdmission(WalDatabase database, WalCheck check) {
   KJ_REQUIRE(!hasWalAdmission());
-  auto state = kj::heap<WalAdmission>(
-      WalAdmission{kj::mv(database), kj::mv(check), {generateQueryId(), 0}, {}, kj::none});
+  auto state = kj::heap<WalAdmission>(WalAdmission{kj::mv(database), kj::mv(check),
+    getWalTransactionLimit(), {generateQueryId(), 0}, {}, kj::none});
   sqlite3_wal_admission hook{state.get(), &WalAdmission::admit, &WalAdmission::finish};
   KJ_REQUIRE(sqlite3_wal_admission_hook(*this, &hook) == SQLITE_OK,
       "WAL admission requires an idle WAL database");
@@ -1025,6 +1047,10 @@ void SqliteDatabase::setWalHook(WalHook callback, void* context) {
 }
 
 void SqliteDatabase::rollbackWalTransaction() {
+  // An uncertain writer is retired. Drop its callbacks on close without
+  // announcing a rollback that recovery might disprove.
+  if (hasWalAdmission() && walAdmission->recoveryRequired) return;
+
   // A failed statement may have left little headroom. Account for cleanup
   // allocations while allowing the trusted rollback to finish. The platform
   // transaction calls this after leaving the failed SQLite call's memory scope.
@@ -1101,7 +1127,7 @@ void SqliteDatabase::WalTransactionLimit::begin() {
 }
 
 int SqliteDatabase::WalTransactionLimit::checkWrite(
-    sqlite3_file* file, int64_t offset, int length) noexcept {
+    sqlite3_file* file, int64_t offset, uint64_t length) noexcept {
   constexpr uint64_t WAL_HEADER_BYTES = 32;
   if (!active) return SQLITE_OK;
   // SQLite may already be in autocommit after a refusal. Keep later writes
@@ -1166,6 +1192,7 @@ void SqliteDatabase::WalTransactionLimit::end(SqliteDatabase& db, bool rolledBac
   if (!active) return;
   active = false;
   KJ_DEFER(releaseWalSpill());
+  if (db.hasWalAdmission() && db.walAdmission->recoveryRequired) return;
   if (refusal == Refusal::NONE && !rolledBack) return;
   if (committed) {
     KJ_LOG(ERROR, "skipping WAL rollback cleanup after a commit");
@@ -1212,6 +1239,10 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     kj::Maybe<const kj::Exception&> maybeException) {
   KJ_IF_SOME(code, errorCode) {
     if (code == SQLITE_OK) return;
+    if (hasWalAdmission() && walAdmission->recoveryRequired) {
+      criticalErrorOccurred = true;
+      KJ_FAIL_REQUIRE("WAL recovery required", errorMessage);
+    }
     if ((code == SQLITE_ABORT || code == SQLITE_ABORT_WAL_ADMISSION) && hasWalAdmission()) {
       KJ_IF_SOME(reason, walAdmission->refusal) {
         auto error = kj::mv(reason);
@@ -1659,6 +1690,11 @@ void SqliteDatabase::close() noexcept {
   KJ_IF_SOME(db, maybeDb) {
     for (auto& listener: resetListeners) {
       listener.beforeSqliteClose(CloseReason::CLOSE);
+    }
+
+    // Do not checkpoint away evidence needed to reconcile an uncertain write.
+    if (hasWalAdmission() && walAdmission->recoveryRequired) {
+      sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
     }
 
     // Every prepared statement was finalized by the listener walk above, so SQLITE_BUSY here

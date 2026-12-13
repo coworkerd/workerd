@@ -353,7 +353,7 @@ class SqliteDatabase {
       return uint64_t(frameCount) * (pageSize + 24);
     }
   };
-  enum class WalOutcome { COMMITTED, ROLLED_BACK };
+  enum class WalOutcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
   class WalReservation {
    public:
     virtual ~WalReservation() noexcept = default;
@@ -361,7 +361,9 @@ class SqliteDatabase {
     // while the reply was in flight. This is the last check before writing.
     virtual void checkLive() = 0;
     // Transfer the hold to the pending log on local commit, even if the
-    // subsequent confirmation fails. Otherwise release it. Called once.
+    // subsequent confirmation fails. Release on rollback. If both the write
+    // and its cleanup failed, retain the hold for recovery and retire this
+    // database instance. Never retry on an uncertain WAL. Called once.
     virtual void settle(WalOutcome outcome) noexcept = 0;
   };
   struct WalDecision {
@@ -1185,7 +1187,7 @@ class SqliteDatabase::WalTransactionLimit {
   void begin();
   void end(SqliteDatabase& db, bool rolledBack = false);
   void abandon(SqliteDatabase& db) noexcept;
-  int checkWrite(sqlite3_file* file, int64_t offset, int length) noexcept;
+  int checkWrite(sqlite3_file* file, int64_t offset, uint64_t length) noexcept;
 
  private:
   const uint64_t frameBytes;
