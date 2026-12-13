@@ -195,14 +195,15 @@ diff -u3 -r sqlite-src-pristine/src/vdbeapi.c sqlite-src-modified/src/vdbeapi.c
      sqlite3VdbeRewind(v);
      assert( (rc & (db->errMask))==rc );
      rc = sqlite3ApiExit(db, rc);
-@@ -942,11 +961,23 @@
+@@ -942,11 +961,24 @@
      checkProfileCallback(db, p);
  #endif
      p->pResultRow = 0;
-+    /* OR FAIL can commit earlier rows while reporting a constraint.
-+    ** Only a pending pager frame count can cause a notification. Keep the
-+    ** statement error even if the WAL callback also reports a failure. */
-+    if( rc!=SQLITE_DONE && db->autoCommit && !p->readOnly
++    /* OR FAIL can commit earlier rows. A final progress callback may
++    ** interrupt even a read-only COMMIT or RELEASE after it committed.
++    ** Only a pending pager frame count can cause a notification. Keep
++    ** the statement error if the WAL callback also reports a failure. */
++    if( rc!=SQLITE_DONE && db->autoCommit
 +     && p->eVdbeState==VDBE_HALT_STATE && doWalCallbacks(db)!=SQLITE_OK
 +    ){
 +      char *zOld = p->zErrMsg;

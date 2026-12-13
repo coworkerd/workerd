@@ -711,7 +711,7 @@ void ActorSqlite::taskFailed(kj::Exception&& exception) {
   }
 }
 
-void ActorSqlite::requireNotBroken() {
+void ActorSqlite::requireNotBroken() const {
   KJ_IF_SOME(e, broken) {
     kj::throwException(e.clone());
   }

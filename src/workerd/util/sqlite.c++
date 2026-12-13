@@ -790,6 +790,9 @@ struct SqliteDatabase::WalAdmission {
   static void finish(void* arg, int rc, int cleanupRc) noexcept {
     auto& self = *static_cast<WalAdmission*>(arg);
     self.published = rc == SQLITE_OK;
+    // A final progress callback can interrupt step() before the normal
+    // WAL hook runs. Rollback cleanup must already protect this commit.
+    if (self.published && self.limit != nullptr) self.limit->noteCommit();
     auto reservation = kj::mv(self.pending);
     if (cleanupRc != SQLITE_OK) {
       self.recoveryRequired = true;
@@ -812,6 +815,11 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
     inTransaction = false;
     savepoints.clear();
     rollbackCallbacks.clear();
+    if (rc == SQLITE_INTERRUPT) {
+      // An execution limit normally implies an aborted statement. Preserve
+      // the SQLite error without advertising this write as safe to retry.
+      KJ_FAIL_REQUIRE("WAL committed before interruption", dbErrorMessage(rc, *this));
+    }
   }
   return rc;
 }

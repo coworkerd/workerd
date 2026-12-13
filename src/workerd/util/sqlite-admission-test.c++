@@ -765,8 +765,25 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
         fault.start = 32 + (p.firstFrame - 1) * 4120;
         return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Node::Hold>(node))};
       });
-      KJ_EXPECT_THROW_MESSAGE("WAL recovery required", change(previous + 2 * kj::MILLISECONDS));
-      KJ_REQUIRE(node.uncertain == 1);
+      auto failWrite = [&] {
+        KJ_EXPECT_THROW_MESSAGE("WAL recovery required", change(previous + 2 * kj::MILLISECONDS));
+        KJ_REQUIRE(node.uncertain == 1);
+      };
+      if (hooks.confirmed) {
+        // A waiter captures only earlier locks. Reproduce the alarm HTTP
+        // mismatch check after a later RELEASE has retired this instance.
+        bool resumed = false;
+        auto notDue = gate.wait(nullptr).then([&] {
+          resumed = true;
+          return actor.confirmedAlarmTime() != previous + kj::MILLISECONDS;
+        });
+        failWrite();
+        KJ_EXPECT(!resumed);
+        KJ_EXPECT_THROW_MESSAGE("WAL recovery required", notDue.wait(ws));
+        KJ_EXPECT(resumed);
+      } else {
+        failWrite();
+      }
       KJ_EXPECT_THROW_MESSAGE("WAL recovery required", actor.getAlarm({}));
       if (hooks.confirmed) {
         // Neither a cancellation nor a replacement time can be inferred
@@ -794,6 +811,66 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
       auto armed = actor.armAlarmHandler(previous, nullptr, previous);
       KJ_REQUIRE(armed.is<ActorSqlite::RunAlarmHandler>());
       actor.cancelDeferredAlarmDeletion();
+    }
+  }
+}
+
+KJ_TEST("a progress interrupt after COMMIT or RELEASE cannot undo a published WAL") {
+  for (bool release: {false, true}) {
+    for (bool directHook: {false, true}) {
+      for (bool lost: {false, true}) {
+        auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+        Node node;
+        Db::WalTransactionLimit limit(128 * FRAME);
+        limit.setPageSize(PAGE);
+        {
+          Db::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+          auto db = node.open(vfs);
+          db->run("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+          // A direct hook also exercises settlement without the wrapper's
+          // secondary observation of the same commit.
+          if (directHook) sqlite3_wal_hook(*db, &Node::publish, &node);
+          node.action = lost ? Node::LOSE_REPLY : Node::ACCEPT;
+          limit.begin();
+          if (release)
+            db->run("SAVEPOINT outer_tx");
+          else
+            db->run("BEGIN");
+          db->run("INSERT INTO t VALUES(1)");
+          uint rollbacks = 0;
+          db->onRollback([&] { ++rollbacks; });
+          sqlite3_progress_handler(*db, 1,
+              [](void* arg) { return static_cast<Node*>(arg)->committed == 2 ? 1 : 0; }, &node);
+          auto error = kj::runCatchingExceptions([&] {
+            if (release)
+              db->run("RELEASE outer_tx");
+            else
+              db->run("COMMIT");
+          });
+          sqlite3_progress_handler(*db, 0, nullptr, nullptr);
+          auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+          KJ_EXPECT(message.contains("SQLITE_INTERRUPT"_kj), message);
+          KJ_EXPECT(message.contains("WAL committed"_kj), message);
+          KJ_EXPECT(message.contains("not confirmed"_kj) == lost, message);
+          KJ_EXPECT(node.committed == 2 && node.rolledBack == 0 && node.published == 2, release,
+              directHook);
+          db->rollbackWalTransaction();
+          KJ_EXPECT_LOG(ERROR, "skipping WAL rollback cleanup after a commit");
+          limit.end(*db, true);
+          KJ_EXPECT(rollbacks == 0);
+        }
+        // Force recovery without the original WAL index or any intervening
+        // SQL step that could dispatch a missing notification.
+        node.action = Node::ACCEPT;
+        Db::Vfs fresh(*dir);
+        auto db = node.open(fresh);
+        KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 1, release, directHook);
+        db->run("BEGIN; ROLLBACK");
+        KJ_EXPECT(node.published == 2 && node.requests == 2);
+        db->run("INSERT INTO t VALUES(2)");
+        KJ_EXPECT(node.committed == 3 && node.published == 3 && node.rolledBack == 0);
+        KJ_EXPECT(db->run("SELECT sum(x) FROM t").getInt(0) == 3);
+      }
     }
   }
 }
