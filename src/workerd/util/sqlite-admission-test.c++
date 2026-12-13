@@ -618,6 +618,11 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
           KJ_EXPECT(node.issued == 1 && node.uncertain == 1 && node.rolledBack == 0);
           KJ_EXPECT(node.committed == 0 && calls == 0 && db.observedCriticalError());
           KJ_EXPECT_THROW_MESSAGE("WAL recovery required", db.run("INSERT INTO t VALUES(2)"));
+          // The shipper checkpoints through SQLite directly, outside step().
+          file->pMethods = fault.original;
+          auto scope = db.enterMemoryScope();
+          KJ_EXPECT(sqlite3_wal_checkpoint_v2(
+                        db, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr) != SQLITE_OK);
         } else {
           KJ_EXPECT_THROW(FAILED, write());
           KJ_EXPECT(limit.wasRefused() == (failure == QUOTA));
@@ -689,6 +694,85 @@ KJ_TEST("OR FAIL publishes a partial commit and preserves the statement error") 
       KJ_EXPECT(node.published == 3 && node.committed == (guarded ? 3 : 0));
       KJ_EXPECT(db.run("SELECT sum(x) FROM t").getInt(0) == 4);
     }
+  }
+}
+
+KJ_TEST("an uncertain alarm write retires the actor and stops suspended replication") {
+  struct Scheduler: ActorSqlite::Hooks {
+    kj::Own<kj::PromiseFulfiller<void>> pending;
+    kj::Promise<void> scheduleRun(kj::Maybe<kj::Date>, kj::Promise<void>) override {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      pending = kj::mv(pair.fulfiller);
+      return kj::mv(pair.promise);
+    }
+    void resume() {
+      KJ_REQUIRE(pending.get() != nullptr);
+      auto active = kj::mv(pending);
+      active->fulfill();
+    }
+  };
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  // Suspend after the first scheduleRun, or after a second commit forces
+  // another pass through the earlier-alarm loop. Also exercise an idle actor.
+  for (uint pause: {0u, 1u, 2u}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Node node;
+    Scheduler hooks;
+    uint shipped = 0;
+    auto confirm = [&](SpanParent) -> kj::Promise<void> {
+      ++shipped;
+      return kj::READY_NOW;
+    };
+    const auto previous = kj::UNIX_EPOCH + kj::MILLISECONDS;
+    {
+      Db::Vfs vfs(*dir, {.deviceCharacteristics = 0});
+      OutputGate gate;
+      auto handle = kj::heap<Db>(vfs, kj::Path({"data"}), CREATE);
+      auto& db = *handle;
+      db.run("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+      ActorSqlite actor(kj::mv(handle), gate, confirm, hooks);
+      auto change = [&](kj::Date value) {
+        auto txn = KJ_REQUIRE_NONNULL(
+            actor.startTransaction().tryGet<kj::Own<ActorCacheInterface::Transaction>>());
+        txn->setAlarm(value, {}, nullptr);
+        txn->commit();
+      };
+      change(pause == 2 ? previous + kj::MILLISECONDS : previous);
+      if (pause == 0) {
+        hooks.resume();
+        gate.wait(nullptr).wait(ws);
+      } else if (pause == 2) {
+        change(previous);
+        hooks.resume();
+        ws.poll();
+      }
+      KJ_REQUIRE(shipped == (pause == 0 ? 1 : 0));
+      sqlite3_file* file = nullptr;
+      KJ_REQUIRE(
+          sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
+      WalFault fault(file, WalFault::WRITE_AND_SYNC);
+      KJ_DEFER(file->pMethods = fault.original);
+      db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+          [&](const Db::WalProposal& p) -> Db::WalDecision {
+        KJ_REQUIRE(p.pageSize == 4096 && p.frameCount == 2);
+        fault.start = 32 + (p.firstFrame - 1) * 4120;
+        return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Node::Hold>(node))};
+      });
+      KJ_EXPECT_THROW_MESSAGE("WAL recovery required", change(previous + 2 * kj::MILLISECONDS));
+      KJ_REQUIRE(node.uncertain == 1);
+      KJ_EXPECT_THROW_MESSAGE("WAL recovery required", actor.getAlarm({}));
+      if (pause != 0) hooks.resume();
+      ws.poll();
+      KJ_EXPECT_THROW_MESSAGE("WAL recovery required", gate.wait(nullptr).wait(ws));
+      KJ_EXPECT(gate.isBroken());
+      KJ_EXPECT(shipped == (pause == 0 ? 1 : 0), pause);
+    }
+    Db::Vfs fresh(*dir);
+    OutputGate gate;
+    ActorSqlite actor(kj::heap<Db>(fresh, kj::Path({"data"}), CREATE), gate, confirm, hooks);
+    auto alarm = actor.getAlarm({});
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(alarm.tryGet<kj::Maybe<kj::Date>>()) == previous);
   }
 }
 

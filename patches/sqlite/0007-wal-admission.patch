@@ -1,16 +1,17 @@
 diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
 --- sqlite-src-pristine/src/pager.c
 +++ sqlite-src-modified/src/pager.c
-@@ -698,6 +698,8 @@
+@@ -698,6 +698,9 @@
    PCache *pPCache;            /* Pointer to page cache object */
  #ifndef SQLITE_OMIT_WAL
    Wal *pWal;                  /* Write-ahead log used by "journal_mode=wal" */
 +  sqlite3_wal_admission admission;
 +  i64 admittedOffset;         /* First possible commit marker, or zero */
++  u8 walRecoveryRequired;     /* No checkpoint until exclusive recovery */
    char *zWal;                 /* File name for write-ahead log */
  #endif
  #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
-@@ -3273,6 +3275,23 @@
+@@ -3273,6 +3276,24 @@
    rc = sqlite3WalFrames(pPager->pWal,
        pPager->pageSize, pList, nTruncate, isCommit, pPager->walSyncFlags
    );
@@ -27,6 +28,7 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
 +      cleanup = sqlite3OsTruncate(fd, pPager->admittedOffset);
 +      if( cleanup==SQLITE_OK && flags ) cleanup = sqlite3OsSync(fd, flags);
 +    }
++    if( cleanup!=SQLITE_OK ) pPager->walRecoveryRequired = 1;
 +    pPager->admittedOffset = 0;
 +    pPager->admission.xFinish(pPager->admission.pArg, rc, cleanup);
 +    if( cleanup!=SQLITE_OK ) rc = cleanup;
@@ -34,7 +36,17 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
    if( rc==SQLITE_OK && pPager->pBackup ){
      for(p=pList; p; p=p->pDirty){
        sqlite3BackupUpdate(pPager->pBackup, p->pgno, (u8 *)p->pData);
-@@ -7614,6 +7633,36 @@
+@@ -7591,6 +7612,9 @@
+   int *pnCkpt                     /* OUT: Final number of checkpointed frames */
+ ){
+   int rc = SQLITE_OK;
++  /* A raw checkpoint can bypass sqlite3_step() and destroy evidence
++  ** that is not represented in the index after a failed WAL cleanup. */
++  if( pPager->walRecoveryRequired ) return SQLITE_IOERR;
+   if( pPager->pWal==0 && pPager->journalMode==PAGER_JOURNALMODE_WAL ){
+     /* This only happens when a database file is zero bytes in size opened and
+     ** then "PRAGMA journal_mode=WAL" is run and then sqlite3_wal_checkpoint()
+@@ -7614,6 +7638,36 @@
    return rc;
  }
 
@@ -71,7 +83,7 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
  int sqlite3PagerWalCallback(Pager *pPager){
    return sqlite3WalCallback(pPager->pWal);
  }
-@@ -7747,6 +7796,7 @@
+@@ -7747,6 +7801,7 @@
    int rc = SQLITE_OK;
 
    assert( pPager->journalMode==PAGER_JOURNALMODE_WAL );

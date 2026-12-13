@@ -1240,7 +1240,13 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     if (code == SQLITE_OK) return;
     if (hasWalAdmission() && walAdmission->recoveryRequired) {
       criticalErrorOccurred = true;
-      KJ_FAIL_REQUIRE("WAL recovery required", errorMessage);
+      auto failure = KJ_EXCEPTION(FAILED, "WAL recovery required", errorMessage);
+      // The actor must also stop serving cached values and fail pending
+      // output, even if the application catches the failed RELEASE.
+      KJ_IF_SOME(cb, onCriticalErrorCallback) {
+        cb(failure.getDescription(), failure.clone());
+      }
+      kj::throwException(kj::mv(failure));
     }
     if ((code == SQLITE_ABORT || code == SQLITE_ABORT_WAL_ADMISSION) && hasWalAdmission()) {
       KJ_IF_SOME(reason, walAdmission->refusal) {

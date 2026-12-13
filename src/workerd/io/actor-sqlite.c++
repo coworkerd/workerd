@@ -595,6 +595,9 @@ kj::Promise<void> ActorSqlite::commitImpl(
     auto alarmSpan = commitSpan.newChild("actor_sqlite_alarm_sync"_kjc);
     haveAlarmForDebug = true;
     co_await p;
+    // A later write may have retired the writer while scheduling was
+    // suspended. Do not read its cached alarm or hand its WAL to replication.
+    requireNotBroken();
   }
 
   // While the local db state requires an earlier alarm than is known might be scheduled, issue an
@@ -625,6 +628,7 @@ kj::Promise<void> ActorSqlite::commitImpl(
     // future turn of the event loop. That means we're going to suspend, even if the promise is
     // ready, which means we'd take a performance hit.
     co_await requestScheduledAlarm(metadata.getAlarm(), kj::READY_NOW);
+    requireNotBroken();
     syncIterations++;
   }
   if (debugAlarmSync && syncIterations > 0) {
