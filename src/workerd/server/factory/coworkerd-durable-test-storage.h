@@ -24,13 +24,21 @@ class DurableStorage {
     return sqlSpillBudget;
   }
 
+  // Only supplied on demand, under the same exclusive open as WAL preparation.
+  // The verifier computes the node's checksum over the recovered pages.
+  struct Reopen {
+    const DurablePosition& recorded;
+    kj::Function<bool(const DurableSnapshot&)> verify;
+  };
+
   kj::Own<SqliteDatabase> open(kj::StringPtr uniqueKey,
       kj::StringPtr storageId,
       SqliteObserver& observer = SqliteObserver::DEFAULT,
       uint facet = 0,
       uint64_t sqlWalFrameLimitBytes = 0,
       size_t sqliteMemoryLimitBytes = kj::maxValue,
-      std::shared_ptr<SqliteProcessMemoryBudget> sqliteProcessBudget = {}) const;
+      std::shared_ptr<SqliteProcessMemoryBudget> sqliteProcessBudget = {},
+      kj::Maybe<Reopen&> reopen = kj::none) const;
 
   kj::Own<DurableLogShipper> ship(kj::StringPtr uniqueKey,
       DurableObjectName name,

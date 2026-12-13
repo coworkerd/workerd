@@ -51,6 +51,7 @@ wd_cc_library(
         "//src/workerd/server:facet-tree-index",
         "//src/workerd/util:sqlite",
         "@capnp-cpp//src/kj",
+        "@sqlite3",
     ],
 )
 
@@ -97,6 +98,33 @@ wd_cc_library(
 )
 
 wd_cc_library(
+    name = "coworkerd-durable-image",
+    srcs = ["coworkerd-durable-image.c++"],
+    hdrs = ["coworkerd-durable-image.h"],
+    visibility = [
+        "//src/workerd/server:__subpackages__",
+        "//src/workerd/threaded:__pkg__",
+    ],
+    deps = [
+        "@capnp-cpp//src/kj",
+        "@sqlite3",
+    ],
+)
+
+kj_test(
+    src = "coworkerd-durable-image-test.c++",
+    event_port = "native",
+    deps = [
+        ":coworkerd-durable-image",
+        ":coworkerd-durable-test-storage",
+        ":coworkerd-wal",
+        "//src/workerd/util:sqlite",
+        "@capnp-cpp//src/kj:kj-async-io",
+        "@sqlite3",
+    ],
+)
+
+wd_cc_library(
     name = "coworkerd-wal",
     srcs = ["coworkerd-wal-shipper.c++"],
     hdrs = ["coworkerd-wal-shipper.h", "coworkerd-wal-wire.h"],
@@ -105,6 +133,7 @@ wd_cc_library(
         "//src/workerd/threaded:__pkg__",
     ],
     deps = [
+        ":coworkerd-durable-image",
         "//src/workerd/util:sqlite",
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj:kj-async-io",

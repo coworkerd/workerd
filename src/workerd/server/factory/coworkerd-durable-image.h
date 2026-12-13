@@ -1,0 +1,106 @@
+// Copyright 2026 The Coworkerd Authors
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+
+#pragma once
+
+#include <kj/filesystem.h>
+#include <kj/function.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+struct sqlite3;
+
+namespace workerd::server {
+
+// One connection on the writer's VFS, with its own read transaction. Create on the
+// writer's event loop between SQLite calls. After construction the writer is free
+// to continue. Keep the VFS alive until the snapshot has been released.
+class DurableSnapshot {
+ public:
+  DurableSnapshot(sqlite3* writer, uint64_t through);
+  ~DurableSnapshot() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(DurableSnapshot);
+
+  uint64_t through() const {
+    return commit;
+  }
+  uint32_t pageSize() const {
+    return size;
+  }
+  uint32_t pageCount() const {
+    return count;
+  }
+  // One-based, in database order, omitting SQLite's lock page. The buffer is
+  // borrowed only for the call. An exception invalidates the whole export.
+  void pages(kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
+
+ private:
+  friend class DurableImage;
+  DurableSnapshot(sqlite3* writer, uint64_t through, std::shared_ptr<DurableSnapshot> prefix);
+  std::shared_ptr<DurableSnapshot> prefix;
+  sqlite3* reader = nullptr;
+  uint64_t commit;
+  uint32_t size, count;
+};
+
+// Disposable local evidence kept with the node's term, commit and checksum.
+// database is the storage-relative path including namespace, object and facet.
+// A zero frame means the main file itself contains this position.
+struct DurablePosition {
+  std::string database;
+  uint64_t openId;
+  uint64_t through;
+  uint32_t pageSize;
+  uint32_t frames;
+  std::array<kj::byte, 16> end{};  // Last frame's two salts and chained checksums.
+  bool operator==(const DurablePosition&) const = default;
+};
+
+// Called under exclusive ownership of this database before *any* SQLite open.
+// Never searches a directory or creates a database. On success open with MODIFY
+// only and call verifyDurableImage before handing the connection to its owner.
+// Either step can throw. Discard the cache and rebuild in that case.
+void prepareDurableImage(
+    const kj::Directory& directory, const kj::Path& database, const DurablePosition& recorded);
+void verifyDurableImage(sqlite3* writer,
+    const DurablePosition& recorded,
+    kj::FunctionParam<bool(const DurableSnapshot&)> verify);
+
+// Optional local reuse policy for a single writer. The ordinary snapshot API
+// above needs no position file, checkpoint policy or previous local image.
+class DurableImage {
+ public:
+  // Supply a fresh, nonzero open ID. The writer (in WAL mode) outlives this
+  // object. Its WAL hook must forward each commit to committed() synchronously.
+  DurableImage(sqlite3* writer, std::string database, uint64_t openId, uint64_t through);
+  KJ_DISALLOW_COPY_AND_MOVE(DurableImage);
+  void committed(uint32_t frames) noexcept;
+  DurablePosition position() const;
+  DurableSnapshot snapshot() const;
+
+  // The node calls this only after atomically recording the position. A late
+  // answer can release a checkpoint only for the exact live tip.
+  bool recorded(const DurablePosition& position);
+  // Between full backfill and recycling, replace the local cursor for the same
+  // logical commit atomically. The callback must not reenter SQLite. On error
+  // retire this open and recover from whichever record survived.
+  bool checkpoint(kj::FunctionParam<void(const DurablePosition&)> saveBase);
+
+ private:
+  sqlite3* writer;
+  std::string database;
+  uint64_t openId;
+  uint64_t through;
+  uint32_t frames;
+  bool atRecord = false;
+  bool failed = false;
+  // Keep even an incidental SQLite checkpoint from passing the protected
+  // prefix. Released only while the current tip is known to be recorded.
+  std::shared_ptr<DurableSnapshot> pin;
+};
+
+}  // namespace workerd::server

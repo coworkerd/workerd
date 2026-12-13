@@ -1,0 +1,64 @@
+diff -u5 -r sqlite-src-pristine/src/memdb.c sqlite-src-modified/src/memdb.c
+--- sqlite-src-pristine/src/memdb.c
++++ sqlite-src-modified/src/memdb.c
+@@ -742,10 +742,41 @@
+   if( pStore->zFName!=0 ) p = 0;
+   memdbLeave(pStore);
+   return p;
+ }
+-
++
++/* Read one page of a read transaction already pinned by the caller.
++** Unlike sqlite3_serialize(), propagate pager errors and use no allocation
++** proportional to the size of the database. No SQL interface is installed.
++*/
++int sqlite3_coworkerd_read_page(
++  sqlite3 *db, unsigned int pgno, void *out, int n
++){
++  Btree *pBt;
++  DbPage *pPage = 0;
++  int rc = SQLITE_MISUSE;
++  sqlite3_mutex_enter(db->mutex);
++  pBt = db->aDb[0].pBt;
++  if( pBt && out && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_READ ){
++    sqlite3BtreeEnter(pBt);
++    rc = SQLITE_RANGE;
++    if( n==sqlite3BtreeGetPageSize(pBt) && pgno>0
++     && pgno<=sqlite3BtreeLastPage(pBt)
++     && pgno!=PENDING_BYTE/(unsigned)n+1
++    ){
++      rc = sqlite3PagerGet(sqlite3BtreePager(pBt), pgno, &pPage, 0);
++      if( rc==SQLITE_OK ){
++        memcpy(out, sqlite3PagerGetData(pPage), n);
++        sqlite3PagerUnref(pPage);
++      }
++    }
++    sqlite3BtreeLeave(pBt);
++  }
++  sqlite3_mutex_leave(db->mutex);
++  return rc;
++}
++
+ /*
+ ** Return the serialization of a database
+ */
+ unsigned char *sqlite3_serialize(
+   sqlite3 *db,              /* The database connection */
+diff -u5 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h.in
+--- sqlite-src-pristine/src/sqlite.h.in
++++ sqlite-src-modified/src/sqlite.h.in
+@@ -11213,10 +11213,13 @@
+ ** This interface is only available if SQLite is compiled with the
+ ** [SQLITE_ENABLE_SNAPSHOT] option.
+ */
+ int sqlite3_snapshot_recover(sqlite3 *db, const char *zDb);
+-
++
++/* Copy one main database page from a pinned read transaction. */
++int sqlite3_coworkerd_read_page(sqlite3*, unsigned int, void*, int);
++
+ /*
+ ** CAPI3REF: Serialize a database
+ **
+ ** The sqlite3_serialize(D,S,P,F) interface returns a pointer to
+ ** memory that is a serialization of the S database on

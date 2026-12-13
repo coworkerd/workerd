@@ -303,6 +303,10 @@ void DurableLogShipper::configure(SqliteDatabase& database) {
 }
 
 void DurableLogShipper::afterReset(SqliteDatabase& database) {
+  // A replacement database cannot inherit the retired file's cursor.
+  image = kj::none;
+  saveBase = kj::none;
+  snapshotThrough = kj::none;
   configure(database);
   walFile = kj::none;
   haveHeader = false;
@@ -337,9 +341,46 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
   channel.send(openId, deletedFacetMessage(name.objectName, facet, openId));
 }
 
+void DurableLogShipper::startPositions(uint64_t through,
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
+  KJ_REQUIRE(snapshotThrough == kj::none && image == kj::none);
+  KJ_IF_SOME(callback, save) {
+    // Open the WAL through the trusted query path even for a fresh database.
+    // Otherwise SQLite's first checkpoint query runs an internal PRAGMA.
+    db->run("PRAGMA page_count");
+    image.emplace(*db, databasePath.toString().cStr(), openId, through);
+    saveBase = kj::mv(callback);
+  } else {
+    snapshotThrough = through;
+  }
+}
+
+DurableSnapshot DurableLogShipper::snapshot() const {
+  KJ_IF_SOME(current, image) return current.snapshot();
+  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(snapshotThrough));
+}
+
+DurablePosition DurableLogShipper::position() const {
+  return KJ_REQUIRE_NONNULL(image).position();
+}
+
+bool DurableLogShipper::onRecorded(const DurablePosition& value) {
+  KJ_IF_SOME(current, image) {
+    if (!current.recorded(value)) return false;
+    maybeCheckpoint("recorded"_kj);
+    return true;
+  }
+  return false;
+}
+
 int DurableLogShipper::walHook(void* arg, sqlite3*, const char*, int frames) {
   auto& self = *reinterpret_cast<DurableLogShipper*>(arg);
   if (frames >= 0) self.hookFrames = uint32_t(frames);
+  KJ_IF_SOME(current, self.image) current.committed(self.hookFrames);
+  KJ_IF_SOME(through, self.snapshotThrough) {
+    if (through == UINT64_MAX) self.snapshotThrough = kj::none;
+    else ++through;
+  }
   return SQLITE_OK;
 }
 
@@ -571,7 +612,12 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   int rc;
   {
     auto memoryScope = db->enterMemoryScope();
-    rc = sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointed);
+    KJ_IF_SOME(current, image) {
+      if (!current.checkpoint(KJ_ASSERT_NONNULL(saveBase))) return;
+      rc = SQLITE_OK;
+    } else {
+      rc = sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointed);
+    }
   }
   int64_t took = monoNs() - start;
   if (rc != SQLITE_OK) {
