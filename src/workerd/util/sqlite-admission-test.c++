@@ -699,6 +699,10 @@ KJ_TEST("OR FAIL publishes a partial commit and preserves the statement error") 
 
 KJ_TEST("an uncertain alarm write retires the actor and stops suspended replication") {
   struct Scheduler: ActorSqlite::Hooks {
+    bool confirmed = false;
+    bool hasConfirmedAlarmScheduler() const override {
+      return confirmed;
+    }
     kj::Own<kj::PromiseFulfiller<void>> pending;
     kj::Promise<void> scheduleRun(kj::Maybe<kj::Date>, kj::Promise<void>) override {
       auto pair = kj::newPromiseAndFulfiller<void>();
@@ -714,11 +718,13 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
   // Suspend after the first scheduleRun, or after a second commit forces
-  // another pass through the earlier-alarm loop. Also exercise an idle actor.
+  // another pass through the earlier-alarm loop. The idle case uses the
+  // node scheduler, which can cancel a mismatched alarm without a wait.
   for (uint pause: {0u, 1u, 2u}) {
     auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
     Node node;
     Scheduler hooks;
+    hooks.confirmed = pause == 0;
     uint shipped = 0;
     auto confirm = [&](SpanParent) -> kj::Promise<void> {
       ++shipped;
@@ -739,9 +745,9 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
         txn->commit();
       };
       change(pause == 2 ? previous + kj::MILLISECONDS : previous);
-      if (pause == 0) {
-        hooks.resume();
+      if (hooks.confirmed) {
         gate.wait(nullptr).wait(ws);
+        KJ_REQUIRE(actor.confirmedAlarmTime() == previous);
       } else if (pause == 2) {
         change(previous);
         hooks.resume();
@@ -762,7 +768,17 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
       KJ_EXPECT_THROW_MESSAGE("WAL recovery required", change(previous + 2 * kj::MILLISECONDS));
       KJ_REQUIRE(node.uncertain == 1);
       KJ_EXPECT_THROW_MESSAGE("WAL recovery required", actor.getAlarm({}));
-      if (pause != 0) hooks.resume();
+      if (hooks.confirmed) {
+        // Neither a cancellation nor a replacement time can be inferred
+        // from this instance. Check both abandon paths before reopening.
+        KJ_EXPECT_THROW_MESSAGE(
+            "WAL recovery required", actor.armAlarmHandler(previous, nullptr, previous));
+        KJ_EXPECT_THROW_MESSAGE("WAL recovery required", actor.abandonAlarm(previous).wait(ws));
+        KJ_EXPECT_THROW_MESSAGE(
+            "WAL recovery required", actor.abandonAlarm(previous + kj::MILLISECONDS).wait(ws));
+      } else {
+        hooks.resume();
+      }
       ws.poll();
       KJ_EXPECT_THROW_MESSAGE("WAL recovery required", gate.wait(nullptr).wait(ws));
       KJ_EXPECT(gate.isBroken());
@@ -773,6 +789,12 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
     ActorSqlite actor(kj::heap<Db>(fresh, kj::Path({"data"}), CREATE), gate, confirm, hooks);
     auto alarm = actor.getAlarm({});
     KJ_EXPECT(KJ_REQUIRE_NONNULL(alarm.tryGet<kj::Maybe<kj::Date>>()) == previous);
+    if (hooks.confirmed) {
+      KJ_EXPECT(actor.abandonAlarm(previous + kj::MILLISECONDS).wait(ws) == previous);
+      auto armed = actor.armAlarmHandler(previous, nullptr, previous);
+      KJ_REQUIRE(armed.is<ActorSqlite::RunAlarmHandler>());
+      actor.cancelDeferredAlarmDeletion();
+    }
   }
 }
 

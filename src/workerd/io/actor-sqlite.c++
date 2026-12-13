@@ -1072,6 +1072,9 @@ kj::OneOf<ActorSqlite::CancelAlarmHandler, ActorSqlite::RunAlarmHandler> ActorSq
         kj::Date currentTime,
         bool noCache,
         kj::StringPtr actorId) {
+  // Cancellation can bypass the output gate. Never decide it from a retired
+  // actor's cached alarm, even if the confirmed time still matches.
+  requireNotBroken();
   KJ_ASSERT(!inAlarmHandler);
 
   if (haveDeferredDelete) {
@@ -1184,6 +1187,7 @@ void ActorSqlite::cancelDeferredAlarmDeletion() {
 }
 
 kj::Promise<kj::Maybe<kj::Date>> ActorSqlite::abandonAlarm(kj::Date scheduledTime) {
+  requireNotBroken();
   // Called when AlarmManager has given up retrying an alarm after too many counted failures.
   // Clear the alarm from SQLite so getAlarm() returns null instead of a stale time.
   // Only clear if SQLite currently has the exact alarm being abandoned and we're not mid-handler.
