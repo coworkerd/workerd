@@ -157,45 +157,60 @@ KJ_TEST("snapshot and checkpoint readers charge and release the writer's SQLite 
   }
 }
 
-// The settlement patch dispatches the WAL hook from statement finalization
-// even with no admission callback installed. Exercise the two together.
+// Neither of these writes reports SQLITE_DONE. The settlement patch
+// dispatches the WAL hook even with no admission callback installed.
 #ifdef SQLITE_ABORT_WAL_ADMISSION
-KJ_TEST("discarding a RETURNING row advances both the page view and its commit once") {
+template <size_t size>
+void checkCommit(const char (&schema)[size],
+    int value,
+    kj::FunctionParam<void(SqliteDatabase&)> write) {
   Bytes one, two;
   {
     Fixture reference;
     reference.start(false);
-    reference.db->run("CREATE TABLE t(x)");
-    reference.db->run("INSERT INTO t VALUES (42)");
+    reference.db->run(schema);
+    reference.db->run("INSERT INTO t VALUES (?)", value);
     one = pages(reference.log->snapshot());
-    reference.db->run("INSERT INTO t VALUES (43)");
+    reference.db->run("INSERT INTO t VALUES (?)", value + 1);
     two = pages(reference.log->snapshot());
   }
   for (bool reuse: {false, true}) {
     Fixture f;
     f.start(reuse);
-    f.db->run("CREATE TABLE t(x)");
-    {
-      auto row = f.db->run("INSERT INTO t VALUES (42) RETURNING x");
-      KJ_REQUIRE(row.getInt(0) == 42);
-    }
+    f.db->run(schema);
+    write(*f.db);
+    // Observe the commit before another SQL call can consume a pending hook.
     auto first = f.log->snapshot();
-    KJ_EXPECT(pages(first) == one);
+    KJ_EXPECT(pages(first) == one, reuse);
     KJ_EXPECT(first.through() == 2, reuse);
     if (reuse) {
       auto position = f.log->position();
-      KJ_EXPECT(position.through == 2 && position.frames == 3);
+      KJ_EXPECT(position.through == 2 && position.frames == 3, position.through, position.frames);
     }
-    f.db->run("INSERT INTO t VALUES (43)");
+    f.db->run("INSERT INTO t VALUES (?)", value + 1);
     auto second = f.log->snapshot();
-    KJ_EXPECT(pages(second) == two);
-    KJ_EXPECT(pages(first) == one);
+    KJ_EXPECT(pages(second) == two, reuse);
+    KJ_EXPECT(pages(first) == one, reuse);
     KJ_EXPECT(second.through() == 3, reuse);
     if (reuse) {
       auto position = f.log->position();
-      KJ_EXPECT(position.through == 3 && position.frames == 4);
+      KJ_EXPECT(position.through == 3 && position.frames == 4, position.through, position.frames);
     }
   }
+}
+
+KJ_TEST("discarding a RETURNING row advances both the page view and its commit once") {
+  checkCommit("CREATE TABLE t(x)", 42, [](SqliteDatabase& db) {
+    auto row = db.run("INSERT INTO t VALUES (42) RETURNING x");
+    KJ_REQUIRE(row.getInt(0) == 42);
+  });
+}
+
+KJ_TEST("INSERT OR FAIL commits the earlier row even though the statement reports a constraint") {
+  checkCommit("CREATE TABLE t(x INTEGER PRIMARY KEY)", 1, [](SqliteDatabase& db) {
+    KJ_EXPECT_THROW_MESSAGE(
+        "UNIQUE constraint failed", db.run("INSERT OR FAIL INTO t VALUES (1),(1)"));
+  });
 }
 #endif
 
