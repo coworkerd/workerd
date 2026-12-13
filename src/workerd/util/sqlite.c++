@@ -36,6 +36,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <exception>
 
 namespace workerd {
 
@@ -2217,6 +2218,9 @@ void SqliteDatabase::Query::destroy() {
   // ownStatement destruction). The scope is idempotent, so this is safe even if a scope is already
   // active from the caller.
   auto memoryScope = db.enterMemoryScope();
+  // Release even if reset reports an error. The member destructor would
+  // otherwise run after this database's allocation scope has gone away.
+  KJ_DEFER(ownStatement = {});
 
   if (regulator->shouldAddQueryStats()) {
     // Update the db stats that we have collected for the query.
@@ -2235,36 +2239,28 @@ void SqliteDatabase::Query::destroy() {
         errorDescription.slice(0, kj::min(RA_MAX_METRICS_QUERY_SIZE, errorDescription.size()))));
   }
 
-  // If the caller stopped at an intermediate RETURNING row, resetting
-  // can still commit. Observe a veto before finalization discards the error.
-  if (maybeStatement != kj::none && !done) {
-    auto* stmt = getStatement();
-    if (sqlite3_stmt_busy(stmt) && !sqlite3_stmt_readonly(stmt)) {
-      SQLITE_CALL(sqlite3_reset(stmt));
+  if (maybeStatement == kj::none) return;
+  auto* stmt = getStatement();
+  bool borrowed = ownStatement.statement.get() == nullptr;
+  KJ_DEFER({
+    if (borrowed) {
+      sqlite3_clear_bindings(stmt);
+      sqlite3_stmt_status(stmt, LIBSQL_STMTSTATUS_ROWS_READ, 1);
+      sqlite3_stmt_status(stmt, LIBSQL_STMTSTATUS_ROWS_WRITTEN, 1);
     }
-  }
-
-  // Move ownStatement to a local variable so that it goes out of scope while memoryScope is still
-  // active. ownStatement is used by getStatementAndEffect(), so we cannot move it until this
-  // point.
-  auto ownStatementToDestroy = kj::mv(ownStatement);
-
-  // We only need to reset the statement if we don't own it. If we own it, it's about to be
-  // destroyed anyway.
-  if (ownStatementToDestroy.statement.get() == nullptr) {
-    KJ_IF_SOME(statement, maybeStatement) {
-      // The error code returned by sqlite3_reset() actually represents the last error encountered
-      // when stepping the statement. This doesn't mean that the reset failed.
-      sqlite3_reset(statement.statement);
-
-      // sqlite3_clear_bindings() returns int, but there is no documentation on how the return code
-      // should be interpreted, so we ignore it.
-      sqlite3_clear_bindings(statement.statement);
-
-      // Reset the rows read/written counters.
-      sqlite3_stmt_status(statement.statement, LIBSQL_STMTSTATUS_ROWS_READ, 1);
-      sqlite3_stmt_status(statement.statement, LIBSQL_STMTSTATUS_ROWS_WRITTEN, 1);
+  });
+  if (!done && sqlite3_stmt_busy(stmt) && !sqlite3_stmt_readonly(stmt)) {
+    // Discarding RETURNING rows can itself commit or veto the write. Always
+    // process that result, but do not replace an exception already in flight.
+    auto finish = [&] { SQLITE_CALL(sqlite3_reset(stmt)); };
+    if (std::uncaught_exceptions() > 0) {
+      kj::runCatchingExceptions(finish);
+    } else {
+      finish();
     }
+  } else if (borrowed) {
+    // The last step already reported any error.
+    sqlite3_reset(stmt);
   }
 }
 

@@ -16,6 +16,13 @@
 namespace workerd {
 namespace {
 
+struct GlobalInit {
+  GlobalInit() {
+    installSqliteCustomAllocator();
+  }
+};
+GlobalInit init;
+
 using Db = SqliteDatabase;
 constexpr auto CREATE = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
 constexpr uint PAGE = 1024;
@@ -178,7 +185,10 @@ KJ_TEST("WAL veto preserves rows, committed prefix and notifications on disk and
   exercise([&] { db->run("INSERT INTO t VALUES(2, x'01')"); }, 0);
   exercise([&] {
     db->run("BEGIN; UPDATE t SET b=x'02' WHERE id=2");
-    KJ_REQUIRE(sqlite3_db_cacheflush(*db) == SQLITE_OK);
+    {
+      auto scope = db->enterMemoryScope();
+      KJ_REQUIRE(sqlite3_db_cacheflush(*db) == SQLITE_OK);
+    }
     db->run("UPDATE t SET b=x'03' WHERE id=2; COMMIT");
   }, 0);
   exercise([&] { db->run("DELETE FROM t WHERE id=1"); }, -1);
@@ -452,6 +462,67 @@ KJ_TEST("discarded RETURNING publishes before the next statement even without ad
       }
     }
   }
+}
+
+KJ_TEST("lost RETURNING confirmation during unwind preserves both the commit and original error") {
+  for (bool guarded: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    Db db(vfs, kj::Path({"data"}), CREATE);
+    db.run("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER)");
+    if (guarded) {
+      db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+          [&](const Db::WalProposal& p) { return node.decide(p); });
+    }
+    uint calls = 0;
+    db.setWalHook([](void* arg, sqlite3*, const char*, int) {
+      return ++*static_cast<uint*>(arg) == 1 ? SQLITE_ERROR : SQLITE_OK;
+    }, &calls);
+    auto statement = db.prepare("INSERT INTO t VALUES(?) RETURNING id");
+    auto unwind = [&] {
+      auto cursor = statement.run(1);
+      KJ_REQUIRE(!cursor.isDone());
+      KJ_FAIL_REQUIRE("original error");
+    };
+    KJ_EXPECT_THROW_MESSAGE("original error", unwind());
+    KJ_EXPECT(calls == 1 && node.rolledBack == 0);
+    KJ_EXPECT(db.run("SELECT id FROM t").getInt(0) == 1 && calls == 1);
+    statement.run(2);
+    KJ_EXPECT(db.run("SELECT sum(id) FROM t").getInt(0) == 3 && calls == 2);
+    KJ_EXPECT(node.committed == (guarded ? 2 : 0));
+  }
+}
+
+KJ_TEST("a veto during RETURNING cleanup preserves the exception and the SQLite memory account") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE t(id INTEGER)");
+  node.action = Node::REFUSE;
+  auto sql = kj::str("INSERT INTO t VALUES(1) RETURNING id /*", kj::repeat('x', 16384), "*/");
+  // Warm the pager and error-reporting paths before comparing charges.
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run({.regulator = Db::TRUSTED}, sql));
+  const auto before = db->getSqliteMemoryBytes();
+  KJ_REQUIRE(before > 0);
+  for (uint i = 0; i < 4; ++i) {
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run({.regulator = Db::TRUSTED}, sql));
+    KJ_EXPECT(db->getSqliteMemoryBytes() == before);
+  }
+  auto unwind = [&] {
+    auto cursor = db->run({.regulator = Db::TRUSTED}, sql);
+    KJ_REQUIRE(!cursor.isDone());
+    KJ_FAIL_REQUIRE("original error");
+  };
+  KJ_EXPECT_THROW_MESSAGE("original error", unwind());
+  KJ_EXPECT(db->getSqliteMemoryBytes() == before);
+  KJ_EXPECT(node.requests == 7 && node.published == 1);
+  node.action = Node::ACCEPT;
+  db->run("INSERT INTO t VALUES(2)");
+  KJ_EXPECT(db->run("SELECT sum(id) FROM t").getInt(0) == 2);
+  db->close();
+  KJ_EXPECT(db->getSqliteMemoryBytes() == 0);
 }
 
 }  // namespace
