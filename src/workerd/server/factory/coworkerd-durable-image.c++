@@ -50,7 +50,20 @@ kj::Path sibling(const kj::Path& database, kj::StringPtr suffix) {
 
 }  // namespace
 
-DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through): commit(through) {
+void DurableReaders::close() noexcept {
+  while (!active.empty()) active.front().close();
+}
+
+SqliteMemoryScope DurableSnapshot::memoryScope() const {
+  if (readers != nullptr && readers->account != nullptr)
+    return readers->account->enterMemoryScope();
+  return SqliteMemoryScope(standaloneBytes, kj::maxValue);
+}
+
+DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through, DurableReaders* readers)
+    : readers(readers),
+      commit(through) {
+  auto scope = memoryScope();
   sqlite3_vfs* vfs;
   check(sqlite3_file_control(writer, "main", SQLITE_FCNTL_VFS_POINTER, &vfs));
   auto file = sqlite3_db_filename(writer, "main");
@@ -65,16 +78,20 @@ DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through): commit(thro
   count = scalar(reader, "PRAGMA main.page_count");
   size = scalar(reader, "PRAGMA main.page_size");
   KJ_REQUIRE(sqlite3_txn_state(reader, "main") == SQLITE_TXN_READ);
-}
-
-DurableSnapshot::DurableSnapshot(
-    sqlite3* writer, uint64_t through, std::shared_ptr<DurableSnapshot> prefix)
-    : DurableSnapshot(writer, through) {
-  this->prefix = kj::mv(prefix);
+  if (readers != nullptr) readers->active.add(*this);
 }
 
 DurableSnapshot::~DurableSnapshot() noexcept {
+  close();
+}
+
+void DurableSnapshot::close() noexcept {
+  if (reader == nullptr) return;
+  auto scope = memoryScope();
   sqlite3_close(reader);
+  reader = nullptr;
+  if (readers != nullptr) readers->active.remove(*this);
+  readers = nullptr;
 }
 
 void DurableSnapshot::pages(
@@ -82,7 +99,13 @@ void DurableSnapshot::pages(
   auto page = kj::heapArray<kj::byte>(size);
   for (uint64_t i = 1; i <= count; ++i) {
     if (i == 0x40000000u / size + 1) continue;
-    check(sqlite3_coworkerd_read_page(reader, i, page.begin(), size));
+    // The visitor may run a different database's operations or close this
+    // writer. End its allocation scope and recheck the reader on every page.
+    KJ_REQUIRE(reader != nullptr, "snapshot reader closed");
+    {
+      auto scope = memoryScope();
+      check(sqlite3_coworkerd_read_page(reader, i, page.begin(), size));
+    }
     visit(i, page);
   }
 }
@@ -117,24 +140,31 @@ void prepareDurableImage(
 
 void verifyDurableImage(sqlite3* writer,
     const DurablePosition& recorded,
-    kj::FunctionParam<bool(const DurableSnapshot&)> verify) {
+    kj::FunctionParam<bool(const DurableSnapshot&)> verify,
+    SqliteDatabase* account) {
   preserveWal(writer);
   KJ_REQUIRE(walFrames(writer) == recorded.frames, "incomplete WAL recovery");
-  DurableSnapshot snapshot(writer, recorded.through);
+  DurableReaders readers(account);
+  DurableSnapshot snapshot(writer, recorded.through, &readers);
   KJ_REQUIRE(
       snapshot.pageCount() != 0 && snapshot.pageSize() == recorded.pageSize && verify(snapshot),
       "durable image does not match recorded position");
 }
 
-DurableImage::DurableImage(sqlite3* writer, std::string database, uint64_t openId, uint64_t through)
+DurableImage::DurableImage(sqlite3* writer,
+    std::string database,
+    uint64_t openId,
+    uint64_t through,
+    SqliteDatabase* account)
     : writer(writer),
       database(kj::mv(database)),
       openId(openId),
-      through(through) {
+      through(through),
+      readers(account) {
   KJ_REQUIRE(openId != 0);
   preserveWal(writer);
   frames = walFrames(writer);
-  pin = std::make_shared<DurableSnapshot>(writer, through);
+  pin = kj::heap<DurableSnapshot>(writer, through, &readers);
 }
 
 void DurableImage::committed(uint32_t end) noexcept {
@@ -164,7 +194,7 @@ DurablePosition DurableImage::position() const {
 
 DurableSnapshot DurableImage::snapshot() const {
   KJ_REQUIRE(!failed, "retire failed durable image");
-  return DurableSnapshot(writer, through, pin);
+  return DurableSnapshot(writer, through, &readers);
 }
 
 bool DurableImage::recorded(const DurablePosition& value) {
@@ -177,7 +207,7 @@ bool DurableImage::checkpoint(kj::FunctionParam<void(const DurablePosition&)> sa
   KJ_REQUIRE(!failed, "retire failed durable image");
   // Even a snapshot at the current tip can block TRUNCATE after FULL
   // succeeded. Defer both phases so that ordinary readers never poison an open.
-  if (!atRecord || frames == 0 || pin.use_count() != 1 ||
+  if (!atRecord || frames == 0 || readers.size() != 1 ||
       sqlite3_txn_state(writer, "main") != SQLITE_TXN_NONE || !sqlite3_get_autocommit(writer))
     return false;
   KJ_REQUIRE(walFrames(writer) == frames, "unobserved WAL commit");
@@ -192,7 +222,7 @@ bool DurableImage::checkpoint(kj::FunctionParam<void(const DurablePosition&)> sa
   int log, copied;
   int rc = sqlite3_wal_checkpoint_v2(writer, "main", SQLITE_CHECKPOINT_FULL, &log, &copied);
   if (rc == SQLITE_BUSY && copied >= 0 && copied < log) {
-    pin = std::make_shared<DurableSnapshot>(writer, through);
+    pin = kj::heap<DurableSnapshot>(writer, through, &readers);
     failed = false;
     return false;
   }
@@ -201,7 +231,7 @@ bool DurableImage::checkpoint(kj::FunctionParam<void(const DurablePosition&)> sa
   saveBase(base);
   check(sqlite3_wal_checkpoint_v2(writer, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr));
   frames = 0;
-  pin = std::make_shared<DurableSnapshot>(writer, through);
+  pin = kj::heap<DurableSnapshot>(writer, through, &readers);
   failed = false;
   return true;
 }

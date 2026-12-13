@@ -106,6 +106,7 @@ wd_cc_library(
         "//src/workerd/threaded:__pkg__",
     ],
     deps = [
+        "//src/workerd/util:sqlite",
         "@capnp-cpp//src/kj",
         "@sqlite3",
     ],
@@ -113,6 +114,19 @@ wd_cc_library(
 
 kj_test(
     src = "coworkerd-durable-image-test.c++",
+    event_port = "native",
+    deps = [
+        ":coworkerd-durable-image",
+        ":coworkerd-durable-test-storage",
+        ":coworkerd-wal",
+        "//src/workerd/util:sqlite",
+        "@capnp-cpp//src/kj:kj-async-io",
+        "@sqlite3",
+    ],
+)
+
+kj_test(
+    src = "coworkerd-positioned-wal-test.c++",
     event_port = "native",
     deps = [
         ":coworkerd-durable-image",

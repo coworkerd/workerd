@@ -77,7 +77,7 @@ kj::Own<SqliteDatabase> DurableStorage::open(kj::StringPtr uniqueKey,
       sqlite3* handle = *database;
       KJ_REQUIRE(sqlite3_db_config(handle, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
       database->run("PRAGMA page_count");
-      verifyDurableImage(handle, request.recorded, request.verify);
+      verifyDurableImage(handle, request.recorded, request.verify, database.get());
     }
     return database;
   };

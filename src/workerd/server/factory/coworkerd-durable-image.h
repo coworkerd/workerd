@@ -4,24 +4,29 @@
 
 #pragma once
 
+#include <workerd/util/sqlite.h>
+
 #include <kj/filesystem.h>
 #include <kj/function.h>
+#include <kj/list.h>
 
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <string>
 
 struct sqlite3;
 
 namespace workerd::server {
 
+class DurableReaders;
+
 // One connection on the writer's VFS, with its own read transaction. Create on the
 // writer's event loop between SQLite calls. After construction the writer is free
-// to continue. Keep the VFS alive until the snapshot has been released.
+// to continue. A positioned writer retires its readers on close. A caller
+// using a raw SQLite connection must keep the VFS alive through the read.
 class DurableSnapshot {
  public:
-  DurableSnapshot(sqlite3* writer, uint64_t through);
+  DurableSnapshot(sqlite3* writer, uint64_t through, DurableReaders* readers = nullptr);
   ~DurableSnapshot() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(DurableSnapshot);
 
@@ -39,12 +44,35 @@ class DurableSnapshot {
   void pages(kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
 
  private:
-  friend class DurableImage;
-  DurableSnapshot(sqlite3* writer, uint64_t through, std::shared_ptr<DurableSnapshot> prefix);
-  std::shared_ptr<DurableSnapshot> prefix;
+  friend class DurableReaders;
+  void close() noexcept;
+  SqliteMemoryScope memoryScope() const;
+  DurableReaders* readers;
+  kj::ListLink<DurableSnapshot> link;
+  mutable size_t standaloneBytes = 0;
   sqlite3* reader = nullptr;
   uint64_t commit;
   uint32_t size, count;
+};
+
+// One writer's live read transactions. Pinning the current tip permits
+// SQLite to backfill the WAL even when it cannot yet restart it. Defer the
+// checkpoint itself until all exported views have been released.
+class DurableReaders {
+ public:
+  explicit DurableReaders(SqliteDatabase* account): account(account) {}
+  ~DurableReaders() noexcept {
+    close();
+  }
+  void close() noexcept;
+  size_t size() const {
+    return active.size();
+  }
+
+ private:
+  friend class DurableSnapshot;
+  SqliteDatabase* account;
+  kj::List<DurableSnapshot, &DurableSnapshot::link> active;
 };
 
 // Disposable local evidence kept with the node's term, commit and checksum.
@@ -68,7 +96,8 @@ void prepareDurableImage(
     const kj::Directory& directory, const kj::Path& database, const DurablePosition& recorded);
 void verifyDurableImage(sqlite3* writer,
     const DurablePosition& recorded,
-    kj::FunctionParam<bool(const DurableSnapshot&)> verify);
+    kj::FunctionParam<bool(const DurableSnapshot&)> verify,
+    SqliteDatabase* account = nullptr);
 
 // Optional local reuse policy for a single writer. The ordinary snapshot API
 // above needs no position file, checkpoint policy or previous local image.
@@ -76,7 +105,11 @@ class DurableImage {
  public:
   // Supply a fresh, nonzero open ID. The writer (in WAL mode) outlives this
   // object. Its WAL hook must forward each commit to committed() synchronously.
-  DurableImage(sqlite3* writer, std::string database, uint64_t openId, uint64_t through);
+  DurableImage(sqlite3* writer,
+      std::string database,
+      uint64_t openId,
+      uint64_t through,
+      SqliteDatabase* account = nullptr);
   KJ_DISALLOW_COPY_AND_MOVE(DurableImage);
   void committed(uint32_t frames) noexcept;
   DurablePosition position() const;
@@ -100,7 +133,8 @@ class DurableImage {
   bool failed = false;
   // Keep even an incidental SQLite checkpoint from passing the protected
   // prefix. Released only while the current tip is known to be recorded.
-  std::shared_ptr<DurableSnapshot> pin;
+  mutable DurableReaders readers;
+  kj::Own<DurableSnapshot> pin;
 };
 
 }  // namespace workerd::server

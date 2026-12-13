@@ -219,12 +219,12 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
  public:
   Positions(SqliteDatabase& database, kj::StringPtr path, uint64_t openId, uint64_t through,
       kj::Maybe<kj::Function<void(const DurablePosition&)>> save)
-      : ResetListener(database), saveBase(kj::mv(save)) {
+      : ResetListener(database), readers(&database), saveBase(kj::mv(save)) {
     if (saveBase != kj::none) {
       // Open the WAL through the trusted query path even for a fresh database.
       // Otherwise SQLite's first checkpoint query runs an internal PRAGMA.
       db.run("PRAGMA page_count");
-      image.emplace(db, path.cStr(), openId, through);
+      image.emplace(db, path.cStr(), openId, through, &db);
     } else {
       snapshotThrough = through;
     }
@@ -234,11 +234,13 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
     KJ_REQUIRE(reason != SqliteDatabase::CloseReason::RESET,
         "clear a positioned database in a WAL transaction");
     closed = true;
+    readers.close();
     image = kj::none;
     snapshotThrough = kj::none;
   }
 
   bool closed = false;
+  mutable DurableReaders readers;
   kj::Maybe<uint64_t> snapshotThrough;
   kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
   kj::Maybe<DurableImage> image;
@@ -377,7 +379,7 @@ void DurableLogShipper::startPositions(uint64_t through,
 DurableSnapshot DurableLogShipper::snapshot() const {
   KJ_REQUIRE(positions.get() != nullptr && !positions->closed, "no live positioned database");
   KJ_IF_SOME(current, positions->image) return current.snapshot();
-  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(positions->snapshotThrough));
+  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(positions->snapshotThrough), &positions->readers);
 }
 
 DurablePosition DurableLogShipper::position() const {
@@ -625,7 +627,10 @@ void DurableLogShipper::sendOpen(uint64_t localOpenNs) {
 // connection must be idle, and the WAL must hold nothing this shipper has not read.
 void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   if (!haveHeader || broken != kj::none) return;
-  if (positions.get() != nullptr && positions->closed) return;
+  // TRUNCATE may backfill everything before returning BUSY at a reader's
+  // restart lock. A subsequent writer could then recycle the WAL behind
+  // readFrames. Leave the request pending until the last view is gone.
+  if (positions.get() != nullptr && (positions->closed || positions->readers.size() != 0)) return;
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;
