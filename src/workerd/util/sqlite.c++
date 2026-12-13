@@ -806,13 +806,12 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
   walAdmission->published = false;
   int rc = sqlite3_step(statement);
   if (rc != SQLITE_DONE && rc != SQLITE_ROW && walAdmission->published) {
-    // A WAL hook can report a failure after the pager committed. The usual
-    // applyChange() path only runs for successful statements. Retire the
-    // transaction here without running any rollback callbacks.
+    // OR FAIL can commit part of a statement. A WAL hook may also fail
+    // after publication. Retire the transaction without invoking rollback
+    // callbacks and preserve the separate diagnostics returned by SQLite.
     inTransaction = false;
     savepoints.clear();
     rollbackCallbacks.clear();
-    KJ_FAIL_REQUIRE("WAL commit not confirmed", rc);
   }
   return rc;
 }

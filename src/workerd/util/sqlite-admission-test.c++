@@ -90,6 +90,15 @@ struct Node {
     return {last, kj::mv(hold)};
   }
 
+  // Track the WAL hook independently of admission, with no intervening checkpoint.
+  static int observe(void* arg, sqlite3*, const char*, int frames) {
+    auto& node = *static_cast<Node*>(arg);
+    ++node.published;
+    KJ_EXPECT(uint(frames) > node.end);
+    node.end = frames;
+    return node.action == LOSE_REPLY ? SQLITE_ERROR : SQLITE_OK;
+  }
+
   static int publish(void* arg, sqlite3*, const char*, int frames) {
     auto& node = *static_cast<Node*>(arg);
     ++node.published;
@@ -429,13 +438,7 @@ KJ_TEST("discarded RETURNING publishes before the next statement even without ad
           db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
               [&](const Db::WalProposal& p) { return node.decide(p); });
         }
-        db.setWalHook([](void* arg, sqlite3*, const char*, int frames) {
-          auto& node = *static_cast<Node*>(arg);
-          ++node.published;
-          KJ_EXPECT(uint(frames) > node.end);
-          node.end = frames;
-          return node.action == Node::LOSE_REPLY ? SQLITE_ERROR : SQLITE_OK;
-        }, &node);
+        db.setWalHook(&Node::observe, &node);
         node.action = lost ? Node::LOSE_REPLY : Node::ACCEPT;
         auto error = kj::runCatchingExceptions([&] {
           if (multi) {
@@ -641,6 +644,50 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
         reopened.run("INSERT INTO t VALUES(2)");
         KJ_EXPECT(reopened.run("SELECT sum(id) FROM t").getInt(0) == 2);
       }
+    }
+  }
+}
+
+KJ_TEST("OR FAIL publishes a partial commit and preserves the statement error") {
+  for (bool guarded: {false, true}) {
+    for (bool lost: {false, true}) {
+      auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+      Db::Vfs vfs(*dir);
+      Node node;
+      Db db(vfs, kj::Path({"data"}), CREATE);
+      db.run("PRAGMA page_size=1024; PRAGMA journal_mode=WAL");
+      if (guarded) {
+        db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+            [&](const Db::WalProposal& p) { return node.decide(p); });
+      }
+      db.setWalHook(&Node::observe, &node);
+      db.run("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+      KJ_REQUIRE(node.published == 1);
+      node.action = lost ? Node::LOSE_REPLY : Node::ACCEPT;
+      auto error =
+          kj::runCatchingExceptions([&] { db.run("INSERT OR FAIL INTO t VALUES(1),(1)"); });
+      auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+      KJ_EXPECT(message.contains("UNIQUE constraint failed"_kj), message);
+      KJ_EXPECT(message.contains("not confirmed"_kj) == lost, message);
+      KJ_EXPECT(node.published == 2, guarded, lost);
+      KJ_EXPECT(node.committed == (guarded ? 2 : 0) && node.rolledBack == 0);
+      KJ_EXPECT(db.run("SELECT sum(x) FROM t").getInt(0) == 1 && node.published == 2);
+      // ABORT rolls back all rows of the statement. A constraint by itself
+      // is not evidence that the pager committed anything.
+      auto aborted = kj::runCatchingExceptions([&] { db.run("INSERT INTO t VALUES(2),(1)"); });
+      auto abortMessage = KJ_REQUIRE_NONNULL(aborted).getDescription();
+      KJ_EXPECT(abortMessage.contains("UNIQUE constraint failed"_kj));
+      KJ_EXPECT(!abortMessage.contains("not confirmed"_kj));
+      KJ_EXPECT(node.published == 2 && node.requests == (guarded ? 2 : 0));
+      if (guarded) {
+        node.action = Node::REFUSE;
+        KJ_EXPECT_THROW_MESSAGE("pending bytes", db.run("INSERT OR FAIL INTO t VALUES(2),(1)"));
+        KJ_EXPECT(node.requests == 3 && node.published == 2);
+      }
+      node.action = Node::ACCEPT;
+      db.run("INSERT INTO t VALUES(3)");
+      KJ_EXPECT(node.published == 3 && node.committed == (guarded ? 3 : 0));
+      KJ_EXPECT(db.run("SELECT sum(x) FROM t").getInt(0) == 4);
     }
   }
 }

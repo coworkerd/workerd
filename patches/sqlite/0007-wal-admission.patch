@@ -183,6 +183,30 @@ diff -u3 -r sqlite-src-pristine/src/vdbeapi.c sqlite-src-modified/src/vdbeapi.c
      sqlite3VdbeRewind(v);
      assert( (rc & (db->errMask))==rc );
      rc = sqlite3ApiExit(db, rc);
+@@ -942,11 +961,23 @@
+     checkProfileCallback(db, p);
+ #endif
+     p->pResultRow = 0;
++    /* OR FAIL can commit earlier rows while reporting a constraint.
++    ** Only a pending pager frame count can cause a notification. Keep the
++    ** statement error even if the WAL callback also reports a failure. */
++    if( rc!=SQLITE_DONE && db->autoCommit && !p->readOnly
++     && p->eVdbeState==VDBE_HALT_STATE && doWalCallbacks(db)!=SQLITE_OK
++    ){
++      char *zOld = p->zErrMsg;
++      p->zErrMsg = sqlite3MPrintf(db, "%s (WAL commit not confirmed)",
++          zOld ? zOld : sqlite3ErrStr(p->rc));
++      sqlite3DbFree(db, zOld);
++    }
+     if( rc==SQLITE_DONE && db->autoCommit ){
+       assert( p->rc==SQLITE_OK );
+       p->rc = doWalCallbacks(db);
+       if( p->rc!=SQLITE_OK ){
+         rc = SQLITE_ERROR;
++        sqlite3ErrorWithMsg(db, rc, "WAL commit not confirmed");
+       }
+     }else if( rc!=SQLITE_DONE && (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 ){
+       /* If this statement was prepared using saved SQL and an
 diff -u3 -r sqlite-src-pristine/src/wal.c sqlite-src-modified/src/wal.c
 --- sqlite-src-pristine/src/wal.c
 +++ sqlite-src-modified/src/wal.c
