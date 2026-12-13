@@ -213,6 +213,37 @@ kj::Maybe<kj::Date> readDurableAlarm(SqliteDatabase& db) {
   return kj::UNIX_EPOCH + query.getInt64(0) * kj::NANOSECONDS;
 }
 
+// Only position-aware opens need a second reader or a close listener.
+// Explicit close can precede shipper destruction and delayed notifications.
+class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
+ public:
+  Positions(SqliteDatabase& database, kj::StringPtr path, uint64_t openId, uint64_t through,
+      kj::Maybe<kj::Function<void(const DurablePosition&)>> save)
+      : ResetListener(database), saveBase(kj::mv(save)) {
+    if (saveBase != kj::none) {
+      // Open the WAL through the trusted query path even for a fresh database.
+      // Otherwise SQLite's first checkpoint query runs an internal PRAGMA.
+      db.run("PRAGMA page_count");
+      image.emplace(db, path.cStr(), openId, through);
+    } else {
+      snapshotThrough = through;
+    }
+  }
+
+  void beforeSqliteClose(SqliteDatabase::CloseReason reason) override {
+    KJ_REQUIRE(reason != SqliteDatabase::CloseReason::RESET,
+        "clear a positioned database in a WAL transaction");
+    closed = true;
+    image = kj::none;
+    snapshotThrough = kj::none;
+  }
+
+  bool closed = false;
+  kj::Maybe<uint64_t> snapshotThrough;
+  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
+  kj::Maybe<DurableImage> image;
+};
+
 DurableLogShipper::DurableLogShipper(const kj::Directory& directory,
     kj::Path walPath,
     kj::Path databasePath,
@@ -303,10 +334,6 @@ void DurableLogShipper::configure(SqliteDatabase& database) {
 }
 
 void DurableLogShipper::afterReset(SqliteDatabase& database) {
-  // A replacement database cannot inherit the retired file's cursor.
-  image = kj::none;
-  saveBase = kj::none;
-  snapshotThrough = kj::none;
   configure(database);
   walFile = kj::none;
   haveHeader = false;
@@ -343,29 +370,24 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
 
 void DurableLogShipper::startPositions(uint64_t through,
     kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
-  KJ_REQUIRE(snapshotThrough == kj::none && image == kj::none);
-  KJ_IF_SOME(callback, save) {
-    // Open the WAL through the trusted query path even for a fresh database.
-    // Otherwise SQLite's first checkpoint query runs an internal PRAGMA.
-    db->run("PRAGMA page_count");
-    image.emplace(*db, databasePath.toString().cStr(), openId, through);
-    saveBase = kj::mv(callback);
-  } else {
-    snapshotThrough = through;
-  }
+  KJ_REQUIRE(positions.get() == nullptr);
+  positions = kj::heap<Positions>(*db, databasePath.toString(), openId, through, kj::mv(save));
 }
 
 DurableSnapshot DurableLogShipper::snapshot() const {
-  KJ_IF_SOME(current, image) return current.snapshot();
-  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(snapshotThrough));
+  KJ_REQUIRE(positions.get() != nullptr && !positions->closed, "no live positioned database");
+  KJ_IF_SOME(current, positions->image) return current.snapshot();
+  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(positions->snapshotThrough));
 }
 
 DurablePosition DurableLogShipper::position() const {
-  return KJ_REQUIRE_NONNULL(image).position();
+  KJ_REQUIRE(positions.get() != nullptr && !positions->closed, "no live positioned database");
+  return KJ_REQUIRE_NONNULL(positions->image).position();
 }
 
 bool DurableLogShipper::onRecorded(const DurablePosition& value) {
-  KJ_IF_SOME(current, image) {
+  if (positions.get() == nullptr || positions->closed) return false;
+  KJ_IF_SOME(current, positions->image) {
     if (!current.recorded(value)) return false;
     maybeCheckpoint("recorded"_kj);
     return true;
@@ -376,10 +398,12 @@ bool DurableLogShipper::onRecorded(const DurablePosition& value) {
 int DurableLogShipper::walHook(void* arg, sqlite3*, const char*, int frames) {
   auto& self = *reinterpret_cast<DurableLogShipper*>(arg);
   if (frames >= 0) self.hookFrames = uint32_t(frames);
-  KJ_IF_SOME(current, self.image) current.committed(self.hookFrames);
-  KJ_IF_SOME(through, self.snapshotThrough) {
-    if (through == UINT64_MAX) self.snapshotThrough = kj::none;
-    else ++through;
+  if (auto* state = self.positions.get()) {
+    KJ_IF_SOME(current, state->image) current.committed(self.hookFrames);
+    KJ_IF_SOME(through, state->snapshotThrough) {
+      if (through == UINT64_MAX) state->snapshotThrough = kj::none;
+      else ++through;
+    }
   }
   return SQLITE_OK;
 }
@@ -601,6 +625,7 @@ void DurableLogShipper::sendOpen(uint64_t localOpenNs) {
 // connection must be idle, and the WAL must hold nothing this shipper has not read.
 void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   if (!haveHeader || broken != kj::none) return;
+  if (positions.get() != nullptr && positions->closed) return;
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;
@@ -612,8 +637,9 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   int rc;
   {
     auto memoryScope = db->enterMemoryScope();
-    KJ_IF_SOME(current, image) {
-      if (!current.checkpoint(KJ_ASSERT_NONNULL(saveBase))) return;
+    if (positions.get() != nullptr && positions->image != kj::none) {
+      auto& current = KJ_ASSERT_NONNULL(positions->image);
+      if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
       rc = SQLITE_OK;
     } else {
       rc = sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointed);

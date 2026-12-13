@@ -47,7 +47,6 @@ struct Connection {
     KJ_ON_SCOPE_FAILURE(sqlite3_close(db));
     KJ_REQUIRE(
         sqlite3_open_v2((volume.root + "/" + file).c_str(), &db, flags, nullptr) == SQLITE_OK);
-    KJ_REQUIRE(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
     if (flags & SQLITE_OPEN_CREATE) {
       run("PRAGMA page_size=1024; CREATE TABLE records(id INTEGER PRIMARY KEY, value BLOB);"
           "PRAGMA journal_mode=WAL");
@@ -180,6 +179,16 @@ KJ_TEST("the storage factory verifies before use and the shipper resumes at the 
   auto log = ship(*db, 4);
   log->startPositions(record.through, kj::Function<void(const DurablePosition&)>(save));
   KJ_EXPECT(!log->onRecorded(record));
+  {
+    // A reader at the recovered tip permits FULL but blocks TRUNCATE.
+    // Neither phase may run until the snapshot is released.
+    auto snapshot = log->snapshot();
+    auto live = log->position();
+    log->onCheckpointAsked();
+    save(live);
+    KJ_EXPECT(log->onRecorded(live));
+    KJ_EXPECT(record == live && read(snapshot) == expected);
+  }
   KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 1);
   db->run("INSERT INTO t VALUES (3)");
   log->onCommit().wait(io.waitScope);
@@ -190,6 +199,14 @@ KJ_TEST("the storage factory verifies before use and the shipper resumes at the 
   KJ_EXPECT(record.through == 3 && record.frames == 0);
   db->run("INSERT INTO t VALUES (4)");
   KJ_EXPECT(log->position().through == 4);
+  log->onCommit().wait(io.waitScope);
+  auto late = log->position();
+  KJ_EXPECT_THROW_MESSAGE("clear a positioned database", db->reset());
+  db->close();
+  KJ_EXPECT(!log->onRecorded(late));
+  log->onCheckpointAsked();
+  KJ_EXPECT_THROW_MESSAGE("no live positioned database", log->snapshot());
+  KJ_EXPECT_THROW_MESSAGE("no live positioned database", log->position());
 }
 
 KJ_TEST("snapshot pins its commit and every page without local reuse") {
@@ -269,7 +286,9 @@ KJ_TEST("opening one facet leaves the other cold and refuses missing or damaged 
     Connection one(volume, "root.1.sqlite", CREATE);
     Connection two(volume, "root.2.sqlite", CREATE);
     DurableImage image(one.db, "root.1.sqlite", 7, 0);
+    DurableImage sibling(two.db, "root.2.sqlite", 8, 0);
     one.observe(image);
+    two.observe(sibling);
     one.run(APPEND);
     two.run(NEXT);
     record = image.position();

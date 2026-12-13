@@ -147,9 +147,8 @@ class DurableLogShipper {
   kj::Timer& timer;
   DurableWalChannel& channel;
   uint64_t openId = 0;
-  kj::Maybe<uint64_t> snapshotThrough;
-  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
-  kj::Maybe<DurableImage> image;
+  class Positions;
+  kj::Own<Positions> positions;
   kj::Array<kj::byte>* deferredClose = nullptr;
 
   // The WAL generation being read: its header, how far it has been read (always a commit frame) and the running
