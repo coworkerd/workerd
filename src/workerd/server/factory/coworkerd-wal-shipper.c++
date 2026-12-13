@@ -415,12 +415,15 @@ int DurableLogShipper::walHook(void* arg, sqlite3*, const char*, int frames) {
 // frames up to the last commit frame are taken: a transaction is handed on whole or not at all.
 void DurableLogShipper::readNewFrames() {
   int64_t start = monoNs();
-  if (!haveHeader || walFile == kj::none) {
+  // A rejected first commit can leave just a header. SQLite may replace
+  // its salts on the next write, even after an empty callback or a cold
+  // scan. Only a committed prefix fixes the header and checksum chain.
+  if (readFrames == 0 || walFile == kj::none) {
     walFile = directory.tryOpenFile(walPath);
   }
   auto& file = KJ_UNWRAP_OR(walFile, return);
   uint64_t size = file->stat().size;
-  if (!haveHeader) {
+  if (readFrames == 0) {
     if (size < 32) return;
     DurableWalPosition position;
     readWalHeader(*file, position);
@@ -547,6 +550,13 @@ kj::Promise<void> DurableLogShipper::onCommit() {
     if (pendingCount == 0) break;
     answer = sendPending();
     if (readFrames == before) break;
+  }
+  // A cold scan can observe a complete tail without a hook. In the other
+  // direction SQLite has reported a commit we could not deliver. Neither
+  // the last acknowledgment nor one for a partial batch covers it.
+  if (readFrames < hookFrames) {
+    return kj::Promise<void>(
+        KJ_EXCEPTION(FAILED, "missing committed WAL frames", readFrames, hookFrames));
   }
   KJ_IF_SOME(promise, answer) {
     return kj::mv(promise);

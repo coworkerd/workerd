@@ -71,13 +71,24 @@ struct Fixture {
   std::shared_ptr<Budget> budget = std::make_shared<Budget>();
   kj::Own<SqliteDatabase> db =
       storage.open(KEY, ID, SqliteObserver::DEFAULT, 0, 0, kj::maxValue, budget);
-  kj::Own<DurableLogShipper> log = storage.ship(KEY,
-      {.objectName = kj::str("object"), .storageId = kj::str(ID)},
-      *db,
-      io.provider->getTimer(),
-      channel,
-      {},
-      0);
+  kj::Own<DurableLogShipper> log = openLog({});
+
+  kj::Own<DurableLogShipper> openLog(DurableWalPosition prepared) {
+    return storage.ship(KEY,
+        {.objectName = kj::str("object"), .storageId = kj::str(ID)},
+        *db,
+        io.provider->getTimer(),
+        channel,
+        prepared,
+        0);
+  }
+
+  void reopen(DurableWalPosition prepared) {
+    log = nullptr;
+    db = nullptr;
+    db = storage.open(KEY, ID, SqliteObserver::DEFAULT, 0, 0, kj::maxValue, budget);
+    log = openLog(prepared);
+  }
 
   void start(bool reuse) {
     if (reuse) {
@@ -157,9 +168,101 @@ KJ_TEST("snapshot and checkpoint readers charge and release the writer's SQLite 
   }
 }
 
+KJ_TEST("neither a previous acknowledgment nor a partial shipment covers a missing commit") {
+  for (bool partial: {false, true}) {
+    Fixture f;
+    f.db->run("CREATE TABLE t(x)");
+    f.ship(1);
+    auto wal = f.storage.walImage(KEY, ID, 0);
+    auto file = wal.directory.openFile(wal.path, kj::WriteMode::MODIFY);
+    if (partial) f.db->run("INSERT INTO t VALUES (1)");
+    auto previous = file->stat().size;
+    f.db->run("INSERT INTO t VALUES (2)");
+    KJ_REQUIRE(file->stat().size > previous);
+    file->truncate(previous);
+    auto wait = f.log->onCommit();
+    KJ_REQUIRE(wait.poll(f.io.waitScope));
+    KJ_EXPECT_THROW_MESSAGE("missing committed WAL frames", wait.wait(f.io.waitScope));
+    KJ_EXPECT(f.channel.sent == (partial ? 2 : 1));
+  }
+}
+
+KJ_TEST("prepared committed frames are never sent again") {
+  Fixture f;
+  f.db->run("CREATE TABLE t(x)");
+  f.ship(1);
+  auto wal = f.storage.walImage(KEY, ID, 0);
+  auto first = readDurableWalPosition(wal.directory, wal.path);
+  KJ_REQUIRE(first.frames == 2);
+  f.reopen(first);
+  auto empty = f.log->onCommit();
+  KJ_REQUIRE(f.channel.sent == 1);
+  empty.wait(f.io.waitScope);
+  f.db->run("INSERT INTO t VALUES (1)");
+  f.ship(2);
+}
+
+#ifdef SQLITE_ABORT_WAL_ADMISSION
+struct Reservation final: SqliteDatabase::WalReservation {
+  void checkLive() override {}
+  void settle(SqliteDatabase::WalOutcome outcome) noexcept override {
+    KJ_EXPECT(outcome == SqliteDatabase::WalOutcome::COMMITTED);
+  }
+};
+
+void admit(Fixture& f, bool allow) {
+  using Db = SqliteDatabase;
+  auto decide = [allow](const Db::WalProposal& proposal) mutable -> Db::WalDecision {
+    if (!allow) {
+      allow = true;
+      return {proposal.attempt, KJ_EXCEPTION(OVERLOADED, "first write denied")};
+    }
+    kj::Own<Db::WalReservation> hold = kj::heap<Reservation>();
+    return {proposal.attempt, kj::mv(hold)};
+  };
+  f.db->setWalAdmission({kj::str(KEY), kj::str(ID), 0}, kj::mv(decide));
+}
+
+void checkFirstRejection(bool reuse, bool reopen) {
+  Fixture f;
+  f.start(reuse);
+  admit(f, false);
+  f.db->run("BEGIN; CREATE TABLE t(x)");
+  KJ_EXPECT_THROW_MESSAGE("first write denied", f.db->run("COMMIT"));
+  auto wal = f.storage.walImage(KEY, ID, 0);
+  auto rejected = readDurableWalPosition(wal.directory, wal.path);
+  KJ_REQUIRE(rejected.pageSize != 0 && rejected.frames == 0);
+  f.db->run("BEGIN; SELECT 1; COMMIT");
+  f.log->onCommit().wait(f.io.waitScope);
+  KJ_EXPECT(f.channel.sent == 0 && f.log->snapshot().through() == 0);
+  if (reopen) {
+    f.reopen(rejected);
+    f.start(reuse);
+    admit(f, true);
+  }
+  f.db->run("BEGIN; CREATE TABLE t(x); COMMIT");
+  auto committed = readDurableWalPosition(wal.directory, wal.path);
+  KJ_EXPECT(committed.frames == 2);
+  KJ_EXPECT(committed.salt1 != rejected.salt1 || committed.salt2 != rejected.salt2);
+  f.ship(1);
+  KJ_EXPECT(f.log->snapshot().through() == 1);
+  if (reuse) {
+    KJ_EXPECT(f.log->position().frames == 2);
+  }
+}
+
+KJ_TEST("a first veto and empty commit cannot hide the first admitted WAL frames") {
+  checkFirstRejection(true, false);
+  checkFirstRejection(false, false);
+}
+
+KJ_TEST("a prepared header without a commit can change salts on the first write") {
+  checkFirstRejection(true, true);
+  checkFirstRejection(false, true);
+}
+
 // Neither of these writes reports SQLITE_DONE. The settlement patch
 // dispatches the WAL hook even with no admission callback installed.
-#ifdef SQLITE_ABORT_WAL_ADMISSION
 template <size_t size>
 void checkCommit(const char (&schema)[size],
     int value,
