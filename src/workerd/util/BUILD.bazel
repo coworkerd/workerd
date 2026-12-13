@@ -537,6 +537,15 @@ kj_test(
 )
 
 kj_test(
+    src = "sqlite-admission-test.c++",
+    event_port = "native",
+    deps = [
+        ":sqlite",
+        "@sqlite3",
+    ],
+)
+
+kj_test(
     src = "sqlite-kv-test.c++",
     deps = [
         ":sqlite",

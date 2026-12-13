@@ -98,7 +98,11 @@ ActorSqlite::ImplicitTxn::~ImplicitTxn() noexcept(false) {
     //
     // This should only happen in cases of catastrophic error. Since this is rarely actually
     // executed, we don't prepare a statement for it.
-    parent.db->run("ROLLBACK TRANSACTION");
+    if (parent.db->hasWalAdmission()) {
+      parent.db->rollbackWalTransaction();
+    } else {
+      parent.db->run("ROLLBACK TRANSACTION");
+    }
   }
 }
 
@@ -310,7 +314,8 @@ void ActorSqlite::ExplicitTxn::rollbackImpl() noexcept(false) {
 
   if (objectSqlTxn.wasRefused()) return;
 
-  if (parent == kj::none && actorSqlite.db->getWalTransactionLimit() != nullptr) {
+  if (parent == kj::none &&
+      (actorSqlite.db->getWalTransactionLimit() != nullptr || actorSqlite.db->hasWalAdmission())) {
     actorSqlite.db->rollbackWalTransaction();
     alarmDirty = false;
     someWriteConfirmed = false;

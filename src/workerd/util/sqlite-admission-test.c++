@@ -1,0 +1,333 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+
+#include "sqlite.h"
+
+#include <sqlite3.h>
+
+#include <kj/test.h>
+
+#include <cstdlib>
+
+namespace workerd {
+namespace {
+
+using Db = SqliteDatabase;
+constexpr auto CREATE = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+constexpr uint PAGE = 1024;
+constexpr uint FRAME = PAGE + 24;
+
+struct Node {
+  enum Action { ACCEPT, REFUSE, CANCEL, SHUTDOWN, FAIL_WRITE, LOSE_REPLY, DELAY, LATE };
+  Action action = ACCEPT;
+  kj::StringPtr namespaceId = "namespace"_kj;
+  uint number = 0;
+  uint requests = 0, issued = 0, committed = 0, rolledBack = 0, published = 0;
+  uint before = 0, after = 0, first = 0, count = 0, end = 0;
+  uint64_t bytes = 0;
+  Db::WalAttempt last{};
+  kj::Maybe<Db::WalDecision> delayed;
+  Db::WalTransactionLimit* limit = nullptr;
+
+  struct Hold final: Db::WalReservation {
+    Node& node;
+    bool settled = false;
+    explicit Hold(Node& node): node(node) {
+      ++node.issued;
+    }
+    void checkLive() override {
+      KJ_REQUIRE(node.action != CANCEL, "request canceled");
+      KJ_REQUIRE(node.action != SHUTDOWN, "owner stopped");
+      if (node.action == FAIL_WRITE) node.limit->noteInterruption();
+    }
+    void settle(Db::WalOutcome outcome) noexcept override {
+      KJ_EXPECT(!settled);
+      settled = true;
+      if (outcome == Db::WalOutcome::COMMITTED)
+        ++node.committed;
+      else
+        ++node.rolledBack;
+    }
+  };
+
+  Db::WalDecision decide(const Db::WalProposal& p) {
+    ++requests;
+    KJ_EXPECT(p.database.namespaceId == namespaceId && p.database.objectId == "object");
+    KJ_EXPECT(p.database.number == number);
+    KJ_EXPECT(p.pageSize == PAGE);
+    KJ_EXPECT(p.attempt != last);
+    last = p.attempt;
+    before = p.previousPageCount;
+    after = p.finalPageCount;
+    first = p.firstFrame;
+    count = p.frameCount;
+    bytes = p.frameBytes();
+    if (action == LATE) {
+      auto reply = kj::mv(KJ_REQUIRE_NONNULL(delayed));
+      delayed = kj::none;
+      return reply;
+    }
+    if (action == REFUSE) return {last, KJ_EXCEPTION(OVERLOADED, "pending bytes")};
+    kj::Own<Db::WalReservation> hold = kj::heap<Hold>(*this);
+    if (action == DELAY) {
+      delayed = Db::WalDecision{last, kj::mv(hold)};
+      return {last, KJ_EXCEPTION(DISCONNECTED, "no decision")};
+    }
+    return {last, kj::mv(hold)};
+  }
+
+  static int publish(void* arg, sqlite3*, const char*, int frames) {
+    auto& node = *static_cast<Node*>(arg);
+    ++node.published;
+    KJ_EXPECT(node.committed == node.published);
+    node.end = frames;
+    KJ_EXPECT(node.first + node.count - 1 == node.end);
+    KJ_EXPECT(node.bytes == uint64_t(node.end - node.first + 1) * FRAME);
+    return node.action == LOSE_REPLY ? SQLITE_ERROR : SQLITE_OK;
+  }
+
+  kj::Own<Db> open(Db::Vfs& vfs, kj::StringPtr file = "data"_kj) {
+    auto db = kj::heap<Db>(vfs, kj::Path({kj::str(file)}), CREATE);
+    // Setting auto_vacuum can itself write page one. Only initialize a new file.
+    if (db->run("PRAGMA page_count").getInt(0) == 0) {
+      db->run("PRAGMA page_size=1024; PRAGMA auto_vacuum=FULL");
+    }
+    db->run("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF");
+    KJ_REQUIRE(sqlite3_db_config(*db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+    db->setWalAdmission({kj::str(namespaceId), kj::str("object"), number},
+        [this](const Db::WalProposal& p) { return decide(p); });
+    db->setWalHook(&publish, this);
+    return db;
+  }
+};
+
+uint32_t getBigEndian(const kj::byte* p) {
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+
+KJ_TEST("WAL veto preserves rows, committed prefix and notifications on disk and after reopen") {
+  auto disk = kj::newDiskFilesystem();
+  auto tmp = std::getenv("TEST_TMPDIR");
+  auto dir = disk->getRoot().openSubdir(
+      disk->getCurrentPath().evalNative(tmp == nullptr ? "/tmp" : tmp), kj::WriteMode::MODIFY);
+  auto scratch = dir->replaceSubdir(kj::Path({"admission"}), CREATE);
+  Db::Vfs vfs(scratch->get());
+  Node node;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB);"
+          "INSERT INTO t VALUES(1, zeroblob(40000))");
+  auto wal = [&] { return scratch->get().openFile(kj::Path({"data-wal"}))->readAllBytes(); };
+  auto rows = [&] {
+    return kj::str(
+        db->run("SELECT group_concat(id || '-' || length(b) || '-' || hex(substr(b,1,1)))"
+                " FROM (SELECT * FROM t ORDER BY id)")
+            .getText(0));
+  };
+  auto pages = [&] { return uint(db->run("PRAGMA page_count").getInt(0)); };
+
+  auto exercise = [&](auto write, int growth) {
+    auto original = rows();
+    const uint size = pages();
+    const uint prefix = node.end;
+    const uint notifications = node.published;
+    const uint calls = node.requests;
+    auto previous = wal();
+    auto verify = [&] {
+      KJ_EXPECT(rows() == original && pages() == size);
+      KJ_EXPECT(node.published == notifications && node.committed == notifications);
+      KJ_EXPECT(node.end == prefix && node.requests == calls + 1);
+      auto current = wal();
+      size_t start = 32 + prefix * FRAME;
+      KJ_REQUIRE(current.size() >= start);
+      KJ_EXPECT(current.first(start) == previous.first(start));
+      // A spill can remain in the file. Even a partial commit header must be absent.
+      for (size_t i = start; i + 8 <= current.size(); i += FRAME) {
+        KJ_EXPECT(getBigEndian(current.begin() + i + 4) == 0);
+      }
+    };
+
+    node.action = Node::REFUSE;
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", write());
+    KJ_EXPECT(sqlite3_get_autocommit(*db) && !db->observedCriticalError());
+    KJ_EXPECT(node.before == size && node.first == prefix + 1);
+    if (growth > 0) KJ_EXPECT(node.after > size && node.count > 2);
+    if (growth < 0) KJ_EXPECT(node.after < size);
+    if (growth == 0) KJ_EXPECT(node.after == size);
+    const auto proposedBytes = node.bytes;
+    const auto finalSize = node.after;
+    verify();
+    db = nullptr;
+    db = node.open(vfs);
+    verify();
+    node.action = Node::ACCEPT;
+    write();
+    KJ_EXPECT(node.published == notifications + 1 && node.committed == node.published);
+    KJ_EXPECT(node.bytes == proposedBytes && node.bytes == uint64_t(node.end - prefix) * FRAME);
+    KJ_EXPECT(pages() == finalSize && rows() != original);
+    auto accepted = rows();
+    db = nullptr;
+    db = node.open(vfs);
+    KJ_EXPECT(rows() == accepted && pages() == finalSize);
+    KJ_EXPECT(node.published == notifications + 1);
+  };
+
+  exercise([&] { db->run("INSERT INTO t VALUES(2, x'01')"); }, 0);
+  exercise([&] {
+    db->run("BEGIN; UPDATE t SET b=x'02' WHERE id=2");
+    KJ_REQUIRE(sqlite3_db_cacheflush(*db) == SQLITE_OK);
+    db->run("UPDATE t SET b=x'03' WHERE id=2; COMMIT");
+  }, 0);
+  exercise([&] { db->run("DELETE FROM t WHERE id=1"); }, -1);
+  exercise([&] {
+    db->run("SAVEPOINT outer_tx; INSERT INTO t VALUES(3, zeroblob(64000));"
+            "SAVEPOINT inner_tx; INSERT INTO t VALUES(4, zeroblob(8000));"
+            "RELEASE inner_tx; RELEASE outer_tx");
+  }, 1);
+}
+
+KJ_TEST("two WAL transactions settle independently across failure, cancellation and reopen") {
+  constexpr Node::Action actions[] = {
+    Node::ACCEPT, Node::REFUSE, Node::CANCEL, Node::SHUTDOWN, Node::FAIL_WRITE, Node::LOSE_REPLY};
+  for (auto a: actions)
+    for (auto b: actions)
+      for (bool reopen: {false, true}) {
+        auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+        Db::WalTransactionLimit limit(128 * FRAME);
+        limit.setPageSize(PAGE);
+        Db::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+        Node node;
+        node.limit = &limit;
+        node.number = 7;
+        auto db = node.open(vfs);
+        db->run("CREATE TABLE t(id INTEGER)");
+        uint rows = 0;
+        auto step = [&](Node::Action action) {
+          node.action = action;
+          const auto calls = node.requests;
+          const auto holds = node.issued;
+          limit.begin();
+          auto error =
+              kj::runCatchingExceptions([&] { db->run("BEGIN; INSERT INTO t VALUES(1); COMMIT"); });
+          const bool committed = action == Node::ACCEPT || action == Node::LOSE_REPLY;
+          KJ_EXPECT(
+              (error == kj::none) == (action == Node::ACCEPT), int(a), int(b), int(action), error);
+          if (action == Node::LOSE_REPLY) {
+            KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription().contains("not confirmed"_kj));
+          }
+          if (!committed) db->rollbackWalTransaction();
+          limit.end(*db, !committed);
+          if (committed) ++rows;
+          KJ_EXPECT(node.requests == calls + 1 && node.issued == holds + (action != Node::REFUSE));
+          KJ_EXPECT(node.committed == rows + 1 && node.published == node.committed);
+          KJ_EXPECT(node.issued == node.committed + node.rolledBack);
+          KJ_EXPECT(uint(db->run("SELECT count(*) FROM t").getInt(0)) == rows);
+        };
+        step(a);
+        if (reopen) {
+          db = nullptr;
+          db = node.open(vfs);
+        }
+        step(b);
+        step(Node::ACCEPT);
+      }
+}
+
+KJ_TEST("a delayed positive decision belongs to exactly one attempt on one open") {
+  for (bool reopen: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    auto db = node.open(vfs);
+    auto write = [&] { db->run("CREATE TABLE t(id INTEGER)"); };
+    node.action = Node::DELAY;
+    KJ_EXPECT_THROW_MESSAGE("no decision", write());
+    auto first = node.last;
+    if (reopen) {
+      db->close();
+      db = node.open(vfs);
+    }
+    node.action = Node::LATE;
+    KJ_EXPECT_THROW_MESSAGE("stale WAL admission decision", write());
+    KJ_EXPECT((first.open != node.last.open) == reopen);
+    KJ_EXPECT(node.issued == 1 && node.rolledBack == 1 && node.published == 0);
+    node.action = Node::ACCEPT;
+    write();
+    KJ_EXPECT(node.issued == 2 && node.committed == 1 && node.published == 1);
+  }
+}
+
+KJ_TEST("implicit writes and discarded RETURNING rows report the refusal on the same handle") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE t(id INTEGER)");
+  node.action = Node::REFUSE;
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run("INSERT INTO t VALUES(1)"));
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run("INSERT INTO t VALUES(1) RETURNING id"));
+  KJ_EXPECT_THROW_MESSAGE(
+      "pending bytes", db->run("INSERT INTO t VALUES(1) RETURNING id; SELECT 1"));
+  uint rollbacks = 0;
+  db->run("SAVEPOINT one; INSERT INTO t VALUES(1)");
+  db->onRollback([&] { ++rollbacks; });
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run("RELEASE one"));
+  KJ_EXPECT(rollbacks == 1 && node.requests == 5 && node.published == 1);
+  KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 0);
+  node.action = Node::ACCEPT;
+  db->run("INSERT INTO t VALUES(2)");
+  KJ_EXPECT(db->run("SELECT id FROM t").getInt(0) == 2 && node.published == 2);
+}
+
+KJ_TEST("object, facet and D1 handles keep distinct identities under WAL reuse") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir, {.deviceCharacteristics = 0});
+  Node object, facet, d1;
+  facet.number = 42;
+  d1.namespaceId = "database"_kj;
+  auto root = object.open(vfs, "root"_kj);
+  auto child = facet.open(vfs, "facet"_kj);
+  auto sql = d1.open(vfs, "sql"_kj);
+  for (auto* db: {root.get(), child.get(), sql.get()}) {
+    db->run("PRAGMA synchronous=FULL; CREATE TABLE t(id INTEGER)");
+    db->run("PRAGMA wal_checkpoint(RESTART)");
+  }
+  facet.action = Node::REFUSE;
+  root->run("INSERT INTO t VALUES(1)");
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", child->run("INSERT INTO t VALUES(2)"));
+  sql->run("SAVEPOINT d1; INSERT INTO t VALUES(3); RELEASE d1");
+  KJ_EXPECT(object.first == 1 && facet.first == 1 && d1.first == 1);
+  KJ_EXPECT(object.published == 2 && facet.published == 1 && d1.published == 2);
+  KJ_EXPECT(child->run("SELECT count(*) FROM t").getInt(0) == 0);
+  facet.action = Node::ACCEPT;
+  child->run("INSERT INTO t VALUES(4)");
+  KJ_EXPECT(child->run("SELECT id FROM t").getInt(0) == 4);
+  KJ_EXPECT(root->run("SELECT id FROM t").getInt(0) == 1);
+  KJ_EXPECT(sql->run("SELECT id FROM t").getInt(0) == 3);
+}
+
+KJ_TEST("early WAL refusal, explicit rollback and shutdown need no admission") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::WalTransactionLimit limit(FRAME);
+  limit.setPageSize(PAGE);
+  Db::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+  Node node;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE t(b BLOB)");
+  limit.begin();
+  KJ_EXPECT_THROW(FAILED, db->run("BEGIN; INSERT INTO t VALUES(zeroblob(8000)); COMMIT"));
+  KJ_EXPECT(limit.wasRefused());
+  db->rollbackWalTransaction();
+  limit.end(*db, true);
+  db->run("BEGIN; INSERT INTO t VALUES(NULL); ROLLBACK");
+  db->run("BEGIN; INSERT INTO t VALUES(NULL)");
+  db->close();
+  KJ_EXPECT(node.requests == 1 && node.issued == 1 && node.committed == 1);
+  db = node.open(vfs);
+  KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 0);
+  db->run("INSERT INTO t VALUES(NULL)");
+  KJ_EXPECT(node.requests == 2 && node.published == 2);
+}
+
+}  // namespace
+}  // namespace workerd

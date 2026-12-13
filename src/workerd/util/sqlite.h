@@ -327,6 +327,57 @@ class SqliteDatabase {
   bool observedCriticalError();
   WalTransactionLimit* getWalTransactionLimit() const;
 
+  // Bound by the opener. Database zero is the object itself (including D1).
+  // Facets use the durable database number assigned by the node.
+  struct WalDatabase {
+    kj::String namespaceId;
+    kj::String objectId;
+    uint32_t number;
+  };
+  struct WalAttempt {
+    uint64_t open;
+    uint64_t sequence;
+    bool operator==(const WalAttempt&) const = default;
+  };
+  struct WalProposal {
+    const WalDatabase& database;
+    WalAttempt attempt;
+    uint32_t pageSize;
+    uint32_t previousPageCount;
+    uint32_t finalPageCount;
+    uint32_t firstFrame;  // One-based, in the current WAL.
+    uint32_t frameCount;
+
+    // All raw frames including frame headers. The node adds its own envelope.
+    uint64_t frameBytes() const {
+      return uint64_t(frameCount) * (pageSize + 24);
+    }
+  };
+  enum class WalOutcome { COMMITTED, ROLLED_BACK };
+  class WalReservation {
+   public:
+    virtual ~WalReservation() noexcept = default;
+    // Throw if the request was canceled, the term ended or the hold expired
+    // while the reply was in flight. This is the last check before writing.
+    virtual void checkLive() = 0;
+    // Transfer the hold to the pending log on local commit, even if the
+    // subsequent confirmation fails. Otherwise release it. Called once.
+    virtual void settle(WalOutcome outcome) noexcept = 0;
+  };
+  struct WalDecision {
+    WalAttempt attempt;
+    kj::OneOf<kj::Own<WalReservation>, kj::Exception> result;
+  };
+
+  // Install once on a WAL connection before serving writes. The callback is
+  // synchronous, runs on the writer, and must not re-enter SQLite. Echo the
+  // attempt from the request in the reply. A proposal is borrowed for the call.
+  using WalCheck = kj::Function<WalDecision(const WalProposal&)>;
+  void setWalAdmission(WalDatabase database, WalCheck check);
+  bool hasWalAdmission() const {
+    return walAdmission.get() != nullptr;
+  }
+
   // Durable WAL consumers use this to keep the transaction guard's observation
   // of completed commits installed alongside their own callback.
   using WalHook = int (*)(void*, sqlite3*, const char*, int);
@@ -599,6 +650,9 @@ class SqliteDatabase {
 
   void init(kj::Maybe<kj::WriteMode> maybeMode);
   void releaseProcessMemoryAfterClose() noexcept;
+  struct WalAdmission;
+  kj::Own<WalAdmission> walAdmission;
+  int step(sqlite3_stmt* statement);
   WalHook walHook = nullptr;
   void* walHookContext = nullptr;
 

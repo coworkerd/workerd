@@ -734,6 +734,71 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
   init(maybeMode);
 }
 
+struct SqliteDatabase::WalAdmission {
+  WalDatabase database;
+  WalCheck check;
+  WalAttempt attempt;
+  kj::Own<WalReservation> pending;
+  kj::Maybe<kj::Exception> refusal;
+  bool published = false;
+
+  static int admit(void* arg, uint pageSize, uint before, uint after, uint first, uint count) noexcept {
+    auto& self = *static_cast<WalAdmission*>(arg);
+    self.refusal = kj::runCatchingExceptions([&] {
+      KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
+      ++self.attempt.sequence;
+      auto reply = self.check({self.database, self.attempt, pageSize, before, after, first, count});
+      KJ_IF_SOME(reservation, reply.result.tryGet<kj::Own<WalReservation>>()) {
+        self.pending = kj::mv(reservation);
+      }
+      KJ_REQUIRE(reply.attempt == self.attempt, "stale WAL admission decision");
+      KJ_IF_SOME(error, reply.result.tryGet<kj::Exception>()) {
+        kj::throwException(kj::mv(error));
+      }
+      KJ_REQUIRE(self.pending.get() != nullptr, "missing WAL admission decision");
+      self.pending->checkLive();
+    });
+    if (self.refusal == kj::none) return 0;
+    // SQLite only calls finish() after acceptance. A late or canceled
+    // positive reply still owns its reservation and must release it here.
+    if (self.pending.get() != nullptr) finish(arg, SQLITE_ABORT);
+    return 1;
+  }
+
+  static void finish(void* arg, int rc) noexcept {
+    auto& self = *static_cast<WalAdmission*>(arg);
+    self.published = rc == SQLITE_OK;
+    auto reservation = kj::mv(self.pending);
+    reservation->settle(rc == SQLITE_OK ? WalOutcome::COMMITTED : WalOutcome::ROLLED_BACK);
+  }
+};
+
+int SqliteDatabase::step(sqlite3_stmt* statement) {
+  if (!hasWalAdmission()) return sqlite3_step(statement);
+  walAdmission->published = false;
+  int rc = sqlite3_step(statement);
+  if (rc != SQLITE_DONE && rc != SQLITE_ROW && walAdmission->published) {
+    // A WAL hook can report a failure after the pager committed. The usual
+    // applyChange() path only runs for successful statements. Retire the
+    // transaction here without running any rollback callbacks.
+    inTransaction = false;
+    savepoints.clear();
+    rollbackCallbacks.clear();
+    KJ_FAIL_REQUIRE("WAL commit not confirmed", rc);
+  }
+  return rc;
+}
+
+void SqliteDatabase::setWalAdmission(WalDatabase database, WalCheck check) {
+  KJ_REQUIRE(!hasWalAdmission());
+  auto state = kj::heap<WalAdmission>(
+      WalAdmission{kj::mv(database), kj::mv(check), {generateQueryId(), 0}, {}, kj::none});
+  sqlite3_wal_admission hook{state.get(), &WalAdmission::admit, &WalAdmission::finish};
+  KJ_REQUIRE(sqlite3_wal_admission_hook(*this, &hook) == SQLITE_OK,
+      "WAL admission requires an idle WAL database");
+  walAdmission = kj::mv(state);
+}
+
 void SqliteDatabase::init(kj::Maybe<kj::WriteMode> maybeMode) {
   KJ_ASSERT(maybeDb == kj::none);
   sqlite3* db = nullptr;
@@ -802,7 +867,7 @@ SqliteDatabase::~SqliteDatabase() noexcept(false) {
   auto outcome = CloseOutcome::CONFIRMED;
   int err = SQLITE_OK;
   KJ_IF_SOME(db, maybeDb) {
-    if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr) {
+    if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr || hasWalAdmission()) {
       // Finalize tracked statements while the VFS and its budgets are live.
       close();
     } else {
@@ -1141,6 +1206,16 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     kj::Maybe<const kj::Exception&> maybeException) {
   KJ_IF_SOME(code, errorCode) {
     if (code == SQLITE_OK) return;
+    if (code == SQLITE_ABORT && hasWalAdmission()) {
+      KJ_IF_SOME(reason, walAdmission->refusal) {
+        auto error = kj::mv(reason);
+        walAdmission->refusal = kj::none;
+        // The pager veto causes sqlite3RollbackAll(), including on the
+        // outermost RELEASE. Mirror that rollback in the wrapper's caches.
+        if (sqlite3_get_autocommit(*this)) clearRolledBackTransaction();
+        kj::throwException(kj::mv(error));
+      }
+    }
     if (code == SQLITE_NOMEM && maybeException == kj::none && objectSqlRefusal != nullptr &&
         SqliteMemoryScope::wasLimitRefused()) {
       *objectSqlRefusal = SqliteMemoryScope::getLimitRefusal();
@@ -1409,7 +1484,12 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
             auto start = sqliteObserver.now();
             auto dbWalSizeBefore = sqliteObserver.getDbWalSize();
 
-            int err = sqlite3_step(result);
+            int err = step(result);
+            // Discarding RETURNING rows may itself finish an implicit write.
+            if (err == SQLITE_ROW && hasWalAdmission() && !sqlite3_stmt_readonly(result)) {
+              int rc = sqlite3_reset(result);
+              if (rc != SQLITE_OK) err = rc;
+            }
             int extendedCode = sqlite3_extended_errcode(db);
 
             kj::Duration queryLatency = sqliteObserver.now() - start;
@@ -1513,6 +1593,7 @@ void SqliteDatabase::executeWithRegulator(
 
 void SqliteDatabase::reset() {
   KJ_REQUIRE(!readOnly, "can't reset() read-only database");
+  KJ_REQUIRE(!hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
   KJ_REQUIRE(!closed, "can't reset() a database that has been closed");
 
   // If transactions are open during reset(), whatever had the transaction open is going to get
@@ -2148,6 +2229,15 @@ void SqliteDatabase::Query::destroy() {
         errorDescription.slice(0, kj::min(RA_MAX_METRICS_QUERY_SIZE, errorDescription.size()))));
   }
 
+  // If the caller stopped at an intermediate RETURNING row, resetting
+  // can still commit. Observe a veto before finalization discards the error.
+  if (db.hasWalAdmission() && maybeStatement != kj::none && !done) {
+    auto* stmt = getStatement();
+    if (sqlite3_stmt_busy(stmt) && !sqlite3_stmt_readonly(stmt)) {
+      SQLITE_CALL(sqlite3_reset(stmt));
+    }
+  }
+
   // Move ownStatement to a local variable so that it goes out of scope while memoryScope is still
   // active. ownStatement is used by getStatementAndEffect(), so we cannot move it until this
   // point.
@@ -2293,7 +2383,7 @@ void SqliteDatabase::Query::nextRow(bool first) {
   // between this query's steps, so the total is taken before each step rather than the first.
   totalChangesBefore = sqlite3_total_changes64(db);
   SQLITE_CALL_SCOPE {
-    int err = sqlite3_step(statement);
+    int err = db.step(statement);
     queryEvent.setQueryResult(err);
 
     int extendedCode = sqlite3_extended_errcode(db);
