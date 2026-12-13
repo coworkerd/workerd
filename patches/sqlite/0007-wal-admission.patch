@@ -124,6 +124,53 @@ diff -u3 -r sqlite-src-pristine/src/vdbe.c sqlite-src-modified/src/vdbe.c
            db->autoCommit = 0;
          }else{
            db->isTransactionSavepoint = 0;
+diff -u3 -r sqlite-src-pristine/src/vdbeapi.c sqlite-src-modified/src/vdbeapi.c
+--- sqlite-src-pristine/src/vdbeapi.c
++++ sqlite-src-modified/src/vdbeapi.c
+@@ -92,6 +92,25 @@
+ #else
+ # define checkProfileCallback(DB,P)  /*no-op*/
+ #endif
++
++static int doWalCallbacks(sqlite3 *db);
++
++/* Reset and finalize can halt a write at an unconsumed RETURNING row.
++** If this committed, deliver its frame number now, just as sqlite3Step
++** does for SQLITE_DONE. Another write could replace it before then. */
++static int resetAndNotify(Vdbe *v){
++  sqlite3 *db = v->db;
++  int writing = v->eVdbeState==VDBE_RUN_STATE && !v->readOnly;
++  int rc = sqlite3VdbeReset(v);
++  if( writing && rc==SQLITE_OK && db->autoCommit ){
++    rc = doWalCallbacks(db);
++    if( rc!=SQLITE_OK ){
++      sqlite3ErrorWithMsg(db, rc, "WAL commit not confirmed");
++      rc &= db->errMask;
++    }
++  }
++  return rc;
++}
+
+ /*
+ ** The following routine destroys a virtual machine that is created by
+@@ -115,7 +134,7 @@
+     sqlite3_mutex_enter(db->mutex);
+     checkProfileCallback(db, v);
+     assert( v->eVdbeState>=VDBE_READY_STATE );
+-    rc = sqlite3VdbeReset(v);
++    rc = resetAndNotify(v);
+     sqlite3VdbeDelete(v);
+     rc = sqlite3ApiExit(db, rc);
+     sqlite3LeaveMutexAndCloseZombie(db);
+@@ -140,7 +159,7 @@
+     sqlite3 *db = v->db;
+     sqlite3_mutex_enter(db->mutex);
+     checkProfileCallback(db, v);
+-    rc = sqlite3VdbeReset(v);
++    rc = resetAndNotify(v);
+     sqlite3VdbeRewind(v);
+     assert( (rc & (db->errMask))==rc );
+     rc = sqlite3ApiExit(db, rc);
 diff -u3 -r sqlite-src-pristine/src/wal.c sqlite-src-modified/src/wal.c
 --- sqlite-src-pristine/src/wal.c
 +++ sqlite-src-modified/src/wal.c

@@ -403,5 +403,56 @@ KJ_TEST("actor root and implicit transactions notify replication only after admi
   KJ_EXPECT(replicated == 2 && connection.run("SELECT sum(id) FROM t").getInt(0) == 6);
 }
 
+KJ_TEST("discarded RETURNING publishes before the next statement even without admission") {
+  for (bool guarded: {false, true}) {
+    for (bool multi: {false, true}) {
+      for (bool lost: {false, true}) {
+        auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+        Db::Vfs vfs(*dir);
+        Node node;
+        Db db(vfs, kj::Path({"data"}), CREATE);
+        db.run("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER)");
+        if (guarded) {
+          db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+              [&](const Db::WalProposal& p) { return node.decide(p); });
+        }
+        db.setWalHook([](void* arg, sqlite3*, const char*, int frames) {
+          auto& node = *static_cast<Node*>(arg);
+          ++node.published;
+          KJ_EXPECT(uint(frames) > node.end);
+          node.end = frames;
+          return node.action == Node::LOSE_REPLY ? SQLITE_ERROR : SQLITE_OK;
+        }, &node);
+        node.action = lost ? Node::LOSE_REPLY : Node::ACCEPT;
+        auto error = kj::runCatchingExceptions([&] {
+          if (multi) {
+            db.run("INSERT INTO t VALUES(1) RETURNING id; INSERT INTO t VALUES(2)");
+          } else {
+            db.run("INSERT INTO t VALUES(1) RETURNING id");
+          }
+        });
+        const uint commits = multi && !lost ? 2 : 1;
+        KJ_EXPECT(node.published == commits, guarded, multi, lost);
+        KJ_EXPECT(node.committed == (guarded ? commits : 0) && node.rolledBack == 0);
+        if (lost) {
+          KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription().contains("not confirmed"_kj));
+        } else {
+          KJ_EXPECT(error == kj::none, error);
+        }
+        node.action = Node::ACCEPT;
+        KJ_EXPECT(db.run("SELECT count(*) FROM t").getInt(0) == int(commits));
+        KJ_EXPECT(node.published == commits);
+        db.run("INSERT INTO t VALUES(3)");
+        KJ_EXPECT(node.published == commits + 1);
+        // Closing with an outstanding cursor uses finalize directly.
+        // Guarded connections veto this write during shutdown.
+        auto cursor = db.run("INSERT INTO t VALUES(4) RETURNING id");
+        db.close();
+        KJ_EXPECT(node.published == commits + (guarded ? 1 : 2));
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace workerd

@@ -1491,7 +1491,7 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
 
             int err = step(result);
             // Discarding RETURNING rows may itself finish an implicit write.
-            if (err == SQLITE_ROW && hasWalAdmission() && !sqlite3_stmt_readonly(result)) {
+            if (err == SQLITE_ROW && !sqlite3_stmt_readonly(result)) {
               int rc = sqlite3_reset(result);
               if (rc != SQLITE_OK) err = rc;
             }
@@ -2237,7 +2237,7 @@ void SqliteDatabase::Query::destroy() {
 
   // If the caller stopped at an intermediate RETURNING row, resetting
   // can still commit. Observe a veto before finalization discards the error.
-  if (db.hasWalAdmission() && maybeStatement != kj::none && !done) {
+  if (maybeStatement != kj::none && !done) {
     auto* stmt = getStatement();
     if (sqlite3_stmt_busy(stmt) && !sqlite3_stmt_readonly(stmt)) {
       SQLITE_CALL(sqlite3_reset(stmt));
