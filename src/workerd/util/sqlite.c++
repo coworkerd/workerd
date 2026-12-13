@@ -741,9 +741,14 @@ struct SqliteDatabase::WalAdmission {
   kj::Own<WalReservation> pending;
   kj::Maybe<kj::Exception> refusal;
   bool published = false;
+  bool closing = false;
 
-  static int admit(void* arg, uint pageSize, uint before, uint after, uint first, uint count) noexcept {
+  static int admit(
+      void* arg, uint pageSize, uint before, uint after, uint first, uint count) noexcept {
     auto& self = *static_cast<WalAdmission*>(arg);
+    // Finalizing a partially consumed RETURNING statement during close()
+    // can ask the pager to commit. Shutdown must only roll it back.
+    if (self.closing) return 1;
     self.refusal = kj::runCatchingExceptions([&] {
       KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
       ++self.attempt.sequence;
@@ -1206,7 +1211,7 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     kj::Maybe<const kj::Exception&> maybeException) {
   KJ_IF_SOME(code, errorCode) {
     if (code == SQLITE_OK) return;
-    if (code == SQLITE_ABORT && hasWalAdmission()) {
+    if ((code == SQLITE_ABORT || code == SQLITE_ABORT_WAL_ADMISSION) && hasWalAdmission()) {
       KJ_IF_SOME(reason, walAdmission->refusal) {
         auto error = kj::mv(reason);
         walAdmission->refusal = kj::none;
@@ -1634,6 +1639,7 @@ void SqliteDatabase::reset() {
 
 void SqliteDatabase::close() noexcept {
   if (closed) return;
+  if (hasWalAdmission()) walAdmission->closing = true;
 
   // If we're currently executing a SQLite statement, there's no safe way for us to close the DB.
   // But, callers of close() rely on the fact that the DB will in fact be closed, and they often

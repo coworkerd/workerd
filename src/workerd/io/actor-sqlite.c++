@@ -919,6 +919,9 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
   requireNotBroken();
   db->requireObjectSqlTransaction();
+  // The file-reset path cannot be vetoed once it unlinks the database.
+  // Reject it before touching the pending transaction or scheduling output.
+  KJ_REQUIRE(!db->hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
   disableAllowUnconfirmed(options, "deleteAll is not supported");
 
   // Capture trace span for the output gate lock (deleteAll always requires confirmation).

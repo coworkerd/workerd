@@ -372,6 +372,8 @@ class SqliteDatabase {
   // Install once on a WAL connection before serving writes. The callback is
   // synchronous, runs on the writer, and must not re-enter SQLite. Echo the
   // attempt from the request in the reply. A proposal is borrowed for the call.
+  // A guarded connection cannot switch journals or use the destructive file
+  // reset. Clear it through a transaction so the node can veto that write too.
   using WalCheck = kj::Function<WalDecision(const WalProposal&)>;
   void setWalAdmission(WalDatabase database, WalCheck check);
   bool hasWalAdmission() const {

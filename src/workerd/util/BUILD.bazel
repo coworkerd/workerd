@@ -541,6 +541,8 @@ kj_test(
     event_port = "native",
     deps = [
         ":sqlite",
+        "//src/workerd/io:actor",
+        "//src/workerd/io:io-gate",
         "@sqlite3",
     ],
 )

@@ -4,6 +4,9 @@
 
 #include "sqlite.h"
 
+#include <workerd/io/actor-sqlite.h>
+#include <workerd/io/io-gate.h>
+
 #include <sqlite3.h>
 
 #include <kj/test.h>
@@ -327,6 +330,77 @@ KJ_TEST("early WAL refusal, explicit rollback and shutdown need no admission") {
   KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 0);
   db->run("INSERT INTO t VALUES(NULL)");
   KJ_EXPECT(node.requests == 2 && node.published == 2);
+
+  {
+    auto returning = db->run("INSERT INTO t VALUES(NULL) RETURNING rowid");
+    KJ_EXPECT(!returning.isDone());
+    db->close();
+  }
+  db = node.open(vfs);
+  KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 1);
+  KJ_EXPECT(node.requests == 2 && node.published == 2);
+}
+
+KJ_TEST("actor root and implicit transactions notify replication only after admission") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  uint replicated = 0;
+  uint redundantRollbacks = 0;
+  auto confirm = [&](SpanParent) -> kj::Promise<void> {
+    ++replicated;
+    return kj::READY_NOW;
+  };
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    db->run("CREATE TABLE t(id INTEGER)");
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, confirm);
+    KJ_EXPECT_THROW_MESSAGE("guarded database", actor.deleteAll({}, nullptr));
+    KJ_EXPECT(!actor.isCommitScheduled());
+    KJ_EXPECT_THROW_MESSAGE("guarded database", connection.reset());
+    node.action = Node::REFUSE;
+    {
+      auto txn = KJ_REQUIRE_NONNULL(
+          actor.startTransaction().tryGet<kj::Own<ActorCacheInterface::Transaction>>());
+      connection.run("INSERT INTO t VALUES(1)");
+      KJ_EXPECT_THROW_MESSAGE("pending bytes", txn->commit());
+    }
+    KJ_EXPECT(connection.run("SELECT count(*) FROM t").getInt(0) == 0);
+    KJ_EXPECT(replicated == 0 && !gate.isBroken());
+    node.action = Node::ACCEPT;
+    connection.run("INSERT INTO t VALUES(2)");
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(replicated == 1);
+
+    // The pager veto unwinds the transaction itself. A second ROLLBACK
+    // would fail in the coroutine destructor and could mask the refusal.
+    KJ_REQUIRE(
+        sqlite3_trace_v2(connection, SQLITE_TRACE_STMT, [](unsigned, void* arg, void* stmt, void*) {
+      if (kj::StringPtr(sqlite3_sql(static_cast<sqlite3_stmt*>(stmt))).startsWith("ROLLBACK"_kj)) {
+        ++*static_cast<uint*>(arg);
+      }
+      return 0;
+    }, &redundantRollbacks) == SQLITE_OK);
+    node.action = Node::REFUSE;
+    connection.run("INSERT INTO t VALUES(3)");
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", gate.wait(nullptr).wait(ws));
+    KJ_EXPECT(gate.isBroken() && replicated == 1);
+    KJ_EXPECT(connection.run("SELECT sum(id) FROM t").getInt(0) == 2);
+  }
+  KJ_EXPECT(redundantRollbacks == 0);
+  // A failed output gate terminates this actor. Its database remains usable.
+  OutputGate gate;
+  node.action = Node::ACCEPT;
+  auto db = node.open(vfs);
+  auto& connection = *db;
+  ActorSqlite actor(kj::mv(db), gate, confirm);
+  connection.run("INSERT INTO t VALUES(4)");
+  gate.wait(nullptr).wait(ws);
+  KJ_EXPECT(replicated == 2 && connection.run("SELECT sum(id) FROM t").getInt(0) == 6);
 }
 
 }  // namespace
