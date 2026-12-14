@@ -138,8 +138,10 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
       kj::StringPtr actorId = "") override;
   void cancelDeferredAlarmDeletion() override;
   kj::Promise<kj::Maybe<kj::Date>> abandonAlarm(kj::Date scheduledTime) override;
-  // Callers check the output gate before using this as the authoritative schedule.
+  // A gate wait covers only preceding locks. A later transaction can
+  // retire this actor before the waiter resumes and reads the schedule.
   kj::Maybe<kj::Date> confirmedAlarmTime() const {
+    requireNotBroken();
     return lastConfirmedAlarmDbState;
   }
   kj::Maybe<kj::Promise<void>> onNoPendingFlush(SpanParent parentSpan) override;
@@ -396,7 +398,7 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
 
   void taskFailed(kj::Exception&& exception) override;
 
-  void requireNotBroken();
+  void requireNotBroken() const;
 
   // Called when DeferredAlarmDeleter is destroyed, to delete alarm if not reset or cancelled
   // during handler.

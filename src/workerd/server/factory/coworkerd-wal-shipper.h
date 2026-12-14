@@ -149,6 +149,9 @@ class DurableLogShipper {
   uint32_t ackedFrames = 0;  // of those, confirmed
   uint32_t hookFrames = 0;   // sqlite3_wal_hook's exact mxFrame: what the WAL holds, read or not
   uint64_t generation = 0;   // checkpoints done: a generation of the WAL
+  // One end frame per hook, including any FULL-sync padding.
+  kj::Vector<uint32_t> commitEnds;
+  size_t nextCommit = 0;
 
   uint32_t sealedFrames = 0;  // in a segment on the object store, as the replicator reported
   bool checkpointAsked = false;

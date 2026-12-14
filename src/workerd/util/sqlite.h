@@ -303,13 +303,17 @@ class SqliteDatabase {
     onWriteCallback = kj::mv(callback);
   }
 
-  // Invokes the given callback when a "critical error" causes an automatic rollback during a
-  // transaction.
+  // Report an unexpected automatic rollback or a WAL failure requiring recovery.
+  // An owner that confirms transactions after COMMIT or root RELEASE can also
+  // request retirement if SQLite publishes the WAL but returns an error before
+  // the owner can start confirmation. Standalone connections stay usable.
   //
   // See: https://www.sqlite.org/lang_transaction.html#response_to_errors_within_a_transaction
   void onCriticalError(
       kj::Function<void(kj::StringPtr errorMessage, kj::Maybe<kj::Exception> maybeException)>
-          callback) {
+          callback,
+      bool retireOnPublishedError = false) {
+    this->retireOnPublishedError = retireOnPublishedError;
     onCriticalErrorCallback = kj::mv(callback);
   }
 
@@ -323,9 +327,65 @@ class SqliteDatabase {
 
   SqliteMemoryScope enterMemoryScope();
 
-  // Returns true if a transaction was automatically rolled due to a critical error.
+  // Returns true after a critical error, including retirement after publication.
+  // A critical error alone does not establish whether the write committed.
   bool observedCriticalError();
   WalTransactionLimit* getWalTransactionLimit() const;
+
+  // Bound by the opener. Database zero is the object itself (including D1).
+  // Facets use the durable database number assigned by the node.
+  struct WalDatabase {
+    kj::String namespaceId;
+    kj::String objectId;
+    uint32_t number;
+  };
+  struct WalAttempt {
+    uint64_t open;
+    uint64_t sequence;
+    bool operator==(const WalAttempt&) const = default;
+  };
+  struct WalProposal {
+    const WalDatabase& database;
+    WalAttempt attempt;
+    uint32_t pageSize;
+    uint32_t previousPageCount;
+    uint32_t finalPageCount;
+    uint32_t firstFrame;  // One-based, in the current WAL.
+    uint32_t frameCount;
+
+    // All raw frames including frame headers. The node adds its own envelope.
+    uint64_t frameBytes() const {
+      return uint64_t(frameCount) * (pageSize + 24);
+    }
+  };
+  enum class WalOutcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
+  class WalReservation {
+   public:
+    virtual ~WalReservation() noexcept = default;
+    // Throw if the request was canceled, the term ended or the hold expired
+    // while the reply was in flight. This is the last check before writing.
+    virtual void checkLive() = 0;
+    // Transfer the hold to the pending log on local commit, even if the
+    // subsequent confirmation fails. Release on rollback. If both the write
+    // and its cleanup failed, retain the hold for recovery and retire this
+    // database instance. Never retry on an uncertain WAL. Called once.
+    virtual void settle(WalOutcome outcome) noexcept = 0;
+  };
+  struct WalDecision {
+    WalAttempt attempt;
+    kj::OneOf<kj::Own<WalReservation>, kj::Exception> result;
+  };
+
+  // Install once on a WAL connection before serving writes. The callback is
+  // synchronous, runs on the writer, and must not re-enter SQLite. Echo the
+  // attempt from the request in the reply. A proposal is borrowed for the call.
+  // A guarded connection cannot switch journals or use the destructive file
+  // reset. Clear it through a transaction so the node can veto that write too.
+  using WalCheck = kj::Function<WalDecision(const WalProposal&)>;
+  void setWalAdmission(WalDatabase database, WalCheck check);
+  bool hasWalAdmission() const {
+    return walAdmission.get() != nullptr;
+  }
 
   // Durable WAL consumers use this to keep the transaction guard's observation
   // of completed commits installed alongside their own callback.
@@ -562,6 +622,7 @@ class SqliteDatabase {
   kj::Maybe<sqlite3_stmt&> currentStatement;
 
   bool criticalErrorOccurred = false;
+  bool retireOnPublishedError = false;
   SqliteMemoryScope::LimitRefusal* objectSqlRefusal = nullptr;
   SqliteMemoryScope::LimitRefusal objectSqlTransactionRefusal =
       SqliteMemoryScope::LimitRefusal::NONE;
@@ -599,6 +660,9 @@ class SqliteDatabase {
 
   void init(kj::Maybe<kj::WriteMode> maybeMode);
   void releaseProcessMemoryAfterClose() noexcept;
+  struct WalAdmission;
+  kj::Own<WalAdmission> walAdmission;
+  int step(sqlite3_stmt* statement);
   WalHook walHook = nullptr;
   void* walHookContext = nullptr;
 
@@ -621,6 +685,7 @@ class SqliteDatabase {
   // state.
   void applyChange(const StateChange& change);
   void clearRolledBackTransaction();
+  [[noreturn]] void failWalConnection(kj::Exception failure);
 
   void handleCriticalError(kj::Maybe<int> errorCode,
       kj::StringPtr errorMessage,
@@ -1129,7 +1194,7 @@ class SqliteDatabase::WalTransactionLimit {
   void begin();
   void end(SqliteDatabase& db, bool rolledBack = false);
   void abandon(SqliteDatabase& db) noexcept;
-  int checkWrite(sqlite3_file* file, int64_t offset, int length) noexcept;
+  int checkWrite(sqlite3_file* file, int64_t offset, uint64_t length) noexcept;
 
  private:
   const uint64_t frameBytes;
