@@ -36,6 +36,7 @@ class Channel final: public DurableWalChannel {
  public:
   uint64_t sent = 0;
   uint checkpoints = 0;
+  kj::Array<kj::byte> message;
   kj::Own<kj::PromiseFulfiller<void>> pending;
   bool enabled() const override {
     return true;
@@ -53,6 +54,7 @@ class Channel final: public DurableWalChannel {
   kj::Promise<void> sendFrames(
       DurableLogShipper&, kj::Array<kj::byte> message, uint64_t request, kj::Timer&) override {
     KJ_REQUIRE(message.size() > 4096 && request == sent + 1);
+    this->message = kj::mv(message);
     sent = request;
     auto pair = kj::newPromiseAndFulfiller<void>();
     pending = kj::mv(pair.fulfiller);
@@ -185,7 +187,48 @@ KJ_TEST("neither a previous acknowledgment nor a partial shipment covers a missi
   }
 }
 
-KJ_TEST("prepared committed frames are never sent again") {
+// Decode the actual threaded wire payload, including the variable-length identity.
+void expectDelivery(kj::ArrayPtr<const kj::byte> message,
+    kj::ArrayPtr<const kj::byte> walBytes,
+    uint32_t pageSize,
+    uint32_t first,
+    uint32_t count) {
+  auto take = [&](size_t size) {
+    KJ_REQUIRE(message.size() >= size);
+    auto bytes = message.first(size);
+    message = message.slice(size);
+    return bytes;
+  };
+  auto field = [&] { return wal::getLe32(take(4).begin()); };
+  auto skipString = [&] {
+    auto length = take(2);
+    take(length[0] | uint(length[1]) << 8);
+  };
+  auto length = field();
+  KJ_REQUIRE(length == message.size());
+  KJ_REQUIRE(take(1)[0] == wal::MSG_FRAMES);
+  take(16);  // Open and request IDs.
+  skipString();
+  skipString();
+  skipString();
+  take(8);  // Facet and parent.
+  skipString();
+  take(16);  // Generation and salts.
+  KJ_REQUIRE(field() == pageSize);
+  auto frameSize = 24 + pageSize;
+  KJ_EXPECT(field() == first);
+  KJ_EXPECT(field() == count);
+  KJ_EXPECT(field() == 1);
+  take(24);  // Timestamps.
+  KJ_REQUIRE(take(1)[0] == 1);
+  KJ_EXPECT(take(32) == walBytes.first(32));
+  auto start = 32 + uint64_t(first - 1) * frameSize;
+  KJ_REQUIRE(walBytes.size() >= start + uint64_t(count) * frameSize);
+  KJ_REQUIRE(message.size() == uint64_t(count) * frameSize);
+  KJ_EXPECT(message == walBytes.slice(start, start + message.size()));
+}
+
+KJ_TEST("a prepared two-frame prefix sends exactly frame three") {
   Fixture f;
   f.db->run("CREATE TABLE t(x)");
   f.ship(1);
@@ -198,9 +241,103 @@ KJ_TEST("prepared committed frames are never sent again") {
   empty.wait(f.io.waitScope);
   f.db->run("INSERT INTO t VALUES (1)");
   f.ship(2);
+  auto bytes = wal.directory.openFile(wal.path)->readAllBytes();
+  expectDelivery(f.channel.message, bytes, first.pageSize, 3, 1);
 }
 
-#ifdef SQLITE_ABORT_WAL_ADMISSION
+KJ_TEST("each reader operation is charged to the database whose snapshot it reads") {
+  Fixture f;
+  f.start(true);
+  f.db->run("CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob(262144))");
+  auto other = f.storage.open(KEY, ID, SqliteObserver::DEFAULT, 1);
+  auto baseline = f.db->getSqliteMemoryBytes();
+  auto unrelated = other->getSqliteMemoryBytes();
+  {
+    auto view = f.log->snapshot();
+    auto opened = f.db->getSqliteMemoryBytes();
+    auto scope = other->enterMemoryScope();
+    KJ_EXPECT(!pages(view).empty());
+    KJ_EXPECT(other->getSqliteMemoryBytes() == unrelated);
+    KJ_EXPECT(f.db->getSqliteMemoryBytes() > opened);
+    auto memory = sqlite3_malloc(256);
+    KJ_EXPECT(other->getSqliteMemoryBytes() > unrelated);
+    sqlite3_free(memory);
+  }
+  KJ_EXPECT(f.db->getSqliteMemoryBytes() == baseline);
+  {
+    auto scope = other->enterMemoryScope();
+    {
+      auto view = f.log->snapshot();
+      KJ_EXPECT(f.db->getSqliteMemoryBytes() > baseline);
+      KJ_EXPECT(other->getSqliteMemoryBytes() == unrelated);
+    }
+    KJ_EXPECT(f.db->getSqliteMemoryBytes() == baseline);
+    KJ_EXPECT(other->getSqliteMemoryBytes() == unrelated);
+  }
+}
+
+struct FileFault final: sqlite3_io_methods {
+  sqlite3_file* file = nullptr;
+  const sqlite3_io_methods* original;
+  mutable bool hit = false;
+
+  FileFault(SqliteDatabase& db, int operation) {
+    KJ_REQUIRE(sqlite3_file_control(db, "main", operation, &file) == SQLITE_OK);
+    KJ_REQUIRE(file != nullptr && file->pMethods != nullptr);
+    original = file->pMethods;
+    static_cast<sqlite3_io_methods&>(*this) = *original;
+    if (operation == SQLITE_FCNTL_JOURNAL_POINTER) {
+      xTruncate = [](sqlite3_file* file, sqlite3_int64 size) {
+        auto& self = *static_cast<const FileFault*>(file->pMethods);
+        if (size != 0) return self.original->xTruncate(file, size);
+        self.hit = true;
+        return SQLITE_IOERR_TRUNCATE;
+      };
+    } else {
+      xShmMap = [](sqlite3_file* file, int page, int n, int extend, void volatile** out) {
+        auto& self = *static_cast<const FileFault*>(file->pMethods);
+        if (page == 0 || !extend) return self.original->xShmMap(file, page, n, extend, out);
+        self.hit = true;
+        *out = nullptr;
+        return SQLITE_NOMEM;
+      };
+    }
+    file->pMethods = this;
+  }
+  ~FileFault() {
+    file->pMethods = original;
+  }
+};
+
+KJ_TEST("failed WAL index growth leaves only the published prefix live and cold") {
+  Fixture f;
+  f.start(false);
+  f.db->run("PRAGMA cache_spill=OFF; CREATE TABLE t(x)");
+  auto wal = f.storage.walImage(KEY, ID, 0);
+  auto first = readDurableWalPosition(wal.directory, wal.path);
+  KJ_REQUIRE(first.frames == 2);
+  auto published = f.log->snapshot();
+  auto expected = pages(published);
+  // Force a second WAL index region during publication, after the first
+  // transaction's hook but before its pending delivery.
+  f.db->run("BEGIN");
+  auto insert = f.db->prepare("INSERT INTO t VALUES (zeroblob(4000))");
+  for (uint i = 0; i < 4100; ++i) insert.run();
+  {
+    FileFault fault(*f.db, SQLITE_FCNTL_FILE_POINTER);
+    auto failure = kj::runCatchingExceptions([&] { f.db->run("COMMIT"); });
+    KJ_REQUIRE(fault.hit && failure != kj::none);
+  }
+  auto current = f.log->snapshot();
+  KJ_EXPECT(current.through() == 1 && pages(current) == expected);
+  KJ_EXPECT(pages(published) == expected);
+  auto cold = readDurableWalPosition(wal.directory, wal.path);
+  KJ_EXPECT(cold.frames == first.frames);
+  auto bytes = wal.directory.openFile(wal.path)->readAllBytes();
+  f.ship(1);
+  expectDelivery(f.channel.message, bytes, first.pageSize, 1, first.frames);
+}
+
 struct Reservation final: SqliteDatabase::WalReservation {
   void checkLive() override {}
   void settle(SqliteDatabase::WalOutcome outcome) noexcept override {
@@ -300,20 +437,16 @@ void checkCommit(const char (&schema)[size],
   }
 }
 
-KJ_TEST("discarding a RETURNING row advances both the page view and its commit once") {
+KJ_TEST("RETURNING and OR FAIL advance the page view and position exactly once") {
   checkCommit("CREATE TABLE t(x)", 42, [](SqliteDatabase& db) {
     auto row = db.run("INSERT INTO t VALUES (42) RETURNING x");
     KJ_REQUIRE(row.getInt(0) == 42);
   });
-}
-
-KJ_TEST("INSERT OR FAIL commits the earlier row even though the statement reports a constraint") {
   checkCommit("CREATE TABLE t(x INTEGER PRIMARY KEY)", 1, [](SqliteDatabase& db) {
     KJ_EXPECT_THROW_MESSAGE(
         "UNIQUE constraint failed", db.run("INSERT OR FAIL INTO t VALUES (1),(1)"));
   });
 }
-#endif
 
 }  // namespace
 }  // namespace workerd::server
