@@ -989,5 +989,98 @@ KJ_TEST("a failed published RELEASE retires the actor until its WAL is reconcile
   }
 }
 
+KJ_TEST("native WAL rollback removes a marker despite chunk sizing") {
+  auto disk = kj::newDiskFilesystem();
+  auto tmp = std::getenv("TEST_TMPDIR");
+  auto dir = disk->getRoot().openSubdir(
+      disk->getCurrentPath().evalNative(tmp == nullptr ? "/tmp" : tmp), kj::WriteMode::MODIFY);
+  for (bool ignoreHint: {false, true}) {
+    auto scratch = dir->replaceSubdir(kj::Path({ignoreHint ? "rounded" : "chunk"}), CREATE);
+    Node node;
+    {
+      Db::Vfs vfs(scratch->get());
+      Db db(vfs, kj::Path({"data"}), CREATE);
+      db.run("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+      KJ_REQUIRE(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+      db.run("CREATE TABLE t(x)");
+      sqlite3_file* file = nullptr;
+      KJ_REQUIRE(
+          sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
+      int chunk = 65536;
+      KJ_REQUIRE(file->pMethods->xFileControl(file, SQLITE_FCNTL_CHUNK_SIZE, &chunk) == SQLITE_OK);
+      struct SyncFault: sqlite3_io_methods {
+        const sqlite3_io_methods* original;
+        mutable uint syncs = 0;
+      };
+      SyncFault fault{*file->pMethods, file->pMethods};
+      if (ignoreHint) {
+        // A successful truncate alone is insufficient if a VFS ignores
+        // the request to disable rounding.
+        fault.xFileControl = [](sqlite3_file* file, int op, void* arg) {
+          if (op == SQLITE_FCNTL_CHUNK_SIZE) return SQLITE_NOTFOUND;
+          return static_cast<const SyncFault*>(file->pMethods)
+              ->original->xFileControl(file, op, arg);
+        };
+      }
+      fault.xSync = [](sqlite3_file* file, int flags) {
+        auto& f = *static_cast<const SyncFault*>(file->pMethods);
+        if (++f.syncs == 1) return SQLITE_IOERR_FSYNC;
+        return f.original->xSync(file, flags);
+      };
+      file->pMethods = &fault;
+      KJ_DEFER(file->pMethods = fault.original);
+      db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+          [&](const Db::WalProposal& p) -> Db::WalDecision {
+        return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Node::Hold>(node))};
+      });
+      if (ignoreHint) {
+        KJ_EXPECT_THROW_MESSAGE("WAL recovery required", db.run("INSERT INTO t VALUES(1)"));
+        KJ_EXPECT(node.issued == 1 && node.uncertain == 1 && node.rolledBack == 0);
+        continue;
+      }
+      KJ_EXPECT_THROW(FAILED, db.run("INSERT INTO t VALUES(1)"));
+      KJ_EXPECT(fault.syncs == 2 && node.rolledBack == 1 && node.issued == 1);
+    }
+    // A new WAL index must agree with the reported rollback.
+    scratch->get().tryRemove(kj::Path({"data-shm"}));
+    Db::Vfs fresh(scratch->get());
+    Db reopened(fresh, kj::Path({"data"}), CREATE);
+    KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == 0);
+    reopened.run("INSERT INTO t VALUES(2)");
+    KJ_EXPECT(reopened.run("SELECT sum(x) FROM t").getInt(0) == 2);
+  }
+}
+
+KJ_TEST("a WAL limit refusal without admission survives RESTART recovery") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::WalTransactionLimit limit(4120);
+  limit.setPageSize(4096);
+  {
+    Db::Vfs vfs(*dir, {.deviceCharacteristics = 0, .walTransactionLimit = &limit});
+    Db db(vfs, kj::Path({"data"}), CREATE);
+    db.run("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+    KJ_REQUIRE(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+    db.run("CREATE TABLE t(x)");
+    KJ_REQUIRE(db.run("PRAGMA wal_checkpoint(RESTART)").getInt(0) == 0);
+    uint published = 0;
+    db.setWalHook([](void* arg, sqlite3*, const char*, int) {
+      ++*static_cast<uint*>(arg);
+      return SQLITE_OK;
+    }, &published);
+    limit.begin();
+    db.run("BEGIN; INSERT INTO t VALUES(1)");
+    KJ_EXPECT_THROW_MESSAGE("database or disk is full", db.run("COMMIT"));
+    KJ_EXPECT(limit.wasRefused() && published == 0 && !db.observedCriticalError());
+    db.rollbackWalTransaction();
+    limit.end(db, true);
+    KJ_EXPECT(db.run("SELECT count(*) FROM t").getInt(0) == 0);
+  }
+  Db::Vfs fresh(*dir);
+  Db reopened(fresh, kj::Path({"data"}), CREATE);
+  KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == 0);
+  reopened.run("INSERT INTO t VALUES(2)");
+  KJ_EXPECT(reopened.run("SELECT sum(x) FROM t").getInt(0) == 2);
+}
+
 }  // namespace
 }  // namespace workerd
