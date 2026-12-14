@@ -563,7 +563,7 @@ kj::Promise<void> DurableLogShipper::onCommit() {
     readNewFrames();
     if (pendingCount == 0) break;
     answer = sendPending();
-    if (readFrames == before) break;
+    if (broken != kj::none || readFrames == before) break;
   }
   KJ_IF_SOME(promise, answer) {
     return kj::mv(promise);
@@ -581,6 +581,11 @@ void DurableLogShipper::onAcked(uint64_t request) {
 }
 
 void DurableLogShipper::onRefused(uint64_t request) {
+  // Local pages already contain this transaction. Do not export them or
+  // allow backfill while waiting for a separate break notification.
+  if (positions.get() != nullptr && inFlight.find(request) != kj::none) {
+    onBreak("WAL write refused"_kj);
+  }
   inFlight.erase(request);
 }
 
@@ -648,7 +653,9 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   // TRUNCATE may backfill everything before returning BUSY at a reader's
   // restart lock. A subsequent writer could then recycle the WAL behind
   // readFrames. Leave the request pending until the last view is gone.
-  if (positions.get() != nullptr && (positions->closed || positions->readers.size() != 0)) return;
+  // A positioned database must also wait for any possible refusal.
+  if (positions.get() != nullptr &&
+      (positions->closed || positions->readers.size() != 0 || hasPendingWrites())) return;
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;

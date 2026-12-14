@@ -368,6 +368,38 @@ KJ_TEST("failed WAL index growth leaves only the published prefix live and cold"
   expectDelivery(f.channel.message, bytes, first.pageSize, 1, first.frames);
 }
 
+KJ_TEST("a refused write retires snapshots and blocks checkpoints") {
+  for (bool reuse: {false, true}) {
+    Fixture f;
+    f.start(reuse);
+    f.db->run("CREATE TABLE t(x)");
+    f.ship(1);
+    f.db->run("INSERT INTO t VALUES (1)");
+    auto wait = f.log->onCommit();
+    KJ_REQUIRE(f.channel.sent == 2);
+    kj::Maybe<DurablePosition> late;
+    if (reuse) late = f.log->position();
+    f.log->onCheckpointAsked();
+    KJ_EXPECT(f.channel.checkpoints == 0);
+    {
+      auto view = f.log->snapshot();
+      f.log->onRefused(2);
+      f.channel.pending->reject(KJ_EXCEPTION(FAILED, wal::ackRefusal(wal::ACK_QUOTA)));
+      KJ_EXPECT_THROW_MESSAGE("QUOTA_EXCEEDED", wait.wait(f.io.waitScope));
+      KJ_EXPECT_THROW_MESSAGE("snapshot reader closed", pages(view));
+    }
+    KJ_EXPECT_THROW_MESSAGE("no live positioned database", f.log->snapshot());
+    KJ_IF_SOME(position, late) {
+      KJ_EXPECT(!f.log->onRecorded(position));
+      KJ_EXPECT_THROW_MESSAGE("no live positioned database", f.log->position());
+    }
+    f.log->onCheckpointAsked();
+    KJ_EXPECT(f.channel.checkpoints == 0);
+    f.log->onBreak("unavailable"_kj);
+    KJ_EXPECT_THROW_MESSAGE("no live positioned database", f.log->snapshot());
+  }
+}
+
 struct Reservation final: SqliteDatabase::WalReservation {
   void checkLive() override {}
   void settle(SqliteDatabase::WalOutcome outcome) noexcept override {

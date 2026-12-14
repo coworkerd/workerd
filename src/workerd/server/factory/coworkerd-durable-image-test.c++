@@ -192,6 +192,7 @@ KJ_TEST("the storage factory verifies before use and the shipper resumes at the 
   KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 1);
   db->run("INSERT INTO t VALUES (3)");
   log->onCommit().wait(io.waitScope);
+  log->onAcked(channel.request);
   save(log->position());
   KJ_EXPECT(record.through == 3 && record.frames > 0);
   log->onCheckpointAsked();
