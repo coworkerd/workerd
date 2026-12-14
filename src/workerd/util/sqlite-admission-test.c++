@@ -1082,5 +1082,37 @@ KJ_TEST("a WAL limit refusal without admission survives RESTART recovery") {
   KJ_EXPECT(reopened.run("SELECT sum(x) FROM t").getInt(0) == 2);
 }
 
+KJ_TEST("SQLite memory is charged and released to its owning database") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Db owner(vfs, kj::Path({"owner"}), CREATE);
+  Db other(vfs, kj::Path({"other"}), CREATE);
+  other.run("CREATE TABLE t(x)");
+  struct Cursor {
+    Db::Query query;
+    Cursor(Db& db, kj::StringPtr sql): query(db.run({.regulator = Db::TRUSTED}, sql)) {}
+  };
+  auto sql = kj::str("SELECT zeroblob(32768) /*", kj::repeat('x', 16384), "*/");
+  kj::Maybe<Cursor> cursor;
+  cursor.emplace(owner, sql);
+  cursor = kj::none;
+  const auto before = owner.getSqliteMemoryBytes();
+  cursor.emplace(owner, sql);
+  KJ_REQUIRE(owner.getSqliteMemoryBytes() >= before + 16384);
+  uint calls = 0;
+  other.onWrite([&](bool) {
+    ++calls;
+    const auto otherBytes = other.getSqliteMemoryBytes();
+    cursor = kj::none;
+    KJ_EXPECT(owner.getSqliteMemoryBytes() == before);
+    KJ_EXPECT(other.getSqliteMemoryBytes() == otherBytes);
+  });
+  other.run("INSERT INTO t VALUES(1); SELECT 1");
+  KJ_EXPECT(calls == 1 && owner.getSqliteMemoryBytes() == before);
+  owner.close();
+  other.close();
+  KJ_EXPECT(owner.getSqliteMemoryBytes() == 0 && other.getSqliteMemoryBytes() == 0);
+}
+
 }  // namespace
 }  // namespace workerd

@@ -204,16 +204,15 @@ SqliteMemoryScope::SqliteMemoryScope(size_t& memoryBytes,
       maxMemoryBytes(maxMemoryBytes),
       processBudget(processBudget),
       observeProcess(observeProcess),
-      objectReservation(objectReservation) {
-  if (threadLocalScope == nullptr) {
+      objectReservation(objectReservation),
+      previous(threadLocalScope) {
+  if (previous == nullptr || &previous->memoryBytes != &memoryBytes) {
     threadLocalScope = this;
   }
 }
 
 SqliteMemoryScope::~SqliteMemoryScope() noexcept(false) {
-  if (threadLocalScope == this) {
-    threadLocalScope = nullptr;
-  }
+  if (threadLocalScope == this) threadLocalScope = previous;
 }
 
 void installSqliteCustomAllocator() {
