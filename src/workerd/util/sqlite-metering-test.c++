@@ -161,7 +161,7 @@ KJ_TEST("sqlite3_mem_methods correctly modify the SqliteMemoryScope memoryBytes"
   kj::Thread thread2(runThread);
 }
 
-KJ_TEST("SqliteMemoryScope is idempotent and handles nested scopes") {
+KJ_TEST("SqliteMemoryScope shares limits only for the same database") {
   size_t memoryBytes = 0;
   SqliteMemoryScope outerScope(memoryBytes, 1024 * 1024);
 
@@ -171,17 +171,22 @@ KJ_TEST("SqliteMemoryScope is idempotent and handles nested scopes") {
   KJ_EXPECT(memoryBytesSnapshot >= 1024);
 
   {
-    size_t innerMemoryBytes = 0;
-    SqliteMemoryScope innerScope(innerMemoryBytes, 512);
+    SqliteMemoryScope innerScope(memoryBytes, 512);
 
     void* p2 = sqliteMemMalloc(2048);
     KJ_EXPECT(p2 != nullptr);
     KJ_EXPECT(memoryBytes > memoryBytesSnapshot);
-    KJ_EXPECT(innerMemoryBytes == 0);
-
     sqliteMemFree(p2);
   }
+  {
+    size_t otherBytes = 0;
+    SqliteMemoryScope otherScope(otherBytes, 512);
+    KJ_EXPECT(sqliteMemMalloc(2048) == nullptr);
+    KJ_EXPECT(SqliteMemoryScope::wasLimitRefused());
+    KJ_EXPECT(otherBytes == 0 && memoryBytes == memoryBytesSnapshot);
+  }
 
+  KJ_EXPECT(!SqliteMemoryScope::wasLimitRefused());
   void* p3 = sqliteMemMalloc(512);
   KJ_EXPECT(p3 != nullptr);
   KJ_EXPECT(memoryBytes >= memoryBytesSnapshot);

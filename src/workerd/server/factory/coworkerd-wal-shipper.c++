@@ -330,8 +330,8 @@ void DurableLogShipper::configure(SqliteDatabase& database) {
   if (auto* limit = database.getWalTransactionLimit()) {
     limit->setPageSize(database.run("PRAGMA page_size").getInt(0));
   }
-  // Only to count: the hook's frame count is SQLite's own mxFrame, which says whether the WAL holds a frame this
-  // shipper has not read (a rolled back overflow frame stays in the file, so its size does not say).
+  // Each hook supplies the end frame of one published transaction.
+  // The file can also contain uncommitted or uncertain frames.
   database.setWalHook(&DurableLogShipper::walHook, this);
 }
 
@@ -343,6 +343,8 @@ void DurableLogShipper::afterReset(SqliteDatabase& database) {
   readFrames = 0;
   ackedFrames = 0;
   hookFrames = 0;
+  commitEnds.clear();
+  nextCommit = 0;
   sealedFrames = 0;
   checkpointAsked = false;
   pendingFrames.clear();
@@ -399,21 +401,26 @@ bool DurableLogShipper::onRecorded(const DurablePosition& value) {
 
 int DurableLogShipper::walHook(void* arg, sqlite3*, const char*, int frames) {
   auto& self = *reinterpret_cast<DurableLogShipper*>(arg);
-  if (frames >= 0) self.hookFrames = uint32_t(frames);
-  if (auto* state = self.positions.get()) {
-    KJ_IF_SOME(current, state->image) current.committed(self.hookFrames);
-    KJ_IF_SOME(through, state->snapshotThrough) {
-      if (through == UINT64_MAX) state->snapshotThrough = kj::none;
-      else ++through;
+  if (frames >= 0) {
+    self.hookFrames = uint32_t(frames);
+    self.commitEnds.add(self.hookFrames);
+    if (auto* state = self.positions.get()) {
+      KJ_IF_SOME(current, state->image) current.committed(self.hookFrames);
+      KJ_IF_SOME(through, state->snapshotThrough) {
+        if (through == UINT64_MAX) state->snapshotThrough = kj::none;
+        else ++through;
+      }
     }
   }
   return SQLITE_OK;
 }
 
-// Reads the frames committed after `readFrames` and appends them to `pendingFrames`. Every frame is checked as
-// SQLite's own WAL recovery checks it -- the generation's salt, a page number, the chained checksum -- and only the
-// frames up to the last commit frame are taken: a transaction is handed on whole or not at all.
+// Only the WAL hook publishes frames. An otherwise valid marker beyond it
+// can belong to a failed commit whose cleanup also failed.
 void DurableLogShipper::readNewFrames() {
+  if (readFrames == hookFrames) return;
+  KJ_REQUIRE(readFrames < hookFrames && nextCommit < commitEnds.size(),
+      "missing WAL publication boundary");
   int64_t start = monoNs();
   // A rejected first commit can leave just a header. SQLite may replace
   // its salts on the next write, even after an empty callback or a cold
@@ -421,10 +428,8 @@ void DurableLogShipper::readNewFrames() {
   if (readFrames == 0 || walFile == kj::none) {
     walFile = directory.tryOpenFile(walPath);
   }
-  auto& file = KJ_UNWRAP_OR(walFile, return);
-  uint64_t size = file->stat().size;
+  auto& file = KJ_REQUIRE_NONNULL(walFile, "missing published WAL");
   if (readFrames == 0) {
-    if (size < 32) return;
     DurableWalPosition position;
     readWalHeader(*file, position);
     magic = position.magic;
@@ -440,50 +445,55 @@ void DurableLogShipper::readNewFrames() {
     ackedFrames = 0;
     sealedFrames = 0;
   }
-  uint64_t frameSize = 24 + pageSize;
-  uint64_t offset = 32 + uint64_t(readFrames) * frameSize;
-  if (size <= offset) return;
-  uint64_t available = (size - offset) / frameSize;
-  if (available == 0) return;
-  auto buffer = kj::heapArray<kj::byte>(available * frameSize);
-  size_t got = file->read(offset, buffer);
-  available = got / frameSize;
+  // FULL sync can repeat a commit marker to pad a sector. Count and
+  // split only at hook boundaries, keeping every padding frame with its
+  // transaction. A single large transaction still travels whole.
+  const uint64_t frameSize = 24 + pageSize;
+  const auto* limit = db->getWalTransactionLimit();
+  size_t end = nextCommit;
+  uint32_t through = readFrames;
+  while (end < commitEnds.size()) {
+    const auto boundary = commitEnds[end];
+    KJ_REQUIRE(boundary > through && boundary <= hookFrames, "invalid WAL publication boundary");
+    const uint64_t candidate = uint64_t(boundary - readFrames) * frameSize;
+    if (limit != nullptr && end != nextCommit &&
+        pendingFrames.size() + candidate > limit->capacity()) break;
+    through = boundary;
+    ++end;
+    if (pendingFrames.size() + candidate >= settings().recordBytes) break;
+  }
 
+  const uint64_t offset = 32 + uint64_t(readFrames) * frameSize;
+  const uint64_t bytes = uint64_t(through - readFrames) * frameSize;
+  auto buffer = kj::heapArray<kj::byte>(bytes);
+  KJ_REQUIRE(file->read(offset, buffer) == bytes, "short published WAL");
   uint32_t s1 = cksum1, s2 = cksum2;
-  uint64_t lastCommitEnd = 0;
-  uint32_t lastCommitCk1 = cksum1, lastCommitCk2 = cksum2;
-  uint32_t commitsHere = 0;
-  const auto* transactionLimit = db->getWalTransactionLimit();
-  for (uint64_t i = 0; i < available; i++) {
-    const kj::byte* f = buffer.begin() + i * frameSize;
-    if (!readWalFrame(f, magic, pageSize, salt1, salt2, s1, s2)) break;
-    if (getBe32(f + 4) != 0) {
-      const auto end = (i + 1) * frameSize;
-      // Group complete commits only while the combined frame bytes fit the
-      // node's record. A large individual SQL transaction still travels whole.
-      if (transactionLimit != nullptr && commitsHere != 0 &&
-          pendingFrames.size() + end > transactionLimit->capacity()) break;
-      lastCommitEnd = end;
-      lastCommitCk1 = s1;
-      lastCommitCk2 = s2;
-      ++commitsHere;
-      // One message's worth: the rest of the frames stay in the file and go in the next one. A transaction larger
-      // than this is still taken whole -- it is one commit.
-      if (pendingFrames.size() + lastCommitEnd >= settings().recordBytes) break;
+  size_t commit = nextCommit;
+  for (uint32_t frame = readFrames; frame < through; ++frame) {
+    const auto* f = buffer.begin() + uint64_t(frame - readFrames) * frameSize;
+    KJ_REQUIRE(readWalFrame(f, magic, pageSize, salt1, salt2, s1, s2),
+        "invalid published WAL frame", frame + 1);
+    if (frame + 1 == commitEnds[commit]) {
+      KJ_REQUIRE(getBe32(f + 4) != 0, "missing WAL commit marker", frame + 1);
+      ++commit;
     }
   }
-  if (lastCommitEnd == 0) return;
-  uint32_t frames = lastCommitEnd / frameSize;
+
   if (pendingCount == 0) {
     pendingFirst = readFrames + 1;
     pendingCommitNs = start;
   }
-  pendingFrames.addAll(buffer.first(lastCommitEnd));
-  pendingCount += frames;
-  pendingCommits += commitsHere;
-  readFrames += frames;
-  cksum1 = lastCommitCk1;
-  cksum2 = lastCommitCk2;
+  pendingFrames.addAll(buffer);
+  pendingCount += through - readFrames;
+  pendingCommits += end - nextCommit;
+  readFrames = through;
+  cksum1 = s1;
+  cksum2 = s2;
+  nextCommit = end;
+  if (nextCommit == commitEnds.size()) {
+    commitEnds.clear();
+    nextCommit = 0;
+  }
   pendingReadNs += monoNs() - start;
 }
 
@@ -550,13 +560,6 @@ kj::Promise<void> DurableLogShipper::onCommit() {
     if (pendingCount == 0) break;
     answer = sendPending();
     if (readFrames == before) break;
-  }
-  // A cold scan can observe a complete tail without a hook. In the other
-  // direction SQLite has reported a commit we could not deliver. Neither
-  // the last acknowledgment nor one for a partial batch covers it.
-  if (readFrames < hookFrames) {
-    return kj::Promise<void>(
-        KJ_EXCEPTION(FAILED, "missing committed WAL frames", readFrames, hookFrames));
   }
   KJ_IF_SOME(promise, answer) {
     return kj::mv(promise);
@@ -688,6 +691,8 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   readFrames = 0;
   ackedFrames = 0;
   hookFrames = 0;
+  commitEnds.clear();
+  nextCommit = 0;
   sealedFrames = 0;
   walFile = kj::none;
   ++generation;

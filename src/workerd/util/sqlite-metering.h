@@ -50,15 +50,14 @@ struct ObjectSqlHeapReservation {
 //    against the byte counter and enforce the per-database hard limit by returning nullptr, signalling
 //    SQLite to throw a SQLITE_NOMEM exception.
 //
-// SqliteMemoryScope is idempotent: if a scope is already active on the current thread, additional
-// scopes are no-ops. This allows safe nesting (e.g., when a column accessor calls into SQLite while
-// a Query::nextRow() scope is already active).
+// Scopes for the same database share its limits and refusal state. Each
+// database owns its own memory counter, process budget and reservation.
 class SqliteMemoryScope {
  public:
   // memoryBytes: the per-database byte counter owned by SqliteDatabase for its lifetime.
   // maxMemoryBytes: the per-database cap from WorkerLimits::sqliteMaxMemoryMb.
   //
-  // If a scope is already active on this thread, this constructor is a no-op (idempotent).
+  // The address of memoryBytes identifies the database.
   explicit SqliteMemoryScope(size_t& memoryBytes,
       size_t maxMemoryBytes,
       SqliteProcessMemoryBudget* processBudget = nullptr,
@@ -85,8 +84,7 @@ class SqliteMemoryScope {
   ObjectSqlHeapReservation* const objectReservation;
   bool resize(size_t previous, size_t replacement) noexcept;
 
-  // Thread-local pointer to the active scope. Set to this on construction (if not already set),
-  // cleared on destruction (if we set it).
+  SqliteMemoryScope* const previous;
   static thread_local SqliteMemoryScope* threadLocalScope;
 
   friend void* sqliteMemMalloc(int);

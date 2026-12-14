@@ -180,10 +180,8 @@ KJ_TEST("neither a previous acknowledgment nor a partial shipment covers a missi
     f.db->run("INSERT INTO t VALUES (2)");
     KJ_REQUIRE(file->stat().size > previous);
     file->truncate(previous);
-    auto wait = f.log->onCommit();
-    KJ_REQUIRE(wait.poll(f.io.waitScope));
-    KJ_EXPECT_THROW_MESSAGE("missing committed WAL frames", wait.wait(f.io.waitScope));
-    KJ_EXPECT(f.channel.sent == (partial ? 2 : 1));
+    KJ_EXPECT_THROW_MESSAGE("short published WAL", f.log->onCommit().wait(f.io.waitScope));
+    KJ_EXPECT(f.channel.sent == 1);
   }
 }
 
