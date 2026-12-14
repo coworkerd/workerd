@@ -137,6 +137,7 @@
         "@workerd//:patches/sqlite/0004-authorizer-rename-to-destination-name.patch",
         "@workerd//:patches/sqlite/0005-legacy-subquery-subtypes.patch",
         "@workerd//:patches/sqlite/0006-cte-nesting-depth.patch",
+        "@workerd//:patches/sqlite/0007-wal-admission.patch",
         "@workerd//:patches/sqlite/0008-read-snapshot-page.patch"
       ]
     }

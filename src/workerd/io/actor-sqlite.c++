@@ -54,7 +54,9 @@ ActorSqlite::ActorSqlite(kj::Own<SqliteDatabase> dbParam,
       blockTasks(*this),
       debugAlarmSync(debugAlarmSyncParam) {
   db->onWrite(KJ_BIND_METHOD(*this, onWrite));
-  db->onCriticalError(KJ_BIND_METHOD(*this, onCriticalError));
+  // A root RELEASE can throw after the WAL is published but before
+  // ExplicitTxn locks the output gate or starts replication.
+  db->onCriticalError(KJ_BIND_METHOD(*this, onCriticalError), /*retireOnPublishedError=*/true);
   db->onObjectSqlRollback([this](bool needsFailedOutput, const kj::Exception& exception) {
     bool alarmTouched = false;
     KJ_IF_SOME(implicit, currentTxn.tryGet<ImplicitTxn*>()) {
@@ -98,7 +100,11 @@ ActorSqlite::ImplicitTxn::~ImplicitTxn() noexcept(false) {
     //
     // This should only happen in cases of catastrophic error. Since this is rarely actually
     // executed, we don't prepare a statement for it.
-    parent.db->run("ROLLBACK TRANSACTION");
+    if (parent.db->hasWalAdmission()) {
+      parent.db->rollbackWalTransaction();
+    } else {
+      parent.db->run("ROLLBACK TRANSACTION");
+    }
   }
 }
 
@@ -310,7 +316,8 @@ void ActorSqlite::ExplicitTxn::rollbackImpl() noexcept(false) {
 
   if (objectSqlTxn.wasRefused()) return;
 
-  if (parent == kj::none && actorSqlite.db->getWalTransactionLimit() != nullptr) {
+  if (parent == kj::none &&
+      (actorSqlite.db->getWalTransactionLimit() != nullptr || actorSqlite.db->hasWalAdmission())) {
     actorSqlite.db->rollbackWalTransaction();
     alarmDirty = false;
     someWriteConfirmed = false;
@@ -590,6 +597,9 @@ kj::Promise<void> ActorSqlite::commitImpl(
     auto alarmSpan = commitSpan.newChild("actor_sqlite_alarm_sync"_kjc);
     haveAlarmForDebug = true;
     co_await p;
+    // A later write may have retired the writer while scheduling was
+    // suspended. Do not read its cached alarm or hand its WAL to replication.
+    requireNotBroken();
   }
 
   // While the local db state requires an earlier alarm than is known might be scheduled, issue an
@@ -620,6 +630,7 @@ kj::Promise<void> ActorSqlite::commitImpl(
     // future turn of the event loop. That means we're going to suspend, even if the promise is
     // ready, which means we'd take a performance hit.
     co_await requestScheduledAlarm(metadata.getAlarm(), kj::READY_NOW);
+    requireNotBroken();
     syncIterations++;
   }
   if (debugAlarmSync && syncIterations > 0) {
@@ -702,7 +713,7 @@ void ActorSqlite::taskFailed(kj::Exception&& exception) {
   }
 }
 
-void ActorSqlite::requireNotBroken() {
+void ActorSqlite::requireNotBroken() const {
   KJ_IF_SOME(e, broken) {
     kj::throwException(e.clone());
   }
@@ -914,6 +925,9 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
   requireNotBroken();
   db->requireObjectSqlTransaction();
+  // The file-reset path cannot be vetoed once it unlinks the database.
+  // Reject it before touching the pending transaction or scheduling output.
+  KJ_REQUIRE(!db->hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
   disableAllowUnconfirmed(options, "deleteAll is not supported");
 
   // Capture trace span for the output gate lock (deleteAll always requires confirmation).
@@ -1060,6 +1074,9 @@ kj::OneOf<ActorSqlite::CancelAlarmHandler, ActorSqlite::RunAlarmHandler> ActorSq
         kj::Date currentTime,
         bool noCache,
         kj::StringPtr actorId) {
+  // Cancellation can bypass the output gate. Never decide it from a retired
+  // actor's cached alarm, even if the confirmed time still matches.
+  requireNotBroken();
   KJ_ASSERT(!inAlarmHandler);
 
   if (haveDeferredDelete) {
@@ -1172,6 +1189,7 @@ void ActorSqlite::cancelDeferredAlarmDeletion() {
 }
 
 kj::Promise<kj::Maybe<kj::Date>> ActorSqlite::abandonAlarm(kj::Date scheduledTime) {
+  requireNotBroken();
   // Called when AlarmManager has given up retrying an alarm after too many counted failures.
   // Clear the alarm from SQLite so getAlarm() returns null instead of a stale time.
   // Only clear if SQLite currently has the exact alarm being abandoned and we're not mid-handler.

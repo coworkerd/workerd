@@ -403,7 +403,7 @@
     "//:build/exts/http.bzl%http": {
       "general": {
         "bzlTransitiveDigest": "lksDakQ95oEFORvJNz9h3HIeEU0Yq5LQHwzwcBqToDg=",
-        "usagesDigest": "tU1bSJ7ZK5aosmfekAmec0nY8KSU+A15RTs4ZVyK4cs=",
+        "usagesDigest": "E5R1LyUJm9ofySo6lpkaOPturFJB0RHMy8Zgdvnnjpo=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
           "REPO_MAPPING:,workerd "
@@ -887,6 +887,7 @@
                 "@@//:patches/sqlite/0004-authorizer-rename-to-destination-name.patch",
                 "@@//:patches/sqlite/0005-legacy-subquery-subtypes.patch",
                 "@@//:patches/sqlite/0006-cte-nesting-depth.patch",
+                "@@//:patches/sqlite/0007-wal-admission.patch",
                 "@@//:patches/sqlite/0008-read-snapshot-page.patch"
               ],
               "remote_file_integrity": {},

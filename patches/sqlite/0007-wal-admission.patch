@@ -1,0 +1,246 @@
+diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
+--- sqlite-src-pristine/src/pager.c
++++ sqlite-src-modified/src/pager.c
+@@ -698,6 +698,9 @@
+   PCache *pPCache;            /* Pointer to page cache object */
+ #ifndef SQLITE_OMIT_WAL
+   Wal *pWal;                  /* Write-ahead log used by "journal_mode=wal" */
++  sqlite3_wal_admission admission;
++  i64 admittedOffset;         /* First possible commit marker, or zero */
++  u8 walRecoveryRequired;     /* No checkpoint until exclusive recovery */
+   char *zWal;                 /* File name for write-ahead log */
+ #endif
+ #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
+@@ -3273,6 +3276,24 @@
+   rc = sqlite3WalFrames(pPager->pWal,
+       pPager->pageSize, pList, nTruncate, isCommit, pPager->walSyncFlags
+   );
++  /* walFrames publishes the wal-index only on success. Settle here, even
++  ** if SQLite never gets as far as calling the connection's WAL hook. */
++  if( pPager->admittedOffset ){
++    int cleanup = SQLITE_OK;
++    if( rc!=SQLITE_OK ){
++      /* A padding, sync or index error can leave a valid commit frame
++      ** even inside a reused extent. Remove it under the write lock
++      ** before reporting rollback. Never trim a published transaction. */
++      sqlite3_file *fd = sqlite3WalFile(pPager->pWal);
++      int flags = WAL_SYNC_FLAGS(pPager->walSyncFlags);
++      cleanup = sqlite3OsTruncate(fd, pPager->admittedOffset);
++      if( cleanup==SQLITE_OK && flags ) cleanup = sqlite3OsSync(fd, flags);
++    }
++    if( cleanup!=SQLITE_OK ) pPager->walRecoveryRequired = 1;
++    pPager->admittedOffset = 0;
++    pPager->admission.xFinish(pPager->admission.pArg, rc, cleanup);
++    if( cleanup!=SQLITE_OK ) rc = cleanup;
++  }
+   if( rc==SQLITE_OK && pPager->pBackup ){
+     for(p=pList; p; p=p->pDirty){
+       sqlite3BackupUpdate(pPager->pBackup, p->pgno, (u8 *)p->pData);
+@@ -7591,6 +7612,9 @@
+   int *pnCkpt                     /* OUT: Final number of checkpointed frames */
+ ){
+   int rc = SQLITE_OK;
++  /* A raw checkpoint can bypass sqlite3_step() and destroy evidence
++  ** that is not represented in the index after a failed WAL cleanup. */
++  if( pPager->walRecoveryRequired ) return SQLITE_IOERR;
+   if( pPager->pWal==0 && pPager->journalMode==PAGER_JOURNALMODE_WAL ){
+     /* This only happens when a database file is zero bytes in size opened and
+     ** then "PRAGMA journal_mode=WAL" is run and then sqlite3_wal_checkpoint()
+@@ -7614,6 +7638,36 @@
+   return rc;
+ }
+
++/* The main pager belongs to this connection (SQLITE_OMIT_SHARED_CACHE). */
++int sqlite3_wal_admission_hook(sqlite3 *db, const sqlite3_wal_admission *pHook){
++  Pager *pPager;
++  int rc = SQLITE_ERROR;
++  sqlite3_mutex_enter(db->mutex);
++  pPager = sqlite3BtreePager(db->aDb[0].pBt);
++  if( pPager->journalMode==PAGER_JOURNALMODE_WAL
++   && pPager->eState<PAGER_WRITER_LOCKED && !pPager->admission.xCheck
++   && pHook && pHook->xCheck && pHook->xFinish
++  ){
++    pPager->admission = *pHook;
++    rc = SQLITE_OK;
++  }
++  sqlite3_mutex_leave(db->mutex);
++  return rc;
++}
++
++int sqlite3PagerAdmitWal(Pager *pPager, u32 iFirst, u32 iLast, u32 nPage, i64 iOffset){
++  sqlite3_wal_admission *p = &pPager->admission;
++  if( !p->xCheck ) return SQLITE_OK;
++  if( iFirst==0 || iLast<iFirst ) return SQLITE_FULL;
++  {
++    int rc = p->xCheck(p->pArg, sqlite3WalFile(pPager->pWal), pPager->pageSize,
++                       pPager->dbOrigSize, nPage, iFirst, iLast-iFirst+1);
++    if( rc ) return rc;
++  }
++  pPager->admittedOffset = iOffset;
++  return SQLITE_OK;
++}
++
+ int sqlite3PagerWalCallback(Pager *pPager){
+   return sqlite3WalCallback(pPager->pWal);
+ }
+@@ -7747,6 +7801,7 @@
+   int rc = SQLITE_OK;
+
+   assert( pPager->journalMode==PAGER_JOURNALMODE_WAL );
++  if( pPager->admission.xCheck ) return SQLITE_ERROR;
+
+   /* If the log file is not already open, but does exist in the file-system,
+   ** it may need to be checkpointed before the connection can switch to
+diff -u3 -r sqlite-src-pristine/src/pager.h sqlite-src-modified/src/pager.h
+--- sqlite-src-pristine/src/pager.h
++++ sqlite-src-modified/src/pager.h
+@@ -191,6 +191,7 @@
+   int sqlite3PagerCheckpoint(Pager *pPager, sqlite3*, int, int*, int*);
+   int sqlite3PagerWalSupported(Pager *pPager);
+   int sqlite3PagerWalCallback(Pager *pPager);
++  int sqlite3PagerAdmitWal(Pager*,u32,u32,u32,i64);
+   int sqlite3PagerOpenWal(Pager *pPager, int *pisOpen);
+   int sqlite3PagerCloseWal(Pager *pPager, sqlite3*);
+ # ifdef SQLITE_ENABLE_SNAPSHOT
+diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h.in
+--- sqlite-src-pristine/src/sqlite.h.in
++++ sqlite-src-modified/src/sqlite.h.in
+@@ -560,6 +560,7 @@
+ #define SQLITE_READONLY_CANTINIT       (SQLITE_READONLY | (5<<8))
+ #define SQLITE_READONLY_DIRECTORY      (SQLITE_READONLY | (6<<8))
+ #define SQLITE_ABORT_ROLLBACK          (SQLITE_ABORT | (2<<8))
++#define SQLITE_ABORT_WAL_ADMISSION     (SQLITE_ABORT | (3<<8))
+ #define SQLITE_CONSTRAINT_CHECK        (SQLITE_CONSTRAINT | (1<<8))
+ #define SQLITE_CONSTRAINT_COMMITHOOK   (SQLITE_CONSTRAINT | (2<<8))
+ #define SQLITE_CONSTRAINT_FOREIGNKEY   (SQLITE_CONSTRAINT | (3<<8))
+@@ -10094,6 +10095,18 @@
+   void*
+ );
+
++/* Workerd main-database WAL admission. Install once, in WAL mode and
++** outside a write transaction. SQLite copies the callbacks. Neither may
++** re-enter SQLite. An xCheck error vetoes the commit. Each SQLITE_OK
++** is paired with exactly one xFinish before the WAL hook runs. */
++typedef struct sqlite3_wal_admission {
++  void *pArg;
++  int (*xCheck)(void*, sqlite3_file*, unsigned pageSize, unsigned previousPages,
++                unsigned finalPages, unsigned firstFrame, unsigned frameCount);
++  void (*xFinish)(void*, int rc, int cleanupRc);
++} sqlite3_wal_admission;
++int sqlite3_wal_admission_hook(sqlite3*, const sqlite3_wal_admission*);
++
+ /*
+ ** CAPI3REF: Configure an auto-checkpoint
+ ** METHOD: sqlite3
+diff -u3 -r sqlite-src-pristine/src/vdbe.c sqlite-src-modified/src/vdbe.c
+--- sqlite-src-pristine/src/vdbe.c
++++ sqlite-src-modified/src/vdbe.c
+@@ -4082,7 +4082,11 @@
+           goto vdbe_return;
+         }
+         rc = p->rc;
+-        if( rc ){
++        if( rc==SQLITE_ABORT_WAL_ADMISSION ){
++          /* The veto already rolled back all b-trees. Do not reopen the
++          ** transaction or leave its outer savepoint available for retry. */
++          sqlite3CloseSavepoints(db);
++        }else if( rc ){
+           db->autoCommit = 0;
+         }else{
+           db->isTransactionSavepoint = 0;
+diff -u3 -r sqlite-src-pristine/src/vdbeapi.c sqlite-src-modified/src/vdbeapi.c
+--- sqlite-src-pristine/src/vdbeapi.c
++++ sqlite-src-modified/src/vdbeapi.c
+@@ -92,6 +92,25 @@
+ #else
+ # define checkProfileCallback(DB,P)  /*no-op*/
+ #endif
++
++static int doWalCallbacks(sqlite3 *db);
++
++/* Reset and finalize can halt a write at an unconsumed RETURNING row.
++** If this committed, deliver its frame number now, just as sqlite3Step
++** does for SQLITE_DONE. Another write could replace it before then. */
++static int resetAndNotify(Vdbe *v){
++  sqlite3 *db = v->db;
++  int writing = v->eVdbeState==VDBE_RUN_STATE && !v->readOnly;
++  int rc = sqlite3VdbeReset(v);
++  if( writing && rc==SQLITE_OK && db->autoCommit ){
++    rc = doWalCallbacks(db);
++    if( rc!=SQLITE_OK ){
++      sqlite3ErrorWithMsg(db, rc, "WAL commit not confirmed");
++      rc &= db->errMask;
++    }
++  }
++  return rc;
++}
+
+ /*
+ ** The following routine destroys a virtual machine that is created by
+@@ -115,7 +134,7 @@
+     sqlite3_mutex_enter(db->mutex);
+     checkProfileCallback(db, v);
+     assert( v->eVdbeState>=VDBE_READY_STATE );
+-    rc = sqlite3VdbeReset(v);
++    rc = resetAndNotify(v);
+     sqlite3VdbeDelete(v);
+     rc = sqlite3ApiExit(db, rc);
+     sqlite3LeaveMutexAndCloseZombie(db);
+@@ -140,7 +159,7 @@
+     sqlite3 *db = v->db;
+     sqlite3_mutex_enter(db->mutex);
+     checkProfileCallback(db, v);
+-    rc = sqlite3VdbeReset(v);
++    rc = resetAndNotify(v);
+     sqlite3VdbeRewind(v);
+     assert( (rc & (db->errMask))==rc );
+     rc = sqlite3ApiExit(db, rc);
+@@ -942,11 +961,24 @@
+     checkProfileCallback(db, p);
+ #endif
+     p->pResultRow = 0;
++    /* OR FAIL can commit earlier rows. A final progress callback may
++    ** interrupt even a read-only COMMIT or RELEASE after it committed.
++    ** Only a pending pager frame count can cause a notification. Keep
++    ** the statement error if the WAL callback also reports a failure. */
++    if( rc!=SQLITE_DONE && db->autoCommit
++     && p->eVdbeState==VDBE_HALT_STATE && doWalCallbacks(db)!=SQLITE_OK
++    ){
++      char *zOld = p->zErrMsg;
++      p->zErrMsg = sqlite3MPrintf(db, "%s (WAL commit not confirmed)",
++          zOld ? zOld : sqlite3ErrStr(p->rc));
++      sqlite3DbFree(db, zOld);
++    }
+     if( rc==SQLITE_DONE && db->autoCommit ){
+       assert( p->rc==SQLITE_OK );
+       p->rc = doWalCallbacks(db);
+       if( p->rc!=SQLITE_OK ){
+         rc = SQLITE_ERROR;
++        sqlite3ErrorWithMsg(db, rc, "WAL commit not confirmed");
+       }
+     }else if( rc!=SQLITE_DONE && (p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0 ){
+       /* If this statement was prepared using saved SQL and an
+diff -u3 -r sqlite-src-pristine/src/wal.c sqlite-src-modified/src/wal.c
+--- sqlite-src-pristine/src/wal.c
++++ sqlite-src-modified/src/wal.c
+@@ -4251,6 +4251,20 @@
+     iFrame++;
+     assert( iOffset==walFrameOffset(iFrame, szPage) );
+     nDbSize = (isCommit && p->pDirty==0) ? nTruncate : 0;
++    if( nDbSize ){
++      /* pLive excludes spills. iFrame includes them and counts an
++      ** overwritten frame only once. Include any FULL-sync padding, but
++      ** ask before writing even the first header with a commit marker. */
++      u32 iLast = iFrame;
++      if( WAL_SYNC_FLAGS(sync_flags)!=0 && pWal->padToSectorBoundary ){
++        int sector = sqlite3SectorSize(pWal->pWalFd);
++        i64 end = iOffset + szFrame;
++        i64 pad = ((end+sector-1)/sector)*sector - end;
++        iLast += (u32)((pad+szFrame-1)/szFrame);
++      }
++      rc = sqlite3PagerAdmitWal(p->pPager, pLive->mxFrame+1, iLast, nTruncate, iOffset);
++      if( rc ) return rc;
++    }
+     rc = walWriteOneFrame(&w, p, nDbSize, iOffset);
+     if( rc ) return rc;
+     pLast = p;
