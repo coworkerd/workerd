@@ -41,7 +41,7 @@ struct Node {
   kj::Maybe<Db::WalDecision> delayed;
   Db::WalTransactionLimit* limit = nullptr;
 
-  struct Hold final: Db::WalReservation {
+  struct Hold: Db::WalReservation {
     Node& node;
     bool settled = false;
     explicit Hold(Node& node): node(node) {
@@ -538,6 +538,8 @@ struct WalFault: sqlite3_io_methods {
   sqlite3_int64 start = 0;
   mutable uint markers = 0;
   mutable bool failed = false;
+  mutable bool removed = false;
+  mutable bool synced = false;
   enum Failure { QUOTA, SPILL, WRITE, WRITE_AND_TRUNCATE, WRITE_AND_SYNC };
   Failure failure;
 
@@ -557,12 +559,16 @@ struct WalFault: sqlite3_io_methods {
     xTruncate = [](sqlite3_file* file, sqlite3_int64 size) {
       auto& fault = *static_cast<const WalFault*>(file->pMethods);
       if (fault.failure == WRITE_AND_TRUNCATE) return SQLITE_IOERR_TRUNCATE;
-      return fault.original->xTruncate(file, size);
+      int rc = fault.original->xTruncate(file, size);
+      if (fault.failed && rc == SQLITE_OK && size == fault.start) fault.removed = true;
+      return rc;
     };
     xSync = [](sqlite3_file* file, int flags) {
       auto& fault = *static_cast<const WalFault*>(file->pMethods);
       if (fault.failed && fault.failure == WRITE_AND_SYNC) return SQLITE_IOERR_FSYNC;
-      return fault.original->xSync(file, flags);
+      int rc = fault.original->xSync(file, flags);
+      if (fault.removed && rc == SQLITE_OK) fault.synced = true;
+      return rc;
     };
     file->pMethods = this;
   }
@@ -603,7 +609,19 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
             [&](const Db::WalProposal& p) -> Db::WalDecision {
           KJ_EXPECT((p.firstFrame == 1) == restart && p.frameCount == 2 && p.pageSize == PAGE_SIZE);
           fault.start = 32 + (p.firstFrame - 1) * 4120;
-          return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Node::Hold>(node))};
+          struct CheckedHold final: Node::Hold {
+            WalFault& fault;
+            CheckedHold(Node& node, WalFault& fault): Hold(node), fault(fault) {}
+            void settle(Db::WalOutcome outcome) noexcept override {
+              // Observe the completion of both IO operations at settlement.
+              // Checking only the recovered image would miss an early release.
+              if (fault.failure == WalFault::WRITE) {
+                KJ_EXPECT(fault.removed && fault.synced);
+              }
+              Hold::settle(outcome);
+            }
+          };
+          return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<CheckedHold>(node, fault))};
         });
         db.setWalHook([](void* arg, sqlite3*, const char*, int) {
           ++*static_cast<uint*>(arg);
@@ -875,7 +893,7 @@ KJ_TEST("a progress interrupt after COMMIT or RELEASE cannot undo a published WA
   }
 }
 
-KJ_TEST("a published root RELEASE that throws retires the actor before the caller can respond") {
+KJ_TEST("a failed published RELEASE retires the actor until its WAL is reconciled") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
   for (bool interrupted: {false, true}) {
@@ -885,7 +903,14 @@ KJ_TEST("a published root RELEASE that throws retires the actor before the calle
       Node node;
       uint replicated = 0;
       uint rollbacks = 0;
+      // Model the node's confirmed history independently of the local WAL.
+      const auto walPath = kj::Path({"data-wal"});
+      kj::Array<kj::byte> confirmed;
       auto confirm = [&](SpanParent) -> kj::Promise<void> {
+        auto wal = dir->openFile(walPath)->readAllBytes();
+        KJ_REQUIRE(wal.size() == confirmed.size() + node.bytes);
+        KJ_REQUIRE(wal.first(confirmed.size()) == confirmed.asPtr());
+        confirmed = kj::mv(wal);
         ++replicated;
         return kj::READY_NOW;
       };
@@ -896,6 +921,7 @@ KJ_TEST("a published root RELEASE that throws retires the actor before the calle
         OutputGate gate;
         auto db = node.open(vfs);
         db->run("CREATE TABLE t(x INTEGER PRIMARY KEY)");
+        confirmed = dir->openFile(walPath)->readAllBytes();
         auto& connection = *db;
         // Require retirement itself to preserve the WAL across close.
         KJ_REQUIRE(sqlite3_db_config(connection, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 0, nullptr) ==
@@ -930,19 +956,35 @@ KJ_TEST("a published root RELEASE that throws retires the actor before the calle
         KJ_EXPECT(node.committed == 2 && node.published == 2 && node.uncertain == 0);
         KJ_EXPECT(rollbacks == 0 && node.rolledBack == 0);
       }
-      // Recover from the WAL with a fresh index and resume on a new actor.
-      KJ_REQUIRE(dir->exists(kj::Path({"data-wal"})));
+      KJ_REQUIRE(dir->exists(walPath));
+      // Recovery may inspect the committed row. It must not serve that
+      // prefix or let another write confirm it implicitly.
       node.action = Node::ACCEPT;
+      {
+        Db::Vfs recovery(*dir);
+        auto local = node.open(recovery);
+        KJ_EXPECT(local->run("SELECT x FROM t").getInt(0) == 1);
+      }
       Db::Vfs fresh(*dir);
+      auto openConfirmed = [&] {
+        KJ_REQUIRE(
+            dir->openFile(walPath)->readAllBytes() == confirmed.asPtr(), "unconfirmed WAL prefix");
+        return node.open(fresh);
+      };
+      KJ_EXPECT_THROW_MESSAGE("unconfirmed WAL prefix", openConfirmed());
+      KJ_REQUIRE(replicated == 0 && node.committed == 2);
+      // The node has no record for this write. Rebuild from its confirmed
+      // bytes with no live connections, then allow service again.
+      dir->openFile(walPath, kj::WriteMode::MODIFY)->writeAll(confirmed);
       OutputGate gate;
-      auto db = node.open(fresh);
+      auto db = openConfirmed();
       auto& connection = *db;
       ActorSqlite actor(kj::mv(db), gate, confirm);
-      KJ_EXPECT(connection.run("SELECT x FROM t").getInt(0) == 1);
+      KJ_EXPECT(connection.run("SELECT count(*) FROM t").getInt(0) == 0);
       connection.run("INSERT INTO t VALUES(2)");
       gate.wait(nullptr).wait(ws);
       KJ_EXPECT(replicated == 1 && node.published == 3 && node.committed == 3);
-      KJ_EXPECT(connection.run("SELECT sum(x) FROM t").getInt(0) == 3);
+      KJ_EXPECT(connection.run("SELECT sum(x) FROM t").getInt(0) == 2);
     }
   }
 }
