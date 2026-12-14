@@ -82,7 +82,8 @@ void expectFrames(kj::ArrayPtr<const kj::byte> message,
     uint32_t firstFrame,
     kj::ArrayPtr<const kj::byte> frames,
     uint64_t request,
-    bool withHeader) {
+    bool withHeader,
+    uint32_t commits = 1) {
   wal::Writer expectedFrames;
   expectedFrames.u8(wal::MSG_FRAMES);
   expectedFrames.u64(request);
@@ -93,7 +94,7 @@ void expectFrames(kj::ArrayPtr<const kj::byte> message,
   expectedFrames.u32(PAGE_SIZE);
   expectedFrames.u32(firstFrame);
   expectedFrames.u32(frames.size() / FRAME_SIZE);
-  expectedFrames.u32(1);  // Commit count.
+  expectedFrames.u32(commits);
   auto framePrefix = expectedFrames.finish(OPEN_ID);
   const auto headerFlag = framePrefix.size() + 3 * sizeof(uint64_t);  // Skip timing fields.
   const auto framesStart = headerFlag + 1 + (withHeader ? WAL_HEADER_SIZE : 0);
@@ -142,14 +143,25 @@ void expectCommittedPrefix(const kj::ReadableFile& database,
 
   expectOpen(channel, header, committedFrames);
 
-  // Completing the tail must resume from the checksum of the last complete commit.
+  // File contents alone do not publish a tail. Reproduce the last
+  // transaction through SQLite to resume the committed checksum chain.
   shipper.onCommit().wait(io.waitScope);
   KJ_ASSERT(channel.frames.size() == 0);
   walFile->writeAll(fullWal);
   shipper.onCommit().wait(io.waitScope);
+  KJ_ASSERT(channel.frames.size() == 0);
+  walFile->writeAll(image);
+  db.run("BEGIN; INSERT INTO entries VALUES (zeroblob(65536))");
+  KJ_REQUIRE(sqlite3_db_cacheflush(db) == SQLITE_OK);
+  db.run("COMMIT");
+  shipper.onCommit().wait(io.waitScope);
   KJ_ASSERT(channel.frames.size() == 1);
+  // A fresh connection may spill these pages in a different order.
+  auto replayed = walFile->readAllBytes();
+  KJ_REQUIRE(replayed.size() == fullWal.size());
+  KJ_REQUIRE(replayed.first(committedEnd) == fullWal.first(committedEnd));
   expectFrames(
-      channel.frames[0], header, committedFrames + 1, fullWal.slice(committedEnd), 1, true);
+      channel.frames[0], header, committedFrames + 1, replayed.slice(committedEnd), 1, true);
 }
 
 void configureWal(SqliteDatabase& db, uint32_t& lastCommit) {
@@ -359,12 +371,157 @@ KJ_TEST("opening a multi-record WAL reports SQLite's last commit") {
   DurableLogShipper shipper(*replica, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, replicaDb,
       io.provider->getTimer(), channel);
-  replicaWal->writeAll(fullWal);
+  replicaDb.run("INSERT INTO entries VALUES (zeroblob(5000000)), (zeroblob(5000000))");
+  replicaDb.run("INSERT INTO entries VALUES (x'01')");
   shipper.onCommit().wait(io.waitScope);
   KJ_ASSERT(channel.frames.size() == 2);
   expectFrames(
       channel.frames[0], header, firstCommit + 1, fullWal.slice(firstEnd, largeEnd), 1, true);
   expectFrames(channel.frames[1], header, largeCommit + 1, fullWal.slice(largeEnd), 2, false);
+}
+
+// Fail the padding write after the first complete commit marker. In the
+// uncertain case the marker also survives the attempted rollback.
+void failPaddedCommit(SqliteDatabase& db, bool uncertain) {
+  using Db = SqliteDatabase;
+  struct Reservation final: Db::WalReservation {
+    kj::Maybe<Db::WalOutcome>& outcome;
+    explicit Reservation(kj::Maybe<Db::WalOutcome>& outcome): outcome(outcome) {}
+    void checkLive() override {}
+    void settle(Db::WalOutcome value) noexcept override {
+      KJ_EXPECT(outcome == kj::none);
+      outcome = value;
+    }
+  };
+  struct Fault: sqlite3_io_methods {
+    const sqlite3_io_methods* original;
+    sqlite3_int64 padding = 0;
+    kj::Maybe<Db::WalOutcome> outcome;
+    explicit Fault(const sqlite3_io_methods* methods)
+        : sqlite3_io_methods(*methods),
+          original(methods) {}
+  };
+  db.run("PRAGMA synchronous=FULL");
+  sqlite3_file* file = nullptr;
+  KJ_REQUIRE(sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
+  auto state = kj::heap<Fault>(file->pMethods);
+  auto& fault = *state;
+  fault.xWrite = [](sqlite3_file* file, const void* data, int size, sqlite3_int64 offset) {
+    auto& f = *static_cast<const Fault*>(file->pMethods);
+    if (f.padding && offset >= f.padding) return SQLITE_IOERR_WRITE;
+    return f.original->xWrite(file, data, size, offset);
+  };
+  if (uncertain) {
+    fault.xTruncate = [](sqlite3_file*, sqlite3_int64) { return SQLITE_IOERR_TRUNCATE; };
+  }
+  db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
+      [state = kj::mv(state)](const Db::WalProposal& p) mutable -> Db::WalDecision {
+    KJ_REQUIRE(p.frameCount == 2);
+    state->padding = WAL_HEADER_SIZE + p.firstFrame * FRAME_SIZE;
+    return {p.attempt, kj::Own<Db::WalReservation>(kj::heap<Reservation>(state->outcome))};
+  });
+  file->pMethods = &fault;
+  KJ_DEFER(file->pMethods = fault.original);
+  KJ_EXPECT_THROW(FAILED, db.run("INSERT INTO entries VALUES(2)"));
+  KJ_REQUIRE(fault.outcome ==
+      (uncertain ? Db::WalOutcome::RECOVERY_REQUIRED : Db::WalOutcome::ROLLED_BACK));
+}
+
+KJ_TEST("shipping stops at the last published WAL frame") {
+  auto io = kj::setupAsyncIo();
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  const auto dbPath = kj::Path({"test.db"});
+  const auto walPath = kj::Path({"test.db-wal"});
+  SqliteDatabase::Vfs vfs(*dir, {.deviceCharacteristics = 0});
+  SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
+  uint32_t last = 0;
+  configureWal(db, last);
+  RecordingChannel channel;
+  DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
+      {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
+      io.provider->getTimer(), channel);
+  db.run("INSERT INTO entries VALUES(1)");
+  const auto published = dir->openFile(walPath)->readAllBytes();
+  failPaddedCommit(db, true);
+  KJ_REQUIRE(readDurableWalPosition(*dir, walPath).frames == 2);
+  shipper.onCommit().wait(io.waitScope);
+  shipper.onCommit().wait(io.waitScope);
+  KJ_REQUIRE(channel.frames.size() == 1);
+  expectFrames(channel.frames[0], published.first(WAL_HEADER_SIZE), 1,
+      published.slice(WAL_HEADER_SIZE), 1, true);
+}
+
+KJ_TEST("the first commit after a header-only RESTART uses the new WAL salts") {
+  auto io = kj::setupAsyncIo();
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  const auto dbPath = kj::Path({"test.db"});
+  const auto walPath = kj::Path({"test.db-wal"});
+  {
+    SqliteDatabase::Vfs vfs(*dir, {.deviceCharacteristics = 0});
+    SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
+    uint32_t last = 0;
+    configureWal(db, last);
+    KJ_REQUIRE(sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+    db.run("INSERT INTO entries VALUES(1)");
+    KJ_REQUIRE(db.run("PRAGMA wal_checkpoint(RESTART)").getInt(0) == 0);
+    failPaddedCommit(db, false);
+  }
+  const auto old = dir->openFile(walPath)->readAllBytes();
+  KJ_REQUIRE(old.size() == WAL_HEADER_SIZE);
+  SqliteDatabase::Vfs fresh(*dir);
+  SqliteDatabase db(fresh, dbPath.clone(), CREATE_OR_MODIFY);
+  RecordingChannel channel;
+  DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
+      {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
+      io.provider->getTimer(), channel);
+  shipper.onCommit().wait(io.waitScope);
+  KJ_REQUIRE(channel.frames.size() == 0);
+  db.run("INSERT INTO entries VALUES(3)");
+  const auto wal = dir->openFile(walPath)->readAllBytes();
+  KJ_REQUIRE(wal.slice(16, 24) != old.slice(16, 24));
+  shipper.onCommit().wait(io.waitScope);
+  KJ_REQUIRE(channel.frames.size() == 1);
+  expectFrames(
+      channel.frames[0], wal.first(WAL_HEADER_SIZE), 1, wal.slice(WAL_HEADER_SIZE), 1, true);
+}
+
+KJ_TEST("each padded WAL commit counts once") {
+  auto io = kj::setupAsyncIo();
+  const auto dbPath = kj::Path({"test.db"});
+  const auto walPath = kj::Path({"test.db-wal"});
+  // A three-frame record would split the second transaction at the
+  // first marker. Four frames fit both complete transactions together.
+  for (uint capacity: {3u, 4u}) {
+    auto dir = kj::newInMemoryDirectory(kj::nullClock());
+    SqliteDatabase::WalTransactionLimit limit(capacity * FRAME_SIZE);
+    SqliteDatabase::Vfs vfs(*dir, {.deviceCharacteristics = 0, .walTransactionLimit = &limit});
+    SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
+    uint32_t last = 0;
+    configureWal(db, last);
+    RecordingChannel channel;
+    DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
+        {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
+        io.provider->getTimer(), channel);
+    db.run("PRAGMA synchronous=FULL");
+    db.run("INSERT INTO entries VALUES(1); INSERT INTO entries VALUES(2)");
+    const auto wal = dir->openFile(walPath)->readAllBytes();
+    const auto frames = wal.slice(WAL_HEADER_SIZE);
+    KJ_REQUIRE(frames.size() == 4 * FRAME_SIZE);
+    for (size_t i = 0; i < 4; ++i) {
+      KJ_REQUIRE(readBigEndian(frames.slice(i * FRAME_SIZE + 4)) != 0);
+    }
+    shipper.onCommit().wait(io.waitScope);
+    if (capacity == 3) {
+      KJ_REQUIRE(channel.frames.size() == 2);
+      expectFrames(
+          channel.frames[0], wal.first(WAL_HEADER_SIZE), 1, frames.first(2 * FRAME_SIZE), 1, true);
+      expectFrames(
+          channel.frames[1], wal.first(WAL_HEADER_SIZE), 3, frames.slice(2 * FRAME_SIZE), 2, false);
+    } else {
+      KJ_REQUIRE(channel.frames.size() == 1);
+      expectFrames(channel.frames[0], wal.first(WAL_HEADER_SIZE), 1, frames, 1, true, 2);
+    }
+  }
 }
 
 }  // namespace
