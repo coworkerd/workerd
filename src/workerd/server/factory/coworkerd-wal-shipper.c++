@@ -233,6 +233,10 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
   void beforeSqliteClose(SqliteDatabase::CloseReason reason) override {
     KJ_REQUIRE(reason != SqliteDatabase::CloseReason::RESET,
         "clear a positioned database in a WAL transaction");
+    retire();
+  }
+
+  void retire() {
     closed = true;
     readers.close();
     image = kj::none;
@@ -374,7 +378,7 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
 
 void DurableLogShipper::startPositions(uint64_t through,
     kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
-  KJ_REQUIRE(positions.get() == nullptr);
+  KJ_REQUIRE(positions.get() == nullptr && broken == kj::none);
   positions = kj::heap<Positions>(*db, databasePath.toString(), openId, through, kj::mv(save));
 }
 
@@ -589,6 +593,7 @@ void DurableLogShipper::onSealed(uint32_t s1, uint32_t s2, uint32_t upToFrame) {
 void DurableLogShipper::onBreak(kj::StringPtr reason) {
   if (broken == kj::none) {
     broken = kj::str(reason);
+    if (positions.get() != nullptr) positions->retire();
     logRow(kj::str("{\"event\":\"broken\",\"object\":", jsonString(key), ",\"reason\":",
         jsonString(reason), ",\"monoNs\":", monoNs(), "}"));
   }
@@ -657,6 +662,7 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
     auto memoryScope = db->enterMemoryScope();
     if (positions.get() != nullptr && positions->image != kj::none) {
       auto& current = KJ_ASSERT_NONNULL(positions->image);
+      KJ_ON_SCOPE_FAILURE(onBreak("WAL checkpoint failed"_kj));
       if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
       rc = SQLITE_OK;
     } else {
@@ -665,6 +671,11 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   }
   int64_t took = monoNs() - start;
   if (rc != SQLITE_OK) {
+    // SQLite can reset the index before truncating the file. The old
+    // cursor can no longer prove which generation the next hook belongs to.
+    if (rc != SQLITE_LOCKED && !(rc == SQLITE_BUSY && checkpointed < logFrames)) {
+      onBreak("WAL checkpoint failed"_kj);
+    }
     logRow(kj::str("{\"event\":\"checkpoint-failed\",\"object\":", jsonString(key), ",\"rc\":", rc,
         ",\"frames\":", readFrames, ",\"walBytes\":", bytes, "}"));
     return;

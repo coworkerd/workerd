@@ -309,6 +309,36 @@ struct FileFault final: sqlite3_io_methods {
   }
 };
 
+KJ_TEST("a failed WAL truncation cannot reuse an old acknowledgment") {
+  for (bool reuse: {false, true}) {
+    Fixture f;
+    f.start(reuse);
+    f.db->run("CREATE TABLE t(x)");
+    f.ship(1);
+    if (reuse) {
+      KJ_REQUIRE(f.log->onRecorded(f.log->position()));
+    }
+    {
+      FileFault fault(*f.db, SQLITE_FCNTL_JOURNAL_POINTER);
+      if (reuse) {
+        KJ_EXPECT_THROW_MESSAGE("durable image unavailable", f.log->onCheckpointAsked());
+      } else {
+        f.log->onCheckpointAsked();
+      }
+      KJ_REQUIRE(fault.hit);
+    }
+    // Both frame one and a later frame matching the old tip must fail closed.
+    auto wal = f.storage.walImage(KEY, ID, 0);
+    for (uint value: {1u, 2u}) {
+      f.db->run("INSERT INTO t VALUES (?)", int(value));
+      KJ_EXPECT(readDurableWalPosition(wal.directory, wal.path).frames == value);
+      KJ_EXPECT_THROW_MESSAGE("checkpoint failed", f.log->onCommit().wait(f.io.waitScope));
+    }
+    KJ_EXPECT(f.channel.checkpoints == 0 && f.channel.sent == 1);
+    KJ_EXPECT_THROW_MESSAGE("no live positioned database", f.log->snapshot());
+  }
+}
+
 KJ_TEST("failed WAL index growth leaves only the published prefix live and cold") {
   Fixture f;
   f.start(false);
