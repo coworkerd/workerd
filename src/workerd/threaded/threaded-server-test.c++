@@ -11913,6 +11913,31 @@ struct LogFlushReviewFixture {
               },
             }));
           }
+          if (path === '/feed') {
+            const keepAlive = url.searchParams.get('keepAlive') === '1';
+            if (keepAlive) {
+              ctx.waitUntil(scheduler.wait(60_000));
+            }
+            const reader = request.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            const pump = (async () => {
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += decoder.decode(value, { stream: true });
+                let nl;
+                while ((nl = buf.indexOf('\n')) !== -1) {
+                  const line = buf.slice(0, nl);
+                  buf = buf.slice(nl + 1);
+                  if (line.length > 0) console.log(line);
+                }
+              }
+              if (buf.length > 0) console.log(buf);
+            })();
+            ctx.waitUntil(pump);
+            return new Response('feeding');
+          }
           return new Response('not-found', { status: 404 });
         },
       };
@@ -11975,6 +12000,7 @@ struct LogFlushReviewFixture {
     state.ordinaryCopy = ownerItem->key;
     state.ordinaryResident = &ownerItem->resident;
     state.ordinaryLoaded = &ownerItem->loaded;
+    state.ownerPendingLogFlushes = &ownerItem->pendingLogFlushes;
     owner = ownerItem.get();
     state.publishOrdinaryWorker = [o = owner](uint64_t instance) {
       o->instance.store(instance);
@@ -12058,11 +12084,40 @@ struct LogFlushReviewFixture {
     auto req = client->request(kj::HttpMethod::GET, url, kj::HttpHeaders(*state.headers));
     auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
     KJ_REQUIRE(resp.statusCode == 200);
-    char chunk[128];
+    auto expected = kj::str("ready:", first);
+    auto buf = kj::heapArray<char>(expected.size());
     auto got = timer.timeoutAfter(5 * kj::SECONDS,
-        resp.body->tryRead(chunk, 1, sizeof(chunk))).wait(wait);
-    KJ_REQUIRE(kj::StringPtr(chunk, got) == kj::str("ready:", first));
+        resp.body->tryRead(buf.begin(), expected.size(), expected.size())).wait(wait);
+    KJ_REQUIRE(got == expected.size() &&
+        memcmp(buf.begin(), expected.begin(), expected.size()) == 0);
     return OpenStream{kj::mv(lease), kj::mv(dispatcher), kj::mv(http), kj::mv(client), kj::mv(resp)};
+  }
+
+  struct OpenFeed {
+    kj::Own<kj::PromiseFulfiller<void>> lease;
+    rpc::EventDispatcher::Client dispatcher;
+    kj::Own<kj::HttpService> http;
+    kj::Own<kj::HttpClient> client;
+    kj::Own<kj::AsyncOutputStream> body;
+    kj::HttpClient::Response response;
+  };
+
+  OpenFeed openFeed(uint64_t seq, kj::StringPtr id, bool keepAlive = true) {
+    auto& state = *stateStorage;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    kj::Own<kj::PromiseFulfiller<void>> lease;
+    auto dispatcher = openAttempt(seq, id, lease);
+    auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(svc));
+    auto client = kj::newHttpClient(*http);
+    auto url = kj::str("http://test/feed", keepAlive ? "?keepAlive=1" : "");
+    auto req = client->request(kj::HttpMethod::POST, url, kj::HttpHeaders(*state.headers), kj::none);
+    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+    KJ_REQUIRE(resp.statusCode == 200);
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "feeding");
+    return OpenFeed{kj::mv(lease), kj::mv(dispatcher), kj::mv(http), kj::mv(client),
+      kj::mv(req.body), kj::mv(resp)};
   }
 
   uint64_t reservedLogBytes() const {
@@ -12072,67 +12127,202 @@ struct LogFlushReviewFixture {
   }
 };
 
-// Point 1: A stalled first POST must not expire a healthy neighbor queued alongside it.
+// Point 1: A stalled first POST must not expire a healthy neighbor queued alongside it,
+// even when both invocations settle and the ordinary owner's idle linger + handoff window elapse.
 KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
-  LogFlushReviewFixture f("test/stalled-neighbor");
-  auto& state = *f.stateStorage;
-  auto& wait = state.io.waitScope;
-  auto& timer = state.io.provider->getTimer();
-  auto& server = *f.serverStorage;
+  const char* prevLinger = ::getenv("COWORKERD_ORDINARY_COPY_LINGER_MS");
+  kj::Maybe<kj::String> savedLinger =
+      prevLinger ? kj::Maybe<kj::String>(kj::str(prevLinger)) : kj::none;
+  KJ_SYSCALL(::setenv("COWORKERD_ORDINARY_COPY_LINGER_MS", "50", 1));
+  KJ_DEFER({
+    KJ_IF_SOME(old, savedLinger) {
+      ::setenv("COWORKERD_ORDINARY_COPY_LINGER_MS", old.cStr(), 1);
+    } else {
+      ::unsetenv("COWORKERD_ORDINARY_COPY_LINGER_MS");
+    }
+  });
+
+  auto src = LogFlushReviewFixture::workerSource();
+  PackageModule modules[] = {packageModule("index.js", "esm", src)};
+  auto package = makePackage(modules);
+
+  ThreadState ioState;
+  auto& wait = ioState.io.waitScope;
+  auto& timer = ioState.io.provider->getTimer();
+  LogFlushReviewFixture::LogService sourceService(*ioState.headers, timer,
+      kj::str(R"({"workerId":"test/stalled-neighbor","versionId":"v1","contentHash":")",
+          package.contentHash, R"(","source":)", jsonText(package.text), "}"));
+  auto listener = ioState.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  kj::HttpServer sourceServer(timer, *ioState.headers, sourceService);
+  auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  auto address = kj::str("127.0.0.1:", listener->getPort());
+
+  ThreadedServer server{1, address.cStr(), "p0:1", -1, {}, {}, &initializeV8()};
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(managerWake.get() >= 0);
+  server.managerWake = managerWake.get();
+  server.ready = true;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 1;
+
+  auto describe = [&](kj::StringPtr invocationId) {
+    return kj::str(R"({"workerId":"test/stalled-neighbor","versionId":"v1","format":"v2",)",
+        R"("mainModule":"index.js","compatibilityDate":"2026-11-01","lease":{"expiresAtMonotonicMs":)",
+        nowNs() / 1'000'000 + 30'000, R"(},"treeId":"log-review-tree","orderSequence":0,)",
+        R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
+        R"("definitionHash":")", package.contentHash, R"(","contentHash":")", package.contentHash,
+        R"(","processId":"p0","processGeneration":1,"invocationId":")", invocationId,
+        R"(","rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition"},)",
+        R"("rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
+        R"("nativeNamespaces":[]})");
+  };
+
+  JsonDoc seedDoc(describe("seed"));
+  auto ownerItem = std::make_unique<ThreadedServer::OrdinaryOwner>(
+      ordinaryRouteKey(seedDoc.get()) + "/1");
+  ownerItem->published = true;
+  ownerItem->executionOwner = ownerItem->instance = ownerItem->generation = 1;
+  auto* owner = ownerItem.get();
+  {
+    std::lock_guard lock(server.registryMutex);
+    auto key = ownerItem->key;
+    server.ordinaryOwners.emplace(std::move(key), std::move(ownerItem));
+  }
+  const char* refusal = nullptr;
+  KJ_REQUIRE(server.launchOrdinaryOwner(*owner, refusal), refusal);
+  KJ_DEFER({
+    if (owner->thread.joinable()) {
+      {
+        std::lock_guard lock(owner->mailboxMutex);
+        owner->detaching = true;
+      }
+      server.wakeOwner(*owner);
+      owner->thread.join();
+    }
+  });
+
+  struct OwnerCall {
+    kj::Own<kj::AsyncIoStream> stream;
+    std::unique_ptr<capnp::TwoPartyVatNetwork> network;
+    std::unique_ptr<capnp::RpcSystem<capnp::rpc::twoparty::VatId>> rpc;
+    kj::Own<kj::HttpService> http;
+    kj::Own<kj::HttpClient> client;
+  };
+  auto connectCall = [&](kj::StringPtr invocationId) {
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+    kj::AutoCloseFd clientFd(pair[0]);
+    kj::AutoCloseFd serverFd(pair[1]);
+    {
+      std::lock_guard lock(owner->mailboxMutex);
+      ++owner->inFlight;
+      ++server.ordinaryDescriptorsReserved;
+      owner->incoming.push_back(ThreadedServer::OrdinaryOwner::Call{kj::mv(serverFd)});
+    }
+    server.wakeOwner(*owner);
+    auto stream = ioState.io.lowLevelProvider->wrapSocketFd(
+        kj::mv(clientFd), kj::LowLevelAsyncIoProvider::ALREADY_NONBLOCK);
+    auto network = std::make_unique<capnp::TwoPartyVatNetwork>(
+        *stream, capnp::rpc::twoparty::Side::CLIENT);
+    auto rpc = std::make_unique<capnp::RpcSystem<capnp::rpc::twoparty::VatId>>(
+        capnp::makeRpcClient(*network));
+    capnp::MallocMessageBuilder vatId;
+    vatId.initRoot<capnp::rpc::twoparty::VatId>().setSide(capnp::rpc::twoparty::Side::SERVER);
+    auto bootstrap = rpc->bootstrap(vatId.getRoot<capnp::rpc::twoparty::VatId>())
+                         .castAs<threaded::rpc::Bootstrap>();
+    auto start = bootstrap.startEventRequest();
+    start.setCfBlobJson(describe(invocationId));
+    auto dispatcher = timer.timeoutAfter(5 * kj::SECONDS, start.send()).wait(wait).getDispatcher();
+    auto svc = timer.timeoutAfter(5 * kj::SECONDS, dispatcher.getHttpServiceRequest().send())
+                   .wait(wait)
+                   .getHttp();
+    auto http = ioState.http.capnpToKj(kj::mv(svc));
+    auto client = kj::newHttpClient(*http);
+    return OwnerCall{kj::mv(stream), std::move(network), std::move(rpc), kj::mv(http), kj::mv(client)};
+  };
 
   // Warm the isolate first so V8 compilation latency does not separate the two invocations.
-  f.runSync(1, "neighbor-warmup", "warmup");
-  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-  f.sourceService->startedPosts = 0;
+  {
+    auto recordedWarmup = kj::newPromiseAndFulfiller<void>();
+    sourceService.onRecorded = kj::mv(recordedWarmup.fulfiller);
+    auto warm = connectCall("neighbor-warmup");
+    auto req = warm.client->request(kj::HttpMethod::GET, "http://test/sync?msg=warmup",
+        kj::HttpHeaders(*ioState.headers));
+    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+    KJ_REQUIRE(resp.statusCode == 200);
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "done");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(recordedWarmup.promise)).wait(wait);
+    sourceService.onRecorded = kj::none;
+  }
+  sourceService.startedPosts = 0;
 
-  server.logFlushTimeout = 150 * kj::MILLISECONDS;
-  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
-  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::DELAY_OK);
-  f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
+  // Use a flush timeout longer than ordinaryLingerNs (50 ms) + ORDINARY_OWNER_HANDOFF_LIMIT (750 ms)
+  // so idle owner retirement would tear down the thread mid-stall if pending logs were ignored.
+  server.logFlushTimeout = 900 * kj::MILLISECONDS;
+  sourceService.postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
+  sourceService.postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::DELAY_OK);
+  sourceService.defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
 
-  // Dispatch two simultaneous invocations so both enqueue together before POST #1 expires.
-  kj::Own<kj::PromiseFulfiller<void>> leaseA, leaseB;
-  auto dispatcherA = f.openAttempt(2, "neighbor-a", leaseA);
-  auto dispatcherB = f.openAttempt(3, "neighbor-b", leaseB);
-  auto svcA = dispatcherA.getHttpServiceRequest().send().wait(wait).getHttp();
-  auto svcB = dispatcherB.getHttpServiceRequest().send().wait(wait).getHttp();
-  auto httpA = state.http.capnpToKj(kj::mv(svcA));
-  auto httpB = state.http.capnpToKj(kj::mv(svcB));
-  auto clientA = kj::newHttpClient(*httpA);
-  auto clientB = kj::newHttpClient(*httpB);
-  auto reqA = clientA->request(kj::HttpMethod::GET, "http://test/sync?msg=stalled-A",
-      kj::HttpHeaders(*state.headers));
-  auto reqB = clientB->request(kj::HttpMethod::GET, "http://test/sync?msg=healthy-B",
-      kj::HttpHeaders(*state.headers));
-  auto respA = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(reqA.response)).wait(wait);
-  auto respB = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(reqB.response)).wait(wait);
-  KJ_REQUIRE(respA.statusCode == 200 && respB.statusCode == 200);
-  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respA.body->readAllText()).wait(wait) == "done");
-  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respB.body->readAllText()).wait(wait) == "done");
-  leaseA->fulfill();
-  leaseB->fulfill();
-  clientA = nullptr;
-  clientB = nullptr;
-  httpA = nullptr;
-  httpB = nullptr;
-  dispatcherA = nullptr;
-  dispatcherB = nullptr;
-  wait.poll();
+  // Dispatch two simultaneous invocations on the real ordinary owner thread, then settle both.
+  auto firstPostArrived = sourceService.waitForNextPost();
+  {
+    auto callA = connectCall("neighbor-a");
+    auto callB = connectCall("neighbor-b");
+    auto reqA = callA.client->request(kj::HttpMethod::GET, "http://test/sync?msg=stalled-A",
+        kj::HttpHeaders(*ioState.headers));
+    auto reqB = callB.client->request(kj::HttpMethod::GET, "http://test/sync?msg=healthy-B",
+        kj::HttpHeaders(*ioState.headers));
+    auto respA = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(reqA.response)).wait(wait);
+    auto respB = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(reqB.response)).wait(wait);
+    KJ_REQUIRE(respA.statusCode == 200 && respB.statusCode == 200);
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respA.body->readAllText()).wait(wait) == "done");
+    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respB.body->readAllText()).wait(wait) == "done");
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(firstPostArrived)).wait(wait);
 
-  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+  // Wait until both invocations have fully settled on the owner thread while POST #1 is still stalled.
+  const auto settleDeadline = kj::systemPreciseMonotonicClock().now() + 5 * kj::SECONDS;
+  for (;;) {
+    bool settled = false;
+    {
+      std::lock_guard lock(owner->mailboxMutex);
+      settled = owner->inFlight == 0;
+    }
+    if (settled) break;
+    KJ_REQUIRE(kj::systemPreciseMonotonicClock().now() < settleDeadline,
+        "invocations did not settle on ordinary owner");
+    timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+  }
+  // Even under reclaim, an owner with pending detached logs must not be retired mid-stall.
+  KJ_EXPECT(!server.retireIdleOrdinaryOwners(),
+      "retireIdleOrdinaryOwners must not detach an owner with pending log flushes");
 
-  KJ_EXPECT(f.sourceService->startedPosts == 2,
+  // Pump the HTTP server on this thread until the owner finishes A's timeout + B's POST and exits.
+  const auto exitDeadline = kj::systemPreciseMonotonicClock().now() + 5 * kj::SECONDS;
+  while (!owner->exited.load(std::memory_order_acquire)) {
+    KJ_REQUIRE(kj::systemPreciseMonotonicClock().now() < exitDeadline,
+        "ordinary owner did not retire after pending log flushes finished");
+    timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+  }
+  owner->thread.join();
+
+  KJ_EXPECT(sourceService.startedPosts == 2,
       "second invocation must attempt its own /v1/log POST after the first stalls");
-  KJ_EXPECT(!f.sourceService->hasMessage("neighbor-a", "stalled-A"));
-  KJ_EXPECT(f.sourceService->hasMessage("neighbor-b", "healthy-B"),
+  KJ_EXPECT(!sourceService.hasMessage("neighbor-a", "stalled-A"));
+  KJ_EXPECT(sourceService.hasMessage("neighbor-b", "healthy-B"),
       "healthy neighbor queued behind a stalled POST must still attempt delivery and succeed");
   KJ_EXPECT(server.logFlushFailures.load() == 1);
   KJ_EXPECT(server.logDroppedLines.load() == 1);
-  KJ_EXPECT(f.reservedLogBytes() == 0);
+  KJ_EXPECT(owner->pendingLogFlushes.load() == 0 && server.pendingLogFlushes.load() == 0);
+  KJ_REQUIRE(owner->resident != nullptr);
+  {
+    std::lock_guard lock(owner->resident->reservation->mutex);
+    KJ_EXPECT(owner->resident->reservation->logs == 0);
+  }
 }
 
-// Point 2: Lines arriving during an in-flight POST keep their original arrival deadline.
+// Point 2: Lines arriving during an in-flight POST keep their original arrival deadline,
+// both directly after POST #1 and when a neighbor stalls ahead of the re-queued line.
 KJ_TEST("midFlushLineKeepsOriginalDeadline") {
   LogFlushReviewFixture f("test/mid-flush-deadline");
   auto& state = *f.stateStorage;
@@ -12141,41 +12331,107 @@ KJ_TEST("midFlushLineKeepsOriginalDeadline") {
   auto& server = *f.serverStorage;
   server.logFlushTimeout = 300 * kj::MILLISECONDS;
 
-  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
-  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
+  // Part 1: POST #1 completes just before expiry, then POST #2 hangs -> expires at original deadline.
+  {
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
 
-  auto post1Arrived = f.sourceService->waitForNextPost();
-  auto stream = f.openStream(1, "mid-flush-a", "first-line", "mid-line");
-  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+    auto post1Arrived = f.sourceService->waitForNextPost();
+    auto stream = f.openStream(1, "mid-flush-a", "first-line", "mid-line");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
 
-  // Trigger second line while POST #1 is still in flight.
-  stream.response.body = nullptr;
-  stream.client = nullptr;
-  stream.http = nullptr;
-  stream.lease->fulfill();
-  stream.dispatcher = nullptr;
-  wait.poll();
-  const auto midLineAt = kj::systemPreciseMonotonicClock().now();
+    // Trigger second line while POST #1 is still in flight.
+    stream.response.body = nullptr;
+    stream.client = nullptr;
+    stream.http = nullptr;
+    stream.lease->fulfill();
+    stream.dispatcher = nullptr;
+    wait.poll();
+    const auto midLineAt = kj::systemPreciseMonotonicClock().now();
 
-  // Hold POST #1 until close to expiry, then complete it and hang POST #2.
-  timer.afterDelay(210 * kj::MILLISECONDS).wait(wait);
-  auto post2Arrived = f.sourceService->waitForNextPost();
-  const auto post1CompletedAt = kj::systemPreciseMonotonicClock().now();
-  f.sourceService->releaseNextPost();
-  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post2Arrived)).wait(wait);
+    // Hold POST #1 until close to expiry, then complete it and hang POST #2.
+    timer.afterDelay(210 * kj::MILLISECONDS).wait(wait);
+    auto post2Arrived = f.sourceService->waitForNextPost();
+    const auto post1CompletedAt = kj::systemPreciseMonotonicClock().now();
+    f.sourceService->releaseNextPost();
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post2Arrived)).wait(wait);
 
-  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-  const auto post2TimedOutAt = kj::systemPreciseMonotonicClock().now();
-  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+    const auto post2TimedOutAt = kj::systemPreciseMonotonicClock().now();
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
 
-  KJ_EXPECT(f.sourceService->hasMessage("mid-flush-a", "first-line"));
-  KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-a", "mid-line"));
-  KJ_EXPECT(server.logFlushFailures.load() == 1);
-  KJ_EXPECT(server.logDroppedLines.load() == 1);
-  KJ_EXPECT(post2TimedOutAt - post1CompletedAt < 200 * kj::MILLISECONDS,
-      "mid-flush line must keep its original arrival deadline instead of restarting after POST #1");
-  KJ_EXPECT(post2TimedOutAt >= midLineAt + 270 * kj::MILLISECONDS);
-  KJ_EXPECT(f.reservedLogBytes() == 0);
+    KJ_EXPECT(f.sourceService->hasMessage("mid-flush-a", "first-line"));
+    KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-a", "mid-line"));
+    KJ_EXPECT(server.logFlushFailures.load() == 1);
+    KJ_EXPECT(server.logDroppedLines.load() == 1);
+    KJ_EXPECT(post2TimedOutAt - post1CompletedAt < 200 * kj::MILLISECONDS,
+        "mid-flush line must keep its original arrival deadline instead of restarting after POST #1");
+    KJ_EXPECT(post2TimedOutAt >= midLineAt + 270 * kj::MILLISECONDS);
+    KJ_EXPECT(f.reservedLogBytes() == 0);
+  }
+
+  // Part 2: A2 arrives during A1 -> neighbor B queues -> A1 succeeds -> B stalls past A2's original
+  // deadline. A2 must expire and release its reservation at its original deadline while B is stalled,
+  // rather than having its deadline extended past B's stall.
+  {
+    const uint64_t postsBefore = f.sourceService->startedPosts;
+    const uint64_t failuresBefore = server.logFlushFailures.load();
+    const uint64_t droppedBefore = server.logDroppedLines.load();
+
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
+
+    auto post1Arrived = f.sourceService->waitForNextPost();
+    auto streamA = f.openStream(2, "mid-flush-a2", "A1-ok", "A2-mid");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+
+    // A2 arrives while A1 is in flight, then neighbor B queues behind A1.
+    streamA.response.body = nullptr;
+    streamA.client = nullptr;
+    streamA.http = nullptr;
+    streamA.lease->fulfill();
+    streamA.dispatcher = nullptr;
+    wait.poll();
+    const auto mid2At = kj::systemPreciseMonotonicClock().now();
+    f.runSync(3, "mid-flush-b", "B-stalls");
+    wait.poll();
+
+    // Complete A1 early (~80 ms) so B starts stalling for 300 ms (~80 ms -> ~380 ms),
+    // straddling A2's original deadline (mid2At + 300 ms).
+    timer.afterDelay(80 * kj::MILLISECONDS).wait(wait);
+    auto bPostArrived = f.sourceService->waitForNextPost();
+    const auto a1CompletedAt = kj::systemPreciseMonotonicClock().now();
+    f.sourceService->releaseNextPost();
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(bPostArrived)).wait(wait);
+    const uint64_t chargeWithA2AndB = f.reservedLogBytes();
+    KJ_REQUIRE(chargeWithA2AndB > 0);
+
+    // Wait just past A2's original 300 ms deadline while B is STILL stalled (~380 ms).
+    timer.atTime(mid2At + 325 * kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(f.sourceService->activePosts == 1, "B's stalled POST should still be active");
+    KJ_EXPECT(f.reservedLogBytes() < chargeWithA2AndB,
+        "A2's reservation must be released at its original deadline even while B is stalled",
+        f.reservedLogBytes(), chargeWithA2AndB);
+    KJ_EXPECT(server.logFlushFailures.load() >= failuresBefore + 1,
+        "A2 must expire at its original deadline while B is stalled");
+
+    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+    const auto allIdleAt = kj::systemPreciseMonotonicClock().now();
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+
+    KJ_EXPECT(f.sourceService->startedPosts == postsBefore + 2,
+        "expired A2 must not start a delayed POST after B finishes stalling",
+        f.sourceService->startedPosts - postsBefore);
+    KJ_EXPECT(allIdleAt - a1CompletedAt < 450 * kj::MILLISECONDS,
+        "A2's deadline must not be extended past B's stall");
+    KJ_EXPECT(f.sourceService->hasMessage("mid-flush-a2", "A1-ok"));
+    KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-a2", "A2-mid"));
+    KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-b", "B-stalls"));
+    KJ_EXPECT(server.logFlushFailures.load() == failuresBefore + 2);
+    KJ_EXPECT(server.logDroppedLines.load() == droppedBefore + 2);
+    KJ_EXPECT(f.reservedLogBytes() == 0);
+  }
 }
 
 // Point 3: Failure (503) of an in-flight batch preserves newer queued lines for the same invocation.
@@ -12214,7 +12470,8 @@ KJ_TEST("failedBatchPreservesLaterLines") {
   KJ_EXPECT(f.reservedLogBytes() == 0);
 }
 
-// Point 4: Planned rotation lifecycle drain accounting waits while detached log flushes remain pending.
+// Point 4: Planned rotation lifecycle drain accounting waits while detached log flushes remain pending,
+// verifies distinct ordinary and durable publications, and never stamps a stale zero sample as fresh.
 KJ_TEST("rotationWaitsForPendingLogs") {
   char pathTemplate[] = "/tmp/coworkerd-lifecycle-test-XXXXXX";
   int fd = ::mkstemp(pathTemplate);
@@ -12232,12 +12489,25 @@ KJ_TEST("rotationWaitsForPendingLogs") {
   *reinterpret_cast<uint32_t*>(mapped + 8) = 0x434c5743;
   *reinterpret_cast<uint32_t*>(mapped + 12) = LifecycleChannel::CAPACITY;
 
-  auto readDrainCounters = [&]() {
-    struct DrainCounters { uint64_t active, background, unknown; };
-    return DrainCounters{
+  auto readDrainSnapshot = [&]() {
+    struct DrainSnapshot {
+      uint64_t drainSeq, observedNs, active, background, unknown;
+      std::string json;
+    };
+    const auto slotIndex = __atomic_load_n(reinterpret_cast<uint64_t*>(mapped), __ATOMIC_ACQUIRE);
+    std::string payload;
+    if (slotIndex > 0) {
+      const char* buf = mapped + 64 + (slotIndex % 2) * (16 + size_t(LifecycleChannel::CAPACITY));
+      const auto len = __atomic_load_n(reinterpret_cast<const uint32_t*>(buf + 8), __ATOMIC_ACQUIRE);
+      payload.assign(buf + 16, len);
+    }
+    return DrainSnapshot{
+      __atomic_load_n(reinterpret_cast<uint64_t*>(mapped + 24), __ATOMIC_ACQUIRE),
+      __atomic_load_n(reinterpret_cast<uint64_t*>(mapped + 32), __ATOMIC_ACQUIRE),
       __atomic_load_n(reinterpret_cast<uint64_t*>(mapped + 40), __ATOMIC_ACQUIRE),
       __atomic_load_n(reinterpret_cast<uint64_t*>(mapped + 48), __ATOMIC_ACQUIRE),
       __atomic_load_n(reinterpret_cast<uint64_t*>(mapped + 56), __ATOMIC_ACQUIRE),
+      std::move(payload),
     };
   };
 
@@ -12261,93 +12531,203 @@ KJ_TEST("rotationWaitsForPendingLogs") {
   auto& timer = state.io.provider->getTimer();
   auto& server = *f.serverStorage;
 
+  // Warm the isolate so the stale-sample hook executes cleanly without cold compilation noise.
+  f.runSync(1, "rot-warmup", "warmup");
+  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+  timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+
+  // Stale-sample race on ordinary maintainPass(): maintenance samples zero -> pauses -> invocation
+  // logs and finishes with a held POST -> rotation starts at finishedAtNs -> maintenance resumes
+  // and publishes. Its published timestamp must precede finishedAtNs (or report background > 0) so
+  // the node's drain check (observedMs >= max(since, lastCallFinishedAt)) cannot falsely pass.
+  uint64_t ordFinishedAtNs = 0;
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
-  auto postArrived = f.sourceService->waitForNextPost();
-  f.runSync(1, "rot-1", "rotation-held-log");
-  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived)).wait(wait);
-  wait.poll();
-
-  // Invocation has fully settled (zero in-flight calls and zero IoContexts), yet a detached POST is held.
-  KJ_REQUIRE(f.owner->inFlight == 0);
-  KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-
-  // Ordinary lifecycle snapshot must report non-zero background so planned rotation waits.
+  server.beforeLifecyclePublishForTest = [&]() {
+    auto postArrived = f.sourceService->waitForNextPost();
+    f.runSync(2, "rot-ord", "ordinary-held-log");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived)).wait(wait);
+    wait.poll();
+    KJ_REQUIRE(f.owner->inFlight == 0 && f.owner->resident->contexts.load() == 0);
+    ordFinishedAtNs = nowNs();
+  };
+  const auto seqBeforeOrdRace = readDrainSnapshot().drainSeq;
   server.maintainPass();
-  auto heldOrdinary = readDrainCounters();
-  KJ_EXPECT(heldOrdinary.active == 0 && heldOrdinary.unknown == 0);
-  KJ_EXPECT(heldOrdinary.background > 0,
+  server.beforeLifecyclePublishForTest = kj::none;
+  KJ_REQUIRE(ordFinishedAtNs > 0);
+  auto raceOrd = readDrainSnapshot();
+  KJ_EXPECT(raceOrd.drainSeq > seqBeforeOrdRace);
+  KJ_EXPECT(raceOrd.json.find("\"ordinaryServer\":") != std::string::npos);
+  KJ_EXPECT(!(raceOrd.observedNs >= ordFinishedAtNs &&
+              raceOrd.active == 0 && raceOrd.background == 0 && raceOrd.unknown == 0),
+      "paused ordinary maintenance pass must never publish stale zeros with a fresh timestamp");
+
+  // Fresh ordinary and durable publications while the detached POST is still held must each
+  // advance drainSequence, write their own server role JSON, and report background > 0.
+  server.maintainPass();
+  auto heldOrd = readDrainSnapshot();
+  KJ_EXPECT(heldOrd.drainSeq > raceOrd.drainSeq);
+  KJ_EXPECT(heldOrd.json.find("\"ordinaryServer\":") != std::string::npos);
+  KJ_EXPECT(heldOrd.observedNs >= ordFinishedAtNs);
+  KJ_EXPECT(heldOrd.active == 0 && heldOrd.unknown == 0 && heldOrd.background > 0,
       "ordinary lifecycle drain accounting must report detached pending log flushes");
 
-  // Durable lifecycle snapshot must also report non-zero background while detached flushes are pending.
   server.reportDurable(true);
-  auto heldDurable = readDrainCounters();
-  KJ_EXPECT(heldDurable.active == 0 && heldDurable.unknown == 0);
-  KJ_EXPECT(heldDurable.background > 0,
+  auto heldDur = readDrainSnapshot();
+  KJ_EXPECT(heldDur.drainSeq > heldOrd.drainSeq,
+      "durable lifecycle publication must advance drainSequence independently of ordinary");
+  KJ_EXPECT(heldDur.json.find("\"durableServer\":") != std::string::npos,
+      "durable lifecycle publication must write a durableServer snapshot");
+  KJ_EXPECT(heldDur.observedNs >= ordFinishedAtNs);
+  KJ_EXPECT(heldDur.active == 0 && heldDur.unknown == 0 && heldDur.background > 0,
       "durable lifecycle drain accounting must report detached pending log flushes");
 
-  // Once the held POST completes, both snapshots report drained (0/0/0).
+  // Release the held POST -> both ordinary and durable publish fresh drained (0/0/0) snapshots.
   f.sourceService->releaseNextPost();
   timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
   timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
 
   server.maintainPass();
-  auto drainedOrdinary = readDrainCounters();
-  KJ_EXPECT(drainedOrdinary.active == 0 && drainedOrdinary.background == 0 &&
-      drainedOrdinary.unknown == 0);
+  auto drainedOrd = readDrainSnapshot();
+  KJ_EXPECT(drainedOrd.drainSeq > heldDur.drainSeq);
+  KJ_EXPECT(drainedOrd.json.find("\"ordinaryServer\":") != std::string::npos);
+  KJ_EXPECT(drainedOrd.active == 0 && drainedOrd.background == 0 && drainedOrd.unknown == 0);
 
   server.reportDurable(true);
-  auto drainedDurable = readDrainCounters();
-  KJ_EXPECT(drainedDurable.active == 0 && drainedDurable.background == 0 &&
-      drainedDurable.unknown == 0);
-  KJ_EXPECT(f.sourceService->hasMessage("rot-1", "rotation-held-log"));
-}
+  auto drainedDur = readDrainSnapshot();
+  KJ_EXPECT(drainedDur.drainSeq > drainedOrd.drainSeq);
+  KJ_EXPECT(drainedDur.json.find("\"durableServer\":") != std::string::npos);
+  KJ_EXPECT(drainedDur.active == 0 && drainedDur.background == 0 && drainedDur.unknown == 0);
 
-// Point 5: Settled log backlog retains charge for the retained Channels descriptor memory.
-KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
-  std::string pad(64 * 1024, 'x');
-  auto extra = kj::str("\"descriptorPad\":\"", pad.c_str(), "\",");
-  LogFlushReviewFixture f("test/descriptor-charge", kj::mv(extra));
-  auto& state = *f.stateStorage;
-  auto& wait = state.io.waitScope;
-  auto& timer = state.io.provider->getTimer();
-  auto& server = *f.serverStorage;
-  JsonDoc probeDoc(f.describe("probe"));
-  const uint64_t descriptorSize = probeDoc.original.size();
-  uint64_t probeArenaBytes = 0;
-  for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
-    probeArenaBytes += segment.asBytes().size();
-  }
-  const uint64_t expectedDescriptorBytes = descriptorSize + probeArenaBytes;
-  KJ_REQUIRE(descriptorSize > 64 * 1024);
-  KJ_REQUIRE(probeArenaBytes > descriptorSize,
-      "decoded Cap'n Proto arena must carry substantial bytes alongside original descriptor");
-
+  // Stale-sample race on durable reportDurable(true) as well.
+  uint64_t durFinishedAtNs = 0;
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
-  f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
-
-  auto post1Arrived = f.sourceService->waitForNextPost();
-  f.runSync(1, "desc-1", "a");
-  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
-  f.runSync(2, "desc-2", "b");
-  wait.poll();
-
-  // Both attempts have settled and refunded their attempt memory while their tiny logs stay queued.
-  KJ_REQUIRE(f.owner->inFlight == 0);
-  KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-  const uint64_t retainedLogsCharge = f.reservedLogBytes();
-  const uint64_t reservedWhileQueued = server.resources->memoryReserved.load();
-  KJ_EXPECT(retainedLogsCharge >= 2 * (sizeof(Channels) + expectedDescriptorBytes),
-      "settled backlog retaining Channels + descriptors must charge original and decoded descriptor bytes",
-      retainedLogsCharge, expectedDescriptorBytes);
+  server.beforeLifecyclePublishForTest = [&]() {
+    auto postArrived = f.sourceService->waitForNextPost();
+    f.runSync(3, "rot-dur", "durable-held-log");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived)).wait(wait);
+    wait.poll();
+    KJ_REQUIRE(f.owner->inFlight == 0 && f.owner->resident->contexts.load() == 0);
+    durFinishedAtNs = nowNs();
+  };
+  server.reportDurable(true);
+  server.beforeLifecyclePublishForTest = kj::none;
+  KJ_REQUIRE(durFinishedAtNs > 0);
+  auto raceDur = readDrainSnapshot();
+  KJ_EXPECT(raceDur.drainSeq > drainedDur.drainSeq);
+  KJ_EXPECT(raceDur.json.find("\"durableServer\":") != std::string::npos);
+  KJ_EXPECT(!(raceDur.observedNs >= durFinishedAtNs &&
+              raceDur.active == 0 && raceDur.background == 0 && raceDur.unknown == 0),
+      "paused durable report must never publish stale zeros with a fresh timestamp");
 
   f.sourceService->releaseNextPost();
   timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
   timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
-  KJ_EXPECT(f.sourceService->hasMessage("desc-1", "a"));
-  KJ_EXPECT(f.sourceService->hasMessage("desc-2", "b"));
-  KJ_EXPECT(f.reservedLogBytes() == 0);
-  KJ_EXPECT(reservedWhileQueued >= server.resources->memoryReserved.load() + 2 * expectedDescriptorBytes,
-      "process ResourceBudget memoryReserved must account for retained descriptor backlog");
+  server.reportDurable(true);
+  auto finalDur = readDrainSnapshot();
+  KJ_EXPECT(finalDur.drainSeq > raceDur.drainSeq);
+  KJ_EXPECT(finalDur.json.find("\"durableServer\":") != std::string::npos);
+  KJ_EXPECT(finalDur.active == 0 && finalDur.background == 0 && finalDur.unknown == 0);
+  KJ_EXPECT(f.sourceService->hasMessage("rot-ord", "ordinary-held-log"));
+  KJ_EXPECT(f.sourceService->hasMessage("rot-dur", "durable-held-log"));
+}
+
+// Point 5: Settled log backlog retains charge for the full allocated Cap'n Proto segment capacity
+// (not merely occupied words) of retained Channels descriptors, for both small and large descriptors.
+KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
+  constexpr uint64_t firstSegmentCapacityBytes =
+      uint64_t(capnp::SUGGESTED_FIRST_SEGMENT_WORDS) * sizeof(capnp::word);
+
+  // Subtest A: Small descriptor allocates a full 8 KiB first segment even though occupied words
+  // are much smaller. Charging only occupied words must fail this check.
+  {
+    LogFlushReviewFixture f("test/descriptor-charge-small");
+    auto& state = *f.stateStorage;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    TrackedJsonDoc probeDoc(f.describe("probe"));
+    uint64_t usedWordsBytes = 0;
+    for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
+      usedWordsBytes += segment.asBytes().size();
+    }
+    KJ_REQUIRE(usedWordsBytes < firstSegmentCapacityBytes,
+        "small descriptor should occupy strictly less than the 8 KiB first segment",
+        usedWordsBytes, firstSegmentCapacityBytes);
+    KJ_REQUIRE(probeDoc.arena.allocatedBytes >= firstSegmentCapacityBytes);
+
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+    f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
+
+    auto post1Arrived = f.sourceService->waitForNextPost();
+    f.runSync(1, "small-1", "a");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+    f.runSync(2, "small-2", "b");
+    wait.poll();
+
+    KJ_REQUIRE(f.owner->inFlight == 0);
+    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
+    const uint64_t retainedLogsCharge = f.reservedLogBytes();
+    const uint64_t minExpectedAllocated =
+        2 * (sizeof(Channels) + probeDoc.original.size() + firstSegmentCapacityBytes);
+    KJ_EXPECT(retainedLogsCharge >= minExpectedAllocated,
+        "small settled descriptors must charge full allocated segment capacity, not just used words",
+        retainedLogsCharge, minExpectedAllocated, usedWordsBytes);
+
+    f.sourceService->releaseNextPost();
+    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(f.sourceService->hasMessage("small-1", "a"));
+    KJ_EXPECT(f.sourceService->hasMessage("small-2", "b"));
+    KJ_EXPECT(f.reservedLogBytes() == 0);
+  }
+
+  // Subtest B: Large descriptor (64 KiB pad) grows across multiple segments; allocated segment
+  // capacity exceeds occupied words and is charged against both reservation->logs and memoryReserved.
+  {
+    std::string pad(64 * 1024, 'x');
+    auto extra = kj::str("\"descriptorPad\":\"", pad.c_str(), "\",");
+    LogFlushReviewFixture f("test/descriptor-charge-large", kj::mv(extra));
+    auto& state = *f.stateStorage;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    auto& server = *f.serverStorage;
+    TrackedJsonDoc probeDoc(f.describe("probe"));
+    const uint64_t descriptorSize = probeDoc.original.size();
+    uint64_t usedWordsBytes = 0;
+    for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
+      usedWordsBytes += segment.asBytes().size();
+    }
+    const uint64_t allocatedBytes = probeDoc.retainedBytes();
+    KJ_REQUIRE(descriptorSize > 64 * 1024);
+    KJ_REQUIRE(probeDoc.arena.allocatedBytes > usedWordsBytes,
+        "allocated Cap'n Proto segments must exceed occupied words",
+        probeDoc.arena.allocatedBytes, usedWordsBytes);
+
+    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+    f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
+
+    auto post1Arrived = f.sourceService->waitForNextPost();
+    f.runSync(1, "desc-1", "a");
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+    f.runSync(2, "desc-2", "b");
+    wait.poll();
+
+    KJ_REQUIRE(f.owner->inFlight == 0);
+    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
+    const uint64_t retainedLogsCharge = f.reservedLogBytes();
+    const uint64_t reservedWhileQueued = server.resources->memoryReserved.load();
+    KJ_EXPECT(retainedLogsCharge >= 2 * (sizeof(Channels) + allocatedBytes),
+        "settled backlog must charge full allocated segment capacity and original descriptor bytes",
+        retainedLogsCharge, allocatedBytes, usedWordsBytes);
+
+    f.sourceService->releaseNextPost();
+    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(f.sourceService->hasMessage("desc-1", "a"));
+    KJ_EXPECT(f.sourceService->hasMessage("desc-2", "b"));
+    KJ_EXPECT(f.reservedLogBytes() == 0);
+    KJ_EXPECT(reservedWhileQueued >= server.resources->memoryReserved.load() + 2 * allocatedBytes,
+        "process ResourceBudget memoryReserved must account for retained allocated descriptor capacity");
+  }
 }
 
 // Point 6: Serialized round-robin asserts max 1 active POST and exact sequence A1, B1, A2.
@@ -12400,7 +12780,8 @@ KJ_TEST("serializedRoundRobin") {
   KJ_EXPECT(f.reservedLogBytes() == 0);
 }
 
-// Point 7: Per-batch reservation release occurs while Channels remains alive across success and failure.
+// Point 7: Per-batch reservation release occurs while Channels remains alive across BOTH overlapping
+// and non-overlapping successful and failed batches.
 KJ_TEST("releaseWhileChannelsAlive") {
   LogFlushReviewFixture f("test/release-while-alive");
   auto& state = *f.stateStorage;
@@ -12410,43 +12791,97 @@ KJ_TEST("releaseWhileChannelsAlive") {
 
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_503);
+  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_503);
 
+  // keepAlive=1 keeps IoContext + Channels alive for all four batches until the lease ends.
+  auto feed = f.openFeed(1, "alive-1", /*keepAlive=*/true);
+  auto writeLine = [&](kj::StringPtr line) {
+    auto chunk = kj::str(line, "\n");
+    timer.timeoutAfter(5 * kj::SECONDS, feed.body->write(chunk.asBytes())).wait(wait);
+  };
+  auto waitChargeAbove = [&](uint64_t floor) {
+    const auto deadline = kj::systemPreciseMonotonicClock().now() + 5 * kj::SECONDS;
+    while (f.reservedLogBytes() <= floor) {
+      KJ_REQUIRE(kj::systemPreciseMonotonicClock().now() < deadline,
+          "queued line did not increase reserved log bytes");
+      timer.afterDelay(2 * kj::MILLISECONDS).wait(wait);
+    }
+    return f.reservedLogBytes();
+  };
+
+  // Batch 1 (~2 KiB message -> ~6.4 KiB row charge) held in flight as POST #1 (HOLD_OK).
+  std::string big1(2048, 'A');
   auto post1Arrived = f.sourceService->waitForNextPost();
-  // keepAlive=1 installs a waitUntil task so IoContext + Channels remain alive until lease ends.
-  auto stream = f.openStream(1, "alive-1", "batch-ok", "batch-503", /*keepAlive=*/true);
+  writeLine(big1.c_str());
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
-  KJ_EXPECT(f.reservedLogBytes() > 0);
+  const uint64_t chargeBatch1Only = f.reservedLogBytes();
+  KJ_REQUIRE(chargeBatch1Only > 6000);
 
-  // Batch 1 succeeds -> log reservation must drop to 0 while Channels is STILL alive.
-  f.sourceService->releaseNextPost();
-  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-  KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1,
-      "Channels must still be alive after successful batch");
-  KJ_EXPECT(f.reservedLogBytes() == 0,
-      "successful batch must release reservation while Channels is still alive");
+  // Queue overlapping Batch 2 (~2 KiB message) on the SAME live Channels while POST #1 is in flight.
+  std::string big2(2048, 'B');
+  writeLine(big2.c_str());
+  const uint64_t chargeBatch1And2 = waitChargeAbove(chargeBatch1Only);
+  KJ_REQUIRE(chargeBatch1And2 - chargeBatch1Only > 6000);
 
-  // Trigger batch 2 on the exact same live Channels (cancel stream while waitUntil keeps Channels alive).
+  // Complete POST #1 (200) while Batch 2 immediately starts POST #2 (HOLD_503).
+  // Batch 1's flushed charge must be released immediately even though flushing stays true.
   auto post2Arrived = f.sourceService->waitForNextPost();
-  stream.response.body = nullptr;
-  stream.client = nullptr;
-  stream.http = nullptr;
-  stream.dispatcher = nullptr;
+  f.sourceService->releaseNextPost();
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post2Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
-  KJ_EXPECT(f.reservedLogBytes() > 0);
+  const uint64_t chargeAfterBatch1Ok = f.reservedLogBytes();
+  KJ_EXPECT(chargeBatch1And2 - chargeAfterBatch1Ok > 6000,
+      "overlapping successful batch must release its own row charge while batch 2 is still in flight",
+      chargeBatch1And2, chargeAfterBatch1Ok);
 
-  // Batch 2 fails with 503 -> log reservation must drop to 0 while Channels is STILL alive.
+  // Queue overlapping Batch 3 (tiny message) while POST #2 (HOLD_503) is still in flight.
+  writeLine("tiny-3");
+  const uint64_t chargeBatch2And3 = waitChargeAbove(chargeAfterBatch1Ok);
+
+  // Fail POST #2 (503) while Batch 3 immediately starts POST #3 (HOLD_OK).
+  // Batch 2's failed charge must be released immediately even though flushing stays true.
+  auto post3Arrived = f.sourceService->waitForNextPost();
+  f.sourceService->releaseNextPost();
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post3Arrived)).wait(wait);
+  KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
+  const uint64_t chargeAfterBatch2Fail = f.reservedLogBytes();
+  KJ_EXPECT(chargeBatch2And3 - chargeAfterBatch2Fail > 6000,
+      "overlapping failed batch must release its own row charge while batch 3 is still in flight",
+      chargeBatch2And3, chargeAfterBatch2Fail);
+  KJ_EXPECT(server.logFlushFailures.load() == 1 && server.logDroppedLines.load() == 1);
+
+  // Complete Batch 3 (200, empty queue) -> full reservation drops to 0 while Channels stays alive.
   f.sourceService->releaseNextPost();
   timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1,
-      "Channels must still be alive after failed batch");
+      "Channels must still be alive after batch 3 completes");
   KJ_EXPECT(f.reservedLogBytes() == 0,
-      "failed batch must release reservation while Channels is still alive");
-  KJ_EXPECT(server.logFlushFailures.load() == 1 && server.logDroppedLines.load() == 1);
+      "idle transition after successful batch must release remaining reservation while Channels is alive");
 
-  // End the lease so the waitUntil task settles cleanly.
-  stream.lease->fulfill();
+  // Standalone Batch 4 (503, empty queue) -> full reservation drops to 0 while Channels stays alive.
+  auto post4Arrived = f.sourceService->waitForNextPost();
+  writeLine("standalone-503");
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post4Arrived)).wait(wait);
+  KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
+  KJ_EXPECT(f.reservedLogBytes() > 0);
+  f.sourceService->releaseNextPost();
+  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+  KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1,
+      "Channels must still be alive after standalone failed batch");
+  KJ_EXPECT(f.reservedLogBytes() == 0,
+      "idle transition after failed batch must release remaining reservation while Channels is alive");
+  KJ_EXPECT(server.logFlushFailures.load() == 2 && server.logDroppedLines.load() == 2);
+  KJ_EXPECT(f.sourceService->hasMessage("alive-1", "tiny-3"));
+
+  // Close the request body and end the lease so the invocation settles cleanly.
+  feed.body = nullptr;
+  feed.response.body = nullptr;
+  feed.client = nullptr;
+  feed.http = nullptr;
+  feed.dispatcher = nullptr;
+  feed.lease->fulfill();
   timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
   KJ_EXPECT(f.owner->inFlight == 0);
   KJ_EXPECT(f.reservedLogBytes() == 0);
