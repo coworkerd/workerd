@@ -326,6 +326,8 @@ void DurableLogShipper::reportAfterDatabaseClose(DeferredClose& report) {
 
 void DurableLogShipper::configure(SqliteDatabase& database) {
   db = &database;
+  // Direct opens and resets also need a WAL pager before installing the fence.
+  database.run("PRAGMA journal_mode=WAL;");
   sqlite3* handle = database;
   // No checkpoint but the ones below: not after a commit, and not when the last connection closes -- the WAL must
   // keep every frame that has not been handed on.

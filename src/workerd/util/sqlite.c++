@@ -1007,16 +1007,24 @@ SqliteDatabase::~SqliteDatabase() noexcept(false) {
   int err = SQLITE_OK;
   KJ_IF_SOME(db, maybeDb) {
     if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr ||
-        walFence.get() != nullptr) {
-      // Finalize tracked statements while the VFS and its budgets are live.
+        hasWalAdmission()) {
+      // The VFS, budgets and admission callbacks require synchronous teardown.
       close();
     } else {
       auto memoryScope = enterMemoryScope();
+      // Shipping alone installs a fence. Keep its close precautions, but an
+      // untracked statement must leave the shipper's close unconfirmed.
+      if (walFence.get() != nullptr) prepareForClose(db);
       sqlite3_progress_handler(&db, 0, nullptr, nullptr);
       err = sqlite3_close(&db);
       if (err != SQLITE_OK) outcome = CloseOutcome::UNCONFIRMED;
       if (err == SQLITE_BUSY) {
         KJ_LOG(ERROR, "sqlite database destroyed while dependent objects still exist");
+        if (walFence.get() != nullptr) {
+          // Finalizing a raw RETURNING cursor can still try to commit after
+          // this wrapper dies. Veto it before SQLite calls the WAL fence.
+          sqlite3_commit_hook(&db, [](void*) { return 1; }, nullptr);
+        }
         err = sqlite3_close_v2(&db);
       }
     }
@@ -1792,8 +1800,7 @@ void SqliteDatabase::reset() {
   }
 }
 
-void SqliteDatabase::close() noexcept {
-  if (closed) return;
+void SqliteDatabase::prepareForClose(sqlite3& db) noexcept {
   if (hasWalAdmission()) walAdmission->closing = true;
 
   // If we're currently executing a SQLite statement, there's no safe way for us to close the DB.
@@ -1805,21 +1812,27 @@ void SqliteDatabase::close() noexcept {
   KJ_ASSERT(currentStatement == kj::none, "close() called while a query is executing");
   KJ_ASSERT(currentRegulator == kj::none, "close() called while a query is compiling");
 
+  for (auto& listener: resetListeners) {
+    listener.beforeSqliteClose(CloseReason::CLOSE);
+  }
+
+  // A fresh owner needs the WAL both for uncertain writes and for local
+  // commits whose confirmation never started.
+  if (walRecoveryRequired || (hasWalAdmission() && walAdmission->unconfirmedCommit)) {
+    sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+  }
+}
+
+void SqliteDatabase::close() noexcept {
+  if (closed) return;
+
   SqliteMemoryScope memoryScope(sqliteMemoryBytes,
       processMemoryBudget == nullptr ? sqliteMaxMemoryBytes : size_t(kj::maxValue),
       processMemoryBudget.get(), /*observeProcess=*/true,
       hasObjectSqlBudget() ? &objectSqlHeapReservation : nullptr);
 
   KJ_IF_SOME(db, maybeDb) {
-    for (auto& listener: resetListeners) {
-      listener.beforeSqliteClose(CloseReason::CLOSE);
-    }
-
-    // A fresh owner needs the WAL both for uncertain writes and for local
-    // commits whose confirmation never started.
-    if (walRecoveryRequired || (hasWalAdmission() && walAdmission->unconfirmedCommit)) {
-      sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
-    }
+    prepareForClose(db);
 
     // Every prepared statement was finalized by the listener walk above, so SQLITE_BUSY here
     // indicates a statement that isn't tracked by a ResetListener. Do not fall back to

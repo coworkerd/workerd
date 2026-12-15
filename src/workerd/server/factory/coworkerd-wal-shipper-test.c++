@@ -488,6 +488,40 @@ KJ_TEST("the first commit after a header-only RESTART uses the new WAL salts") {
       channel.frames[0], wal.first(WAL_HEADER_SIZE), 1, wal.slice(WAL_HEADER_SIZE), 1, true);
 }
 
+KJ_TEST("a raw RETURNING cursor cannot commit after its WAL fence is destroyed") {
+  auto io = kj::setupAsyncIo();
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"test.db"}), CREATE_OR_MODIFY);
+  RecordingChannel channel;
+  sqlite3_stmt* cursor = nullptr;
+  KJ_DEFER(sqlite3_finalize(cursor));
+  {
+    DurableLogShipper shipper(*dir, kj::Path({"test.db-wal"}), kj::Path({"test.db"}),
+        {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, *db,
+        io.provider->getTimer(), channel);
+    db->run("CREATE TABLE t(id INTEGER)");
+    // Leave an untracked write paused at its first row across destruction.
+    db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+      KJ_REQUIRE(sqlite3_prepare_v2(*db, "INSERT INTO t VALUES(1) RETURNING id", -1, &cursor,
+                     nullptr) == SQLITE_OK);
+    });
+    KJ_REQUIRE(sqlite3_step(cursor) == SQLITE_ROW);
+  }
+  kj::Maybe<SqliteDatabase::CloseOutcome> outcome;
+  db->afterClose([&](auto result) { outcome = result; });
+  {
+    KJ_EXPECT_LOG(ERROR, "sqlite database destroyed while dependent objects still exist");
+    db = nullptr;
+  }
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(outcome) == SqliteDatabase::CloseOutcome::UNCONFIRMED);
+  auto rc = sqlite3_finalize(cursor);
+  cursor = nullptr;
+  KJ_EXPECT((rc & 0xff) == SQLITE_CONSTRAINT);
+  SqliteDatabase reopened(vfs, kj::Path({"test.db"}), kj::WriteMode::MODIFY);
+  KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == 0);
+}
+
 KJ_TEST("each padded WAL commit counts once") {
   auto io = kj::setupAsyncIo();
   const auto dbPath = kj::Path({"test.db"});

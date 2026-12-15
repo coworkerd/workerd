@@ -672,6 +672,7 @@ class SqliteDatabase {
   bool inTransaction = false;
 
   void init(kj::Maybe<kj::WriteMode> maybeMode);
+  void prepareForClose(sqlite3& db) noexcept;
   void releaseProcessMemoryAfterClose() noexcept;
   struct WalFence;
   kj::Own<WalFence> walFence;
