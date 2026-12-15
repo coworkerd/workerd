@@ -2227,6 +2227,7 @@ struct Slot {
   uint64_t instance = 0;
   std::atomic<uint64_t> lastUseNs{nowNs()};
   std::atomic<uint32_t> contexts{0};
+  std::atomic<uint32_t> pendingLogFlushes{0};
   kj::Maybe<kj::Own<Worker>> worker;
   kj::Own<IsolateLimits> limitsOwner;
   IsolateLimits *limits = nullptr;
@@ -3001,9 +3002,10 @@ struct ThreadState {
   };
   std::map<uint64_t, AdmissionWalClose> admissionWalClosing;
   struct PendingLogFlush {
-    kj::TimePoint queuedAt;
-    kj::Function<kj::Promise<bool>(kj::TimePoint)> flushOneBatch;
-    kj::Function<void()> fail;
+    kj::Function<kj::Promise<bool>()> flushOneBatch;
+    kj::Function<bool()> failInFlight;
+    kj::Function<void()> cancelAll;
+    kj::Function<void(kj::TimePoint, kj::TimePoint)> creditBlockedTime;
   };
   bool stopping = false;
   std::deque<PendingLogFlush> pendingLogFlushes;
@@ -3033,7 +3035,7 @@ struct ThreadState {
     while (!pendingLogFlushes.empty()) {
       auto entry = std::move(pendingLogFlushes.front());
       pendingLogFlushes.pop_front();
-      entry.fail();
+      entry.cancelAll();
     }
   }
 
@@ -3055,22 +3057,36 @@ struct ThreadState {
     while (!pendingLogFlushes.empty()) {
       auto entry = std::move(pendingLogFlushes.front());
       pendingLogFlushes.pop_front();
-      bool completed = false;
+      const auto startedAt = kj::systemPreciseMonotonicClock().now();
+      bool settled = false;
       KJ_DEFER({
-        if (!completed) entry.fail();
+        if (!settled) entry.cancelAll();
       });
       bool hasMore = false;
       try {
-        hasMore = co_await entry.flushOneBatch(entry.queuedAt);
-        completed = true;
+        hasMore = co_await entry.flushOneBatch();
+        settled = true;
       } catch (const kj::Exception&) {
-        // `completed` remains false; the scope guard above accounts for the failed batch.
-      }
-      if (completed && hasMore) {
         if (stopping) {
-          entry.fail();
+          entry.cancelAll();
         } else {
-          entry.queuedAt = kj::systemPreciseMonotonicClock().now();
+          hasMore = entry.failInFlight();
+        }
+        settled = true;
+      }
+      const auto finishedAt = kj::systemPreciseMonotonicClock().now();
+      if (!stopping) {
+        // Credit entries that sat behind another invocation's POST so one stalled
+        // POST cannot consume a healthy neighbor's timeout budget, while never
+        // crediting the popped entry's own mid-flush lines.
+        for (auto& queued: pendingLogFlushes) {
+          queued.creditBlockedTime(startedAt, finishedAt);
+        }
+      }
+      if (hasMore) {
+        if (stopping) {
+          entry.cancelAll();
+        } else {
           pendingLogFlushes.push_back(std::move(entry));
         }
       }
@@ -3127,8 +3143,13 @@ Json::Reader decodeJson(kj::StringPtr input, capnp::MessageBuilder& arena) {
 struct JsonDoc {
   kj::String original;
   capnp::MallocMessageBuilder arena;
+  uint64_t retainedBytes = 0;
   explicit JsonDoc(kj::StringPtr input): original(kj::str(input)) {
     decodeJson(input, arena);
+    retainedBytes = original.size();
+    for (auto segment: arena.getSegmentsForOutput()) {
+      retainedBytes += segment.asBytes().size();
+    }
   }
   Json::Reader get() {
     return arena.getRoot<Json>();
@@ -4091,6 +4112,7 @@ struct ThreadedServer {
   std::atomic<uint64_t> acceptFailures{0};
   std::atomic<uint64_t> logAccepted{0}, logDroppedLines{0}, logDroppedBytes{0}, logFlushFailures{0};
   std::atomic<uint64_t> logPeakQueuedBytes{0};
+  std::atomic<uint64_t> pendingLogFlushes{0};
   kj::Duration logFlushTimeout = LOG_FLUSH_TIMEOUT;
   std::atomic<bool> delayedSourceForTest{false};
   std::thread manager;
@@ -4295,8 +4317,10 @@ struct ThreadedServer {
       if (complete && slot->worker == kj::none) continue;
       auto contexts = std::max(slot->contexts.load(), complete ? 0u : 1u);
       auto js = slot->active.load();
+      auto slotPendingLogs = slot->pendingLogFlushes.load(std::memory_order_acquire);
+      const bool hasBackground = (contexts && js == 0) || slotPendingLogs != 0;
       active += contexts;
-      background += contexts && js == 0;
+      background += hasBackground;
       json += first ? "" : ",";
       first = false;
       auto separator = slot->workerId.find('/');
@@ -4308,7 +4332,7 @@ struct ThreadedServer {
           ",\"instance\":" + std::to_string(slot->instance) +
           ",\"active\":" + std::to_string(contexts) +
           ",\"loading\":" + (complete ? "false" : "true") +
-          ",\"backgroundActive\":" + (contexts && js == 0 ? "true" : "false") +
+          ",\"backgroundActive\":" + (hasBackground ? "true" : "false") +
           ",\"nativeMemory\":" + slot->reservation->metrics();
       json += "}";
     }
@@ -4342,7 +4366,8 @@ struct ThreadedServer {
         ",\"evicted\":" + std::to_string(resources->evictions.load()) +
         ",\"tenantRejected\":" + std::to_string(tenantBudget->rejected.load()) +
         ",\"limitRowsDropped\":" + std::to_string(limitRowsDropped.load()) + "}}";
-    lifecycle.publish(json, active, background, unknown);
+    const auto totalPendingLogs = pendingLogFlushes.load(std::memory_order_acquire);
+    lifecycle.publish(json, active, std::max(background, totalPendingLogs), unknown);
   }
 
   void reapRetired() {
@@ -6047,7 +6072,8 @@ struct ThreadedServer {
     if (publish) {
       const std::string role = durableLog ? "threaded" : "threaded-test";
       lifecycle.publish("{\"durableServer\":\"" + role + "\"" + row, state.active,
-          durableHomeSessions.load(), state.waiting);
+          durableHomeSessions.load() + pendingLogFlushes.load(std::memory_order_acquire),
+          state.waiting);
     }
     if (appendTo) {
       appendTo->pop_back();
@@ -9182,12 +9208,14 @@ class SubrequestWorker final: public WorkerInterface {
 struct InvocationLogBuffer {
   kj::Vector<kj::String> lines;
   uint64_t queuedLogBytes = 0, inFlightLogLines = 0, inFlightLogBytes = 0;
-  uint64_t queuedLogCharge = 0, inFlightLogCharge = 0;
+  uint64_t queuedLogCharge = 0, inFlightLogCharge = 0, retainedDescriptorCharge = 0;
+  kj::Maybe<kj::TimePoint> oldestQueuedAt;
   bool flushing = false;
   void resetAfterFlushFailure() {
     lines.clear();
     queuedLogBytes = inFlightLogLines = inFlightLogBytes = 0;
-    queuedLogCharge = inFlightLogCharge = 0;
+    queuedLogCharge = inFlightLogCharge = retainedDescriptorCharge = 0;
+    oldestQueuedAt = kj::none;
     flushing = false;
   }
 };
@@ -9523,20 +9551,62 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     unsupported("local actor");
   }
   ~Channels() noexcept(false) {
+    setLogFlushPending(false);
     if (logCharge != 0) slot->reservation->releaseLogs(logCharge);
   }
   uint64_t logCharge = 0;
+  uint64_t retainedQueueDescriptorCharge() const {
+    return sizeof(Channels) + document.retainedBytes;
+  }
+  void setLogFlushPending(bool pending) {
+    if (flushing == pending) return;
+    flushing = pending;
+    if (pending) {
+      slot->pendingLogFlushes.fetch_add(1, std::memory_order_acq_rel);
+      server.pendingLogFlushes.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+      auto prevSlot = slot->pendingLogFlushes.fetch_sub(1, std::memory_order_acq_rel);
+      KJ_ASSERT(prevSlot > 0);
+      auto prevServer = server.pendingLogFlushes.fetch_sub(1, std::memory_order_acq_rel);
+      KJ_ASSERT(prevServer > 0);
+    }
+  }
   void releaseLogCharge(uint64_t bytes) {
     if (bytes == 0) return;
     KJ_ASSERT(bytes <= logCharge);
     logCharge -= bytes;
     slot->reservation->releaseLogs(bytes);
   }
-  void failPendingLogFlush() {
+  void creditQueuedLogBlockedTime(kj::TimePoint startedAt, kj::TimePoint finishedAt) {
+    KJ_IF_SOME(queuedAt, oldestQueuedAt) {
+      const auto waitStart = kj::max(startedAt, queuedAt);
+      if (finishedAt > waitStart) {
+        queuedAt += (finishedAt - waitStart);
+      }
+    }
+  }
+  bool failInFlightLogBatch() {
+    if (!flushing) return false;
+    server.logFlushFailures.fetch_add(1);
+    dropLog(inFlightLogLines, inFlightLogBytes);
+    inFlightLogLines = inFlightLogBytes = 0;
+    const auto failedCharge = std::exchange(inFlightLogCharge, 0);
+    if (lines.size() != 0) {
+      releaseLogCharge(failedCharge);
+      return true;
+    }
+    const auto descriptorCharge = std::exchange(retainedDescriptorCharge, 0);
+    oldestQueuedAt = kj::none;
+    setLogFlushPending(false);
+    releaseLogCharge(failedCharge + descriptorCharge);
+    return false;
+  }
+  void cancelPendingLogFlush() {
     if (!flushing) return;
     server.logFlushFailures.fetch_add(1);
     dropLog(lines.size() + inFlightLogLines, queuedLogBytes + inFlightLogBytes);
-    const auto remainingCharge = queuedLogCharge + inFlightLogCharge;
+    const auto remainingCharge = queuedLogCharge + inFlightLogCharge + retainedDescriptorCharge;
+    setLogFlushPending(false);
     resetAfterFlushFailure();
     releaseLogCharge(remainingCharge);
   }
@@ -9550,31 +9620,42 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       dropLog(1, row.size());
       return;
     }
-    auto charge = row.size() * 3 + 256;
-    if (!slot->reservation->retainLogs(charge)) {
+    const auto rowCharge = row.size() * 3 + 256;
+    const auto descriptorCharge = flushing ? 0 : retainedQueueDescriptorCharge();
+    if (!slot->reservation->retainLogs(rowCharge + descriptorCharge)) {
       dropLog(1, row.size());
       return;
     }
-    logCharge += charge;
-    queuedLogCharge += charge;
+    logCharge += rowCharge + descriptorCharge;
+    queuedLogCharge += rowCharge;
+    retainedDescriptorCharge += descriptorCharge;
     lines.add(kj::mv(row));
     queuedLogBytes += lines.back().size();
+    if (oldestQueuedAt == kj::none) {
+      oldestQueuedAt = kj::systemPreciseMonotonicClock().now();
+    }
     server.logAccepted.fetch_add(1);
     auto peak = server.logPeakQueuedBytes.load();
     while (peak < queuedLogBytes &&
         !server.logPeakQueuedBytes.compare_exchange_weak(peak, queuedLogBytes)) {}
     if (!flushing) {
-      flushing = true;
+      setLogFlushPending(true);
       // Flush tenant console lines on the thread loop rather than the invocation's
       // waitUntil task set, so lease end, drain timeout, or context abort cannot
       // drop lines the Worker already wrote.
       state.enqueueLogFlush({
-        .queuedAt = kj::systemPreciseMonotonicClock().now(),
-        .flushOneBatch = [self = kj::addRef(*this)](kj::TimePoint queuedAt) mutable {
-          return self->flushOneLogBatch(queuedAt).attach(kj::addRef(*self));
+        .flushOneBatch = [self = kj::addRef(*this)]() mutable {
+          return self->flushOneLogBatch().attach(kj::addRef(*self));
         },
-        .fail = [self = kj::addRef(*this)]() mutable {
-          self->failPendingLogFlush();
+        .failInFlight = [self = kj::addRef(*this)]() mutable {
+          return self->failInFlightLogBatch();
+        },
+        .cancelAll = [self = kj::addRef(*this)]() mutable {
+          self->cancelPendingLogFlush();
+        },
+        .creditBlockedTime = [self = kj::addRef(*this)](
+            kj::TimePoint startedAt, kj::TimePoint finishedAt) mutable {
+          self->creditQueuedLogBlockedTime(startedAt, finishedAt);
         },
       });
     }
@@ -9599,20 +9680,25 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     KJ_REQUIRE(response.statusCode == 200, "tenant log flush failed");
     co_await response.body->readAllBytes(1u << 20);
   }
-  kj::Promise<bool> flushOneLogBatch(kj::TimePoint queuedAt) {
+  kj::Promise<bool> flushOneLogBatch() {
     if (lines.size() == 0) {
-      flushing = false;
+      const auto descriptorCharge = std::exchange(retainedDescriptorCharge, 0);
+      oldestQueuedAt = kj::none;
+      setLogFlushPending(false);
+      releaseLogCharge(descriptorCharge);
       co_return false;
     }
     const auto now = kj::systemPreciseMonotonicClock().now();
-    const auto deadline = queuedAt + server.logFlushTimeout;
-    KJ_REQUIRE(now < deadline, "tenant log flush timed out while queued");
+    const auto batchQueuedAt = oldestQueuedAt.orDefault(now);
+    oldestQueuedAt = kj::none;
     auto batch = lines.releaseAsArray();
     inFlightLogLines = batch.size();
     inFlightLogBytes = queuedLogBytes;
     queuedLogBytes = 0;
     inFlightLogCharge = queuedLogCharge;
     queuedLogCharge = 0;
+    const auto deadline = batchQueuedAt + server.logFlushTimeout;
+    KJ_REQUIRE(now < deadline, "tenant log flush timed out while queued");
     auto body = kj::str("{\"workerId\":", encode(field(input(), "workerId")),
         ",\"versionId\":", encode(field(input(), "versionId")),
         ",\"invocationId\":", encode(field(input(), "invocationId")), ",\"lines\":[",
@@ -9620,9 +9706,14 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     co_await state.io.provider->getTimer().timeoutAt(deadline, postLogBatch(kj::mv(body)));
     inFlightLogLines = inFlightLogBytes = 0;
     const auto flushedCharge = std::exchange(inFlightLogCharge, 0);
-    releaseLogCharge(flushedCharge);
-    if (lines.size() != 0) co_return true;
-    flushing = false;
+    if (lines.size() != 0) {
+      releaseLogCharge(flushedCharge);
+      co_return true;
+    }
+    const auto descriptorCharge = std::exchange(retainedDescriptorCharge, 0);
+    oldestQueuedAt = kj::none;
+    setLogFlushPending(false);
+    releaseLogCharge(flushedCharge + descriptorCharge);
     co_return false;
   }
 };
