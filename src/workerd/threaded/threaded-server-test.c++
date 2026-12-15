@@ -11956,10 +11956,9 @@ struct LogFlushReviewFixture {
   kj::Maybe<threaded::rpc::NativeExecutionSession::Client> session;
 
   explicit LogFlushReviewFixture(kj::StringPtr workerId, kj::String extraField = kj::str(""),
-      kj::Own<const kj::Directory> durableDirectory = {})
+      kj::Own<const kj::Directory> durableDirectory = {}, kj::String src = workerSource())
       : workerIdCopy(kj::str(workerId)),
         extraDescriptorField(kj::mv(extraField)) {
-    auto src = workerSource();
     PackageModule modules[] = {packageModule("index.js", "esm", src)};
     auto package = makePackage(modules);
     packageHash = kj::mv(package.contentHash);
@@ -12387,6 +12386,12 @@ KJ_TEST("midFlushLineKeepsOriginalDeadline") {
     KJ_REQUIRE(chargeWithA2AndB > 0);
 
     KJ_REQUIRE(server.pendingLogFlushes.load() == 2 && state.pendingLogFlushes.size() == 1);
+    timer.atTime(mid2At + 260 * kj::MILLISECONDS).wait(wait);
+    KJ_EXPECT(f.reservedLogBytes() == chargeWithA2AndB,
+        "A2 must remain fully charged until its arrival deadline");
+    KJ_EXPECT(server.pendingLogFlushes.load() == 2 && state.pendingLogFlushes.size() == 1);
+    KJ_EXPECT(server.logFlushFailures.load() == 0 && server.logDroppedLines.load() == 0);
+
     timer.atTime(mid2At + 360 * kj::MILLISECONDS).wait(wait);
     KJ_REQUIRE(f.sourceService->activePosts == 1 && state.logFlushRunning,
         "B's stalled POST should still be active");
@@ -12452,6 +12457,33 @@ KJ_TEST("failedBatchPreservesLaterLines") {
   KJ_EXPECT(f.reservedLogBytes() == 0);
 }
 
+KJ_TEST("canceledLogFlushWaitersUnlinkBeforeIdle") {
+  LogFlushReviewFixture f("test/log-idle-waits");
+  auto& state = *f.stateStorage;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+  auto arrived = f.sourceService->waitForNextPost();
+  f.runSync(1, "idle-waits", "held");
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(arrived)).wait(wait);
+
+  // Repeated mailbox wakeups win the owner's idle wait while the same POST is outstanding.
+  for (uint i = 0; i < 128; ++i) {
+    auto idle = state.whenLogFlushesIdle();
+    KJ_REQUIRE(state.hasLogFlushWaiters());
+    kj::Promise<void>(kj::READY_NOW).exclusiveJoin(kj::mv(idle)).wait(wait);
+  }
+  KJ_REQUIRE(state.hasPendingLogFlushes() && f.sourceService->activePosts == 1);
+  KJ_EXPECT(!state.hasLogFlushWaiters(), "canceled waits must unlink before the queue drains");
+  auto first = state.whenLogFlushesIdle();
+  auto second = state.whenLogFlushesIdle();
+  KJ_REQUIRE(!first.poll(wait) && !second.poll(wait));
+  f.sourceService->releaseNextPost();
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(first)).wait(wait);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(second)).wait(wait);
+  KJ_EXPECT(!state.hasPendingLogFlushes() && !state.hasLogFlushWaiters());
+}
+
 // Point 4: Planned rotation lifecycle drain accounting waits while detached log flushes remain pending,
 // verifies distinct ordinary and durable publications, and never stamps a stale zero sample as fresh.
 KJ_TEST("rotationWaitsForPendingLogs") {
@@ -12507,7 +12539,17 @@ KJ_TEST("rotationWaitsForPendingLogs") {
     }
   });
 
-  LogFlushReviewFixture f("test/rotation-waits", kj::str(""), kj::newInMemoryDirectory(kj::nullClock()));
+  auto source = kj::str(LogFlushReviewFixture::workerSource(), R"JS(
+    import { DurableObject } from 'cloudflare:workers';
+    export class Store extends DurableObject {
+      fetch() {
+        this.ctx.waitUntil(scheduler.wait(250).then(() => console.log('after-response')));
+        return new Response('answered');
+      }
+    }
+  )JS");
+  LogFlushReviewFixture f("test/rotation-waits", kj::str(""),
+      kj::newInMemoryDirectory(kj::nullClock()), kj::mv(source));
   auto& state = *f.stateStorage;
   auto& wait = state.io.waitScope;
   auto& timer = state.io.provider->getTimer();
@@ -12611,6 +12653,74 @@ KJ_TEST("rotationWaitsForPendingLogs") {
   KJ_EXPECT(finalDur.active == 0 && finalDur.background == 0 && finalDur.unknown == 0);
   KJ_EXPECT(f.sourceService->hasMessage("rot-ord", "ordinary-held-log"));
   KJ_EXPECT(f.sourceService->hasMessage("rot-dur", "durable-held-log"));
+
+  // A shared durable call can answer before its waitUntil task writes the first line.
+  state.durableHome = 1;
+  auto home = std::make_unique<ThreadedServer::Thread>();
+  kj::AutoCloseFd homeWake(home->wake);
+  home->homeId = state.durableHome;
+  home->home.emplace();
+  server.durableHomes.emplace(state.durableHome, std::move(home));
+  const auto namespaceId = digest("rotation-namespace"_kj.asBytes());
+  const auto objectId = digest("rotation-object"_kj.asBytes());
+  const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
+  threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
+      server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+  f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
+  auto postArrived = f.sourceService->waitForNextPost();
+  {
+    auto request = session.openRequest();
+    auto attempt = request.initAttempt();
+    endpoint.write(attempt.initEndpoint());
+    attempt.setInvocationId("rot-background");
+    attempt.setSequence(1);
+    request.setCfBlobJson(kj::str(R"({"invocationId":"rot-background",)",
+        R"("workerId":"test/rotation-waits","versionId":"v1","format":"v2","mainModule":"index.js",)",
+        R"("compatibilityDate":"2026-11-01","memoryLimitMiB":128,"lease":{},"definitionHash":")",
+        f.packageHash, R"(","processId":"p0","processGeneration":1,"contentHash":")",
+        f.packageHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
+        "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
+        R"(","objectId":")", objectId.c_str(), R"(","dataEpoch":"1"},
+        "durableTestRoute":{"namespaceId":")", namespaceId.c_str(), R"(","objectId":")", objectId.c_str(),
+        R"(","storageId":")", objectId.c_str(), R"(","uniqueKey":"coworkerd-do-root-v1-)",
+        namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
+        "definition":"definition","className":"Store","invocationId":"rot-background",
+        "expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+    auto reply = timer.timeoutAfter(5 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    auto dispatcher = reply.getResult().getPrepared().getDispatcher();
+    auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(svc));
+    auto client = kj::newHttpClient(*http);
+    auto call = client->request(
+        kj::HttpMethod::GET, "http://test/object", kj::HttpHeaders(*state.headers));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+    KJ_REQUIRE(response.statusCode == 200);
+    auto body = timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait);
+    KJ_REQUIRE(body == "answered");
+  }
+  wait.poll();
+  KJ_REQUIRE(server.durableAdmission->state().active == 0 && server.durableHomeSessions.load() == 0);
+  KJ_REQUIRE(server.durableRetainedAttemptBytes > 0 && !state.durableAttempts.empty());
+  KJ_REQUIRE(server.pendingLogFlushes.load() == 0);
+  server.reportDurable(true);
+  auto detached = readDrainSnapshot();
+  KJ_EXPECT(detached.drainSeq > finalDur.drainSeq && detached.active == 0 && detached.unknown == 0);
+  KJ_EXPECT(detached.background == 1, "detached durable work can still log after the response");
+
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(postArrived)).wait(wait);
+  wait.poll();
+  KJ_REQUIRE(server.durableRetainedAttemptBytes == 0 && state.durableAttempts.empty());
+  KJ_REQUIRE(server.pendingLogFlushes.load() == 1);
+  server.reportDurable(true);
+  auto posting = readDrainSnapshot();
+  KJ_EXPECT(posting.drainSeq > detached.drainSeq && posting.background == 1);
+  f.sourceService->releaseNextPost();
+  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+  server.reportDurable(true);
+  auto finished = readDrainSnapshot();
+  KJ_EXPECT(finished.drainSeq > posting.drainSeq && finished.background == 0);
+  KJ_EXPECT(f.sourceService->hasMessage("rot-background", "after-response"));
 }
 
 // Point 5: Settled log backlog retains charge for the full allocated Cap'n Proto segment capacity
@@ -12672,17 +12782,23 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
     auto& server = *f.serverStorage;
-    TrackedJsonDoc probeDoc(f.describe("probe"));
-    const uint64_t descriptorSize = probeDoc.original.size();
-    uint64_t usedWordsBytes = 0;
-    for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
-      usedWordsBytes += segment.asBytes().size();
-    }
-    const uint64_t allocatedBytes = probeDoc.retainedBytes();
-    KJ_REQUIRE(descriptorSize > 64 * 1024);
-    KJ_REQUIRE(probeDoc.arena.allocatedBytes > usedWordsBytes,
-        "allocated Cap'n Proto segments must exceed occupied words",
-        probeDoc.arena.allocatedBytes, usedWordsBytes);
+    // Observe the allocations of a plain Cap'n Proto builder independently of Channels.
+    struct SegmentProbe final: capnp::MallocMessageBuilder {
+      kj::Vector<size_t> capacities;
+      kj::ArrayPtr<capnp::word> allocateSegment(uint minimumSize) override {
+        auto segment = capnp::MallocMessageBuilder::allocateSegment(minimumSize);
+        capacities.add(segment.size() * sizeof(capnp::word));
+        return segment;
+      }
+    } probe;
+    auto descriptor = f.describe("desc-1");
+    decodeJson(descriptor, probe);
+    uint64_t capacity = 0, usedWordsBytes = 0;
+    for (auto bytes: probe.capacities) capacity += bytes;
+    for (auto segment: probe.getSegmentsForOutput()) usedWordsBytes += segment.asBytes().size();
+    KJ_REQUIRE(descriptor.size() > 64 * 1024 && probe.capacities.size() > 1);
+    KJ_REQUIRE(capacity > usedWordsBytes && capacity > firstSegmentCapacityBytes);
+    const uint64_t allocatedBytes = descriptor.size() + capacity;
 
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
     f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;

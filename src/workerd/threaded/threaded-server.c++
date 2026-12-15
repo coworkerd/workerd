@@ -3014,25 +3014,31 @@ struct ThreadState {
   std::atomic<uint32_t>* ownerPendingLogFlushes = nullptr;
   LogFlushQueue pendingLogFlushes;
   bool logFlushRunning = false;
-  kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> logFlushWaiters;
+  // Share one notification for a busy period. Canceling a branch unlinks it immediately.
+  struct LogFlushIdle {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> ready = signal.promise.fork();
+  };
+  std::optional<LogFlushIdle> logFlushIdle;
   kj::TaskSet tasks{errors};
 
   bool hasPendingLogFlushes() const {
     return logFlushRunning || !pendingLogFlushes.empty();
   }
 
+  bool hasLogFlushWaiters() {
+    return logFlushIdle && logFlushIdle->ready.hasBranches();
+  }
+
   kj::Promise<void> whenLogFlushesIdle() {
     if (!hasPendingLogFlushes()) return kj::READY_NOW;
-    auto pair = kj::newPromiseAndFulfiller<void>();
-    logFlushWaiters.add(kj::mv(pair.fulfiller));
-    return kj::mv(pair.promise);
+    if (!logFlushIdle) logFlushIdle.emplace();
+    return logFlushIdle->ready.addBranch();
   }
 
   void notifyLogFlushesIdle() {
-    auto waiters = logFlushWaiters.releaseAsArray();
-    for (auto& waiter: waiters) {
-      if (waiter->isWaiting()) waiter->fulfill();
-    }
+    if (hasLogFlushWaiters()) logFlushIdle->signal.fulfiller->fulfill();
+    logFlushIdle.reset();
   }
 
   void cancelPendingLogFlushes() {
@@ -3927,6 +3933,7 @@ struct ThreadedServer {
   // Tracked under durableRoutingMutex alongside the auxiliary reservation.
   server::DurableAdmission::Resources durableNativeSocketReserved{};
   uint64_t durableRetainedAttemptBytes = 0;
+  uint64_t durableDetachedAttempts = 0;
   std::atomic<uint64_t> durableIdleRetirements{0}, durablePressureRetirements{0};
   std::atomic<uint64_t> objectSqliteConnections{0};
   std::atomic<uint64_t> durableAdmissionRetirements{0}, durableAdmissionWalTimeouts{0};
@@ -5461,6 +5468,7 @@ struct ThreadedServer {
     foreground = durableAdmission->detachForeground(ticket, state.durableHome);
     if (!foreground) return;
     durableRetainedAttemptBytes += foreground->memory;
+    ++durableDetachedAttempts;
     root->second.idle->eventFinished(now);
     wakeDurableTree(ticket.tree);
     if (settlingPlacements.contains(state.durableHome))
@@ -6101,8 +6109,9 @@ struct ThreadedServer {
     row += "}}";
     if (publish) {
       const std::string role = durableLog ? "threaded" : "threaded-test";
-      const auto background =
-          durableHomeSessions.load() + pendingLogFlushes.load(std::memory_order_acquire);
+      // Shared attempts can still log from waitUntil after releasing their active event.
+      const auto background = durableHomeSessions.load() + durableDetachedAttempts +
+          pendingLogFlushes.load(std::memory_order_acquire);
       KJ_IF_SOME(hook, beforeLifecyclePublishForTest) { hook(); }
       lifecycle.publish(
           "{\"durableServer\":\"" + role + "\"" + row, state.active, background, state.waiting,
@@ -11949,6 +11958,8 @@ public:
           std::lock_guard lock(server.durableRoutingMutex);
           server.durableAdmission->releaseAuxiliary(**foreground);
           server.durableRetainedAttemptBytes -= (**foreground).memory;
+          KJ_ASSERT(server.durableDetachedAttempts > 0);
+          --server.durableDetachedAttempts;
           foreground->reset();
         } else {
           server.settleDurableAttempt(state, ticket, database);
