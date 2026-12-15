@@ -196,6 +196,58 @@ KJ_TEST("SqliteMemoryScope shares limits only for the same database") {
   KJ_EXPECT(memoryBytes == 0);
 }
 
+KJ_TEST("SQLite memory is released only from the database that owns it") {
+  size_t ownerBytes = 0;
+  void* block;
+  {
+    SqliteMemoryScope owner(ownerBytes, kj::maxValue);
+    block = sqliteMemMalloc(1024);
+    KJ_ASSERT(block != nullptr);
+  }
+
+  size_t otherBytes = 0;
+  SqliteMemoryScope other(otherBytes, kj::maxValue);
+  auto* own = sqliteMemMalloc(1024);
+  KJ_ASSERT(own != nullptr);
+  const auto charge = otherBytes;
+  // Another database's memory is never released from the active scope.
+  sqliteMemFree(block);
+  KJ_EXPECT(otherBytes == charge);
+  sqliteMemFree(own);
+  KJ_EXPECT(otherBytes == 0);
+}
+
+KJ_TEST("SQLite memory of a database whose close was deferred stays charged to it") {
+  const auto baseline = getDetachedSqliteMemoryBytes();
+  auto owned = kj::heap<size_t>(0);
+  void* first;
+  void* second;
+  {
+    SqliteMemoryScope owner(*owned, kj::maxValue);
+    first = sqliteMemMalloc(1024);
+    second = sqliteMemMalloc(1024);
+    KJ_ASSERT(first != nullptr && second != nullptr);
+  }
+  const auto charged = *owned;
+  detachSqliteMemory(kj::mv(owned));
+  KJ_EXPECT(getDetachedSqliteMemoryBytes() == baseline + charged);
+
+  size_t otherBytes = 0;
+  {
+    SqliteMemoryScope other(otherBytes, kj::maxValue);
+    // A reallocation stays charged to the owner, and so does its release.
+    second = sqliteMemRealloc(second, 8192);
+    KJ_ASSERT(second != nullptr);
+    KJ_EXPECT(otherBytes == 0);
+    KJ_EXPECT(getDetachedSqliteMemoryBytes() > baseline + charged);
+    sqliteMemFree(second);
+    KJ_EXPECT(otherBytes == 0);
+  }
+  // No scope is needed to release it.
+  sqliteMemFree(first);
+  KJ_EXPECT(getDetachedSqliteMemoryBytes() == baseline);
+}
+
 KJ_TEST("getSqliteProcessMemoryUsed() counts SQLite's allocations") {
   installSqliteCustomAllocator();
   size_t memoryBytes = 0;

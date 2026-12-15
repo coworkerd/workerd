@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #include <kj/common.h>
+#include <kj/memory.h>
 
 namespace workerd {
 
@@ -50,6 +51,10 @@ struct ObjectSqlHeapReservation {
 //    against the byte counter and enforce the per-database hard limit by returning nullptr, signalling
 //    SQLite to throw a SQLITE_NOMEM exception.
 //
+// 4. Each allocation records the counter it was charged to. Freeing it releases the memory from
+//    that counter, whichever scope is active then; memory of another database is never released
+//    from the active scope.
+//
 // Scopes for the same database share its limits and refusal state. Each
 // database owns its own memory counter, process budget and reservation.
 class SqliteMemoryScope {
@@ -83,6 +88,12 @@ class SqliteMemoryScope {
   const bool observeProcess;
   ObjectSqlHeapReservation* const objectReservation;
   bool resize(size_t previous, size_t replacement) noexcept;
+  static void* allocate(SqliteMemoryScope* scope, size_t requested) noexcept;
+  // Frees a block and releases it from its owner. Returns false if no counter took the release
+  // and no scope is active.
+  static bool release(SqliteMemoryScope* scope, void* ptr) noexcept;
+  // Returns false if the block's owner is not a database whose close was deferred.
+  static bool reallocateDetached(void* ptr, size_t requested, void*& result) noexcept;
 
   SqliteMemoryScope* const previous;
   static thread_local SqliteMemoryScope* threadLocalScope;
@@ -107,5 +118,14 @@ void installSqliteCustomAllocator();
 // Returns the bytes SQLite currently has allocated in this process, across all databases. This is
 // what SQLite's process-wide hard heap limit (`sqliteMaxMemoryPerProcessBytes`) applies to.
 size_t getSqliteProcessMemoryUsed();
+
+// SQLite defers the close of a connection that still has dependent handles and frees its memory
+// when the last of them goes. A database whose close was deferred hands its counter over here, so
+// that memory is still released from the database that owns it. The counter is dropped once the
+// memory charged to it has been freed.
+void detachSqliteMemory(kj::Own<size_t> memoryBytes);
+
+// Bytes still charged to databases whose close was deferred.
+size_t getDetachedSqliteMemoryBytes();
 
 }  // namespace workerd

@@ -734,6 +734,46 @@ KJ_TEST("threaded WAL Home publishes its registration limit and closes its inbox
   KJ_EXPECT(test.shared->negotiated());
 }
 
+KJ_TEST("a shipper refused at Home capacity leaves no WAL hook on the database it was given") {
+  HomeSession test;
+  std::atomic<bool> full{false};
+  auto inbox = std::make_shared<Inbox>(1);
+  auto home = kj::heap<Home>(test.shared, [](uint64_t, CloseReason) {}, test.clock, full, inbox);
+  uint64_t openId;
+  {
+    TestRoot root(test, *home, "namespace/capacity/epoch"_kj);
+    openId = root.id();
+    acceptOpen(test, *home, root);
+
+    auto directory = kj::newInMemoryDirectory(kj::nullClock());
+    SqliteDatabase::Vfs vfs(*directory);
+    SqliteDatabase kept(vfs, kj::Path({"kept.db"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    kept.run("CREATE TABLE t(id INTEGER)");
+    // The database's own hook counts its commits.
+    int commits = 0;
+    auto count = [](void* arg, sqlite3*, const char*, int) {
+      ++*static_cast<int*>(arg);
+      return SQLITE_OK;
+    };
+    sqlite3_wal_hook(kept, count, &commits);
+    auto refusal = kj::runCatchingExceptions([&] {
+      DurableLogShipper rejected(*directory, kj::Path({"kept.db-wal"}), kj::Path({"kept.db"}),
+          {.objectName = kj::str("namespace/refused/epoch"), .storageId = kj::str("refused")}, kept,
+          test.clock, *home);
+    });
+    KJ_EXPECT(KJ_ASSERT_NONNULL(refusal).getDescription() == HOME_CAPACITY_REFUSAL);
+    // Reinstalling the hook returns the previous context: still the
+    // database's own, not the rejected shipper.
+    KJ_EXPECT(sqlite3_wal_hook(kept, count, &commits) == &commits);
+    kept.run("INSERT INTO t VALUES(1)");
+    KJ_EXPECT(commits == 1);
+    KJ_EXPECT(kept.run("SELECT count(*) FROM t").getInt(0) == 1);
+  }
+  test.link.receive(MSG_CLOSED, openId);
+  home = nullptr;
+  KJ_EXPECT(test.link.wait(inbox->next()) == kj::none);
+}
+
 KJ_TEST("threaded WAL Home returns capacity across more opens than its slot limit") {
   HomeSession test;
   auto home = test.attachHome();

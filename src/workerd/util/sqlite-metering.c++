@@ -9,6 +9,8 @@
 #include <string.h>
 
 #include <kj/debug.h>
+#include <kj/map.h>
+#include <kj/mutex.h>
 
 #if defined(__linux__) || defined(__GLIBC__)
 #include <malloc.h>
@@ -23,46 +25,128 @@
 #error "Platform not supported"
 #endif
 
-namespace {
-
-inline size_t usableSize(void* ptr) {
-  if (ptr == nullptr) return 0;
-  return SQLITE_METERING_MALLOC_USABLE_SIZE(ptr);
-}
-
-}  // namespace
-
 namespace workerd {
 
 thread_local SqliteMemoryScope* SqliteMemoryScope::threadLocalScope = nullptr;
 
-void* sqliteMemMalloc(int size) {
-  if (size <= 0) return nullptr;
+namespace {
 
-  auto* scope = SqliteMemoryScope::threadLocalScope;
-  const auto requested = static_cast<size_t>(size);
+// Each block records the counter that was charged for it, so that freeing it releases the memory
+// from the database that owns it. SQLite needs 8-byte alignment, and its own fallback allocator
+// keeps an 8-byte prefix the same way. The prefix is not charged, like the allocator's overhead.
+struct Block {
+  size_t* owner;
+};
+static_assert(sizeof(Block) == 8);
+
+inline Block* blockOf(void* ptr) {
+  return static_cast<Block*>(ptr) - 1;
+}
+
+// What SQLite may use of a block, and what its owner is charged for it.
+inline size_t usableSize(Block* block) {
+  if (block == nullptr) return 0;
+  return SQLITE_METERING_MALLOC_USABLE_SIZE(block) - sizeof(Block);
+}
+
+inline Block* allocateBlock(size_t requested) {
+  return static_cast<Block*>(malloc(requested + sizeof(Block)));
+}
+
+// Counters of databases whose SQLite close was deferred, keyed by address. Each stays here until
+// the memory charged to it has been freed, so its address cannot identify another database.
+using DetachedCounters = kj::HashMap<size_t*, kj::Own<size_t>>;
+kj::MutexGuarded<DetachedCounters>& detachedCounters() {
+  // Never destroyed: SQLite can still free memory while the process exits.
+  static auto* counters = new kj::MutexGuarded<DetachedCounters>();
+  return *counters;
+}
+
+void releaseFrom(DetachedCounters& counters, size_t* owner, size_t& counter, size_t bytes) {
+  if (bytes > counter) {
+    KJ_LOG(ERROR, "sqliteMemFree would have triggered a detached memoryBytes underflow.");
+    bytes = counter;
+  }
+  counter -= bytes;
+  if (counter == 0) counters.erase(owner);
+}
+
+}  // namespace
+
+// Allocates a block charged to the scope, or uncharged without one.
+void* SqliteMemoryScope::allocate(SqliteMemoryScope* scope, size_t requested) noexcept {
   if (scope == nullptr) {
-    KJ_LOG(ERROR, "sqliteMemMalloc did not find a valid scope.");
-    return malloc(requested);
+    auto* block = allocateBlock(requested);
+    if (block == nullptr) return nullptr;
+    block->owner = nullptr;
+    return block + 1;
   }
 
   // Reserve the request before allocating, then reconcile the allocator's usable size.
   if (!scope->resize(0, requested)) return nullptr;
-  auto* ptr = malloc(requested);
-  if (scope->resize(requested, usableSize(ptr))) return ptr;
-  free(ptr);
+  auto* block = allocateBlock(requested);
+  if (block != nullptr && scope->resize(requested, usableSize(block))) {
+    block->owner = &scope->memoryBytes;
+    return block + 1;
+  }
+  free(block);
   scope->resize(requested, 0);
   return nullptr;
 }
 
+bool SqliteMemoryScope::release(SqliteMemoryScope* scope, void* ptr) noexcept {
+  auto* block = blockOf(ptr);
+  auto* owner = block->owner;
+  const auto bytes = usableSize(block);
+  free(block);
+  if (scope != nullptr && owner == &scope->memoryBytes) {
+    scope->resize(bytes, 0);
+    return true;
+  }
+  if (owner != nullptr) {
+    auto counters = detachedCounters().lockExclusive();
+    KJ_IF_SOME(counter, counters->find(owner)) {
+      releaseFrom(*counters, owner, *counter, bytes);
+      return true;
+    }
+  }
+  // Memory of another database is never released from the active scope.
+  return scope != nullptr;
+}
+
+bool SqliteMemoryScope::reallocateDetached(void* ptr, size_t requested, void*& result) noexcept {
+  auto* block = blockOf(ptr);
+  auto* owner = block->owner;
+  if (owner == nullptr) return false;
+  auto counters = detachedCounters().lockExclusive();
+  KJ_IF_SOME(counter, counters->find(owner)) {
+    const auto oldActual = usableSize(block);
+    // realloc() keeps the prefix. The block stays charged to the database that owns it.
+    auto* replacement = static_cast<Block*>(realloc(block, requested + sizeof(Block)));
+    if (replacement == nullptr) {
+      result = nullptr;
+      return true;
+    }
+    *counter += usableSize(replacement);
+    releaseFrom(*counters, owner, *counter, oldActual);
+    result = replacement + 1;
+    return true;
+  }
+  return false;
+}
+
+void* sqliteMemMalloc(int size) {
+  if (size <= 0) return nullptr;
+  auto* scope = SqliteMemoryScope::threadLocalScope;
+  if (scope == nullptr) {
+    KJ_LOG(ERROR, "sqliteMemMalloc did not find a valid scope.");
+  }
+  return SqliteMemoryScope::allocate(scope, static_cast<size_t>(size));
+}
+
 void sqliteMemFree(void* ptr) {
   if (ptr == nullptr) return;
-  auto* scope = SqliteMemoryScope::threadLocalScope;
-  auto bytes = usableSize(ptr);
-  free(ptr);
-  if (scope != nullptr) {
-    scope->resize(bytes, 0);
-  } else {
+  if (!SqliteMemoryScope::release(SqliteMemoryScope::threadLocalScope, ptr)) {
     KJ_LOG(ERROR, "sqliteMemFree did not find a valid scope.");
   }
 }
@@ -75,13 +159,24 @@ void* sqliteMemRealloc(void* ptr, int newSize) {
   if (ptr == nullptr) return sqliteMemMalloc(newSize);
 
   auto* scope = SqliteMemoryScope::threadLocalScope;
+  auto* block = blockOf(ptr);
   const auto requested = static_cast<size_t>(newSize);
-  if (scope == nullptr) {
-    KJ_LOG(ERROR, "sqliteMemRealloc did not find a valid scope.");
-    return realloc(ptr, requested);
+  const auto oldActual = usableSize(block);
+  if (scope == nullptr || block->owner != &scope->memoryBytes) {
+    void* result;
+    if (SqliteMemoryScope::reallocateDetached(ptr, requested, result)) return result;
+    // The active scope does not own this block. Charge the replacement to the
+    // active scope and release the block from its owner.
+    if (scope == nullptr) {
+      KJ_LOG(ERROR, "sqliteMemRealloc did not find a valid scope.");
+    }
+    auto* moved = SqliteMemoryScope::allocate(scope, requested);
+    if (moved == nullptr) return nullptr;
+    memcpy(moved, ptr, kj::min(oldActual, requested));
+    SqliteMemoryScope::release(scope, ptr);
+    return moved;
   }
 
-  const auto oldActual = usableSize(ptr);
   // Modest shrinks can keep the same buffer. It remains charged at its real
   // usable size. Substantial shrinks still return the released capacity.
   if (scope->objectReservation != nullptr && requested <= oldActual && requested > oldActual / 2) {
@@ -92,33 +187,37 @@ void* sqliteMemRealloc(void* ptr, int newSize) {
   const bool canRefuse =
       scope->maxMemoryBytes != kj::maxValue ||
       (scope->processBudget != nullptr && !scope->observeProcess);
-  auto* newPtr = canRefuse ? malloc(requested) : realloc(ptr, requested);
-  if (newPtr == nullptr) {
+  auto* replacement = canRefuse ? allocateBlock(requested)
+                                : static_cast<Block*>(realloc(block, requested + sizeof(Block)));
+  if (replacement == nullptr) {
     scope->resize(reserved, oldActual);
     return nullptr;
   }
 
-  const auto actual = usableSize(newPtr);
+  const auto actual = usableSize(replacement);
   if (canRefuse) {
     // With a limit, the original block remains live until its replacement fits.
     if (actual > reserved && !scope->resize(reserved, actual)) {
-      free(newPtr);
+      free(replacement);
       scope->resize(reserved, oldActual);
       return nullptr;
     }
-    memcpy(newPtr, ptr, kj::min(oldActual, requested));
-    free(ptr);
+    replacement->owner = block->owner;
+    memcpy(replacement + 1, ptr, kj::min(oldActual, requested));
+    free(block);
     if (actual < reserved) scope->resize(reserved, actual);
   } else {
+    // realloc() kept the prefix.
     scope->resize(reserved, actual);
   }
-  return newPtr;
+  return replacement + 1;
 }
 
 namespace {
 
 int sqliteMemSize(void* ptr) {
-  return static_cast<int>(usableSize(ptr));
+  if (ptr == nullptr) return 0;
+  return static_cast<int>(usableSize(blockOf(ptr)));
 }
 
 // sqliteMemRoundup is used by xRoundup as a performance optimization to tell SQLite how the memory
@@ -235,6 +334,18 @@ void installSqliteCustomAllocator() {
 
 size_t getSqliteProcessMemoryUsed() {
   return static_cast<size_t>(sqlite3_memory_used());
+}
+
+void detachSqliteMemory(kj::Own<size_t> memoryBytes) {
+  if (*memoryBytes == 0) return;
+  auto* key = memoryBytes.get();
+  detachedCounters().lockExclusive()->insert(key, kj::mv(memoryBytes));
+}
+
+size_t getDetachedSqliteMemoryBytes() {
+  size_t total = 0;
+  for (auto& entry: *detachedCounters().lockShared()) total += *entry.value;
+  return total;
 }
 
 }  // namespace workerd
