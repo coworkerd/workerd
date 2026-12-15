@@ -589,6 +589,7 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
       auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
       Node node;
       uint calls = 0, rollbacks = 0;
+      uint64_t publishedLength = 0;
       {
         Db::Vfs vfs(*dir, {.deviceCharacteristics = 0, .walTransactionLimit = &limit});
         Db db(vfs, kj::Path({"data"}), CREATE);
@@ -599,7 +600,11 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
               sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
         }
         db.run("CREATE TABLE t(id INTEGER)");
-        if (restart) KJ_REQUIRE(db.run("PRAGMA wal_checkpoint(RESTART)").getInt(0) == 0);
+        if (restart) {
+          KJ_REQUIRE(db.run("PRAGMA wal_checkpoint(RESTART)").getInt(0) == 0);
+        } else {
+          publishedLength = dir->openFile(kj::Path({"data-wal"}))->stat().size;
+        }
         sqlite3_file* file = nullptr;
         KJ_REQUIRE(
             sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
@@ -657,11 +662,23 @@ KJ_TEST("WAL padding failures report rollback only after removing the commit mar
       // Keep both files, discard the WAL index and force frame recovery.
       KJ_REQUIRE(dir->exists(kj::Path({"data-wal"})));
       Db::Vfs fresh(*dir);
+      if (uncertain) {
+        auto open = [&] {
+          Db ordinary(fresh, kj::Path({"data"}), CREATE);
+          ordinary.run("SELECT count(*) FROM t");
+        };
+        KJ_EXPECT_THROW(FAILED, open());
+        auto wal = dir->openFile(kj::Path({"data-wal"}), kj::WriteMode::MODIFY);
+        // A failed truncate can leave a complete, replayable marker.
+        // Only the known published prefix is eligible for recovery.
+        KJ_EXPECT(
+            (wal->stat().size >= publishedLength + FRAME_SIZE) == (failure == WRITE_AND_TRUNCATE));
+        wal->truncate(publishedLength);
+        wal->sync();
+      }
       Db reopened(fresh, kj::Path({"data"}), CREATE);
-      // Both images are possible after an uncertain result. A failed truncate
-      // left the marker. A failed sync here left a shorter, readable file.
-      const int recovered = failure == WRITE_AND_TRUNCATE ? 1 : 0;
-      KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == recovered, restart, failure);
+      if (uncertain) sqlite3_coworkerd_verify_wal(reopened, 1);
+      KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == 0, restart, failure);
       KJ_EXPECT(node.issued == 1 && node.rolledBack + node.uncertain == 1 && calls == 0);
       if (!uncertain) {
         reopened.run("INSERT INTO t VALUES(2)");
@@ -749,6 +766,7 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
       return kj::READY_NOW;
     };
     const auto previous = kj::UNIX_EPOCH + kj::MILLISECONDS;
+    kj::Array<kj::byte> published;
     {
       Db::Vfs vfs(*dir, {.deviceCharacteristics = 0});
       OutputGate gate;
@@ -775,6 +793,7 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
       sqlite3_file* file = nullptr;
       KJ_REQUIRE(
           sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &file) == SQLITE_OK);
+      published = dir->openFile(kj::Path({"data-wal"}))->readAllBytes();
       WalFault fault(file, WalFault::WRITE_AND_SYNC);
       KJ_DEFER(file->pMethods = fault.original);
       db.setWalAdmission({kj::str("namespace"), kj::str("object"), 0},
@@ -820,6 +839,14 @@ KJ_TEST("an uncertain alarm write retires the actor and stops suspended replicat
       KJ_EXPECT(shipped == (pause == 0 ? 1 : 0), pause);
     }
     Db::Vfs fresh(*dir);
+    KJ_EXPECT_THROW(
+        FAILED, kj::heap<Db>(fresh, kj::Path({"data"}), CREATE)->run("PRAGMA page_count"));
+    // The test owns the entire prior history. Verify and finish the
+    // interrupted sync under exclusive ownership before serving alarms.
+    auto wal = dir->openFile(kj::Path({"data-wal"}), kj::WriteMode::MODIFY);
+    KJ_REQUIRE(wal->readAllBytes() == published.asPtr());
+    wal->sync();
+    dir->remove(Db::walFencePath(kj::Path({"data-wal"})));
     OutputGate gate;
     ActorSqlite actor(kj::heap<Db>(fresh, kj::Path({"data"}), CREATE), gate, confirm, hooks);
     auto alarm = actor.getAlarm({});

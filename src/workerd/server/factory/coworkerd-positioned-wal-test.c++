@@ -9,6 +9,10 @@
 
 #include <kj/test.h>
 
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdlib>
 #include <vector>
 
 namespace workerd::server {
@@ -366,6 +370,152 @@ KJ_TEST("failed WAL index growth leaves only the published prefix live and cold"
   auto bytes = wal.directory.openFile(wal.path)->readAllBytes();
   f.ship(1);
   expectDelivery(f.channel.message, bytes, first.pageSize, 1, first.frames);
+}
+
+KJ_TEST("failed WAL index growth and cleanup fence the database across restart") {
+  auto fs = kj::newDiskFilesystem();
+  auto temp = std::getenv("TEST_TMPDIR");
+  auto root = fs->getRoot().openSubdir(
+      fs->getCurrentPath().evalNative(temp == nullptr ? "/tmp" : temp), kj::WriteMode::MODIFY);
+  auto scratch =
+      root->replaceSubdir(kj::Path({"publication"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  auto& dir = scratch->get();
+  DurablePosition recorded;
+  DurableWalPosition published;
+  Bytes expected;
+  auto ship = [&](DurableStorage& storage, SqliteDatabase& db, kj::AsyncIoContext& io,
+                  Channel& channel) {
+    return storage.ship(KEY, {.objectName = kj::str("object"), .storageId = kj::str(ID)}, db,
+        io.provider->getTimer(), channel, published, 0);
+  };
+  {
+    auto io = kj::setupAsyncIo();
+    DurableStorage storage(dir.clone());
+    Channel channel;
+    auto db = storage.open(KEY, ID);
+    auto log = ship(storage, *db, io, channel);
+    log->startPositions(0, kj::Function<void(const DurablePosition&)>([](auto&) {}));
+    db->run("CREATE TABLE t(x)");
+    auto sent = log->onCommit();
+    log->onAcked(1);
+    channel.pending->fulfill();
+    sent.wait(io.waitScope);
+    recorded = log->position();
+    auto wal = storage.walImage(KEY, ID, 0);
+    published = readDurableWalPosition(dir, wal.path);
+    KJ_REQUIRE(recorded.frames == 2 && published.frames == recorded.frames);
+    expected = pages(log->snapshot());
+  }
+
+  auto child = ::fork();
+  KJ_REQUIRE(child >= 0);
+  if (child == 0) {
+    try {
+      auto io = kj::setupAsyncIo();
+      DurableStorage storage(dir.clone());
+      Channel channel;
+      auto db = storage.open(KEY, ID);
+      auto log = ship(storage, *db, io, channel);
+      log->startPositions(recorded.through);
+      auto view = log->snapshot();
+      db->run("PRAGMA cache_spill=OFF; BEGIN");
+      auto insert = db->prepare("INSERT INTO t VALUES (zeroblob(4000))");
+      for (uint i = 0; i < 4100; ++i) insert.run();
+      FileFault index(*db, SQLITE_FCNTL_FILE_POINTER);
+      FileFault tail(*db, SQLITE_FCNTL_JOURNAL_POINTER);
+      tail.xTruncate = [](sqlite3_file* file, sqlite3_int64) {
+        static_cast<const FileFault*>(file->pMethods)->hit = true;
+        return SQLITE_IOERR_TRUNCATE;
+      };
+      auto error = kj::runCatchingExceptions([&] { db->run("COMMIT"); });
+      KJ_REQUIRE(index.hit && tail.hit && error != kj::none);
+      auto wal = storage.walImage(KEY, ID, 0);
+      auto file = dir.openFile(wal.path);
+      auto size = file->stat().size;
+      KJ_REQUIRE(size > 32 + 4096 * (recorded.pageSize + 24));
+      kj::byte mark[4];
+      KJ_REQUIRE(file->read(size - recorded.pageSize - 20, mark) == sizeof(mark));
+      KJ_REQUIRE((mark[0] | mark[1] | mark[2] | mark[3]) != 0);
+      auto fenced = [](auto check) {
+        auto failure = kj::runCatchingExceptions(check);
+        return failure
+            .map([](auto& e) {
+          return e.getDescription().contains("WAL recovery required"_kj);
+        }).orDefault(false);
+      };
+      bool blocked = fenced([&] { db->run("SELECT count(*) FROM t"); }) &&
+          fenced([&] { log->snapshot(); }) && fenced([&] { pages(view); }) &&
+          fenced([&] { log->onCommit().wait(io.waitScope); }) && channel.sent == 0;
+      // Exit without closing the writer, the snapshots or the WAL.
+      _exit(blocked ? 0 : 1);
+    } catch (const kj::Exception& e) {
+      KJ_LOG(ERROR, e);
+      _exit(64);
+    }
+  }
+  int status;
+  KJ_REQUIRE(::waitpid(child, &status, 0) == child && WIFEXITED(status), status);
+  KJ_REQUIRE(WEXITSTATUS(status) <= 1, status);
+  KJ_EXPECT(WEXITSTATUS(status) == 0);
+  DurableStorage storage(dir.clone());
+  auto wal = storage.walImage(KEY, ID, 0);
+  // A missing index forces a genuine cold WAL reconstruction.
+  dir.tryRemove(kj::Path({KEY, kj::str(ID, ".sqlite-shm")}));
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", readDurableWalPosition(dir, wal.path));
+  {
+    // Bypass the factory. SQLite itself must not replay the valid marker.
+    size_t bytes = 0;
+    SqliteMemoryScope scope(bytes, kj::maxValue);
+    SqliteDatabase::Vfs vfs(dir);
+    sqlite3* raw = nullptr;
+    KJ_DEFER(sqlite3_close(raw));
+    KJ_REQUIRE(sqlite3_open_v2(recorded.database.c_str(), &raw, SQLITE_OPEN_READWRITE,
+                   vfs.getName().cStr()) == SQLITE_OK);
+    KJ_REQUIRE(sqlite3_db_config(raw, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+    KJ_EXPECT(
+        sqlite3_exec(raw, "SELECT count(*) FROM t", nullptr, nullptr, nullptr) == SQLITE_IOERR);
+  }
+  auto ordinary = [&] {
+    auto db = storage.open(KEY, ID);
+    KJ_REQUIRE(sqlite3_db_config(*db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+    KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 0);
+  };
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", ordinary());
+  // Even a matching salt, checksum and permissive verifier cannot
+  // authorize the marker beyond the last published boundary.
+  auto refused = recorded;
+  auto tail = dir.openFile(wal.path);
+  const auto length = tail->stat().size;
+  refused.frames = (length - 32) / (recorded.pageSize + 24);
+  KJ_REQUIRE(refused.frames > recorded.frames);
+  KJ_REQUIRE(tail->read(length - recorded.pageSize - refused.end.size(),
+                 kj::arrayPtr(refused.end.data(), refused.end.size())) == refused.end.size());
+  DurableStorage::Reopen invalid{refused, [](const DurableSnapshot&) { return true; }};
+  KJ_EXPECT_THROW_MESSAGE("unpublished prefix",
+      storage.open(KEY, ID, SqliteObserver::DEFAULT, 0, 0, kj::maxValue, {}, invalid));
+  auto recover = [&](bool accept) {
+    DurableStorage::Reopen request{recorded, [&](const DurableSnapshot& view) {
+      return accept && view.through() == recorded.through && pages(view) == expected;
+    }};
+    return storage.open(KEY, ID, SqliteObserver::DEFAULT, 0, 0, kj::maxValue, {}, request);
+  };
+  KJ_EXPECT_THROW_MESSAGE("does not match", recover(false));
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", ordinary());
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", readDurableWalPosition(dir, wal.path));
+  auto io = kj::setupAsyncIo();
+  Channel channel;
+  auto db = recover(true);
+  KJ_EXPECT(db->run("SELECT count(*) FROM t").getInt(0) == 0);
+  KJ_REQUIRE(readDurableWalPosition(dir, wal.path).frames == recorded.frames);
+  auto log = ship(storage, *db, io, channel);
+  db->run("INSERT INTO t VALUES(42)");
+  auto sent = log->onCommit();
+  KJ_REQUIRE(channel.sent == 1);
+  auto bytes = dir.openFile(wal.path)->readAllBytes();
+  expectDelivery(channel.message, bytes, recorded.pageSize, recorded.frames + 1, 1);
+  log->onAcked(1);
+  channel.pending->fulfill();
+  sent.wait(io.waitScope);
 }
 
 KJ_TEST("a refused write retires snapshots and blocks checkpoints") {

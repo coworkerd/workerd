@@ -744,7 +744,6 @@ struct SqliteDatabase::WalAdmission {
   kj::Maybe<kj::Exception> refusal;
   bool published = false;
   bool closing = false;
-  bool recoveryRequired = false;
   bool unconfirmedCommit = false;
 
   static int admit(void* arg,
@@ -757,7 +756,7 @@ struct SqliteDatabase::WalAdmission {
     auto& self = *static_cast<WalAdmission*>(arg);
     // Finalizing a partially consumed RETURNING statement during close()
     // can ask the pager to commit. Shutdown must only roll it back.
-    if (self.closing || self.recoveryRequired || self.unconfirmedCommit) {
+    if (self.closing || self.unconfirmedCommit) {
       return SQLITE_ABORT_WAL_ADMISSION;
     }
     int rc = SQLITE_OK;
@@ -798,7 +797,6 @@ struct SqliteDatabase::WalAdmission {
     if (self.published && self.limit != nullptr) self.limit->noteCommit();
     auto reservation = kj::mv(self.pending);
     if (cleanupRc != SQLITE_OK) {
-      self.recoveryRequired = true;
       reservation->settle(WalOutcome::RECOVERY_REQUIRED);
     } else {
       reservation->settle(rc == SQLITE_OK ? WalOutcome::COMMITTED : WalOutcome::ROLLED_BACK);
@@ -806,12 +804,107 @@ struct SqliteDatabase::WalAdmission {
   }
 };
 
+kj::Path SqliteDatabase::walFencePath(const kj::Path& wal) {
+  return wal.parent().append(kj::str(wal.basename()[0], "-pending"));
+}
+
+namespace {
+// Local to this cache. A short or torn record cannot authorize a reopen.
+struct WalPrefix {
+  uint64_t bytes;
+  uint64_t complement;
+};
+}  // namespace
+
+void SqliteDatabase::checkWalFence(
+    const kj::Directory& directory, const kj::Path& wal, kj::Maybe<uint64_t> recoveryBytes) {
+  KJ_IF_SOME(file, directory.tryOpenFile(walFencePath(wal))) {
+    auto requested = KJ_REQUIRE_NONNULL(recoveryBytes, "WAL recovery required");
+    WalPrefix prefix;
+    KJ_REQUIRE(file->stat().size == sizeof(prefix) &&
+            file->read(0, kj::asBytes(prefix)) == sizeof(prefix) &&
+            prefix.complement == ~prefix.bytes && requested <= prefix.bytes,
+        "WAL recovery required: invalid or unpublished prefix");
+  }
+}
+
+struct SqliteDatabase::WalFence {
+  SqliteDatabase& db;
+  kj::Path marker;
+
+  // Arm before the first commit marker. A failed truncate can coincide
+  // with a full or unavailable disk, so recording the failure then is
+  // too late. The file survives a process exit without relying on -shm.
+  // It is local cache state under the same exclusive owner as the WAL.
+  // Machine loss still requires recovery from the node's recorded history.
+  static int begin(void* arg,
+      sqlite3_file* file,
+      uint pageSize,
+      uint before,
+      uint after,
+      uint first,
+      uint count) noexcept {
+    auto& self = *static_cast<WalFence*>(arg);
+    auto& db = self.db;
+    if (db.walRecoveryRequired) return SQLITE_IOERR;
+    if (kj::runCatchingExceptions([&] {
+      uint64_t bytes = first == 1 ? 0 : 32 + uint64_t(first - 1) * (pageSize + 24);
+      WalPrefix prefix{bytes, ~bytes};
+      auto record = db.vfs.directory.openFile(self.marker, kj::WriteMode::CREATE);
+      record->writeAll(kj::asBytes(prefix));
+    }) != kj::none) {
+      db.walRecoveryRequired = true;
+      return SQLITE_IOERR_WRITE;
+    }
+    if (!db.hasWalAdmission()) return SQLITE_OK;
+    auto rc =
+        WalAdmission::admit(db.walAdmission.get(), file, pageSize, before, after, first, count);
+    if (rc != SQLITE_OK) self.disarm();
+    return rc;
+  }
+
+  void disarm() noexcept {
+    if (kj::runCatchingExceptions([&] { db.vfs.directory.remove(marker); }) != kj::none) {
+      db.walRecoveryRequired = true;
+    }
+  }
+
+  static void finish(void* arg, int rc, int cleanupRc) noexcept {
+    auto& self = *static_cast<WalFence*>(arg);
+    if (cleanupRc == SQLITE_OK) {
+      self.disarm();
+    } else {
+      self.db.walRecoveryRequired = true;
+    }
+    if (self.db.hasWalAdmission()) {
+      WalAdmission::finish(self.db.walAdmission.get(), rc, cleanupRc);
+    }
+  }
+};
+
+void SqliteDatabase::enableWalFence() {
+  KJ_REQUIRE(!walRecoveryRequired, "WAL recovery required");
+  if (walFence.get() != nullptr) return;
+  auto wal = path.parent().append(kj::str(path.basename()[0], "-wal"));
+  auto state = kj::heap<WalFence>(WalFence{*this, walFencePath(wal)});
+  sqlite3_wal_admission hook{state.get(), &WalFence::begin, &WalFence::finish};
+  KJ_REQUIRE(sqlite3_wal_admission_hook(*this, &hook) == SQLITE_OK,
+      "WAL admission requires an idle WAL database");
+  walFence = kj::mv(state);
+}
+
 int SqliteDatabase::step(sqlite3_stmt* statement) {
-  if (!hasWalAdmission()) return sqlite3_step(statement);
-  KJ_REQUIRE(!walAdmission->recoveryRequired, "WAL recovery required");
-  KJ_REQUIRE(!walAdmission->unconfirmedCommit, "WAL committed without owner confirmation");
-  walAdmission->published = false;
+  if (walFence.get() == nullptr) return sqlite3_step(statement);
+  KJ_REQUIRE(!walRecoveryRequired, "WAL recovery required");
+  if (hasWalAdmission()) {
+    KJ_REQUIRE(!walAdmission->unconfirmedCommit, "WAL committed without owner confirmation");
+    walAdmission->published = false;
+  }
   int rc = sqlite3_step(statement);
+  if (walRecoveryRequired) {
+    failWalConnection(KJ_EXCEPTION(FAILED, "WAL recovery required", dbErrorMessage(rc, *this)));
+  }
+  if (!hasWalAdmission()) return rc;
   if (rc != SQLITE_DONE && rc != SQLITE_ROW && walAdmission->published) {
     // OR FAIL can commit part of a statement. A WAL hook may also fail
     // after publication. Retire the transaction without invoking rollback
@@ -837,12 +930,11 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
 }
 
 void SqliteDatabase::setWalAdmission(WalDatabase database, WalCheck check) {
-  KJ_REQUIRE(!hasWalAdmission());
+  KJ_REQUIRE(!hasWalAdmission() && sqlite3_txn_state(*this, "main") != SQLITE_TXN_WRITE,
+      "WAL admission requires an idle WAL database");
   auto state = kj::heap<WalAdmission>(WalAdmission{kj::mv(database), kj::mv(check),
     getWalTransactionLimit(), {generateQueryId(), 0}, {}, kj::none});
-  sqlite3_wal_admission hook{state.get(), &WalAdmission::admit, &WalAdmission::finish};
-  KJ_REQUIRE(sqlite3_wal_admission_hook(*this, &hook) == SQLITE_OK,
-      "WAL admission requires an idle WAL database");
+  enableWalFence();
   walAdmission = kj::mv(state);
 }
 
@@ -914,7 +1006,8 @@ SqliteDatabase::~SqliteDatabase() noexcept(false) {
   auto outcome = CloseOutcome::CONFIRMED;
   int err = SQLITE_OK;
   KJ_IF_SOME(db, maybeDb) {
-    if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr || hasWalAdmission()) {
+    if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr ||
+        walFence.get() != nullptr) {
       // Finalize tracked statements while the VFS and its budgets are live.
       close();
     } else {
@@ -1068,7 +1161,7 @@ void SqliteDatabase::setWalHook(WalHook callback, void* context) {
 void SqliteDatabase::rollbackWalTransaction() {
   // An uncertain writer is retired. Drop its callbacks on close without
   // announcing a rollback that recovery might disprove.
-  if (hasWalAdmission() && walAdmission->recoveryRequired) return;
+  if (walRecoveryRequired) return;
 
   // A failed statement may have left little headroom. Account for cleanup
   // allocations while allowing the trusted rollback to finish. The platform
@@ -1211,7 +1304,7 @@ void SqliteDatabase::WalTransactionLimit::end(SqliteDatabase& db, bool rolledBac
   if (!active) return;
   active = false;
   KJ_DEFER(releaseWalSpill());
-  if (db.hasWalAdmission() && db.walAdmission->recoveryRequired) return;
+  if (db.walRecoveryRequired) return;
   if (refusal == Refusal::NONE && !rolledBack) return;
   if (committed) {
     KJ_LOG(ERROR, "skipping WAL rollback cleanup after a commit");
@@ -1268,7 +1361,7 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
     kj::Maybe<const kj::Exception&> maybeException) {
   KJ_IF_SOME(code, errorCode) {
     if (code == SQLITE_OK) return;
-    if (hasWalAdmission() && walAdmission->recoveryRequired) {
+    if (walRecoveryRequired) {
       failWalConnection(KJ_EXCEPTION(FAILED, "WAL recovery required", errorMessage));
     }
     if ((code == SQLITE_ABORT || code == SQLITE_ABORT_WAL_ADMISSION) && hasWalAdmission()) {
@@ -1658,6 +1751,7 @@ void SqliteDatabase::executeWithRegulator(
 
 void SqliteDatabase::reset() {
   KJ_REQUIRE(!readOnly, "can't reset() read-only database");
+  KJ_REQUIRE(!walRecoveryRequired, "WAL recovery required");
   KJ_REQUIRE(!hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
   KJ_REQUIRE(!closed, "can't reset() a database that has been closed");
 
@@ -1690,6 +1784,7 @@ void SqliteDatabase::reset() {
 
   KJ_ON_SCOPE_FAILURE(resetFailed = true);
   resetFailed = false;
+  walFence = nullptr;
   init(kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
 
   KJ_IF_SOME(resetCb, afterResetCallback) {
@@ -1722,8 +1817,7 @@ void SqliteDatabase::close() noexcept {
 
     // A fresh owner needs the WAL both for uncertain writes and for local
     // commits whose confirmation never started.
-    if (hasWalAdmission() &&
-        (walAdmission->recoveryRequired || walAdmission->unconfirmedCommit)) {
+    if (walRecoveryRequired || (hasWalAdmission() && walAdmission->unconfirmedCommit)) {
       sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
     }
 

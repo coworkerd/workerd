@@ -60,7 +60,8 @@ class DurableSnapshot {
 // checkpoint itself until all exported views have been released.
 class DurableReaders {
  public:
-  explicit DurableReaders(SqliteDatabase* account): account(account) {}
+  explicit DurableReaders(SqliteDatabase* account, bool verifying = false)
+      : account(account), verifying(verifying) {}
   ~DurableReaders() noexcept {
     close();
   }
@@ -72,6 +73,7 @@ class DurableReaders {
  private:
   friend class DurableSnapshot;
   SqliteDatabase* account;
+  bool verifying;
   kj::List<DurableSnapshot, &DurableSnapshot::link> active;
 };
 
@@ -92,6 +94,8 @@ struct DurablePosition {
 // Never searches a directory or creates a database. On success open with MODIFY
 // only and call verifyDurableImage before handing the connection to its owner.
 // Either step can throw. Discard the cache and rebuild in that case.
+// Use DurableStorage::Reopen for a fenced image. It keeps the fence in
+// place through verification and clears it only for a verified prefix.
 void prepareDurableImage(
     const kj::Directory& directory, const kj::Path& database, const DurablePosition& recorded);
 void verifyDurableImage(sqlite3* writer,

@@ -68,6 +68,7 @@ kj::Own<SqliteDatabase> DurableStorage::open(kj::StringPtr uniqueKey,
     prepareDurableImage(*directory, databasePath(uniqueKey, storageId, facet), request.recorded);
   } else {
     ensureNamespace(uniqueKey, storageId);
+    SqliteDatabase::checkWalFence(*directory, databasePath(uniqueKey, storageId, facet, "-wal"_kj));
     mode = mode | kj::WriteMode::CREATE;
   }
   auto finish = [&](kj::Own<SqliteDatabase> database) {
@@ -76,8 +77,13 @@ kj::Own<SqliteDatabase> DurableStorage::open(kj::StringPtr uniqueKey,
       // must not checkpoint the image on its way out.
       sqlite3* handle = *database;
       KJ_REQUIRE(sqlite3_db_config(handle, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+      sqlite3_coworkerd_verify_wal(handle, 1);
+      KJ_DEFER(sqlite3_coworkerd_verify_wal(handle, 0));
       database->run("PRAGMA page_count");
       verifyDurableImage(handle, request.recorded, request.verify, database.get());
+      // Keep the fence through verification, including failed opens.
+      directory->tryRemove(SqliteDatabase::walFencePath(
+          databasePath(uniqueKey, storageId, facet, "-wal"_kj)));
     }
     return database;
   };
@@ -145,7 +151,7 @@ void DurableStorage::deleteFacet(
   index.forEachChild(
       facet, [&](uint child, kj::StringPtr) { deleteFacet(uniqueKey, storageId, index, child, report); });
   KJ_IF_SOME(deleted, report) deleted(facet);
-  for (auto suffix: {""_kj, "-wal"_kj, "-shm"_kj}) {
+  for (auto suffix: {""_kj, "-wal"_kj, "-shm"_kj, "-wal-pending"_kj}) {
     directory->tryRemove(databasePath(uniqueKey, storageId, facet, suffix));
   }
 }
@@ -157,6 +163,7 @@ void DurableStorage::cloneFacet(kj::StringPtr uniqueKey,
     uint destination) const {
   KJ_REQUIRE(
       source != 0 && destination != 0 && source != destination, "expected distinct facet IDs");
+  SqliteDatabase::checkWalFence(*directory, databasePath(uniqueKey, storageId, source, "-wal"_kj));
   // Collect first because adding destination entries can invalidate index iterators.
   struct Child {
     uint id;

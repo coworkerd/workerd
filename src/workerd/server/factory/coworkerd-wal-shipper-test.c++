@@ -443,12 +443,15 @@ KJ_TEST("shipping stops at the last published WAL frame") {
   db.run("INSERT INTO entries VALUES(1)");
   const auto published = dir->openFile(walPath)->readAllBytes();
   failPaddedCommit(db, true);
-  KJ_REQUIRE(readDurableWalPosition(*dir, walPath).frames == 2);
-  shipper.onCommit().wait(io.waitScope);
-  shipper.onCommit().wait(io.waitScope);
-  KJ_REQUIRE(channel.frames.size() == 1);
-  expectFrames(channel.frames[0], published.first(WAL_HEADER_SIZE), 1,
-      published.slice(WAL_HEADER_SIZE), 1, true);
+  const auto tail = dir->openFile(walPath)->readAllBytes();
+  KJ_REQUIRE(tail.first(published.size()) == published.asPtr());
+  KJ_REQUIRE(tail.size() == published.size() + FRAME_SIZE);
+  KJ_REQUIRE(readBigEndian(tail.slice(published.size() + 4)) != 0);
+  // Even the pending delivery of A must stop while B is unresolved.
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", readDurableWalPosition(*dir, walPath));
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", shipper.onCommit().wait(io.waitScope));
+  KJ_EXPECT_THROW_MESSAGE("WAL recovery required", shipper.onCommit().wait(io.waitScope));
+  KJ_EXPECT(channel.frames.size() == 0);
 }
 
 KJ_TEST("the first commit after a header-only RESTART uses the new WAL salts") {

@@ -387,6 +387,19 @@ class SqliteDatabase {
     return walAdmission.get() != nullptr;
   }
 
+  // Durable writers must leave a recovery fence if a failed commit
+  // cannot remove its marker. A cold scan must check the same sibling
+  // file before interpreting the WAL. Only exclusive recovery may open
+  // the clipped prefix for verification while the fence still exists.
+  void enableWalFence();
+  bool needsWalRecovery() const {
+    return walRecoveryRequired;
+  }
+  static kj::Path walFencePath(const kj::Path& wal);
+  static void checkWalFence(const kj::Directory& directory,
+      const kj::Path& wal,
+      kj::Maybe<uint64_t> recoveryBytes = kj::none);
+
   // Durable WAL consumers use this to keep the transaction guard's observation
   // of completed commits installed alongside their own callback.
   using WalHook = int (*)(void*, sqlite3*, const char*, int);
@@ -660,6 +673,9 @@ class SqliteDatabase {
 
   void init(kj::Maybe<kj::WriteMode> maybeMode);
   void releaseProcessMemoryAfterClose() noexcept;
+  struct WalFence;
+  kj::Own<WalFence> walFence;
+  bool walRecoveryRequired = false;
   struct WalAdmission;
   kj::Own<WalAdmission> walAdmission;
   int step(sqlite3_stmt* statement);

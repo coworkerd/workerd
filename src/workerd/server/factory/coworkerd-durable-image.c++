@@ -71,6 +71,7 @@ DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through, DurableReade
   KJ_ON_SCOPE_FAILURE(sqlite3_close(reader));
   check(
       sqlite3_open_v2(file, &reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, vfs->zName));
+  if (readers != nullptr && readers->verifying) sqlite3_coworkerd_verify_wal(reader, 1);
   preserveWal(reader);
   check(sqlite3_exec(reader, "BEGIN", nullptr, nullptr, nullptr));
   // BEGIN alone is deferred. Force the first pager read before returning to
@@ -102,6 +103,8 @@ void DurableSnapshot::pages(
     // The visitor may run a different database's operations or close this
     // writer. End its allocation scope and recheck the reader on every page.
     KJ_REQUIRE(reader != nullptr, "snapshot reader closed");
+    KJ_REQUIRE(readers == nullptr || readers->account == nullptr ||
+            !readers->account->needsWalRecovery(), "WAL recovery required");
     {
       auto scope = memoryScope();
       check(sqlite3_coworkerd_read_page(reader, i, page.begin(), size));
@@ -132,10 +135,14 @@ void prepareDurableImage(
             memcmp(end, recorded.end.data(), sizeof(end)) == 0,
         "different WAL commit");
   }
+  SqliteDatabase::checkWalFence(directory, sibling(database, "-wal"_kj), length);
   // SQLite will reconstruct the index and validate the whole checksum chain.
   // Never let an index from the discarded suffix survive into that open.
   directory.tryRemove(sibling(database, "-shm"_kj));
-  KJ_IF_SOME(file, wal) file->truncate(length);
+  KJ_IF_SOME(file, wal) {
+    file->truncate(length);
+    KJ_REQUIRE(file->stat().size == length, "incomplete WAL truncation");
+  }
 }
 
 void verifyDurableImage(sqlite3* writer,
@@ -144,7 +151,7 @@ void verifyDurableImage(sqlite3* writer,
     SqliteDatabase* account) {
   preserveWal(writer);
   KJ_REQUIRE(walFrames(writer) == recorded.frames, "incomplete WAL recovery");
-  DurableReaders readers(account);
+  DurableReaders readers(account, /*verifying=*/true);
   DurableSnapshot snapshot(writer, recorded.through, &readers);
   KJ_REQUIRE(
       snapshot.pageCount() != 0 && snapshot.pageSize() == recorded.pageSize && verify(snapshot),
