@@ -247,7 +247,8 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
   bool closed = false;
   mutable DurableReaders readers;
   kj::Maybe<uint64_t> snapshotThrough;
-  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
+  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase, saveWal;
+  uint64_t recordedThrough = 0;
   kj::Maybe<DurableImage> image;
 };
 
@@ -396,9 +397,13 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
 }
 
 void DurableLogShipper::startPositions(uint64_t through,
-    kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> save,
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> saveWal) {
   KJ_REQUIRE(positions.get() == nullptr && broken == kj::none);
+  KJ_REQUIRE(saveWal == kj::none || save != kj::none);
   positions = kj::heap<Positions>(*db, databasePath.toString(), openId, through, kj::mv(save));
+  positions->saveWal = kj::mv(saveWal);
+  positions->recordedThrough = through;
 }
 
 DurableSnapshot DurableLogShipper::snapshot() const {
@@ -693,6 +698,15 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
     if (positions.get() != nullptr && positions->image != kj::none) {
       auto& current = KJ_ASSERT_NONNULL(positions->image);
       KJ_ON_SCOPE_FAILURE(onBreak("WAL checkpoint failed"_kj));
+      KJ_IF_SOME(save, positions->saveWal) {
+        if (ackedFrames != hookFrames) return;
+        auto cursor = current.position();
+        if (cursor.through > positions->recordedThrough) {
+          save(cursor);
+          KJ_REQUIRE(current.recorded(cursor), "WAL changed while recording its position");
+          positions->recordedThrough = cursor.through;
+        }
+      }
       if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
       rc = SQLITE_OK;
     } else {

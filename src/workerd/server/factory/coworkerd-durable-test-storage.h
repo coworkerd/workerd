@@ -52,6 +52,7 @@ class DurableStorage {
     const kj::Directory& directory;
     kj::Path path;
     kj::String storageKey;
+    kj::Path database;
   };
   WalImage walImage(kj::StringPtr uniqueKey, kj::StringPtr storageId, uint facet) const;
 
