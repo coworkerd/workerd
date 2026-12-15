@@ -170,7 +170,7 @@ class SqliteDatabase {
 
   // Returns the current value of the per-actor SQLite memory byte counter for metrics reporting.
   size_t getSqliteMemoryBytes() const {
-    return *sqliteMemoryBytes;
+    return sqliteMemory.bytes();
   }
 
   ~SqliteDatabase() noexcept(false);
@@ -592,10 +592,9 @@ class SqliteDatabase {
   bool readOnly;
   SqliteObserver& sqliteObserver;
 
-  // The amount of memory in bytes used by this database for use by sqlite3_mem_methods. Its
-  // address identifies this database's allocations. If SQLite defers the close, the counter
-  // outlives this object until that memory has been freed.
-  kj::Own<size_t> sqliteMemoryBytes = kj::heap<size_t>(0);
+  // The memory SQLite allocated for this database, metered by sqlite3_mem_methods. If SQLite
+  // defers the close, the memory it still holds stays charged to this database until freed.
+  SqliteMemoryAccount sqliteMemory;
   std::shared_ptr<SqliteProcessMemoryBudget> processMemoryBudget;
   ObjectSqlHeapReservation objectSqlHeapReservation;
 

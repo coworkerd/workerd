@@ -9,8 +9,10 @@
 #include <string.h>
 
 #include <kj/debug.h>
-#include <kj/map.h>
 #include <kj/mutex.h>
+
+#include <atomic>
+#include <cstdint>
 
 #if defined(__linux__) || defined(__GLIBC__)
 #include <malloc.h>
@@ -29,13 +31,25 @@ namespace workerd {
 
 thread_local SqliteMemoryScope* SqliteMemoryScope::threadLocalScope = nullptr;
 
+struct SqliteMemoryAccount::Record {
+  // Changed only in the account's own scopes until the record is closed, then under the lock.
+  size_t charged = 0;
+  // Changes made outside the account's own scopes, folded in by its next scope.
+  std::atomic<int64_t> elsewhere{0};
+  // Set under the lock when no scope of the account can run again.
+  bool closed = false;
+};
+
 namespace {
 
-// Each block records the counter that was charged for it, so that freeing it releases the memory
-// from the database that owns it. SQLite needs 8-byte alignment, and its own fallback allocator
-// keeps an 8-byte prefix the same way. The prefix is not charged, like the allocator's overhead.
+using Record = SqliteMemoryAccount::Record;
+
+// Each block records the account that was charged for it, so that reallocating or freeing it
+// changes the account of the database that owns it. SQLite needs 8-byte alignment, and its own
+// fallback allocator keeps an 8-byte prefix the same way. The prefix is not charged, like the
+// allocator's overhead.
 struct Block {
-  size_t* owner;
+  Record* owner;
 };
 static_assert(sizeof(Block) == 8);
 
@@ -53,25 +67,123 @@ inline Block* allocateBlock(size_t requested) {
   return static_cast<Block*>(malloc(requested + sizeof(Block)));
 }
 
-// Counters of databases whose SQLite close was deferred, keyed by address. Each stays here until
-// the memory charged to it has been freed, so its address cannot identify another database.
-using DetachedCounters = kj::HashMap<size_t*, kj::Own<size_t>>;
-kj::MutexGuarded<DetachedCounters>& detachedCounters() {
+// The lock guards every change made outside a record's own scopes and every closed record. A
+// closed record stays until the memory charged to it has been freed, so no block outlives it.
+struct ClosedRecords {
+  size_t bytes = 0;
+};
+kj::MutexGuarded<ClosedRecords>& closedRecords() {
   // Never destroyed: SQLite can still free memory while the process exits.
-  static auto* counters = new kj::MutexGuarded<DetachedCounters>();
-  return *counters;
+  static auto* records = new kj::MutexGuarded<ClosedRecords>();
+  return *records;
 }
 
-void releaseFrom(DetachedCounters& counters, size_t* owner, size_t& counter, size_t bytes) {
-  if (bytes > counter) {
-    KJ_LOG(ERROR, "sqliteMemFree would have triggered a detached memoryBytes underflow.");
-    bytes = counter;
+// Returns false if the change would release more than is charged. Logging waits for the lock.
+bool changeClosed(ClosedRecords& records, Record& record, size_t added, size_t removed) {
+  record.charged += added;
+  records.bytes += added;
+  if (removed > record.charged) {
+    // The count is wrong, so a block may still point at the record. Keep it.
+    records.bytes -= record.charged;
+    record.charged = 0;
+    return false;
   }
-  counter -= bytes;
-  if (counter == 0) counters.erase(owner);
+  record.charged -= removed;
+  records.bytes -= removed;
+  if (record.charged == 0) delete &record;
+  return true;
+}
+
+// Applies a change made outside the record's own scopes, on any thread.
+void changeElsewhere(Record& record, size_t added, size_t removed) {
+  bool counted = true;
+  {
+    auto records = closedRecords().lockExclusive();
+    if (record.closed) {
+      counted = changeClosed(*records, record, added, removed);
+    } else {
+      record.elsewhere.fetch_add(
+          static_cast<int64_t>(added) - static_cast<int64_t>(removed), std::memory_order_relaxed);
+    }
+  }
+  if (!counted) {
+    KJ_LOG(ERROR, "sqliteMemFree would have triggered a detached memoryBytes underflow.");
+  }
+}
+
+// No scope of the record's account runs again. What is still charged to it stays until freed.
+void closeRecord(Record* record) {
+  bool counted;
+  {
+    auto records = closedRecords().lockExclusive();
+    const auto change = record->elsewhere.exchange(0, std::memory_order_relaxed);
+    record->closed = true;
+    records->bytes += record->charged;
+    counted = changeClosed(*records, *record, change > 0 ? static_cast<size_t>(change) : 0,
+        change < 0 ? static_cast<size_t>(-change) : 0);
+  }
+  if (!counted) {
+    KJ_LOG(ERROR, "sqliteMemFree would have triggered a detached memoryBytes underflow.");
+  }
+}
+
+// A block charged to another account keeps it. realloc() keeps the prefix.
+void* reallocateElsewhere(Block* block, size_t requested) {
+  auto* owner = block->owner;
+  const auto oldActual = usableSize(block);
+  auto* replacement = static_cast<Block*>(realloc(block, requested + sizeof(Block)));
+  if (replacement == nullptr) return nullptr;
+  changeElsewhere(*owner, usableSize(replacement), oldActual);
+  return replacement + 1;
 }
 
 }  // namespace
+
+SqliteMemoryAccount::SqliteMemoryAccount(): record(new Record()) {}
+
+SqliteMemoryAccount::~SqliteMemoryAccount() noexcept {
+  closeRecord(record);
+}
+
+size_t SqliteMemoryAccount::bytes() const {
+  const auto total =
+      static_cast<int64_t>(record->charged) + record->elsewhere.load(std::memory_order_relaxed);
+  return total < 0 ? 0 : static_cast<size_t>(total);
+}
+
+void SqliteMemoryAccount::absorb(SqliteProcessMemoryBudget* processBudget,
+    ObjectSqlHeapReservation* objectReservation) noexcept {
+  if (record->elsewhere.load(std::memory_order_relaxed) == 0) return;
+  const auto change = record->elsewhere.exchange(0, std::memory_order_relaxed);
+  auto& memoryBytes = record->charged;
+  auto next = memoryBytes;
+  if (change >= 0) {
+    next += static_cast<size_t>(change);
+  } else if (static_cast<size_t>(-change) <= next) {
+    next -= static_cast<size_t>(-change);
+  } else {
+    KJ_LOG(ERROR, "sqliteMemFree would have triggered a memoryBytes underflow.");
+    next = 0;
+  }
+  if (processBudget != nullptr) {
+    const auto oldCharge = objectReservation != nullptr
+        ? objectReservation->bytes
+        : SqliteProcessMemoryBudget::chargeFor(memoryBytes);
+    const auto newCharge = objectReservation != nullptr
+        ? ObjectSqlHeapReservation::chargeFor(next)
+        : SqliteProcessMemoryBudget::chargeFor(next);
+    if (oldCharge != newCharge) {
+      processBudget->resizeSqliteMemory(oldCharge, newCharge, /*observe=*/true);
+    }
+    if (objectReservation != nullptr) objectReservation->bytes = newCharge;
+  }
+  memoryBytes = next;
+}
+
+void SqliteMemoryAccount::renew() {
+  closeRecord(record);
+  record = new Record();
+}
 
 // Allocates a block charged to the scope, or uncharged without one.
 void* SqliteMemoryScope::allocate(SqliteMemoryScope* scope, size_t requested) noexcept {
@@ -86,7 +198,7 @@ void* SqliteMemoryScope::allocate(SqliteMemoryScope* scope, size_t requested) no
   if (!scope->resize(0, requested)) return nullptr;
   auto* block = allocateBlock(requested);
   if (block != nullptr && scope->resize(requested, usableSize(block))) {
-    block->owner = &scope->memoryBytes;
+    block->owner = scope->account.record;
     return block + 1;
   }
   free(block);
@@ -99,40 +211,17 @@ bool SqliteMemoryScope::release(SqliteMemoryScope* scope, void* ptr) noexcept {
   auto* owner = block->owner;
   const auto bytes = usableSize(block);
   free(block);
-  if (scope != nullptr && owner == &scope->memoryBytes) {
+  if (owner == nullptr) return scope != nullptr;
+  if (scope != nullptr && owner == scope->account.record) {
     scope->resize(bytes, 0);
-    return true;
+  } else {
+    changeElsewhere(*owner, 0, bytes);
   }
-  if (owner != nullptr) {
-    auto counters = detachedCounters().lockExclusive();
-    KJ_IF_SOME(counter, counters->find(owner)) {
-      releaseFrom(*counters, owner, *counter, bytes);
-      return true;
-    }
-  }
-  // Memory of another database is never released from the active scope.
-  return scope != nullptr;
+  return true;
 }
 
-bool SqliteMemoryScope::reallocateDetached(void* ptr, size_t requested, void*& result) noexcept {
-  auto* block = blockOf(ptr);
-  auto* owner = block->owner;
-  if (owner == nullptr) return false;
-  auto counters = detachedCounters().lockExclusive();
-  KJ_IF_SOME(counter, counters->find(owner)) {
-    const auto oldActual = usableSize(block);
-    // realloc() keeps the prefix. The block stays charged to the database that owns it.
-    auto* replacement = static_cast<Block*>(realloc(block, requested + sizeof(Block)));
-    if (replacement == nullptr) {
-      result = nullptr;
-      return true;
-    }
-    *counter += usableSize(replacement);
-    releaseFrom(*counters, owner, *counter, oldActual);
-    result = replacement + 1;
-    return true;
-  }
-  return false;
+void SqliteMemoryScope::absorb() noexcept {
+  account.absorb(processBudget, objectReservation);
 }
 
 void* sqliteMemMalloc(int size) {
@@ -162,11 +251,9 @@ void* sqliteMemRealloc(void* ptr, int newSize) {
   auto* block = blockOf(ptr);
   const auto requested = static_cast<size_t>(newSize);
   const auto oldActual = usableSize(block);
-  if (scope == nullptr || block->owner != &scope->memoryBytes) {
-    void* result;
-    if (SqliteMemoryScope::reallocateDetached(ptr, requested, result)) return result;
-    // The active scope does not own this block. Charge the replacement to the
-    // active scope and release the block from its owner.
+  if (scope == nullptr || block->owner != scope->account.record) {
+    if (block->owner != nullptr) return reallocateElsewhere(block, requested);
+    // An uncharged block moves to the active scope.
     if (scope == nullptr) {
       KJ_LOG(ERROR, "sqliteMemRealloc did not find a valid scope.");
     }
@@ -250,6 +337,7 @@ static const sqlite3_mem_methods kSqliteMemMethods = {
 
 bool SqliteMemoryScope::resize(size_t previous, size_t replacement) noexcept {
   if (previous == replacement) return true;
+  auto& memoryBytes = account.record->charged;
   if (previous > memoryBytes) {
     KJ_LOG(ERROR,
         replacement == 0 ? "sqliteMemFree would have triggered a memoryBytes underflow."
@@ -294,24 +382,30 @@ SqliteMemoryScope::LimitRefusal SqliteMemoryScope::getLimitRefusal() noexcept {
   return threadLocalScope == nullptr ? LimitRefusal::NONE : threadLocalScope->limitRefusal;
 }
 
-SqliteMemoryScope::SqliteMemoryScope(size_t& memoryBytes,
+SqliteMemoryScope::SqliteMemoryScope(SqliteMemoryAccount& account,
     size_t maxMemoryBytes,
     SqliteProcessMemoryBudget* processBudget,
     bool observeProcess,
     ObjectSqlHeapReservation* objectReservation)
-    : memoryBytes(memoryBytes),
+    : account(account),
       maxMemoryBytes(maxMemoryBytes),
       processBudget(processBudget),
       observeProcess(observeProcess),
       objectReservation(objectReservation),
       previous(threadLocalScope) {
-  if (previous == nullptr || &previous->memoryBytes != &memoryBytes) {
+  if (previous == nullptr || &previous->account != &account) {
     threadLocalScope = this;
   }
+  absorb();
 }
 
 SqliteMemoryScope::~SqliteMemoryScope() noexcept(false) {
-  if (threadLocalScope == this) threadLocalScope = previous;
+  absorb();
+  if (threadLocalScope == this) {
+    threadLocalScope = previous;
+    // Its database's memory may have changed while this scope was active.
+    if (previous != nullptr) previous->absorb();
+  }
 }
 
 void installSqliteCustomAllocator() {
@@ -325,8 +419,8 @@ void installSqliteCustomAllocator() {
     // Hack: Explicitly initialize SQLite now with a SqliteMemoryScope to avoid cases that
     // implicitly call sqlite3_initialize() without an active memory scope. sqlite3_initialize() is
     // idempotent per-process (https://sqlite.org/c3ref/initialize.html).
-    static size_t initMemoryBytes = 0;
-    SqliteMemoryScope scope(initMemoryBytes, kj::maxValue);
+    static auto* initMemory = new SqliteMemoryAccount();
+    SqliteMemoryScope scope(*initMemory, kj::maxValue);
     sqlite3_initialize();
     return true;
   }();
@@ -336,16 +430,8 @@ size_t getSqliteProcessMemoryUsed() {
   return static_cast<size_t>(sqlite3_memory_used());
 }
 
-void detachSqliteMemory(kj::Own<size_t> memoryBytes) {
-  if (*memoryBytes == 0) return;
-  auto* key = memoryBytes.get();
-  detachedCounters().lockExclusive()->insert(key, kj::mv(memoryBytes));
-}
-
 size_t getDetachedSqliteMemoryBytes() {
-  size_t total = 0;
-  for (auto& entry: *detachedCounters().lockShared()) total += *entry.value;
-  return total;
+  return closedRecords().lockShared()->bytes;
 }
 
 }  // namespace workerd

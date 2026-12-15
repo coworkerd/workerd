@@ -49,7 +49,7 @@ class DurableSnapshot {
   SqliteMemoryScope memoryScope() const;
   DurableReaders* readers;
   kj::ListLink<DurableSnapshot> link;
-  mutable size_t standaloneBytes = 0;
+  mutable SqliteMemoryAccount standaloneMemory;
   sqlite3* reader = nullptr;
   uint64_t commit;
   uint32_t size, count;

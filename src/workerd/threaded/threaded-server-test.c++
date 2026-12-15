@@ -3891,12 +3891,12 @@ KJ_TEST("SQLite allocations share the copy reservation with V8 and return only t
   ResourceReservation copy(budget, 64, true);
   KJ_REQUIRE(copy.registerPreparation());
   const auto baseline = budget->memoryReserved.load();
-  size_t bytes = 0;
-  SqliteMemoryScope scope(bytes, 4 * MiB, &copy);
+  SqliteMemoryAccount memory;
+  SqliteMemoryScope scope(memory, 4 * MiB, &copy);
   auto* block = sqliteMemMalloc(4096);
   KJ_REQUIRE(block != nullptr);
   KJ_DEFER(sqliteMemFree(block));
-  const auto original = bytes;
+  const auto original = memory.bytes();
   KJ_EXPECT(original >= 4096);
   KJ_EXPECT(budget->memoryReserved.load() == baseline + MiB);
 
@@ -3905,19 +3905,19 @@ KJ_TEST("SQLite allocations share the copy reservation with V8 and return only t
   KJ_REQUIRE(copy.allocateExternal(buffers));
   KJ_EXPECT(sqliteMemRealloc(block, MiB + 4096) == nullptr);
   KJ_EXPECT(SqliteMemoryScope::getLimitRefusal() == SqliteMemoryScope::LimitRefusal::PROCESS);
-  KJ_EXPECT(bytes == original);
+  KJ_EXPECT(memory.bytes() == original);
   KJ_EXPECT(budget->sqliteMemoryReserved.load() == MiB);
   KJ_EXPECT(budget->memoryReserved.load() == budget->memoryMaximum);
   copy.freeExternal(buffers);
   SqliteMemoryScope::clearLimitRefusal();
   KJ_EXPECT(sqliteMemRealloc(block, 4 * MiB + 4096) == nullptr);
   KJ_EXPECT(SqliteMemoryScope::getLimitRefusal() == SqliteMemoryScope::LimitRefusal::DATABASE);
-  KJ_EXPECT(bytes == original);
+  KJ_EXPECT(memory.bytes() == original);
 
   auto* grown = sqliteMemRealloc(block, MiB + 4096);
   KJ_REQUIRE(grown != nullptr);
   block = grown;
-  const auto growth = bytes;
+  const auto growth = memory.bytes();
   KJ_EXPECT(growth >= MiB + 4096);
   KJ_EXPECT(budget->memoryReserved.load() == baseline + 2 * MiB);
   KJ_EXPECT(budget->sqliteMemoryReserved.load() == 2 * MiB);
@@ -3925,12 +3925,12 @@ KJ_TEST("SQLite allocations share the copy reservation with V8 and return only t
   auto* shrunk = sqliteMemRealloc(block, 1024);
   KJ_REQUIRE(shrunk != nullptr);
   block = shrunk;
-  KJ_EXPECT(bytes >= 1024 && bytes < original);
+  KJ_EXPECT(memory.bytes() >= 1024 && memory.bytes() < original);
   KJ_EXPECT(budget->memoryReserved.load() == baseline + MiB);
   KJ_EXPECT(budget->sqliteMemoryReserved.load() == MiB);
   sqliteMemFree(block);
   block = nullptr;
-  KJ_EXPECT(bytes == 0);
+  KJ_EXPECT(memory.bytes() == 0);
   KJ_EXPECT(budget->sqliteMemoryReserved.load() == 0);
   KJ_EXPECT(budget->memoryReserved.load() == baseline);
 }

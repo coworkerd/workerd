@@ -35,6 +35,41 @@ struct ObjectSqlHeapReservation {
   size_t bytes = 0;
 };
 
+// The SQLite memory charged to one database.
+//
+// A change made outside the account's own scopes (a block of this database reallocated or freed
+// while another database's scope is active, or with no scope) is recorded at once and folded into
+// the account's counter and process charge by its next scope. When the account is destroyed, the
+// memory SQLite still holds for it (for example after a deferred close) stays charged to it until
+// SQLite frees it.
+class SqliteMemoryAccount {
+ public:
+  SqliteMemoryAccount();
+  ~SqliteMemoryAccount() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(SqliteMemoryAccount);
+
+  // Bytes charged to this account.
+  size_t bytes() const;
+
+  // Folds changes made outside the account's scopes into its counter and the process charge.
+  // Changes that already happened cannot be refused.
+  void absorb(SqliteProcessMemoryBudget* processBudget,
+      ObjectSqlHeapReservation* objectReservation) noexcept;
+
+  // After SQLite closed the connection and its process charge was returned, memory SQLite still
+  // holds stays charged to what the account counted so far until SQLite frees it, and the account
+  // counts from zero again.
+  void renew();
+
+  // Defined with the allocator. Blocks point at the record they were charged to.
+  struct Record;
+
+ private:
+  Record* record;
+  friend class SqliteMemoryScope;
+  friend void* sqliteMemRealloc(void*, int);
+};
+
 // This module implements per-database SQLite memory metering.
 //
 // SQLite uses a single process-wide memory allocator, but we want to account allocations against
@@ -44,26 +79,24 @@ struct ObjectSqlHeapReservation {
 // 1. Installing a custom sqlite3_mem_methods that wraps the system allocator.
 //
 // 2. SqliteDatabase wraps every sqlite3_* entry point that may allocate or deallocate memory with
-//    a stack-allocated SqliteMemoryScope. The scope points at a size_t byte counter owned by
+//    a stack-allocated SqliteMemoryScope. The scope points at the SqliteMemoryAccount owned by
 //    SqliteDatabase to meter memory allocations.
 //
 // 3. When a SqliteMemoryScope is active on the current thread, we count each memory allocation
-//    against the byte counter and enforce the per-database hard limit by returning nullptr, signalling
+//    against the account and enforce the per-database hard limit by returning nullptr, signalling
 //    SQLite to throw a SQLITE_NOMEM exception.
 //
-// 4. Each allocation records the counter it was charged to. Freeing it releases the memory from
-//    that counter, whichever scope is active then; memory of another database is never released
-//    from the active scope.
+// 4. Each allocation records the account it was charged to. Memory is charged and released to the
+//    database that owns it: reallocating or freeing a block changes the account recorded in it,
+//    whichever scope is active then, and never the account of the active scope instead.
 //
 // Scopes for the same database share its limits and refusal state. Each
-// database owns its own memory counter, process budget and reservation.
+// database owns its own memory account, process budget and reservation.
 class SqliteMemoryScope {
  public:
-  // memoryBytes: the per-database byte counter owned by SqliteDatabase for its lifetime.
+  // account: the per-database memory account owned by SqliteDatabase for its lifetime.
   // maxMemoryBytes: the per-database cap from WorkerLimits::sqliteMaxMemoryMb.
-  //
-  // The address of memoryBytes identifies the database.
-  explicit SqliteMemoryScope(size_t& memoryBytes,
+  explicit SqliteMemoryScope(SqliteMemoryAccount& account,
       size_t maxMemoryBytes,
       SqliteProcessMemoryBudget* processBudget = nullptr,
       bool observeProcess = false,
@@ -81,19 +114,18 @@ class SqliteMemoryScope {
 
  private:
   // These are accessed by the allocator functions via threadLocalScope.
-  size_t& memoryBytes;
+  SqliteMemoryAccount& account;
   const size_t maxMemoryBytes;
   LimitRefusal limitRefusal = LimitRefusal::NONE;
   SqliteProcessMemoryBudget* const processBudget;
   const bool observeProcess;
   ObjectSqlHeapReservation* const objectReservation;
   bool resize(size_t previous, size_t replacement) noexcept;
+  void absorb() noexcept;
   static void* allocate(SqliteMemoryScope* scope, size_t requested) noexcept;
-  // Frees a block and releases it from its owner. Returns false if no counter took the release
-  // and no scope is active.
+  // Frees a block and releases it from the account it was charged to. Returns false if the block
+  // was charged to no account and no scope is active.
   static bool release(SqliteMemoryScope* scope, void* ptr) noexcept;
-  // Returns false if the block's owner is not a database whose close was deferred.
-  static bool reallocateDetached(void* ptr, size_t requested, void*& result) noexcept;
 
   SqliteMemoryScope* const previous;
   static thread_local SqliteMemoryScope* threadLocalScope;
@@ -119,13 +151,8 @@ void installSqliteCustomAllocator();
 // what SQLite's process-wide hard heap limit (`sqliteMaxMemoryPerProcessBytes`) applies to.
 size_t getSqliteProcessMemoryUsed();
 
-// SQLite defers the close of a connection that still has dependent handles and frees its memory
-// when the last of them goes. A database whose close was deferred hands its counter over here, so
-// that memory is still released from the database that owns it. The counter is dropped once the
-// memory charged to it has been freed.
-void detachSqliteMemory(kj::Own<size_t> memoryBytes);
-
-// Bytes still charged to databases whose close was deferred.
+// Bytes still charged to accounts that were destroyed or renewed, for example databases whose close
+// SQLite deferred.
 size_t getDetachedSqliteMemoryBytes();
 
 }  // namespace workerd
