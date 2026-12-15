@@ -1,7 +1,7 @@
 # Persistent SQLite on the threaded WAL connection
 
 One child generation shares one inherited socket across its Homes, objects
-and facets. The child and the node must both speak revision 2 in HELLO and
+and facets. The child and the node must both speak revision 3 in HELLO and
 READY. Failure to negotiate leaves the generation unavailable. This private
 connection does not define the storage or peer formats.
 
@@ -15,7 +15,7 @@ u16 byte count followed by that many bytes.
 | Node reply | Type 9, same request, binding and action, status u8, result |
 | Child abandons an incomplete open | Type 13, binding u64 |
 
-Types are one byte. Each request has a fresh id. Each database selection
+Types are one byte. Each request or notification has a fresh id. Each database selection
 has a fresh binding. The binding remains the same through admission,
 settlement and checkpointing. It is distinct from the shipper open id and
 from SQLite's attempt. All ids expire with the connection. A reply with
@@ -30,11 +30,10 @@ bytes. The node must retain its original ledger across connection loss.
 | 3 VERIFIED | Empty |
 | 4 ATTACH | Shipper open id u64, frame count u32, 32-byte WAL header only when the count is nonzero |
 | 5 PROPOSE | SQLite open and sequence as u64, page size, previous page count, final page count, first frame and frame count as u32 |
-| 6 LIVE | Same SQLite open and sequence |
-| 7 COMMITTED | Same SQLite open and sequence |
-| 8 ROLLED_BACK | Same SQLite open and sequence |
-| 9 RECOVERY_REQUIRED | Same SQLite open and sequence |
-| 10 RECORD | Shipper open and commit as u64, page size and frame count as u32, 16 bytes of salts and rolling checksums from the last frame, all zero for a backfilled base |
+| 6 COMMITTED | Same SQLite open and sequence |
+| 7 ROLLED_BACK | Same SQLite open and sequence |
+| 8 RECOVERY_REQUIRED | Same SQLite open and sequence |
+| 9 RECORD | Shipper open and commit as u64, page size and frame count as u32, 16 bytes of salts and rolling checksums from the last frame, all zero for a backfilled base |
 
 The node resolves SELECT against its registered route and chooses the
 database number, term and image. Neither side sends a filesystem path.
@@ -67,9 +66,13 @@ synchronous hook is waiting. The connection thread continues to route
 responses. An unsuccessful open after selection sends ABANDON. A bound
 writer retains the existing CLOSED ordering after a confirmed SQLite close.
 
-PROPOSE reserves a single attempt. LIVE checks the same grant immediately
-before publication. A refusal or loss of the reply prevents publication.
-A granted attempt has one settlement. A lost settlement cannot justify
+SQLite checks its local limit and calls PROPOSE just before publication.
+In one turn on the durable log loop, the node reserves this attempt, checks
+the live grant and replies. A refusal or loss of the only reply prevents
+publication. A granted attempt has exactly one settlement. Actions 6–8
+are one-way notifications. They precede any FRAMES on the same FIFO.
+The control traffic per commit is a 58-byte proposal, a 23-byte reply and
+a 38-byte settlement including length prefixes. A lost settlement cannot justify
 refunding the reservation. Retire the writer and reconcile under exclusive
 recovery. COMMITTED transfers the charge to the log. The ordinary FRAMES
 and ACK exchange still controls client confirmation.

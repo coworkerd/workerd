@@ -841,36 +841,40 @@ class WriterBinding {
    public:
     Hold(std::shared_ptr<WriterBinding> binding, const SqliteDatabase::WalProposal& proposal)
         : binding(std::move(binding)),
-          attempt(proposal.attempt) {}
-
-    void propose(const SqliteDatabase::WalProposal& proposal) {
-      Writer w;
-      identify(w);
-      w.u32(proposal.pageSize);
-      w.u32(proposal.previousPageCount);
-      w.u32(proposal.finalPageCount);
-      w.u32(proposal.firstFrame);
-      w.u32(proposal.frameCount);
-      binding->confirm(BindingAction::PROPOSE, w);
-    }
+          attempt(proposal.attempt),
+          fields{proposal.pageSize, proposal.previousPageCount, proposal.finalPageCount,
+            proposal.firstFrame, proposal.frameCount} {}
 
     void checkLive() override {
+      // SQLite has checked its local limit and has not yet made a
+      // commit marker replayable. Reserve and check the grant together.
       Writer w;
       identify(w);
-      binding->confirm(BindingAction::LIVE, w);
+      for (auto value: fields) w.u32(value);
+      binding->confirm(BindingAction::PROPOSE, w);
+      granted = true;
     }
 
     void settle(SqliteDatabase::WalOutcome outcome) noexcept override {
+      if (!granted) return;
       // An uncertain transfer stays on the original node ledger. Never
       // manufacture a rollback after a successful local publication.
       if (kj::runCatchingExceptions([&] {
-        Writer w;
-        identify(w);
+        // Queue before FRAMES on the same FIFO. No second round trip
+        // while the writer holds the Home thread inside SQLite.
         using Outcome = SqliteDatabase::WalOutcome;
-        binding->confirm(outcome == Outcome::COMMITTED ? BindingAction::COMMITTED
-                : outcome == Outcome::ROLLED_BACK      ? BindingAction::ROLLED_BACK
-                                                       : BindingAction::RECOVERY_REQUIRED,
-            w);
+        auto action = outcome == Outcome::COMMITTED ? BindingAction::COMMITTED
+            : outcome == Outcome::ROLLED_BACK      ? BindingAction::ROLLED_BACK
+                                                    : BindingAction::RECOVERY_REQUIRED;
+        Writer w;
+        w.u8(MSG_BINDING);
+        w.u64(binding->id);
+        w.u8(static_cast<uint8_t>(action));
+        identify(w);
+        auto& shared = *binding->shared;
+        auto request = ++shared.nextId;
+        KJ_REQUIRE(request && shared.negotiated() &&
+            shared.post({.bytes = w.finish(request), .openId = binding->id}, true));
       }) != kj::none)
         binding->shared->stop();
     }
@@ -878,6 +882,8 @@ class WriterBinding {
    private:
     std::shared_ptr<WriterBinding> binding;
     SqliteDatabase::WalAttempt attempt;
+    std::array<uint32_t, 5> fields;
+    bool granted = false;
 
     void identify(Writer& w) {
       w.u64(attempt.open);
@@ -956,7 +962,6 @@ ThreadedWalLog::PreparedOpen::Writer ThreadedWalLog::PreparedOpen::open(
   database->setWalAdmission(kj::mv(selection.identity),
       [binding](const SqliteDatabase::WalProposal& proposal) -> SqliteDatabase::WalDecision {
     auto hold = kj::heap<WriterBinding::Hold>(binding, proposal);
-    hold->propose(proposal);
     return {proposal.attempt, kj::Own<SqliteDatabase::WalReservation>(kj::mv(hold))};
   });
   auto recorder = [&]() -> kj::Function<void(const DurablePosition&)> {

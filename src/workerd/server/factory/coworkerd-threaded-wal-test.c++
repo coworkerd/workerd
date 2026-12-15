@@ -435,10 +435,10 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   Session session(shared, *link.child, 7);
   auto running = session.run().eagerlyEvaluate(nullptr);
   auto hello = link.receive();
-  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 2);
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 3);
   Writer reply;
   reply.u8(MSG_READY);
-  reply.u32(1);
+  reply.u32(2);
   reply.u64(7);
   link.reply(reply.finish());
   KJ_EXPECT_THROW_MESSAGE("WAL binding version mismatch", link.wait(kj::mv(running)));
@@ -581,22 +581,16 @@ void runBinding(BindingCase test) {
       getLe32(offer.begin() + 38) == (point.through ? 2 : 1) &&
       getLe32(offer.begin() + 42) == (point.through ? 3 : 2) &&
       getLe32(offer.begin() + 46) == point.frames + 1 && getLe32(offer.begin() + 50) == 2);
-  answer(Action::PROPOSE);
-  auto same = [&](Action action) {
-    auto input = request(action);
-    KJ_REQUIRE(input.size() == 34 && input.slice(18) == offer.slice(18, 34));
-  };
-  same(Action::LIVE);
   if (test == BindingCase::DISCONNECT) {
     link.node = nullptr;
   } else if (test == BindingCase::REFUSE) {
-    answer(Action::LIVE, ACK_QUOTA);
-    same(Action::ROLLED_BACK);
-    answer(Action::ROLLED_BACK);
+    answer(Action::PROPOSE, ACK_QUOTA);
   } else {
-    answer(Action::LIVE);
-    same(Action::COMMITTED);
-    answer(Action::COMMITTED);
+    answer(Action::PROPOSE);
+    auto settlement = request(Action::COMMITTED);
+    KJ_REQUIRE(settlement.size() == 34 && settlement.slice(18) == offer.slice(18, 34));
+    // Deliberately send no reply. SQLite must return and the shipper
+    // must deliver the corresponding commit on the same connection.
     auto frames = link.receive(MSG_FRAMES, openId);
     KJ_REQUIRE(frames.size() > 17);
     link.ack(getLe64(frames.begin() + 9));

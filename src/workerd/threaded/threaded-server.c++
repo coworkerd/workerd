@@ -13113,7 +13113,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
               (server.durableStorage ? "\r\nX-Coworkerd-Threaded-Protocol: 3"
                                      : "\r\nX-Coworkerd-Threaded-Protocol: 5") +
               (server.durableLog
-                      ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 2"
+                      ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 3"
                       : server.durableStorage ? "\r\nX-Coworkerd-Threaded-Role: durable-test" : "") +
               "\r\nX-Coworkerd-Execution-Session-Protocol: " +
               std::to_string(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) +

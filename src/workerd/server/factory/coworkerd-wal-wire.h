@@ -60,12 +60,12 @@ constexpr uint8_t MSG_HELLO = 1, MSG_FRAMES = 2, MSG_OPEN = 3, MSG_CHECKPOINT = 
 // From the replicator.
 constexpr uint8_t MSG_ACK = 1, MSG_SEALED = 2, MSG_BREAK = 3, MSG_CHECKPOINT_ASKED = 4;
 constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_FOR_CODE_UPDATE = 8;
-// Revision 2 requires a node binding before any persistent SQLite open.
+// Revision 3 requires a node binding before any persistent SQLite open.
 // These messages share the generation-scoped connection with MSG_FRAMES.
-constexpr uint32_t THREADED_WAL_REVISION = 2;
+constexpr uint32_t THREADED_WAL_REVISION = 3;
 constexpr uint8_t MSG_BINDING = 12, MSG_ABANDON = 13, MSG_BINDING_REPLY = 9;
 enum class BindingAction: uint8_t {
-  SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, LIVE, COMMITTED, ROLLED_BACK,
+  SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, COMMITTED, ROLLED_BACK,
   RECOVERY_REQUIRED, RECORD
 };
 // An ACK's status. A refusal carries the code the caller sees: the node could not make the write durable, the
