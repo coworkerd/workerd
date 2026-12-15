@@ -463,12 +463,8 @@ KJ_TEST("Read-only database picks up on changes from mutable database (in-memory
 }
 
 KJ_TEST("Read-only database picks up on changes from mutable database (on-disk)") {
-#if !_WIN32
-  // doReadOnlyUpdateTest triggers the subsequent error in our memory metering because it creates
-  // two databases in the same thread. This will not happen in production. The on-disk test variant
-  // is impacted because it uses SQLite's native OS VFS, which can enable shared memory.
-  KJ_EXPECT_LOG(ERROR, "sqliteMemFree would have triggered a memoryBytes underflow.");
-#endif
+  // On disk, SQLite's native OS VFS keeps state shared by both connections to the file. Memory
+  // one database allocated and the other frees is released from the database that allocated it.
   TempDirOnDisk dir;
   doReadOnlyUpdateTest(*dir);
 }
@@ -2105,49 +2101,49 @@ KJ_TEST("SQLite charges simultaneous file-backed sorters until their files close
 KJ_TEST("SQLite realloc accepts the exact growth and returns credit on shrink and free") {
   static constexpr int small = 1024;
   static constexpr int large = 4096;
-  size_t used = 0;
+  SqliteMemoryAccount memory;
   size_t largeCharge;
   {
-    SqliteMemoryScope scope(used, kj::maxValue);
+    SqliteMemoryScope scope(memory, kj::maxValue);
     auto* block = sqliteMemMalloc(large);
     KJ_ASSERT(block != nullptr);
-    largeCharge = used;
+    largeCharge = memory.bytes();
     sqliteMemFree(block);
-    KJ_EXPECT(used == 0);
+    KJ_EXPECT(memory.bytes() == 0);
   }
 
   for (size_t cap: {largeCharge - 1, largeCharge}) {
-    SqliteMemoryScope scope(used, cap);
+    SqliteMemoryScope scope(memory, cap);
     auto* block = static_cast<char*>(sqliteMemMalloc(small));
     KJ_ASSERT(block != nullptr);
-    const size_t smallCharge = used;
+    const size_t smallCharge = memory.bytes();
     block[0] = 'a';
     block[small - 1] = 'z';
     KJ_EXPECT(sqliteMemMalloc(large) == nullptr);
-    KJ_EXPECT(used == smallCharge);
+    KJ_EXPECT(memory.bytes() == smallCharge);
     SqliteMemoryScope::clearLimitRefusal();
 
     auto* grown = static_cast<char*>(sqliteMemRealloc(block, large));
     if (cap < largeCharge) {
       KJ_EXPECT(grown == nullptr);
       KJ_EXPECT(SqliteMemoryScope::wasLimitRefused());
-      KJ_EXPECT(used == smallCharge);
+      KJ_EXPECT(memory.bytes() == smallCharge);
       KJ_EXPECT(block[0] == 'a' && block[small - 1] == 'z');
       sqliteMemFree(block);
     } else {
       KJ_ASSERT(grown != nullptr);
       KJ_EXPECT(!SqliteMemoryScope::wasLimitRefused());
-      KJ_EXPECT(used == cap);
+      KJ_EXPECT(memory.bytes() == cap);
       KJ_EXPECT(grown[0] == 'a' && grown[small - 1] == 'z');
       auto* shrunk = sqliteMemRealloc(grown, small);
       KJ_ASSERT(shrunk != nullptr);
-      KJ_EXPECT(used == smallCharge);
+      KJ_EXPECT(memory.bytes() == smallCharge);
       sqliteMemFree(shrunk);
       auto* exact = sqliteMemMalloc(large);
       KJ_ASSERT(exact != nullptr);
       sqliteMemFree(exact);
     }
-    KJ_EXPECT(used == 0);
+    KJ_EXPECT(memory.bytes() == 0);
   }
 }
 
@@ -2178,6 +2174,152 @@ KJ_TEST("SQLite memory metering enforces SQLITE_NOMEM when limit is exceeded") {
   SqliteDatabase db(
       vfs, kj::Path({"foo"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY, kTestMemoryLimit);
   KJ_EXPECT_THROW_MESSAGE("out of memory: SQLITE_NOMEM", db.run("SELECT hex(zeroblob(65536))"));
+}
+
+KJ_TEST("SQLite memory freed after a deferred close is released from the database that owns it") {
+  constexpr size_t limit = 4 * 1024 * 1024;
+  constexpr auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase other(vfs, kj::Path({"other"}), mode, limit);
+  other.run("CREATE TABLE t(x)");
+  auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"closed"}), mode, limit);
+  db->run("CREATE TABLE t(x)");
+  db->run("INSERT INTO t VALUES (zeroblob(100000))");
+  // An untracked cursor keeps the close of its database deferred.
+  sqlite3_stmt* cursor = nullptr;
+  KJ_DEFER(sqlite3_finalize(cursor));
+  db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+    KJ_REQUIRE(sqlite3_prepare_v2(*db, "SELECT x FROM t", -1, &cursor, nullptr) == SQLITE_OK);
+    KJ_REQUIRE(sqlite3_step(cursor) == SQLITE_ROW);
+  });
+  const auto detached = getDetachedSqliteMemoryBytes();
+  {
+    KJ_EXPECT_LOG(ERROR, "sqlite database destroyed while dependent objects still exist");
+    db = nullptr;
+  }
+  // The memory SQLite still holds stays charged to the closed database.
+  KJ_EXPECT(getDetachedSqliteMemoryBytes() > detached);
+
+  const auto otherCharge = other.getSqliteMemoryBytes();
+  other.executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+    KJ_EXPECT(sqlite3_finalize(cursor) == SQLITE_OK);
+    cursor = nullptr;
+  });
+  // Freeing it releases it from the closed database, not from the database
+  // whose scope is active.
+  KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
+  KJ_EXPECT(getDetachedSqliteMemoryBytes() == detached);
+  KJ_EXPECT(other.run("SELECT count(*) FROM t").getInt(0) == 0);
+}
+
+// Runs a function from inside the handler of one expected log line.
+class OnLog final: public kj::ExceptionCallback {
+ public:
+  OnLog(kj::StringPtr substring, kj::Function<void()> action)
+      : substring(substring),
+        action(kj::mv(action)) {}
+  void logMessage(kj::LogSeverity severity,
+      const char* file,
+      int line,
+      int contextDepth,
+      kj::String&& text) override {
+    if (severity == kj::LogSeverity::ERROR && text.contains(substring)) {
+      ++seen;
+      action();
+      return;
+    }
+    ExceptionCallback::logMessage(severity, file, line, contextDepth, kj::mv(text));
+  }
+  size_t seen = 0;
+
+ private:
+  kj::StringPtr substring;
+  kj::Function<void()> action;
+};
+
+KJ_TEST(
+    "SQLite memory is charged and released to the database that owns it across a deferred close") {
+  constexpr size_t limit = 4 * 1024 * 1024;
+  constexpr auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase other(vfs, kj::Path({"other"}), mode, limit);
+  other.run("CREATE TABLE t(x)");
+  auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"closing"}), mode, limit);
+  db->run("CREATE TABLE t(x)");
+  db->run("INSERT INTO t VALUES (zeroblob(100000))");
+  sqlite3_stmt* cursor = nullptr;
+  KJ_DEFER(sqlite3_finalize(cursor));
+  db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+    KJ_REQUIRE(sqlite3_prepare_v2(*db, "SELECT x FROM t", -1, &cursor, nullptr) == SQLITE_OK);
+    KJ_REQUIRE(sqlite3_step(cursor) == SQLITE_ROW);
+  });
+  const auto detached = getDetachedSqliteMemoryBytes();
+  const auto otherCharge = other.getSqliteMemoryBytes();
+  {
+    OnLog onLog("sqlite database destroyed while dependent objects still exist", [&] {
+      other.executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+        KJ_EXPECT(sqlite3_finalize(cursor) == SQLITE_OK);
+        cursor = nullptr;
+      });
+      KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
+    });
+    db = nullptr;
+    KJ_EXPECT(onLog.seen == 1);
+  }
+  KJ_EXPECT(getDetachedSqliteMemoryBytes() == detached);
+  KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
+}
+
+// One process charge shared by several databases.
+class SharedSqliteBudget final: public SqliteProcessMemoryBudget {
+ public:
+  size_t held = 0;
+  bool resizeSqliteMemory(size_t oldCharge, size_t newCharge, bool) noexcept override {
+    if (newCharge >= oldCharge) {
+      held += newCharge - oldCharge;
+    } else {
+      held -= kj::min(held, oldCharge - newCharge);
+    }
+    return true;
+  }
+};
+
+KJ_TEST("A closing database returns the SQLite memory charge it holds exactly once") {
+  constexpr auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  auto budget = std::make_shared<SharedSqliteBudget>();
+  SqliteDatabase other(vfs, kj::Path({"other"}), mode, kj::maxValue, kj::maxValue,
+      SqliteObserver::DEFAULT, kj::none, budget);
+  other.run("CREATE TABLE t(x)");
+  const auto otherHeld = budget->held;
+  const auto otherCharge = other.getSqliteMemoryBytes();
+  KJ_ASSERT(otherHeld > 0);
+  void* block = nullptr;
+  KJ_DEFER(sqlite3_free(block));
+  {
+    auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"closing"}), mode, kj::maxValue, kj::maxValue,
+        SqliteObserver::DEFAULT, kj::none, budget);
+    db->run("CREATE TABLE t(x)");
+    db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+      block = sqlite3_malloc(256 * 1024);
+      KJ_REQUIRE(block != nullptr);
+    });
+    KJ_EXPECT(budget->held > otherHeld);
+    OnLog onLog("SQLite heap charge remained after closing the database", [&] {
+      other.executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+        sqlite3_free(block);
+        block = nullptr;
+      });
+    });
+    db = nullptr;
+    KJ_EXPECT(onLog.seen == 1);
+  }
+  KJ_EXPECT(block == nullptr);
+  KJ_EXPECT(budget->held == otherHeld);
+  KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
 }
 
 KJ_TEST("SQLite local heap refusal rolls back a platform write on the same connection") {

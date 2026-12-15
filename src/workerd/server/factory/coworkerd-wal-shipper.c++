@@ -269,7 +269,7 @@ DurableLogShipper::DurableLogShipper(const kj::Directory& directory,
       timer(timer),
       channel(channel) {
   // A prepared position may predate a failed publication on this path.
-  // Check before installing a hook whose context belongs to this object.
+  // Check before configuring the database for shipping.
   SqliteDatabase::checkWalFence(directory, this->walPath);
   configure(db);
   // The files of an earlier instance of this object may still hold a WAL: its frames went to the replicator then,
@@ -296,6 +296,9 @@ DurableLogShipper::DurableLogShipper(const kj::Directory& directory,
     channel.unregisterShipper(*this);
     throw;
   }
+  // Only a constructed shipper clears its hook again. Install the hook,
+  // whose context is this object, once nothing here can fail.
+  db.setWalHook(&DurableLogShipper::walHook, this);
 }
 
 DurableLogShipper::~DurableLogShipper() noexcept(false) {
@@ -309,8 +312,17 @@ DurableLogShipper::~DurableLogShipper() noexcept(false) {
   // The database's size as this instance leaves it: a small object may never checkpoint, and the node needs its
   // size for the tenant's storage and for the object's own limit.
   w.u64(databaseBytes());
-  if (deferredClose != nullptr) *deferredClose = w.finish(openId);
-  else channel.send(openId, w.finish(openId));
+  auto message = w.finish(openId);
+  if (deferredClose != nullptr) {
+    *deferredClose = kj::mv(message);
+    return;
+  }
+  // The database can still have dependent handles that write to its files.
+  // Report the close only once SQLite confirms it.
+  db->afterClose([&channel = channel, openId = openId, message = kj::mv(message)](
+                     SqliteDatabase::CloseOutcome outcome) mutable {
+    if (outcome == SqliteDatabase::CloseOutcome::CONFIRMED) channel.send(openId, kj::mv(message));
+  });
 }
 
 void DurableLogShipper::DeferredClose::send() {
@@ -326,6 +338,8 @@ void DurableLogShipper::reportAfterDatabaseClose(DeferredClose& report) {
 
 void DurableLogShipper::configure(SqliteDatabase& database) {
   db = &database;
+  // Direct opens and resets also need a WAL pager before installing the fence.
+  database.run("PRAGMA journal_mode=WAL;");
   sqlite3* handle = database;
   // No checkpoint but the ones below: not after a commit, and not when the last connection closes -- the WAL must
   // keep every frame that has not been handed on.
@@ -341,11 +355,11 @@ void DurableLogShipper::configure(SqliteDatabase& database) {
   // Each hook supplies the end frame of one published transaction.
   // The file can also contain uncommitted or uncertain frames.
   database.enableWalFence();
-  database.setWalHook(&DurableLogShipper::walHook, this);
 }
 
 void DurableLogShipper::afterReset(SqliteDatabase& database) {
   configure(database);
+  database.setWalHook(&DurableLogShipper::walHook, this);
   walFile = kj::none;
   haveHeader = false;
   headerSent = false;

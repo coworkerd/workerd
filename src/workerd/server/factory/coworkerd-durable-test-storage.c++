@@ -121,7 +121,6 @@ kj::Own<DurableLogShipper> DurableStorage::ship(kj::StringPtr uniqueKey,
   });
   auto wal = databasePath(uniqueKey, name.storageId, name.facetId, "-wal"_kj);
   auto image = databasePath(uniqueKey, name.storageId, name.facetId);
-  database.run("PRAGMA journal_mode=WAL;");
   auto shipper = kj::heap<DurableLogShipper>(*directory, kj::mv(wal), kj::mv(image),
       kj::mv(name), database, timer, channel, kj::mv(position), localOpenStartedNs);
   shipper->reportAfterDatabaseClose(pending);

@@ -57,7 +57,7 @@ void DurableReaders::close() noexcept {
 SqliteMemoryScope DurableSnapshot::memoryScope() const {
   if (readers != nullptr && readers->account != nullptr)
     return readers->account->enterMemoryScope();
-  return SqliteMemoryScope(standaloneBytes, kj::maxValue);
+  return SqliteMemoryScope(standaloneMemory, kj::maxValue);
 }
 
 DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through, DurableReaders* readers)

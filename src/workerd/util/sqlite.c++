@@ -728,6 +728,7 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
       path(kj::mv(path)),
       readOnly(maybeMode == kj::none),
       sqliteObserver(sqliteObserver),
+      sqliteMemory(sqliteMaxMemoryBytes),
       processMemoryBudget(std::move(processMemoryBudget)),
       sqliteMaxMemoryBytes(sqliteMaxMemoryBytes),
       sqliteMaxMemoryPerProcessBytes(sqliteMaxMemoryPerProcessBytes),
@@ -803,6 +804,11 @@ struct SqliteDatabase::WalAdmission {
     }
   }
 };
+
+// A commit hook that turns every commit into a rollback.
+static int refuseCommit(void*) {
+  return 1;
+}
 
 kj::Path SqliteDatabase::walFencePath(const kj::Path& wal) {
   return wal.parent().append(kj::str(wal.basename()[0], "-pending"));
@@ -1007,21 +1013,31 @@ SqliteDatabase::~SqliteDatabase() noexcept(false) {
   int err = SQLITE_OK;
   KJ_IF_SOME(db, maybeDb) {
     if (getWalTransactionLimit() != nullptr || processMemoryBudget != nullptr ||
-        walFence.get() != nullptr) {
-      // Finalize tracked statements while the VFS and its budgets are live.
+        hasWalAdmission()) {
+      // The VFS, budgets and admission callbacks require synchronous teardown.
       close();
     } else {
       auto memoryScope = enterMemoryScope();
+      // Shipping alone installs a fence. Keep its close precautions, but an
+      // untracked statement must leave the shipper's close unconfirmed.
+      if (walFence.get() != nullptr) {
+        // Nothing reports a commit once teardown starts. A raw cursor
+        // finalized from here on rolls back before SQLite calls the fence.
+        sqlite3_commit_hook(&db, &refuseCommit, nullptr);
+        prepareForClose(db);
+      }
       sqlite3_progress_handler(&db, 0, nullptr, nullptr);
       err = sqlite3_close(&db);
       if (err != SQLITE_OK) outcome = CloseOutcome::UNCONFIRMED;
       if (err == SQLITE_BUSY) {
         KJ_LOG(ERROR, "sqlite database destroyed while dependent objects still exist");
+        // SQLite frees the connection when its last dependent handle goes. The
+        // memory it frees then is released from this database's account.
         err = sqlite3_close_v2(&db);
       }
     }
   }
-  KJ_IF_SOME(callback, afterCloseCallback) callback(outcome);
+  for (auto& callback: afterCloseCallbacks) callback(outcome);
   KJ_DTOR_REQUIRE(err == SQLITE_OK, sqlite3_errstr(err));
 }
 
@@ -1036,7 +1052,7 @@ SqliteMemoryScope SqliteDatabase::enterMemoryScope() {
   const bool observeProcess = limit == nullptr ? objectSqlRefusal == nullptr : !limit->isActive();
   const auto maximum =
       hasObjectSqlBudget() && observeProcess ? size_t(kj::maxValue) : sqliteMaxMemoryBytes;
-  return SqliteMemoryScope(sqliteMemoryBytes, maximum, processMemoryBudget.get(), observeProcess,
+  return SqliteMemoryScope(sqliteMemory, maximum, processMemoryBudget.get(), observeProcess,
       hasObjectSqlBudget() ? &objectSqlHeapReservation : nullptr);
 }
 
@@ -1119,15 +1135,17 @@ void SqliteDatabase::requireObjectSqlTransaction() {
 
 void SqliteDatabase::releaseProcessMemoryAfterClose() noexcept {
   if (processMemoryBudget == nullptr) return;
-  const auto charge = hasObjectSqlBudget()
-      ? objectSqlHeapReservation.bytes
-      : SqliteProcessMemoryBudget::chargeFor(sqliteMemoryBytes);
-  if (charge == 0 && sqliteMemoryBytes == 0) return;
-  KJ_LOG(
-      ERROR, "SQLite heap charge remained after closing the database", sqliteMemoryBytes, charge);
-  processMemoryBudget->resizeSqliteMemory(charge, 0, /*observe=*/true);
-  sqliteMemoryBytes = 0;
+  auto* reservation = hasObjectSqlBudget() ? &objectSqlHeapReservation : nullptr;
+  sqliteMemory.absorb(processMemoryBudget.get(), reservation);
+  const auto bytes = sqliteMemory.bytes();
+  const auto charge =
+      reservation != nullptr ? reservation->bytes : SqliteProcessMemoryBudget::chargeFor(bytes);
+  if (charge == 0 && bytes == 0) return;
+  // The charge is settled before anything else can run, so it is returned once.
   objectSqlHeapReservation.bytes = 0;
+  sqliteMemory.renew();
+  processMemoryBudget->resizeSqliteMemory(charge, 0, /*observe=*/true);
+  KJ_LOG(ERROR, "SQLite heap charge remained after closing the database", bytes, charge);
 }
 
 bool SqliteDatabase::observedCriticalError() {
@@ -1144,6 +1162,11 @@ void SqliteDatabase::setWalHook(WalHook callback, void* context) {
       ? maybeDb.map([](sqlite3& handle) { return &handle; }).orDefault(nullptr)
       : static_cast<sqlite3*>(*this);
   if (db == nullptr) return;
+  if (walFence.get() != nullptr) {
+    // Each fenced commit is reported through the WAL hook. Without one, a
+    // commit would reach the WAL unreported, so it rolls back instead.
+    sqlite3_commit_hook(db, callback == nullptr ? &refuseCommit : nullptr, nullptr);
+  }
   if (getWalTransactionLimit() == nullptr) {
     sqlite3_wal_hook(db, callback, context);
     return;
@@ -1166,7 +1189,7 @@ void SqliteDatabase::rollbackWalTransaction() {
   // A failed statement may have left little headroom. Account for cleanup
   // allocations while allowing the trusted rollback to finish. The platform
   // transaction calls this after leaving the failed SQLite call's memory scope.
-  SqliteMemoryScope memoryScope(sqliteMemoryBytes, kj::maxValue, processMemoryBudget.get(),
+  SqliteMemoryScope memoryScope(sqliteMemory, kj::maxValue, processMemoryBudget.get(),
       /*observeProcess=*/true, hasObjectSqlBudget() ? &objectSqlHeapReservation : nullptr);
   if (!sqlite3_get_autocommit(*this)) {
     run("ROLLBACK TRANSACTION");
@@ -1180,7 +1203,7 @@ void SqliteDatabase::releaseCachedMemory() {
   auto memoryScope = enterMemoryScope();
   sqlite3_db_release_memory(*this);
   if (hasObjectSqlBudget()) {
-    const auto charge = ObjectSqlHeapReservation::chargeFor(sqliteMemoryBytes);
+    const auto charge = ObjectSqlHeapReservation::chargeFor(sqliteMemory.bytes());
     if (charge != objectSqlHeapReservation.bytes) {
       processMemoryBudget->resizeSqliteMemory(objectSqlHeapReservation.bytes, charge, true);
       objectSqlHeapReservation.bytes = charge;
@@ -1792,8 +1815,7 @@ void SqliteDatabase::reset() {
   }
 }
 
-void SqliteDatabase::close() noexcept {
-  if (closed) return;
+void SqliteDatabase::prepareForClose(sqlite3& db) noexcept {
   if (hasWalAdmission()) walAdmission->closing = true;
 
   // If we're currently executing a SQLite statement, there's no safe way for us to close the DB.
@@ -1805,21 +1827,27 @@ void SqliteDatabase::close() noexcept {
   KJ_ASSERT(currentStatement == kj::none, "close() called while a query is executing");
   KJ_ASSERT(currentRegulator == kj::none, "close() called while a query is compiling");
 
-  SqliteMemoryScope memoryScope(sqliteMemoryBytes,
+  for (auto& listener: resetListeners) {
+    listener.beforeSqliteClose(CloseReason::CLOSE);
+  }
+
+  // A fresh owner needs the WAL both for uncertain writes and for local
+  // commits whose confirmation never started.
+  if (walRecoveryRequired || (hasWalAdmission() && walAdmission->unconfirmedCommit)) {
+    sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+  }
+}
+
+void SqliteDatabase::close() noexcept {
+  if (closed) return;
+
+  SqliteMemoryScope memoryScope(sqliteMemory,
       processMemoryBudget == nullptr ? sqliteMaxMemoryBytes : size_t(kj::maxValue),
       processMemoryBudget.get(), /*observeProcess=*/true,
       hasObjectSqlBudget() ? &objectSqlHeapReservation : nullptr);
 
   KJ_IF_SOME(db, maybeDb) {
-    for (auto& listener: resetListeners) {
-      listener.beforeSqliteClose(CloseReason::CLOSE);
-    }
-
-    // A fresh owner needs the WAL both for uncertain writes and for local
-    // commits whose confirmation never started.
-    if (walRecoveryRequired || (hasWalAdmission() && walAdmission->unconfirmedCommit)) {
-      sqlite3_db_config(&db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
-    }
+    prepareForClose(db);
 
     // Every prepared statement was finalized by the listener walk above, so SQLITE_BUSY here
     // indicates a statement that isn't tracked by a ResetListener. Do not fall back to

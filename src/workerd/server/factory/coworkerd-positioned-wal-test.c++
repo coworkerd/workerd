@@ -464,8 +464,8 @@ KJ_TEST("failed WAL index growth and cleanup fence the database across restart")
   KJ_EXPECT_THROW_MESSAGE("WAL recovery required", readDurableWalPosition(dir, wal.path));
   {
     // Bypass the factory. SQLite itself must not replay the valid marker.
-    size_t bytes = 0;
-    SqliteMemoryScope scope(bytes, kj::maxValue);
+    SqliteMemoryAccount memory;
+    SqliteMemoryScope scope(memory, kj::maxValue);
     SqliteDatabase::Vfs vfs(dir);
     sqlite3* raw = nullptr;
     KJ_DEFER(sqlite3_close(raw));

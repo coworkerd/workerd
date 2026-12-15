@@ -170,7 +170,7 @@ class SqliteDatabase {
 
   // Returns the current value of the per-actor SQLite memory byte counter for metrics reporting.
   size_t getSqliteMemoryBytes() const {
-    return sqliteMemoryBytes;
+    return sqliteMemory.bytes();
   }
 
   ~SqliteDatabase() noexcept(false);
@@ -552,9 +552,10 @@ class SqliteDatabase {
 
   enum class CloseOutcome { CONFIRMED, UNCONFIRMED };
   // Report the final close on destruction. A lazy close leaves dependent
-  // handles that may still touch the files.
+  // handles that may still touch the files. Callbacks run in the order they
+  // were registered.
   void afterClose(kj::Function<void(CloseOutcome)> callback) {
-    afterCloseCallback = kj::mv(callback);
+    afterCloseCallbacks.add(kj::mv(callback));
   }
 
   // Register a callback which shall be called if the current transaction is rolled back. If the
@@ -591,8 +592,9 @@ class SqliteDatabase {
   bool readOnly;
   SqliteObserver& sqliteObserver;
 
-  // The amount of memory in bytes used by this database for use by sqlite3_mem_methods.
-  size_t sqliteMemoryBytes = 0;
+  // The memory SQLite allocated for this database, metered by sqlite3_mem_methods. If SQLite
+  // defers the close, the memory it still holds stays charged to this database until freed.
+  SqliteMemoryAccount sqliteMemory;
   std::shared_ptr<SqliteProcessMemoryBudget> processMemoryBudget;
   ObjectSqlHeapReservation objectSqlHeapReservation;
 
@@ -650,7 +652,7 @@ class SqliteDatabase {
   kj::Maybe<kj::Function<void(kj::StringPtr errorMessage, kj::Maybe<kj::Exception> maybeException)>>
       onCriticalErrorCallback;
   kj::Maybe<kj::Function<void(SqliteDatabase&)>> afterResetCallback;
-  kj::Maybe<kj::Function<void(CloseOutcome)>> afterCloseCallback;
+  kj::Vector<kj::Function<void(CloseOutcome)>> afterCloseCallbacks;
   kj::Maybe<kj::String> errorContext;
 
   kj::List<ResetListener, &ResetListener::link> resetListeners;
@@ -672,6 +674,7 @@ class SqliteDatabase {
   bool inTransaction = false;
 
   void init(kj::Maybe<kj::WriteMode> maybeMode);
+  void prepareForClose(sqlite3& db) noexcept;
   void releaseProcessMemoryAfterClose() noexcept;
   struct WalFence;
   kj::Own<WalFence> walFence;

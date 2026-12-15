@@ -35,10 +35,13 @@ void writeRootIdentity(wal::Writer& message) {
   message.str(""_kj);
 }
 
+// A direct shipper reports its close through the database, so declare the
+// channel before the database.
 class RecordingChannel final: public DurableWalChannel {
  public:
   kj::Array<kj::byte> open;
   kj::Vector<kj::Array<kj::byte>> frames;
+  size_t closed = 0;
 
   bool enabled() const override {
     return true;
@@ -51,7 +54,9 @@ class RecordingChannel final: public DurableWalChannel {
   }
   void unregisterShipper(DurableLogShipper&) override {}
   void send(uint64_t, kj::Array<kj::byte> message) override {
-    if (message[4] == wal::MSG_OPEN) open = kj::mv(message);
+    const auto type = message[4];
+    if (type == wal::MSG_OPEN) open = kj::mv(message);
+    if (type == wal::MSG_CLOSED) ++closed;
   }
   kj::Promise<void> sendFrames(
       DurableLogShipper&, kj::Array<kj::byte> message, uint64_t, kj::Timer&) override {
@@ -132,9 +137,9 @@ void expectCommittedPrefix(const kj::ReadableFile& database,
   KJ_EXPECT(cold.checksum1 == readBigEndian(commit.slice(16)));
   KJ_EXPECT(cold.checksum2 == readBigEndian(commit.slice(20)));
 
+  RecordingChannel channel;
   SqliteDatabase::Vfs vfs(*dir);
   SqliteDatabase db(vfs, dbPath.clone(), kj::WriteMode::MODIFY);
-  RecordingChannel channel;
   // The constructor scans the existing WAL when no prepared position is supplied.
   DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
@@ -236,11 +241,11 @@ KJ_TEST("the SQL WAL shipper splits a group of commits that exceeds the record l
   const auto dbPath = kj::Path({"test.db"});
   const auto walPath = kj::Path({"test.db-wal"});
   SqliteDatabase::WalTransactionLimit limit(FRAME_SIZE);
+  RecordingChannel channel;
   SqliteDatabase::Vfs vfs(*dir, {.walTransactionLimit = &limit});
   SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
   db.run("PRAGMA page_size = 4096; CREATE TABLE entries (value INTEGER); INSERT INTO entries VALUES (0)");
   db.run("PRAGMA journal_mode = WAL");
-  RecordingChannel channel;
   DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
       io.provider->getTimer(), channel);
@@ -326,6 +331,7 @@ KJ_TEST("opening a multi-record WAL reports SQLite's last commit") {
   auto dir = kj::newInMemoryDirectory(kj::nullClock());
   const auto dbPath = kj::Path({"test.db"});
   const auto walPath = kj::Path({"test.db-wal"});
+  RecordingChannel channel;
   SqliteDatabase::Vfs vfs(*dir);
   SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
   uint32_t lastCommit = 0;
@@ -349,7 +355,6 @@ KJ_TEST("opening a multi-record WAL reports SQLite's last commit") {
     KJ_CONTEXT(usePrepared);
     kj::Maybe<DurableWalPosition> prepared;
     if (usePrepared) prepared = cold;
-    RecordingChannel channel;
     DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
         {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
         io.provider->getTimer(), channel, prepared);
@@ -365,19 +370,20 @@ KJ_TEST("opening a multi-record WAL reports SQLite's last commit") {
   const auto firstEnd = WAL_HEADER_SIZE + firstCommit * FRAME_SIZE;
   const auto largeEnd = WAL_HEADER_SIZE + largeCommit * FRAME_SIZE;
   replicaWal->writeAll(fullWal.first(firstEnd));
+  RecordingChannel replicaChannel;
   SqliteDatabase::Vfs replicaVfs(*replica);
   SqliteDatabase replicaDb(replicaVfs, dbPath.clone(), kj::WriteMode::MODIFY);
-  RecordingChannel channel;
   DurableLogShipper shipper(*replica, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, replicaDb,
-      io.provider->getTimer(), channel);
+      io.provider->getTimer(), replicaChannel);
   replicaDb.run("INSERT INTO entries VALUES (zeroblob(5000000)), (zeroblob(5000000))");
   replicaDb.run("INSERT INTO entries VALUES (x'01')");
   shipper.onCommit().wait(io.waitScope);
-  KJ_ASSERT(channel.frames.size() == 2);
+  KJ_ASSERT(replicaChannel.frames.size() == 2);
+  expectFrames(replicaChannel.frames[0], header, firstCommit + 1, fullWal.slice(firstEnd, largeEnd),
+      1, true);
   expectFrames(
-      channel.frames[0], header, firstCommit + 1, fullWal.slice(firstEnd, largeEnd), 1, true);
-  expectFrames(channel.frames[1], header, largeCommit + 1, fullWal.slice(largeEnd), 2, false);
+      replicaChannel.frames[1], header, largeCommit + 1, fullWal.slice(largeEnd), 2, false);
 }
 
 // Fail the padding write after the first complete commit marker. In the
@@ -432,11 +438,11 @@ KJ_TEST("shipping stops at the last published WAL frame") {
   auto dir = kj::newInMemoryDirectory(kj::nullClock());
   const auto dbPath = kj::Path({"test.db"});
   const auto walPath = kj::Path({"test.db-wal"});
+  RecordingChannel channel;
   SqliteDatabase::Vfs vfs(*dir, {.deviceCharacteristics = 0});
   SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
   uint32_t last = 0;
   configureWal(db, last);
-  RecordingChannel channel;
   DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
       io.provider->getTimer(), channel);
@@ -471,9 +477,9 @@ KJ_TEST("the first commit after a header-only RESTART uses the new WAL salts") {
   }
   const auto old = dir->openFile(walPath)->readAllBytes();
   KJ_REQUIRE(old.size() == WAL_HEADER_SIZE);
+  RecordingChannel channel;
   SqliteDatabase::Vfs fresh(*dir);
   SqliteDatabase db(fresh, dbPath.clone(), CREATE_OR_MODIFY);
-  RecordingChannel channel;
   DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
       {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
       io.provider->getTimer(), channel);
@@ -488,6 +494,94 @@ KJ_TEST("the first commit after a header-only RESTART uses the new WAL salts") {
       channel.frames[0], wal.first(WAL_HEADER_SIZE), 1, wal.slice(WAL_HEADER_SIZE), 1, true);
 }
 
+// Runs a function from inside the handler of one expected log line.
+class OnLog final: public kj::ExceptionCallback {
+ public:
+  OnLog(kj::StringPtr substring, kj::Function<void()> action)
+      : substring(substring),
+        action(kj::mv(action)) {}
+  void logMessage(kj::LogSeverity severity,
+      const char* file,
+      int line,
+      int contextDepth,
+      kj::String&& text) override {
+    if (severity == kj::LogSeverity::ERROR && text.contains(substring)) {
+      ++seen;
+      action();
+      return;
+    }
+    ExceptionCallback::logMessage(severity, file, line, contextDepth, kj::mv(text));
+  }
+  size_t seen = 0;
+
+ private:
+  kj::StringPtr substring;
+  kj::Function<void()> action;
+};
+
+KJ_TEST("a raw RETURNING cursor cannot commit after its WAL fence is destroyed") {
+  constexpr auto BUSY_CLOSE = "sqlite database destroyed while dependent objects still exist"_kj;
+  // Finalize the paused cursor once the shipper is gone: before the database
+  // is destroyed, while its close reports dependent handles, and after SQLite
+  // deferred the close.
+  enum class Finalize { BEFORE_CLOSE, DURING_CLOSE, AFTER_CLOSE };
+  for (auto when: {Finalize::BEFORE_CLOSE, Finalize::DURING_CLOSE, Finalize::AFTER_CLOSE}) {
+    KJ_CONTEXT(static_cast<int>(when));
+    auto io = kj::setupAsyncIo();
+    auto dir = kj::newInMemoryDirectory(kj::nullClock());
+    RecordingChannel channel;
+    SqliteDatabase::Vfs vfs(*dir);
+    auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"test.db"}), CREATE_OR_MODIFY);
+    sqlite3_stmt* cursor = nullptr;
+    KJ_DEFER(sqlite3_finalize(cursor));
+    {
+      DurableLogShipper shipper(*dir, kj::Path({"test.db-wal"}), kj::Path({"test.db"}),
+          {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, *db,
+          io.provider->getTimer(), channel);
+      db->run("CREATE TABLE t(id INTEGER)");
+      // Leave an untracked write paused at its first row across destruction.
+      db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+        KJ_REQUIRE(sqlite3_prepare_v2(*db, "INSERT INTO t VALUES(1) RETURNING id", -1, &cursor,
+                       nullptr) == SQLITE_OK);
+      });
+      KJ_REQUIRE(sqlite3_step(cursor) == SQLITE_ROW);
+    }
+    int rc = SQLITE_OK;
+    auto finalize = [&] {
+      rc = sqlite3_finalize(cursor);
+      cursor = nullptr;
+    };
+    if (when == Finalize::BEFORE_CLOSE) {
+      db->executeWithRegulator(SqliteDatabase::TRUSTED, finalize);
+    }
+    kj::Maybe<SqliteDatabase::CloseOutcome> outcome;
+    db->afterClose([&](auto result) { outcome = result; });
+    if (when == Finalize::DURING_CLOSE) {
+      OnLog onBusy(BUSY_CLOSE, finalize);
+      db = nullptr;
+      KJ_EXPECT(onBusy.seen == 1);
+    } else if (when == Finalize::AFTER_CLOSE) {
+      KJ_EXPECT_LOG(ERROR, BUSY_CLOSE);
+      db = nullptr;
+    } else {
+      db = nullptr;
+    }
+    if (when == Finalize::AFTER_CLOSE) finalize();
+    KJ_EXPECT(cursor == nullptr);
+    KJ_EXPECT((rc & 0xff) == SQLITE_CONSTRAINT, rc);
+    // Only a confirmed close is reported.
+    if (when == Finalize::BEFORE_CLOSE) {
+      KJ_EXPECT(KJ_REQUIRE_NONNULL(outcome) == SqliteDatabase::CloseOutcome::CONFIRMED);
+      KJ_EXPECT(channel.closed == 1);
+    } else {
+      KJ_EXPECT(KJ_REQUIRE_NONNULL(outcome) == SqliteDatabase::CloseOutcome::UNCONFIRMED);
+      KJ_EXPECT(channel.closed == 0);
+    }
+    SqliteDatabase reopened(vfs, kj::Path({"test.db"}), kj::WriteMode::MODIFY);
+    KJ_EXPECT(reopened.run("SELECT count(*) FROM t").getInt(0) == 0);
+  }
+}
+
 KJ_TEST("each padded WAL commit counts once") {
   auto io = kj::setupAsyncIo();
   const auto dbPath = kj::Path({"test.db"});
@@ -497,11 +591,11 @@ KJ_TEST("each padded WAL commit counts once") {
   for (uint capacity: {3u, 4u}) {
     auto dir = kj::newInMemoryDirectory(kj::nullClock());
     SqliteDatabase::WalTransactionLimit limit(capacity * FRAME_SIZE);
+    RecordingChannel channel;
     SqliteDatabase::Vfs vfs(*dir, {.deviceCharacteristics = 0, .walTransactionLimit = &limit});
     SqliteDatabase db(vfs, dbPath.clone(), CREATE_OR_MODIFY);
     uint32_t last = 0;
     configureWal(db, last);
-    RecordingChannel channel;
     DurableLogShipper shipper(*dir, walPath.clone(), dbPath.clone(),
         {.objectName = kj::str(OBJECT_NAME), .storageId = kj::str(STORAGE_ID)}, db,
         io.provider->getTimer(), channel);

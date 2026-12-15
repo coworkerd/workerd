@@ -80,6 +80,9 @@ class DurableLogShipper {
       DurableWalChannel& channel,
       kj::Maybe<DurableWalPosition> prepared = kj::none,
       uint64_t localOpenStartedNs = 0);
+  // The close is reported only once SQLite confirms the database's close.
+  // Without reportAfterDatabaseClose(), the database sends the report itself,
+  // so the channel must outlive the database.
   ~DurableLogShipper() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogShipper);
 
