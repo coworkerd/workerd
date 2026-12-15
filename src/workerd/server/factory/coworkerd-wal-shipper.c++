@@ -128,6 +128,7 @@ bool readWalFrame(const kj::byte* frame, uint32_t magic, uint32_t pageSize,
 }  // namespace
 
 DurableWalPosition readDurableWalPosition(const kj::Directory& directory, const kj::Path& path) {
+  SqliteDatabase::checkWalFence(directory, path);
   DurableWalPosition position;
   auto file = directory.tryOpenFile(path);
   auto& wal = *KJ_UNWRAP_OR(file, return position);
@@ -213,6 +214,43 @@ kj::Maybe<kj::Date> readDurableAlarm(SqliteDatabase& db) {
   return kj::UNIX_EPOCH + query.getInt64(0) * kj::NANOSECONDS;
 }
 
+// Only position-aware opens need a second reader or a close listener.
+// Explicit close can precede shipper destruction and delayed notifications.
+class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
+ public:
+  Positions(SqliteDatabase& database, kj::StringPtr path, uint64_t openId, uint64_t through,
+      kj::Maybe<kj::Function<void(const DurablePosition&)>> save)
+      : ResetListener(database), readers(&database), saveBase(kj::mv(save)) {
+    if (saveBase != kj::none) {
+      // Open the WAL through the trusted query path even for a fresh database.
+      // Otherwise SQLite's first checkpoint query runs an internal PRAGMA.
+      db.run("PRAGMA page_count");
+      image.emplace(db, path.cStr(), openId, through, &db);
+    } else {
+      snapshotThrough = through;
+    }
+  }
+
+  void beforeSqliteClose(SqliteDatabase::CloseReason reason) override {
+    KJ_REQUIRE(reason != SqliteDatabase::CloseReason::RESET,
+        "clear a positioned database in a WAL transaction");
+    retire();
+  }
+
+  void retire() {
+    closed = true;
+    readers.close();
+    image = kj::none;
+    snapshotThrough = kj::none;
+  }
+
+  bool closed = false;
+  mutable DurableReaders readers;
+  kj::Maybe<uint64_t> snapshotThrough;
+  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
+  kj::Maybe<DurableImage> image;
+};
+
 DurableLogShipper::DurableLogShipper(const kj::Directory& directory,
     kj::Path walPath,
     kj::Path databasePath,
@@ -230,6 +268,9 @@ DurableLogShipper::DurableLogShipper(const kj::Directory& directory,
       db(&db),
       timer(timer),
       channel(channel) {
+  // A prepared position may predate a failed publication on this path.
+  // Check before installing a hook whose context belongs to this object.
+  SqliteDatabase::checkWalFence(directory, this->walPath);
   configure(db);
   // The files of an earlier instance of this object may still hold a WAL: its frames went to the replicator then,
   // so this instance starts after them -- and reports where it starts, because the earlier instance may have died
@@ -299,6 +340,7 @@ void DurableLogShipper::configure(SqliteDatabase& database) {
   }
   // Each hook supplies the end frame of one published transaction.
   // The file can also contain uncommitted or uncertain frames.
+  database.enableWalFence();
   database.setWalHook(&DurableLogShipper::walHook, this);
 }
 
@@ -339,11 +381,48 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
   channel.send(openId, deletedFacetMessage(name.objectName, facet, openId));
 }
 
+void DurableLogShipper::startPositions(uint64_t through,
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
+  KJ_REQUIRE(positions.get() == nullptr && broken == kj::none);
+  positions = kj::heap<Positions>(*db, databasePath.toString(), openId, through, kj::mv(save));
+}
+
+DurableSnapshot DurableLogShipper::snapshot() const {
+  KJ_REQUIRE(!db->needsWalRecovery(), "WAL recovery required");
+  KJ_REQUIRE(positions.get() != nullptr && !positions->closed, "no live positioned database");
+  KJ_IF_SOME(current, positions->image) return current.snapshot();
+  return DurableSnapshot(*db, KJ_REQUIRE_NONNULL(positions->snapshotThrough), &positions->readers);
+}
+
+DurablePosition DurableLogShipper::position() const {
+  KJ_REQUIRE(!db->needsWalRecovery(), "WAL recovery required");
+  KJ_REQUIRE(positions.get() != nullptr && !positions->closed, "no live positioned database");
+  return KJ_REQUIRE_NONNULL(positions->image).position();
+}
+
+bool DurableLogShipper::onRecorded(const DurablePosition& value) {
+  if (positions.get() == nullptr || positions->closed || db->needsWalRecovery()) return false;
+  KJ_IF_SOME(current, positions->image) {
+    if (!current.recorded(value)) return false;
+    maybeCheckpoint("recorded"_kj);
+    return true;
+  }
+  return false;
+}
+
 int DurableLogShipper::walHook(void* arg, sqlite3*, const char*, int frames) {
   auto& self = *reinterpret_cast<DurableLogShipper*>(arg);
+  if (self.db->needsWalRecovery()) return SQLITE_ERROR;
   if (frames >= 0) {
     self.hookFrames = uint32_t(frames);
     self.commitEnds.add(self.hookFrames);
+    if (auto* state = self.positions.get()) {
+      KJ_IF_SOME(current, state->image) current.committed(self.hookFrames);
+      KJ_IF_SOME(through, state->snapshotThrough) {
+        if (through == UINT64_MAX) state->snapshotThrough = kj::none;
+        else ++through;
+      }
+    }
   }
   return SQLITE_OK;
 }
@@ -480,6 +559,7 @@ kj::Promise<void> DurableLogShipper::sendPending() {
 }
 
 kj::Promise<void> DurableLogShipper::onCommit() {
+  KJ_REQUIRE(!db->needsWalRecovery(), "WAL recovery required");
   KJ_IF_SOME(reason, broken) {
     // The node took this object away from this instance: nothing it commits is confirmed again.
     return kj::Promise<void>(KJ_EXCEPTION(FAILED, kj::str("jsg.Error: ", reason)));
@@ -492,7 +572,7 @@ kj::Promise<void> DurableLogShipper::onCommit() {
     readNewFrames();
     if (pendingCount == 0) break;
     answer = sendPending();
-    if (readFrames == before) break;
+    if (broken != kj::none || readFrames == before) break;
   }
   KJ_IF_SOME(promise, answer) {
     return kj::mv(promise);
@@ -510,6 +590,11 @@ void DurableLogShipper::onAcked(uint64_t request) {
 }
 
 void DurableLogShipper::onRefused(uint64_t request) {
+  // Local pages already contain this transaction. Do not export them or
+  // allow backfill while waiting for a separate break notification.
+  if (positions.get() != nullptr && inFlight.find(request) != kj::none) {
+    onBreak("WAL write refused"_kj);
+  }
   inFlight.erase(request);
 }
 
@@ -522,6 +607,7 @@ void DurableLogShipper::onSealed(uint32_t s1, uint32_t s2, uint32_t upToFrame) {
 void DurableLogShipper::onBreak(kj::StringPtr reason) {
   if (broken == kj::none) {
     broken = kj::str(reason);
+    if (positions.get() != nullptr) positions->retire();
     logRow(kj::str("{\"event\":\"broken\",\"object\":", jsonString(key), ",\"reason\":",
         jsonString(reason), ",\"monoNs\":", monoNs(), "}"));
   }
@@ -572,7 +658,13 @@ void DurableLogShipper::sendOpen(uint64_t localOpenNs) {
 // the replicator (frames in flight are in its hands, which is what lets a busy object checkpoint at all), the
 // connection must be idle, and the WAL must hold nothing this shipper has not read.
 void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
-  if (!haveHeader || broken != kj::none) return;
+  if (!haveHeader || broken != kj::none || db->needsWalRecovery()) return;
+  // TRUNCATE may backfill everything before returning BUSY at a reader's
+  // restart lock. A subsequent writer could then recycle the WAL behind
+  // readFrames. Leave the request pending until the last view is gone.
+  // A positioned database must also wait for any possible refusal.
+  if (positions.get() != nullptr &&
+      (positions->closed || positions->readers.size() != 0 || hasPendingWrites())) return;
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;
@@ -584,10 +676,22 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   int rc;
   {
     auto memoryScope = db->enterMemoryScope();
-    rc = sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointed);
+    if (positions.get() != nullptr && positions->image != kj::none) {
+      auto& current = KJ_ASSERT_NONNULL(positions->image);
+      KJ_ON_SCOPE_FAILURE(onBreak("WAL checkpoint failed"_kj));
+      if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
+      rc = SQLITE_OK;
+    } else {
+      rc = sqlite3_wal_checkpoint_v2(handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointed);
+    }
   }
   int64_t took = monoNs() - start;
   if (rc != SQLITE_OK) {
+    // SQLite can reset the index before truncating the file. The old
+    // cursor can no longer prove which generation the next hook belongs to.
+    if (rc != SQLITE_LOCKED && !(rc == SQLITE_BUSY && checkpointed < logFrames)) {
+      onBreak("WAL checkpoint failed"_kj);
+    }
     logRow(kj::str("{\"event\":\"checkpoint-failed\",\"object\":", jsonString(key), ",\"rc\":", rc,
         ",\"frames\":", readFrames, ",\"walBytes\":", bytes, "}"));
     return;

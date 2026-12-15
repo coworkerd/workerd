@@ -1,17 +1,18 @@
 diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
 --- sqlite-src-pristine/src/pager.c
 +++ sqlite-src-modified/src/pager.c
-@@ -698,6 +698,9 @@
+@@ -698,6 +698,10 @@
    PCache *pPCache;            /* Pointer to page cache object */
  #ifndef SQLITE_OMIT_WAL
    Wal *pWal;                  /* Write-ahead log used by "journal_mode=wal" */
 +  sqlite3_wal_admission admission;
 +  i64 admittedOffset;         /* First possible commit marker, or zero */
++  u8 verifyWalPrefix;        /* Exclusive recovery has clipped the WAL */
 +  u8 walRecoveryRequired;     /* No checkpoint until exclusive recovery */
    char *zWal;                 /* File name for write-ahead log */
  #endif
  #ifdef SQLITE_ENABLE_SETLK_TIMEOUT
-@@ -3273,6 +3276,35 @@
+@@ -3273,6 +3277,35 @@
    rc = sqlite3WalFrames(pPager->pWal,
        pPager->pageSize, pList, nTruncate, isCommit, pPager->walSyncFlags
    );
@@ -47,7 +48,35 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
    if( rc==SQLITE_OK && pPager->pBackup ){
      for(p=pList; p; p=p->pDirty){
        sqlite3BackupUpdate(pPager->pBackup, p->pgno, (u8 *)p->pData);
-@@ -7591,6 +7623,9 @@
+@@ -3404,6 +3437,17 @@
+       if( isWal ){
+         Pgno nPage;                   /* Size of the database file */
+
++        /* An ordinary open must not let walIndexRecover turn a failed
++        ** commit into a readable one, even through a raw SQLite handle. */
++        if( !pPager->verifyWalPrefix ){
++          int pending = 0;
++          char *z = sqlite3_mprintf("%s-pending", pPager->zWal);
++          if( !z ) return SQLITE_NOMEM_BKPT;
++          rc = sqlite3OsAccess(pPager->pVfs, z, SQLITE_ACCESS_EXISTS, &pending);
++          sqlite3_free(z);
++          if( rc ) return rc;
++          if( pending ) return SQLITE_IOERR;
++        }
+         rc = pagerPagecount(pPager, &nPage);
+         if( rc ) return rc;
+         if( nPage==0 ){
+@@ -5315,6 +5359,9 @@
+ */
+ int sqlite3PagerSharedLock(Pager *pPager){
+   int rc = SQLITE_OK;                /* Return code */
++#ifndef SQLITE_OMIT_WAL
++  if( pPager->walRecoveryRequired ) return SQLITE_IOERR;
++#endif
+
+   /* This routine is only called from b-tree and only when there are no
+   ** outstanding pages. This implies that the pager state should either
+@@ -7591,6 +7638,9 @@
    int *pnCkpt                     /* OUT: Final number of checkpointed frames */
  ){
    int rc = SQLITE_OK;
@@ -57,11 +86,17 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
    if( pPager->pWal==0 && pPager->journalMode==PAGER_JOURNALMODE_WAL ){
      /* This only happens when a database file is zero bytes in size opened and
      ** then "PRAGMA journal_mode=WAL" is run and then sqlite3_wal_checkpoint()
-@@ -7614,6 +7649,37 @@
+@@ -7614,6 +7664,43 @@
    return rc;
  }
 
 +/* The main pager belongs to this connection (SQLITE_OMIT_SHARED_CACHE). */
++void sqlite3_coworkerd_verify_wal(sqlite3 *db, int enabled){
++  sqlite3_mutex_enter(db->mutex);
++  sqlite3BtreePager(db->aDb[0].pBt)->verifyWalPrefix = (enabled!=0);
++  sqlite3_mutex_leave(db->mutex);
++}
++
 +int sqlite3_wal_admission_hook(sqlite3 *db, const sqlite3_wal_admission *pHook){
 +  Pager *pPager;
 +  int rc = SQLITE_ERROR;
@@ -95,7 +130,7 @@ diff -u3 -r sqlite-src-pristine/src/pager.c sqlite-src-modified/src/pager.c
  int sqlite3PagerWalCallback(Pager *pPager){
    return sqlite3WalCallback(pPager->pWal);
  }
-@@ -7747,6 +7813,7 @@
+@@ -7747,6 +7834,7 @@
    int rc = SQLITE_OK;
 
    assert( pPager->journalMode==PAGER_JOURNALMODE_WAL );
@@ -125,7 +160,7 @@ diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h
  #define SQLITE_CONSTRAINT_CHECK        (SQLITE_CONSTRAINT | (1<<8))
  #define SQLITE_CONSTRAINT_COMMITHOOK   (SQLITE_CONSTRAINT | (2<<8))
  #define SQLITE_CONSTRAINT_FOREIGNKEY   (SQLITE_CONSTRAINT | (3<<8))
-@@ -10094,6 +10095,18 @@
+@@ -10094,6 +10095,21 @@
    void*
  );
 
@@ -140,6 +175,9 @@ diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h
 +  void (*xFinish)(void*, int rc, int cleanupRc);
 +} sqlite3_wal_admission;
 +int sqlite3_wal_admission_hook(sqlite3*, const sqlite3_wal_admission*);
++
++/* For exclusive verification of a previously clipped WAL only. */
++void sqlite3_coworkerd_verify_wal(sqlite3*, int);
 +
  /*
  ** CAPI3REF: Configure an auto-checkpoint

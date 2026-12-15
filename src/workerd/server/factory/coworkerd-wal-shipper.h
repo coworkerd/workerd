@@ -10,6 +10,8 @@
 //   COWORKERD_DO_CHECKPOINT_BYTES      the WAL size at which a checkpoint is attempted (default 4 MiB)
 #pragma once
 
+#include "coworkerd-durable-image.h"
+
 #include <workerd/util/sqlite.h>
 
 #include <kj/async-io.h>
@@ -119,6 +121,15 @@ class DurableLogShipper {
     return inFlight.size() != 0;
   }
 
+  // Call once at open, before the first write. Snapshot-only users need no
+  // saveBase callback. Supplying one additionally gates every checkpoint on
+  // onRecorded(), separate from replication acknowledgements.
+  void startPositions(uint64_t through,
+      kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase = kj::none);
+  DurableSnapshot snapshot() const;
+  DurablePosition position() const;
+  bool onRecorded(const DurablePosition& recorded);
+
   // From the replicator.
   void onAcked(uint64_t request);
   void onRefused(uint64_t request);
@@ -136,6 +147,8 @@ class DurableLogShipper {
   kj::Timer& timer;
   DurableWalChannel& channel;
   uint64_t openId = 0;
+  class Positions;
+  kj::Own<Positions> positions;
   kj::Array<kj::byte>* deferredClose = nullptr;
 
   // The WAL generation being read: its header, how far it has been read (always a commit frame) and the running

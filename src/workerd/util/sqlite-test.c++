@@ -1784,9 +1784,10 @@ class ErrorInjectableDirectory final: public kj::Directory, public kj::AtomicRef
   kj::Maybe<uint&> syncCount;
   kj::Maybe<kj::Own<ErrorInjectableFile>> dbFile;
   kj::Maybe<kj::Own<ErrorInjectableFile>> walFile;
+  kj::Maybe<kj::Own<ErrorInjectableFile>> pendingFile;
   kj::Maybe<kj::Own<ErrorInjectableFile>> journalFile;
 
-  // Map filenames to the three Maybe<File>s above.
+  // Map filenames to the Maybe<File>s above.
   kj::Maybe<kj::Own<ErrorInjectableFile>>& getSlot(kj::PathPtr path) {
     if (path.size() == 1) {
       kj::StringPtr name = path[0];
@@ -1794,6 +1795,8 @@ class ErrorInjectableDirectory final: public kj::Directory, public kj::AtomicRef
         return dbFile;
       } else if (name == "db-wal"_kj) {
         return walFile;
+      } else if (name == "db-wal-pending"_kj) {
+        return pendingFile;
       } else if (name == "db-journal"_kj) {
         return journalFile;
       }

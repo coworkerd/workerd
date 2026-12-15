@@ -4,6 +4,8 @@
 
 #include "coworkerd-durable-test-storage.h"
 
+#include <sqlite3.h>
+
 #include <kj/debug.h>
 
 #include <algorithm>
@@ -56,9 +58,35 @@ kj::Own<SqliteDatabase> DurableStorage::open(kj::StringPtr uniqueKey,
     uint facet,
     uint64_t sqlWalFrameLimitBytes,
     size_t sqliteMemoryLimitBytes,
-    std::shared_ptr<SqliteProcessMemoryBudget> sqliteProcessBudget) const {
-  ensureNamespace(uniqueKey, storageId);
-  const auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+    std::shared_ptr<SqliteProcessMemoryBudget> sqliteProcessBudget,
+    kj::Maybe<Reopen&> reopen) const {
+  auto mode = kj::WriteMode::MODIFY;
+  KJ_IF_SOME(request, reopen) {
+    KJ_REQUIRE(uniqueKey.startsWith(ROOT_PREFIX) && isDigest(uniqueKey.slice(ROOT_PREFIX.size())) &&
+            isDigest(storageId),
+        "invalid durable storage identity");
+    prepareDurableImage(*directory, databasePath(uniqueKey, storageId, facet), request.recorded);
+  } else {
+    ensureNamespace(uniqueKey, storageId);
+    SqliteDatabase::checkWalFence(*directory, databasePath(uniqueKey, storageId, facet, "-wal"_kj));
+    mode = mode | kj::WriteMode::CREATE;
+  }
+  auto finish = [&](kj::Own<SqliteDatabase> database) {
+    KJ_IF_SOME(request, reopen) {
+      // Initialize SQLite's WAL index from the clipped prefix. A failed open
+      // must not checkpoint the image on its way out.
+      sqlite3* handle = *database;
+      KJ_REQUIRE(sqlite3_db_config(handle, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK);
+      sqlite3_coworkerd_verify_wal(handle, 1);
+      KJ_DEFER(sqlite3_coworkerd_verify_wal(handle, 0));
+      database->run("PRAGMA page_count");
+      verifyDurableImage(handle, request.recorded, request.verify, database.get());
+      // Keep the fence through verification, including failed opens.
+      directory->tryRemove(SqliteDatabase::walFencePath(
+          databasePath(uniqueKey, storageId, facet, "-wal"_kj)));
+    }
+    return database;
+  };
   if (sqlWalFrameLimitBytes != 0) {
     auto limit = kj::heap<SqliteDatabase::WalTransactionLimit>(
         sqlWalFrameLimitBytes, sqlSpillBudget, sqlDatabaseSpillBytes);
@@ -68,10 +96,10 @@ kj::Own<SqliteDatabase> DurableStorage::open(kj::StringPtr uniqueKey,
     auto database = kj::heap<SqliteDatabase>(*guardedVfs, databasePath(uniqueKey, storageId, facet),
         mode, sqliteMemoryLimitBytes, kj::maxValue, observer, kj::none,
         std::move(sqliteProcessBudget));
-    return database.attach(kj::mv(guardedVfs).attach(kj::mv(limit)));
+    return finish(database.attach(kj::mv(guardedVfs).attach(kj::mv(limit))));
   }
-  return kj::heap<SqliteDatabase>(vfs, databasePath(uniqueKey, storageId, facet), mode,
-      sqliteMemoryLimitBytes, kj::maxValue, observer, kj::none, std::move(sqliteProcessBudget));
+  return finish(kj::heap<SqliteDatabase>(vfs, databasePath(uniqueKey, storageId, facet), mode,
+      sqliteMemoryLimitBytes, kj::maxValue, observer, kj::none, std::move(sqliteProcessBudget)));
 }
 
 kj::Own<DurableLogShipper> DurableStorage::ship(kj::StringPtr uniqueKey,
@@ -123,7 +151,7 @@ void DurableStorage::deleteFacet(
   index.forEachChild(
       facet, [&](uint child, kj::StringPtr) { deleteFacet(uniqueKey, storageId, index, child, report); });
   KJ_IF_SOME(deleted, report) deleted(facet);
-  for (auto suffix: {""_kj, "-wal"_kj, "-shm"_kj}) {
+  for (auto suffix: {""_kj, "-wal"_kj, "-shm"_kj, "-wal-pending"_kj}) {
     directory->tryRemove(databasePath(uniqueKey, storageId, facet, suffix));
   }
 }
@@ -135,6 +163,7 @@ void DurableStorage::cloneFacet(kj::StringPtr uniqueKey,
     uint destination) const {
   KJ_REQUIRE(
       source != 0 && destination != 0 && source != destination, "expected distinct facet IDs");
+  SqliteDatabase::checkWalFence(*directory, databasePath(uniqueKey, storageId, source, "-wal"_kj));
   // Collect first because adding destination entries can invalidate index iterators.
   struct Child {
     uint id;
