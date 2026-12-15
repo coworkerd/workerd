@@ -1,4 +1,3 @@
-#include "coworkerd-durable-test-storage.h"
 #include "coworkerd-threaded-wal.c++"
 
 #include <fcntl.h>

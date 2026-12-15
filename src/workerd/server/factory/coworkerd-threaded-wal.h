@@ -1,6 +1,6 @@
 #pragma once
 
-#include "coworkerd-wal-shipper.h"
+#include "coworkerd-durable-test-storage.h"
 
 #include <atomic>
 #include <memory>
