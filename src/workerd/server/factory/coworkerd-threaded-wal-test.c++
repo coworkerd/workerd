@@ -449,11 +449,10 @@ enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN };
 
 // Run the production SQLite open on its own thread. The test owns the
 // opposite end of the inherited socket and decides each exchange.
-void runBinding(BindingCase test) {
+void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   using Action = BindingAction;
   kj::AutoCloseFd fd;
   WirePair link(false, fd);
-  std::atomic<bool> disconnected = false;
   ExpectedDisconnect expected(disconnected);
   auto done = kj::newPromiseAndCrossThreadFulfiller<void>();
   auto prefix = kj::newPromiseAndCrossThreadFulfiller<DurablePosition>();
@@ -607,6 +606,13 @@ void runBinding(BindingCase test) {
     }
   }
   link.wait(kj::mv(done.promise));
+}
+
+void runBinding(BindingCase test) {
+  std::atomic<bool> disconnected = false;
+  // done signals the SQLite result. Join the writer and its WAL owner
+  // before checking a disconnect that can be logged during teardown.
+  exerciseBinding(test, disconnected);
   KJ_EXPECT(disconnected.load() == (test == BindingCase::DISCONNECT));
 }
 
