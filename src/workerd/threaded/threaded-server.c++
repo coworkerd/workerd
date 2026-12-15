@@ -99,6 +99,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -3001,14 +3002,17 @@ struct ThreadState {
     server::DurableAdmission::Time deadline;
   };
   std::map<uint64_t, AdmissionWalClose> admissionWalClosing;
+  struct PendingLogFlush;
+  using LogFlushQueue = std::list<PendingLogFlush>;
   struct PendingLogFlush {
     kj::Function<kj::Promise<bool>()> flushOneBatch;
     kj::Function<bool()> failInFlight;
     kj::Function<void()> cancelAll;
+    kj::Function<void(LogFlushQueue::iterator)> onRequeue;
   };
   bool stopping = false;
   std::atomic<uint32_t>* ownerPendingLogFlushes = nullptr;
-  std::deque<PendingLogFlush> pendingLogFlushes;
+  LogFlushQueue pendingLogFlushes;
   bool logFlushRunning = false;
   kj::Vector<kj::Own<kj::PromiseFulfiller<void>>> logFlushWaiters;
   kj::TaskSet tasks{errors};
@@ -3077,7 +3081,9 @@ struct ThreadState {
         if (stopping) {
           entry.cancelAll();
         } else {
-          pendingLogFlushes.push_back(std::move(entry));
+          // Arm expiry only after the batch has a stable position behind its neighbors.
+          auto pos = pendingLogFlushes.insert(pendingLogFlushes.end(), std::move(entry));
+          pos->onRequeue(pos);
         }
       }
     }
@@ -9594,6 +9600,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   }
   uint64_t logCharge = 0;
   uint64_t flushGeneration = 0;
+  kj::Maybe<ThreadState::LogFlushQueue::iterator> queuedPosition;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> queuedDeadlineCancel;
   uint64_t retainedQueueDescriptorCharge() const {
     return sizeof(Channels) + document.retainedBytes();
@@ -9625,33 +9632,28 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     slot->reservation->releaseLogs(bytes);
   }
   void disarmQueuedDeadlineExpiry() {
+    queuedPosition = kj::none;
     KJ_IF_SOME(cancel, queuedDeadlineCancel) {
       if (cancel->isWaiting()) cancel->fulfill();
     }
     queuedDeadlineCancel = kj::none;
   }
-  void armQueuedDeadlineExpiry(uint64_t generation, kj::TimePoint deadline) {
-    disarmQueuedDeadlineExpiry();
+  void armQueuedDeadlineExpiry(uint64_t generation, ThreadState::LogFlushQueue::iterator pos) {
+    auto deadline = KJ_ASSERT_NONNULL(queuedDeadline);
+    queuedPosition = pos;
     auto cancel = kj::newPromiseAndFulfiller<void>();
     queuedDeadlineCancel = kj::mv(cancel.fulfiller);
     auto self = kj::addRef(*this);
     auto expired = state.io.provider->getTimer().atTime(deadline).then(
-        [self = kj::mv(self), generation]() mutable {
-          self->expireQueuedLogBatch(generation);
+        [self = kj::mv(self), generation, deadline]() mutable {
+          if (self->flushGeneration != generation || self->queuedDeadline != deadline) return;
+          KJ_IF_SOME(position, self->queuedPosition) {
+            // Drop the queue's strong references before refunding the descriptor charge.
+            self->state.pendingLogFlushes.erase(position);
+            self->cancelPendingLogFlush(generation);
+          }
         });
     state.tasks.add(kj::mv(expired).exclusiveJoin(kj::mv(cancel.promise)));
-  }
-  void expireQueuedLogBatch(uint64_t generation) {
-    if (!flushing || flushGeneration != generation || inFlightLogLines != 0 || lines.size() == 0) {
-      return;
-    }
-    queuedDeadlineCancel = kj::none;
-    server.logFlushFailures.fetch_add(1);
-    dropLog(lines.size(), queuedLogBytes);
-    const auto remainingCharge = queuedLogCharge + retainedDescriptorCharge;
-    setLogFlushPending(false);
-    resetAfterFlushFailure();
-    releaseLogCharge(remainingCharge);
   }
   bool failInFlightLogBatch(uint64_t generation) {
     if (!flushing || flushGeneration != generation) return false;
@@ -9662,9 +9664,6 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     const auto failedCharge = std::exchange(inFlightLogCharge, 0);
     if (lines.size() != 0) {
       releaseLogCharge(failedCharge);
-      KJ_IF_SOME(nextDeadline, queuedDeadline) {
-        armQueuedDeadlineExpiry(generation, nextDeadline);
-      }
       return true;
     }
     const auto descriptorCharge = std::exchange(retainedDescriptorCharge, 0);
@@ -9730,6 +9729,9 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         .cancelAll = [self = kj::addRef(*this), generation]() mutable {
           self->cancelPendingLogFlush(generation);
         },
+        .onRequeue = [self = kj::addRef(*this), generation](auto pos) mutable {
+          self->armQueuedDeadlineExpiry(generation, pos);
+        },
       });
     }
   }
@@ -9784,9 +9786,6 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     const auto flushedCharge = std::exchange(inFlightLogCharge, 0);
     if (lines.size() != 0) {
       releaseLogCharge(flushedCharge);
-      KJ_IF_SOME(nextDeadline, queuedDeadline) {
-        armQueuedDeadlineExpiry(generation, nextDeadline);
-      }
       co_return true;
     }
     const auto descriptorCharge = std::exchange(retainedDescriptorCharge, 0);

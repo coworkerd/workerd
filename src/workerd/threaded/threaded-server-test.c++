@@ -11914,10 +11914,6 @@ struct LogFlushReviewFixture {
             }));
           }
           if (path === '/feed') {
-            const keepAlive = url.searchParams.get('keepAlive') === '1';
-            if (keepAlive) {
-              ctx.waitUntil(scheduler.wait(60_000));
-            }
             const reader = request.body.getReader();
             const decoder = new TextDecoder();
             let buf = '';
@@ -11935,8 +11931,7 @@ struct LogFlushReviewFixture {
               }
               if (buf.length > 0) console.log(buf);
             })();
-            ctx.waitUntil(pump);
-            return new Response('feeding');
+            return pump.then(() => new Response('fed'));
           }
           return new Response('not-found', { status: 404 });
         },
@@ -12099,25 +12094,21 @@ struct LogFlushReviewFixture {
     kj::Own<kj::HttpService> http;
     kj::Own<kj::HttpClient> client;
     kj::Own<kj::AsyncOutputStream> body;
-    kj::HttpClient::Response response;
+    kj::Promise<kj::HttpClient::Response> response;
   };
 
-  OpenFeed openFeed(uint64_t seq, kj::StringPtr id, bool keepAlive = true) {
+  OpenFeed openFeed(uint64_t seq, kj::StringPtr id) {
     auto& state = *stateStorage;
     auto& wait = state.io.waitScope;
-    auto& timer = state.io.provider->getTimer();
     kj::Own<kj::PromiseFulfiller<void>> lease;
     auto dispatcher = openAttempt(seq, id, lease);
     auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
     auto http = state.http.capnpToKj(kj::mv(svc));
     auto client = kj::newHttpClient(*http);
-    auto url = kj::str("http://test/feed", keepAlive ? "?keepAlive=1" : "");
-    auto req = client->request(kj::HttpMethod::POST, url, kj::HttpHeaders(*state.headers), kj::none);
-    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
-    KJ_REQUIRE(resp.statusCode == 200);
-    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "feeding");
+    auto req = client->request(kj::HttpMethod::POST, "http://test/feed",
+        kj::HttpHeaders(*state.headers), kj::none);
     return OpenFeed{kj::mv(lease), kj::mv(dispatcher), kj::mv(http), kj::mv(client),
-      kj::mv(req.body), kj::mv(resp)};
+        kj::mv(req.body), kj::mv(req.response)};
   }
 
   uint64_t reservedLogBytes() const {
@@ -12158,6 +12149,8 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
   auto address = kj::str("127.0.0.1:", listener->getPort());
 
   ThreadedServer server{1, address.cStr(), "p0:1", -1, {}, {}, &initializeV8()};
+  // A's timeout must outlast both idle linger (50 ms) and the owner handoff window.
+  server.logFlushTimeout = ORDINARY_OWNER_HANDOFF_LIMIT + 250 * kj::MILLISECONDS;
   kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   KJ_REQUIRE(managerWake.get() >= 0);
   server.managerWake = managerWake.get();
@@ -12241,24 +12234,6 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
     return OwnerCall{kj::mv(stream), std::move(network), std::move(rpc), kj::mv(http), kj::mv(client)};
   };
 
-  // Warm the isolate first so V8 compilation latency does not separate the two invocations.
-  {
-    auto recordedWarmup = kj::newPromiseAndFulfiller<void>();
-    sourceService.onRecorded = kj::mv(recordedWarmup.fulfiller);
-    auto warm = connectCall("neighbor-warmup");
-    auto req = warm.client->request(kj::HttpMethod::GET, "http://test/sync?msg=warmup",
-        kj::HttpHeaders(*ioState.headers));
-    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
-    KJ_REQUIRE(resp.statusCode == 200);
-    KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, resp.body->readAllText()).wait(wait) == "done");
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(recordedWarmup.promise)).wait(wait);
-    sourceService.onRecorded = kj::none;
-  }
-  sourceService.startedPosts = 0;
-
-  // Use a flush timeout longer than ordinaryLingerNs (50 ms) + ORDINARY_OWNER_HANDOFF_LIMIT (750 ms)
-  // so idle owner retirement would tear down the thread mid-stall if pending logs were ignored.
-  server.logFlushTimeout = 900 * kj::MILLISECONDS;
   sourceService.postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
   sourceService.postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::DELAY_OK);
   sourceService.defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
@@ -12270,6 +12245,7 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
     auto callB = connectCall("neighbor-b");
     auto reqA = callA.client->request(kj::HttpMethod::GET, "http://test/sync?msg=stalled-A",
         kj::HttpHeaders(*ioState.headers));
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(firstPostArrived)).wait(wait);
     auto reqB = callB.client->request(kj::HttpMethod::GET, "http://test/sync?msg=healthy-B",
         kj::HttpHeaders(*ioState.headers));
     auto respA = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(reqA.response)).wait(wait);
@@ -12278,7 +12254,6 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
     KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respA.body->readAllText()).wait(wait) == "done");
     KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, respB.body->readAllText()).wait(wait) == "done");
   }
-  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(firstPostArrived)).wait(wait);
 
   // Wait until both invocations have fully settled on the owner thread while POST #1 is still stalled.
   const auto settleDeadline = kj::systemPreciseMonotonicClock().now() + 5 * kj::SECONDS;
@@ -12293,6 +12268,7 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
         "invocations did not settle on ordinary owner");
     timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
   }
+  KJ_REQUIRE(sourceService.startedPosts == 1 && server.pendingLogFlushes.load() == 2);
   // Even under reclaim, an owner with pending detached logs must not be retired mid-stall.
   KJ_EXPECT(!server.retireIdleOrdinaryOwners(),
       "retireIdleOrdinaryOwners must not detach an owner with pending log flushes");
@@ -12324,15 +12300,15 @@ KJ_TEST("stalledFirstPostDoesNotExpireHealthyNeighbor") {
 // Point 2: Lines arriving during an in-flight POST keep their original arrival deadline,
 // both directly after POST #1 and when a neighbor stalls ahead of the re-queued line.
 KJ_TEST("midFlushLineKeepsOriginalDeadline") {
-  LogFlushReviewFixture f("test/mid-flush-deadline");
-  auto& state = *f.stateStorage;
-  auto& wait = state.io.waitScope;
-  auto& timer = state.io.provider->getTimer();
-  auto& server = *f.serverStorage;
-  server.logFlushTimeout = 300 * kj::MILLISECONDS;
-
   // Part 1: POST #1 completes just before expiry, then POST #2 hangs -> expires at original deadline.
   {
+    LogFlushReviewFixture f("test/mid-flush-deadline");
+    auto& state = *f.stateStorage;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    auto& server = *f.serverStorage;
+    server.logFlushTimeout = 300 * kj::MILLISECONDS;
+
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
 
@@ -12374,9 +12350,12 @@ KJ_TEST("midFlushLineKeepsOriginalDeadline") {
   // deadline. A2 must expire and release its reservation at its original deadline while B is stalled,
   // rather than having its deadline extended past B's stall.
   {
-    const uint64_t postsBefore = f.sourceService->startedPosts;
-    const uint64_t failuresBefore = server.logFlushFailures.load();
-    const uint64_t droppedBefore = server.logDroppedLines.load();
+    LogFlushReviewFixture f("test/mid-flush-neighbor");
+    auto& state = *f.stateStorage;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    auto& server = *f.serverStorage;
+    server.logFlushTimeout = 300 * kj::MILLISECONDS;
 
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HANG);
@@ -12397,9 +12376,9 @@ KJ_TEST("midFlushLineKeepsOriginalDeadline") {
     f.runSync(3, "mid-flush-b", "B-stalls");
     wait.poll();
 
-    // Complete A1 early (~80 ms) so B starts stalling for 300 ms (~80 ms -> ~380 ms),
-    // straddling A2's original deadline (mid2At + 300 ms).
-    timer.afterDelay(80 * kj::MILLISECONDS).wait(wait);
+    // Separate A2's expiry from B's timeout so we can observe the queue between them.
+    KJ_REQUIRE(server.logAccepted.load() == 3 && state.pendingLogFlushes.size() == 1);
+    timer.afterDelay(150 * kj::MILLISECONDS).wait(wait);
     auto bPostArrived = f.sourceService->waitForNextPost();
     const auto a1CompletedAt = kj::systemPreciseMonotonicClock().now();
     f.sourceService->releaseNextPost();
@@ -12407,29 +12386,32 @@ KJ_TEST("midFlushLineKeepsOriginalDeadline") {
     const uint64_t chargeWithA2AndB = f.reservedLogBytes();
     KJ_REQUIRE(chargeWithA2AndB > 0);
 
-    // Wait just past A2's original 300 ms deadline while B is STILL stalled (~380 ms).
-    timer.atTime(mid2At + 325 * kj::MILLISECONDS).wait(wait);
-    KJ_REQUIRE(f.sourceService->activePosts == 1, "B's stalled POST should still be active");
+    KJ_REQUIRE(server.pendingLogFlushes.load() == 2 && state.pendingLogFlushes.size() == 1);
+    timer.atTime(mid2At + 360 * kj::MILLISECONDS).wait(wait);
+    KJ_REQUIRE(f.sourceService->activePosts == 1 && state.logFlushRunning,
+        "B's stalled POST should still be active");
+    KJ_EXPECT(server.pendingLogFlushes.load() == 1 && f.reservedLogBytes() > 0);
+    KJ_EXPECT(state.pendingLogFlushes.empty(), "the expired entry must stop retaining A's Channels");
     KJ_EXPECT(f.reservedLogBytes() < chargeWithA2AndB,
         "A2's reservation must be released at its original deadline even while B is stalled",
         f.reservedLogBytes(), chargeWithA2AndB);
-    KJ_EXPECT(server.logFlushFailures.load() >= failuresBefore + 1,
+    KJ_EXPECT(server.logFlushFailures.load() == 1,
         "A2 must expire at its original deadline while B is stalled");
 
     timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
     const auto allIdleAt = kj::systemPreciseMonotonicClock().now();
     timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
 
-    KJ_EXPECT(f.sourceService->startedPosts == postsBefore + 2,
+    KJ_EXPECT(f.sourceService->startedPosts == 2,
         "expired A2 must not start a delayed POST after B finishes stalling",
-        f.sourceService->startedPosts - postsBefore);
+        f.sourceService->startedPosts);
     KJ_EXPECT(allIdleAt - a1CompletedAt < 450 * kj::MILLISECONDS,
         "A2's deadline must not be extended past B's stall");
     KJ_EXPECT(f.sourceService->hasMessage("mid-flush-a2", "A1-ok"));
     KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-a2", "A2-mid"));
     KJ_EXPECT(!f.sourceService->hasMessage("mid-flush-b", "B-stalls"));
-    KJ_EXPECT(server.logFlushFailures.load() == failuresBefore + 2);
-    KJ_EXPECT(server.logDroppedLines.load() == droppedBefore + 2);
+    KJ_EXPECT(server.logFlushFailures.load() == 2);
+    KJ_EXPECT(server.logDroppedLines.load() == 2);
     KJ_EXPECT(f.reservedLogBytes() == 0);
   }
 }
@@ -12794,8 +12776,8 @@ KJ_TEST("releaseWhileChannelsAlive") {
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
   f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_503);
 
-  // keepAlive=1 keeps IoContext + Channels alive for all four batches until the lease ends.
-  auto feed = f.openFeed(1, "alive-1", /*keepAlive=*/true);
+  // Keep the request open across all four batches. Returning a response closes the upload.
+  auto feed = f.openFeed(1, "alive-1");
   auto writeLine = [&](kj::StringPtr line) {
     auto chunk = kj::str(line, "\n");
     timer.timeoutAfter(5 * kj::SECONDS, feed.body->write(chunk.asBytes())).wait(wait);
@@ -12823,7 +12805,9 @@ KJ_TEST("releaseWhileChannelsAlive") {
   std::string big2(2048, 'B');
   writeLine(big2.c_str());
   const uint64_t chargeBatch1And2 = waitChargeAbove(chargeBatch1Only);
-  KJ_REQUIRE(chargeBatch1And2 - chargeBatch1Only > 6000);
+  // The first two lines have equal serialized sizes and share one descriptor.
+  const auto bigRowCharge = chargeBatch1And2 - chargeBatch1Only;
+  KJ_REQUIRE(bigRowCharge > 6000);
 
   // Complete POST #1 (200) while Batch 2 immediately starts POST #2 (HOLD_503).
   // Batch 1's flushed charge must be released immediately even though flushing stays true.
@@ -12832,7 +12816,7 @@ KJ_TEST("releaseWhileChannelsAlive") {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post2Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
   const uint64_t chargeAfterBatch1Ok = f.reservedLogBytes();
-  KJ_EXPECT(chargeBatch1And2 - chargeAfterBatch1Ok > 6000,
+  KJ_EXPECT(chargeAfterBatch1Ok == chargeBatch1Only,
       "overlapping successful batch must release its own row charge while batch 2 is still in flight",
       chargeBatch1And2, chargeAfterBatch1Ok);
 
@@ -12847,7 +12831,7 @@ KJ_TEST("releaseWhileChannelsAlive") {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post3Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
   const uint64_t chargeAfterBatch2Fail = f.reservedLogBytes();
-  KJ_EXPECT(chargeBatch2And3 - chargeAfterBatch2Fail > 6000,
+  KJ_EXPECT(chargeAfterBatch2Fail + bigRowCharge == chargeBatch2And3,
       "overlapping failed batch must release its own row charge while batch 3 is still in flight",
       chargeBatch2And3, chargeAfterBatch2Fail);
   KJ_EXPECT(server.logFlushFailures.load() == 1 && server.logDroppedLines.load() == 1);
@@ -12877,7 +12861,10 @@ KJ_TEST("releaseWhileChannelsAlive") {
 
   // Close the request body and end the lease so the invocation settles cleanly.
   feed.body = nullptr;
-  feed.response.body = nullptr;
+  auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(feed.response)).wait(wait);
+  KJ_REQUIRE(response.statusCode == 200);
+  KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait) == "fed");
+  response.body = nullptr;
   feed.client = nullptr;
   feed.http = nullptr;
   feed.dispatcher = nullptr;
