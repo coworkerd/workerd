@@ -728,6 +728,7 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
       path(kj::mv(path)),
       readOnly(maybeMode == kj::none),
       sqliteObserver(sqliteObserver),
+      sqliteMemory(sqliteMaxMemoryBytes),
       processMemoryBudget(std::move(processMemoryBudget)),
       sqliteMaxMemoryBytes(sqliteMaxMemoryBytes),
       sqliteMaxMemoryPerProcessBytes(sqliteMaxMemoryPerProcessBytes),
@@ -1140,10 +1141,11 @@ void SqliteDatabase::releaseProcessMemoryAfterClose() noexcept {
   const auto charge =
       reservation != nullptr ? reservation->bytes : SqliteProcessMemoryBudget::chargeFor(bytes);
   if (charge == 0 && bytes == 0) return;
-  KJ_LOG(ERROR, "SQLite heap charge remained after closing the database", bytes, charge);
-  processMemoryBudget->resizeSqliteMemory(charge, 0, /*observe=*/true);
-  sqliteMemory.renew();
+  // The charge is settled before anything else can run, so it is returned once.
   objectSqlHeapReservation.bytes = 0;
+  sqliteMemory.renew();
+  processMemoryBudget->resizeSqliteMemory(charge, 0, /*observe=*/true);
+  KJ_LOG(ERROR, "SQLite heap charge remained after closing the database", bytes, charge);
 }
 
 bool SqliteDatabase::observedCriticalError() {

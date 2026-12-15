@@ -32,9 +32,12 @@ namespace workerd {
 thread_local SqliteMemoryScope* SqliteMemoryScope::threadLocalScope = nullptr;
 
 struct SqliteMemoryAccount::Record {
-  // Changed only in the account's own scopes until the record is closed, then under the lock.
-  size_t charged = 0;
-  // Changes made outside the account's own scopes, folded in by its next scope.
+  explicit Record(size_t limit): limit(limit) {}
+  // The limit for growth of the account's blocks outside its own scopes.
+  const size_t limit;
+  // Written only in the account's own scopes until the record is closed, then under the lock.
+  std::atomic<size_t> charged{0};
+  // Changes made outside the account's own scopes, folded in by its scopes.
   std::atomic<int64_t> elsewhere{0};
   // Set under the lock when no scope of the account can run again.
   bool closed = false;
@@ -80,25 +83,35 @@ kj::MutexGuarded<ClosedRecords>& closedRecords() {
 
 // Returns false if the change would release more than is charged. Logging waits for the lock.
 bool changeClosed(ClosedRecords& records, Record& record, size_t added, size_t removed) {
-  record.charged += added;
+  auto charged = record.charged.load(std::memory_order_relaxed) + added;
   records.bytes += added;
-  if (removed > record.charged) {
+  if (removed > charged) {
     // The count is wrong, so a block may still point at the record. Keep it.
-    records.bytes -= record.charged;
-    record.charged = 0;
+    records.bytes -= charged;
+    record.charged.store(0, std::memory_order_relaxed);
     return false;
   }
-  record.charged -= removed;
+  charged -= removed;
   records.bytes -= removed;
-  if (record.charged == 0) delete &record;
+  record.charged.store(charged, std::memory_order_relaxed);
+  if (charged == 0) delete &record;
   return true;
 }
 
-// Applies a change made outside the record's own scopes, on any thread.
-void changeElsewhere(Record& record, size_t added, size_t removed) {
+// Applies a change made outside the record's own scopes, on any thread. A limited change that
+// grows the record past its limit is refused, changes nothing and returns false.
+bool changeElsewhere(Record& record, size_t added, size_t removed, bool limited = false) {
   bool counted = true;
   {
     auto records = closedRecords().lockExclusive();
+    if (limited && added > removed) {
+      const auto pending = record.elsewhere.load(std::memory_order_relaxed);
+      auto total = record.charged.load(std::memory_order_relaxed);
+      total = pending >= 0 ? total + static_cast<size_t>(pending)
+                           : total - kj::min(total, static_cast<size_t>(-pending));
+      const auto retained = total - kj::min(total, removed);
+      if (added > record.limit || retained > record.limit - added) return false;
+    }
     if (record.closed) {
       counted = changeClosed(*records, record, added, removed);
     } else {
@@ -109,6 +122,7 @@ void changeElsewhere(Record& record, size_t added, size_t removed) {
   if (!counted) {
     KJ_LOG(ERROR, "sqliteMemFree would have triggered a detached memoryBytes underflow.");
   }
+  return true;
 }
 
 // No scope of the record's account runs again. What is still charged to it stays until freed.
@@ -118,7 +132,7 @@ void closeRecord(Record* record) {
     auto records = closedRecords().lockExclusive();
     const auto change = record->elsewhere.exchange(0, std::memory_order_relaxed);
     record->closed = true;
-    records->bytes += record->charged;
+    records->bytes += record->charged.load(std::memory_order_relaxed);
     counted = changeClosed(*records, *record, change > 0 ? static_cast<size_t>(change) : 0,
         change < 0 ? static_cast<size_t>(-change) : 0);
   }
@@ -127,27 +141,47 @@ void closeRecord(Record* record) {
   }
 }
 
-// A block charged to another account keeps it. realloc() keeps the prefix.
-void* reallocateElsewhere(Block* block, size_t requested) {
-  auto* owner = block->owner;
+// A block charged to another account keeps it. Growth stays within that account's limit, as in
+// its own scopes, and the original block remains live until its replacement fits.
+void* reallocateElsewhere(Block* block, size_t requested, bool& refused) {
+  auto& owner = *block->owner;
   const auto oldActual = usableSize(block);
-  auto* replacement = static_cast<Block*>(realloc(block, requested + sizeof(Block)));
-  if (replacement == nullptr) return nullptr;
-  changeElsewhere(*owner, usableSize(replacement), oldActual);
+  const auto reserved = kj::max(oldActual, requested);
+  if (!changeElsewhere(owner, reserved, oldActual, /*limited=*/true)) {
+    refused = true;
+    return nullptr;
+  }
+  auto* replacement = allocateBlock(requested);
+  const auto actual = usableSize(replacement);
+  if (replacement != nullptr && actual > reserved &&
+      !changeElsewhere(owner, actual, reserved, /*limited=*/true)) {
+    free(replacement);
+    replacement = nullptr;
+    refused = true;
+  }
+  if (replacement == nullptr) {
+    changeElsewhere(owner, oldActual, reserved);
+    return nullptr;
+  }
+  replacement->owner = &owner;
+  memcpy(replacement + 1, block + 1, kj::min(oldActual, requested));
+  free(block);
+  if (actual < reserved) changeElsewhere(owner, actual, reserved);
   return replacement + 1;
 }
 
 }  // namespace
 
-SqliteMemoryAccount::SqliteMemoryAccount(): record(new Record()) {}
+SqliteMemoryAccount::SqliteMemoryAccount(size_t maxMemoryBytes)
+    : record(new Record(maxMemoryBytes)) {}
 
 SqliteMemoryAccount::~SqliteMemoryAccount() noexcept {
   closeRecord(record);
 }
 
 size_t SqliteMemoryAccount::bytes() const {
-  const auto total =
-      static_cast<int64_t>(record->charged) + record->elsewhere.load(std::memory_order_relaxed);
+  const auto total = static_cast<int64_t>(record->charged.load(std::memory_order_relaxed)) +
+      record->elsewhere.load(std::memory_order_relaxed);
   return total < 0 ? 0 : static_cast<size_t>(total);
 }
 
@@ -155,16 +189,19 @@ void SqliteMemoryAccount::absorb(SqliteProcessMemoryBudget* processBudget,
     ObjectSqlHeapReservation* objectReservation) noexcept {
   if (record->elsewhere.load(std::memory_order_relaxed) == 0) return;
   const auto change = record->elsewhere.exchange(0, std::memory_order_relaxed);
-  auto& memoryBytes = record->charged;
+  const auto memoryBytes = record->charged.load(std::memory_order_relaxed);
   auto next = memoryBytes;
+  bool underflow = false;
   if (change >= 0) {
     next += static_cast<size_t>(change);
   } else if (static_cast<size_t>(-change) <= next) {
     next -= static_cast<size_t>(-change);
   } else {
-    KJ_LOG(ERROR, "sqliteMemFree would have triggered a memoryBytes underflow.");
+    underflow = true;
     next = 0;
   }
+  // The counter and the reservation are settled before the budget or the log can run anything.
+  record->charged.store(next, std::memory_order_relaxed);
   if (processBudget != nullptr) {
     const auto oldCharge = objectReservation != nullptr
         ? objectReservation->bytes
@@ -172,17 +209,20 @@ void SqliteMemoryAccount::absorb(SqliteProcessMemoryBudget* processBudget,
     const auto newCharge = objectReservation != nullptr
         ? ObjectSqlHeapReservation::chargeFor(next)
         : SqliteProcessMemoryBudget::chargeFor(next);
+    if (objectReservation != nullptr) objectReservation->bytes = newCharge;
     if (oldCharge != newCharge) {
       processBudget->resizeSqliteMemory(oldCharge, newCharge, /*observe=*/true);
     }
-    if (objectReservation != nullptr) objectReservation->bytes = newCharge;
   }
-  memoryBytes = next;
+  if (underflow) {
+    KJ_LOG(ERROR, "sqliteMemFree would have triggered a memoryBytes underflow.");
+  }
 }
 
 void SqliteMemoryAccount::renew() {
-  closeRecord(record);
-  record = new Record();
+  auto* closing = record;
+  record = new Record(closing->limit);
+  closeRecord(closing);
 }
 
 // Allocates a block charged to the scope, or uncharged without one.
@@ -252,7 +292,14 @@ void* sqliteMemRealloc(void* ptr, int newSize) {
   const auto requested = static_cast<size_t>(newSize);
   const auto oldActual = usableSize(block);
   if (scope == nullptr || block->owner != scope->account.record) {
-    if (block->owner != nullptr) return reallocateElsewhere(block, requested);
+    if (block->owner != nullptr) {
+      bool refused = false;
+      auto* moved = reallocateElsewhere(block, requested, refused);
+      if (refused && scope != nullptr) {
+        scope->limitRefusal = SqliteMemoryScope::LimitRefusal::DATABASE;
+      }
+      return moved;
+    }
     // An uncharged block moves to the active scope.
     if (scope == nullptr) {
       KJ_LOG(ERROR, "sqliteMemRealloc did not find a valid scope.");
@@ -337,12 +384,16 @@ static const sqlite3_mem_methods kSqliteMemMethods = {
 
 bool SqliteMemoryScope::resize(size_t previous, size_t replacement) noexcept {
   if (previous == replacement) return true;
-  auto& memoryBytes = account.record->charged;
+  // Changes made elsewhere to this account's memory are counted before this one.
+  absorb();
+  auto& charged = account.record->charged;
+  auto memoryBytes = charged.load(std::memory_order_relaxed);
   if (previous > memoryBytes) {
     KJ_LOG(ERROR,
         replacement == 0 ? "sqliteMemFree would have triggered a memoryBytes underflow."
                          : "sqliteMemRealloc would have triggered a memoryBytes underflow.");
-    previous = memoryBytes;
+    memoryBytes = charged.load(std::memory_order_relaxed);
+    previous = kj::min(previous, memoryBytes);
   }
   const auto retained = memoryBytes - previous;
   if (replacement > size_t(kj::maxValue) - retained ||
@@ -370,7 +421,7 @@ bool SqliteMemoryScope::resize(size_t previous, size_t replacement) noexcept {
     }
     if (objectReservation != nullptr) objectReservation->bytes = newCharge;
   }
-  memoryBytes = next;
+  charged.store(next, std::memory_order_relaxed);
   return true;
 }
 

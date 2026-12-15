@@ -199,6 +199,14 @@ KJ_TEST("SqliteMemoryScope shares limits only for the same database") {
 KJ_TEST("SQLite memory is released to the database that owns it, whichever scope frees it") {
   const auto detached = getDetachedSqliteMemoryBytes();
   SqliteMemoryAccount otherMemory;
+  void* own;
+  {
+    SqliteMemoryScope other(otherMemory, kj::maxValue);
+    own = sqliteMemMalloc(1024);
+    KJ_ASSERT(own != nullptr);
+  }
+  const auto otherCharge = otherMemory.bytes();
+  KJ_ASSERT(otherCharge > 0);
   {
     SqliteMemoryAccount memory;
     void* late;
@@ -214,25 +222,38 @@ KJ_TEST("SQLite memory is released to the database that owns it, whichever scope
         SqliteMemoryScope other(otherMemory, kj::maxValue);
         sqliteMemFree(block);
         KJ_EXPECT(memory.bytes() == baseline);
-        KJ_EXPECT(otherMemory.bytes() == 0);
+        KJ_EXPECT(otherMemory.bytes() == otherCharge);
       }
       KJ_EXPECT(memory.bytes() == baseline);
+      KJ_EXPECT(otherMemory.bytes() == otherCharge);
     }
     {
       SqliteMemoryScope other(otherMemory, kj::maxValue);
       sqliteMemFree(late);
       KJ_EXPECT(memory.bytes() == 0);
-      KJ_EXPECT(otherMemory.bytes() == 0);
+      KJ_EXPECT(otherMemory.bytes() == otherCharge);
     }
   }
   // Nothing stays charged to the destroyed account.
   KJ_EXPECT(getDetachedSqliteMemoryBytes() == detached);
+  KJ_EXPECT(otherMemory.bytes() == otherCharge);
+  {
+    SqliteMemoryScope other(otherMemory, kj::maxValue);
+    sqliteMemFree(own);
+  }
   KJ_EXPECT(otherMemory.bytes() == 0);
 }
 
 KJ_TEST("SQLite memory is charged to the database that owns it, whichever scope reallocates it") {
   const auto detached = getDetachedSqliteMemoryBytes();
   SqliteMemoryAccount otherMemory;
+  void* own;
+  {
+    SqliteMemoryScope other(otherMemory, kj::maxValue);
+    own = sqliteMemMalloc(256);
+    KJ_ASSERT(own != nullptr);
+  }
+  const auto otherCharge = otherMemory.bytes();
   {
     SqliteMemoryAccount memory;
     SqliteMemoryScope owner(memory, kj::maxValue);
@@ -247,7 +268,7 @@ KJ_TEST("SQLite memory is charged to the database that owns it, whichever scope 
       KJ_EXPECT(static_cast<char*>(grown)[0] == 'a' && static_cast<char*>(grown)[1023] == 'z');
       KJ_EXPECT(!SqliteMemoryScope::wasLimitRefused());
       KJ_EXPECT(memory.bytes() >= 8192);
-      KJ_EXPECT(otherMemory.bytes() == 0);
+      KJ_EXPECT(otherMemory.bytes() == otherCharge);
       block = grown;
     }
     KJ_EXPECT(memory.bytes() >= 8192);
@@ -255,10 +276,12 @@ KJ_TEST("SQLite memory is charged to the database that owns it, whichever scope 
       SqliteMemoryScope other(otherMemory, kj::maxValue);
       sqliteMemFree(block);
       KJ_EXPECT(memory.bytes() == 0);
-      KJ_EXPECT(otherMemory.bytes() == 0);
+      KJ_EXPECT(otherMemory.bytes() == otherCharge);
+      sqliteMemFree(own);
     }
   }
   KJ_EXPECT(getDetachedSqliteMemoryBytes() == detached);
+  KJ_EXPECT(otherMemory.bytes() == 0);
 }
 
 KJ_TEST("SQLite memory of a destroyed account stays charged to it until freed") {
@@ -290,6 +313,68 @@ KJ_TEST("SQLite memory of a destroyed account stays charged to it until freed") 
   // No scope is needed to release it.
   sqliteMemFree(first);
   KJ_EXPECT(getDetachedSqliteMemoryBytes() == baseline);
+}
+
+KJ_TEST("SQLite memory changed elsewhere is counted before its owner releases it") {
+  SqliteMemoryAccount memory;
+  SqliteMemoryAccount otherMemory;
+  {
+    SqliteMemoryScope owner(memory, kj::maxValue);
+    const auto baseline = memory.bytes();
+    void* block = sqliteMemMalloc(1024);
+    KJ_ASSERT(block != nullptr);
+    {
+      kj::Thread thread([&] {
+        SqliteMemoryScope other(otherMemory, kj::maxValue);
+        block = sqliteMemRealloc(block, 8192);
+      });
+    }
+    KJ_ASSERT(block != nullptr);
+    KJ_EXPECT(memory.bytes() >= baseline + 8192);
+    sqliteMemFree(block);
+    KJ_EXPECT(memory.bytes() == baseline);
+  }
+  KJ_EXPECT(memory.bytes() == 0);
+  KJ_EXPECT(otherMemory.bytes() == 0);
+}
+
+KJ_TEST("SQLite memory grown elsewhere is held to the limit of the database that owns it") {
+  constexpr size_t limit = 4096;
+  SqliteMemoryAccount memory(limit);
+  SqliteMemoryAccount otherMemory;
+  void* block;
+  {
+    SqliteMemoryScope owner(memory, limit);
+    block = sqliteMemMalloc(1024);
+    KJ_ASSERT(block != nullptr);
+    static_cast<char*>(block)[0] = 'a';
+    static_cast<char*>(block)[1023] = 'z';
+  }
+  const auto charged = memory.bytes();
+  {
+    SqliteMemoryScope other(otherMemory, kj::maxValue);
+    SqliteMemoryScope::clearLimitRefusal();
+    void* refused = sqliteMemRealloc(block, 8192);
+    if (refused != nullptr) block = refused;
+    KJ_ASSERT(refused == nullptr);
+    KJ_EXPECT(SqliteMemoryScope::getLimitRefusal() == SqliteMemoryScope::LimitRefusal::DATABASE);
+    KJ_EXPECT(memory.bytes() == charged);
+    // The refused block is unchanged, and growth within the limit still succeeds.
+    KJ_EXPECT(static_cast<char*>(block)[0] == 'a' && static_cast<char*>(block)[1023] == 'z');
+    SqliteMemoryScope::clearLimitRefusal();
+    void* grown = sqliteMemRealloc(block, 2048);
+    KJ_ASSERT(grown != nullptr);
+    KJ_EXPECT(!SqliteMemoryScope::wasLimitRefused());
+    KJ_EXPECT(static_cast<char*>(grown)[0] == 'a' && static_cast<char*>(grown)[1023] == 'z');
+    block = grown;
+    KJ_EXPECT(memory.bytes() >= 2048 && memory.bytes() <= limit);
+    KJ_EXPECT(otherMemory.bytes() == 0);
+  }
+  {
+    SqliteMemoryScope owner(memory, limit);
+    sqliteMemFree(block);
+  }
+  KJ_EXPECT(memory.bytes() == 0);
 }
 
 KJ_TEST("getSqliteProcessMemoryUsed() counts SQLite's allocations") {

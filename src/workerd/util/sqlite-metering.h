@@ -39,12 +39,13 @@ struct ObjectSqlHeapReservation {
 //
 // A change made outside the account's own scopes (a block of this database reallocated or freed
 // while another database's scope is active, or with no scope) is recorded at once and folded into
-// the account's counter and process charge by its next scope. When the account is destroyed, the
-// memory SQLite still holds for it (for example after a deferred close) stays charged to it until
-// SQLite frees it.
+// the account's counter and process charge by its scopes before they change it. Growth made
+// outside them is refused past maxMemoryBytes, as growth in them is past their limit. When the
+// account is destroyed, the memory SQLite still holds for it (for example after a deferred close)
+// stays charged to it until SQLite frees it.
 class SqliteMemoryAccount {
  public:
-  SqliteMemoryAccount();
+  explicit SqliteMemoryAccount(size_t maxMemoryBytes = kj::maxValue);
   ~SqliteMemoryAccount() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(SqliteMemoryAccount);
 
@@ -88,7 +89,8 @@ class SqliteMemoryAccount {
 //
 // 4. Each allocation records the account it was charged to. Memory is charged and released to the
 //    database that owns it: reallocating or freeing a block changes the account recorded in it,
-//    whichever scope is active then, and never the account of the active scope instead.
+//    whichever scope is active then, and never the account of the active scope instead. Growth
+//    outside the owner's scopes is held to the owner's limit.
 //
 // Scopes for the same database share its limits and refusal state. Each
 // database owns its own memory account, process budget and reservation.

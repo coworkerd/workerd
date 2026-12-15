@@ -2272,6 +2272,56 @@ KJ_TEST(
   KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
 }
 
+// One process charge shared by several databases.
+class SharedSqliteBudget final: public SqliteProcessMemoryBudget {
+ public:
+  size_t held = 0;
+  bool resizeSqliteMemory(size_t oldCharge, size_t newCharge, bool) noexcept override {
+    if (newCharge >= oldCharge) {
+      held += newCharge - oldCharge;
+    } else {
+      held -= kj::min(held, oldCharge - newCharge);
+    }
+    return true;
+  }
+};
+
+KJ_TEST("A closing database returns the SQLite memory charge it holds exactly once") {
+  constexpr auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  auto budget = std::make_shared<SharedSqliteBudget>();
+  SqliteDatabase other(vfs, kj::Path({"other"}), mode, kj::maxValue, kj::maxValue,
+      SqliteObserver::DEFAULT, kj::none, budget);
+  other.run("CREATE TABLE t(x)");
+  const auto otherHeld = budget->held;
+  const auto otherCharge = other.getSqliteMemoryBytes();
+  KJ_ASSERT(otherHeld > 0);
+  void* block = nullptr;
+  KJ_DEFER(sqlite3_free(block));
+  {
+    auto db = kj::heap<SqliteDatabase>(vfs, kj::Path({"closing"}), mode, kj::maxValue, kj::maxValue,
+        SqliteObserver::DEFAULT, kj::none, budget);
+    db->run("CREATE TABLE t(x)");
+    db->executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+      block = sqlite3_malloc(256 * 1024);
+      KJ_REQUIRE(block != nullptr);
+    });
+    KJ_EXPECT(budget->held > otherHeld);
+    OnLog onLog("SQLite heap charge remained after closing the database", [&] {
+      other.executeWithRegulator(SqliteDatabase::TRUSTED, [&] {
+        sqlite3_free(block);
+        block = nullptr;
+      });
+    });
+    db = nullptr;
+    KJ_EXPECT(onLog.seen == 1);
+  }
+  KJ_EXPECT(block == nullptr);
+  KJ_EXPECT(budget->held == otherHeld);
+  KJ_EXPECT(other.getSqliteMemoryBytes() == otherCharge);
+}
+
 KJ_TEST("SQLite local heap refusal rolls back a platform write on the same connection") {
   auto dir = kj::newInMemoryDirectory(kj::nullClock());
   SqliteDatabase::WalTransactionLimit limit(1024 * 1024);
