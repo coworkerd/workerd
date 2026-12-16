@@ -1,4 +1,3 @@
-#include "coworkerd-durable-test-storage.h"
 #include "coworkerd-threaded-wal.c++"
 
 #include <fcntl.h>
@@ -7,6 +6,8 @@
 #include <sys/stat.h>
 
 #include <kj/test.h>
+
+#include <future>
 
 namespace workerd::server {
 namespace {
@@ -265,8 +266,7 @@ struct StorageSession {
   kj::Promise<ThreadedWalLog::PreparedOpen> prepare(
       uint64_t tree, uint facet, kj::StringPtr id = ID) {
     auto image = storage.walImage(NAMESPACE, id, facet);
-    return log.prepareOpen(
-        image.directory, kj::mv(image.path), kj::mv(image.storageKey), tree, facet);
+    return log.prepareOpen(kj::mv(image.storageKey), tree, facet);
   }
 
   struct Connection {
@@ -283,8 +283,10 @@ struct StorageSession {
       const ThreadedWalLog::PreparedOpen& prepared,
       uint facet,
       kj::StringPtr id = ID) {
-    const auto position = prepared.positionForOpen();
+    prepared.checkReserved();
     auto database = storage.open(NAMESPACE, id, SqliteObserver::DEFAULT, facet);
+    auto image = storage.walImage(NAMESPACE, id, facet);
+    auto position = readDurableWalPosition(image.directory, image.path);
     auto shipper = storage.ship(NAMESPACE,
         {.objectName = kj::str(id), .storageId = kj::str(id), .facetId = facet}, *database,
         link.io.provider->getTimer(), home, position, 0, prepared.trackClose());
@@ -302,11 +304,12 @@ void expectStorageUnavailable(kj::Function<void()> call) {
   const auto& error = KJ_ASSERT_NONNULL(result);
   KJ_EXPECT(error.getType() == kj::Exception::Type::FAILED);
   KJ_EXPECT(error.getDescription() ==
-      "jsg.Error: Durable Object storage is unavailable: the node's replicator is not reachable "
-      "(STORAGE_UNAVAILABLE)"_kj, error);
+          "jsg.Error: Durable Object storage is unavailable: the node's replicator is not reachable "
+          "(STORAGE_UNAVAILABLE)"_kj,
+      error);
 }
 
-KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
+KJ_TEST("threaded WAL waits before opening for a retained root and facet") {
   StorageSession test;
   auto oldPreparation = test.link.wait(test.prepare(1, 0));
   auto root = test.open(*test.oldHome, oldPreparation, 0);
@@ -318,8 +321,7 @@ KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
     KJ_REQUIRE(!canceled.poll(test.link.io.waitScope));
   }
 
-  // The unrelated scan passes through the same scanner while the new tree is
-  // waiting. It also lets us check that no earlier scan completed on that queue.
+  // An unrelated tree can reserve both of its slots independently.
   auto neighbor = test.link.wait(test.prepare(4, 0, StorageSession::OTHER));
   KJ_REQUIRE(!reopening.poll(test.link.io.waitScope));
   const auto rootId = root.shipper->getOpenId();
@@ -338,7 +340,7 @@ KJ_TEST("threaded WAL waits before scanning for a retained root and facet") {
   facet.database = nullptr;
   auto prepared = test.link.wait(kj::mv(reopening));
   test.link.receive(MSG_CLOSED, facetId);
-  expectStorageUnavailable([&] { oldPreparation.positionForOpen(); });
+  expectStorageUnavailable([&] { oldPreparation.checkReserved(); });
   auto reopened = test.open(*test.nextHome, prepared, 0);
   KJ_EXPECT(reopened.shipper->getOpenId() != rootId);
 }
@@ -393,87 +395,499 @@ KJ_TEST("dropping a reserved WAL preparation allows the same identity to reopen"
   StorageSession test;
   {
     auto abandoned = test.link.wait(test.prepare(1, 0));
-    abandoned.positionForOpen();
+    abandoned.checkReserved();
   }
   auto reopened = test.open(*test.nextHome, test.link.wait(test.prepare(2, 0)), 0);
 }
 
-KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
-  // The peer disconnect is reported on the WAL owner thread.
-  class ExpectedDisconnect final: public kj::ExceptionCallback {
-   public:
-    explicit ExpectedDisconnect(std::atomic<bool>& seen): seen(seen) {}
+// The peer disconnect is reported on the WAL owner thread.
+class ExpectedDisconnect final: public kj::ExceptionCallback {
+ public:
+  explicit ExpectedDisconnect(std::atomic<bool>& seen): seen(seen) {}
 
-    void logMessage(kj::LogSeverity severity, const char* file, int line, int depth,
-        kj::String&& message) override {
-      if (severity == kj::LogSeverity::ERROR && message.contains("threaded WAL channel closed"_kj)) {
-        seen = true;
+  void logMessage(kj::LogSeverity severity,
+      const char* file,
+      int line,
+      int depth,
+      kj::String&& message) override {
+    if (severity == kj::LogSeverity::ERROR && message.contains("threaded WAL channel closed"_kj)) {
+      seen = true;
+      return;
+    }
+    ExceptionCallback::logMessage(severity, file, line, depth, kj::mv(message));
+  }
+
+  kj::Function<void(kj::Function<void()>)> getThreadInitializer() override {
+    return [next = ExceptionCallback::getThreadInitializer(), &seen = seen](
+               kj::Function<void()> run) mutable {
+      next([&] {
+        ExpectedDisconnect expected(seen);
+        run();
+      });
+    };
+  }
+
+ private:
+  std::atomic<bool>& seen;
+};
+
+KJ_TEST("writer binding rejects an incompatible node before opening storage") {
+  WirePair link;
+  Shared shared(kj::SECONDS);
+  Session session(shared, *link.child, 7);
+  auto running = session.run().eagerlyEvaluate(nullptr);
+  auto hello = link.receive();
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 3);
+  Writer reply;
+  reply.u8(MSG_READY);
+  reply.u32(2);
+  reply.u64(7);
+  link.reply(reply.finish());
+  KJ_EXPECT_THROW_MESSAGE("WAL binding version mismatch", link.wait(kj::mv(running)));
+  KJ_EXPECT(!shared.negotiated());
+}
+
+KJ_TEST("writer binding times out a silent proposal and ignores its late grant") {
+  Shared shared(kj::MILLISECONDS);
+  shared.ready = true;
+  auto propose = [&] { shared.exchange(19, BindingAction::PROPOSE, nullptr); };
+  expectStorageUnavailable(propose);
+  KJ_REQUIRE(!shared.negotiated());
+  Writer reply;
+  reply.u8(MSG_BINDING_REPLY);
+  reply.u64(19);
+  reply.u8(uint8_t(BindingAction::PROPOSE));
+  reply.u8(ACK_OK);
+  auto late = reply.finish(shared.nextId.load());
+  KJ_EXPECT_THROW_MESSAGE("unknown WAL binding request", shared.answer(late.slice(4)));
+  expectStorageUnavailable(propose);
+}
+
+enum class BindingCase {
+  WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED,
+  REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT
+};
+
+// Run the production SQLite open on its own thread. The test owns the
+// opposite end of the inherited socket and decides each exchange.
+void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
+  using Action = BindingAction;
+  bool failsCheckpoint = test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE ||
+      test == BindingCase::FAIL_WAL_STAT;
+  kj::AutoCloseFd fd;
+  WirePair link(false, fd);
+  ExpectedDisconnect expected(disconnected);
+  auto done = kj::newPromiseAndCrossThreadFulfiller<void>();
+  auto prefix = kj::newPromiseAndCrossThreadFulfiller<DurablePosition>();
+  DurableStorage storage;
+  auto wal = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
+  std::promise<void> consumed;
+  using Cause = SqlExecutionBudget::Cause;
+  std::atomic<Cause> canceled = Cause::NONE;
+  kj::Thread thread([test, failsCheckpoint, &storage, &canceled, &consumed, fd = kj::mv(fd),
+                        finished = kj::mv(done.fulfiller),
+                        recorded = kj::mv(prefix.fulfiller)]() mutable {
+    try {
+      auto io = kj::setupAsyncIo();
+      auto& timer = io.provider->getTimer();
+      ThreadedWalLog log(fd.release(), StorageSession::GENERATION, CONFIRMATION_TIMEOUT);
+      auto ready = [&]() -> kj::Promise<void> {
+        while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
+      };
+      timer.timeoutAfter(kj::SECONDS, ready()).wait(io.waitScope);
+      auto drain = kj::newPromiseAndFulfiller<uint64_t>();
+      auto home = log.attachHome([&](uint64_t id, CloseReason reason) {
+        KJ_REQUIRE(failsCheckpoint);
+        KJ_REQUIRE(reason == CloseReason::DRAIN);
+        drain.fulfiller->fulfill(kj::mv(id));
+      });
+      auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
+      if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
+        auto previous = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
+        previous->run("PRAGMA journal_mode = WAL");
+        KJ_REQUIRE(sqlite3_db_config(*previous, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) ==
+            SQLITE_OK);
+        previous->run("CREATE TABLE retained(value)");
+        DurableImage original(*previous, image.database.toString().cStr(), 23, 1, previous.get());
+        auto cursor = original.position();
+        KJ_REQUIRE(cursor.frames == 2);
+        previous->run("INSERT INTO retained VALUES(99)");
+        KJ_REQUIRE(readDurableWalPosition(image.directory, image.path).frames == 3);
+        recorded->fulfill(kj::mv(cursor));
+      }
+      auto prepared = log.prepareOpen(kj::mv(image.storageKey), 11, 0).wait(io.waitScope);
+      auto open = [&](const ThreadedWalLog::PreparedOpen& reservation) {
+        return reservation.open(storage, StorageSession::NAMESPACE,
+            {.objectName = kj::str("one"), .storageId = kj::str(StorageSession::ID)},
+            SqliteObserver::DEFAULT, timer, *home, 0, 1 << 20, kj::maxValue, {});
+      };
+      if (test == BindingCase::COALESCED) {
+        auto second = prepared;
+        KJ_EXPECT_THROW_MESSAGE("QUOTA_EXCEEDED", open(prepared));
+        expectStorageUnavailable([&] { open(second); });
+        KJ_REQUIRE(log.ready());
+        finished->fulfill();
         return;
       }
-      ExceptionCallback::logMessage(severity, file, line, depth, kj::mv(message));
-    }
+      auto writer = open(prepared);
+      auto& db = *writer.database;
+      auto& logWriter = *writer.shipper;
+      home->waitForOpen(logWriter.getOpenId(), timer).wait(io.waitScope);
+      const uint64_t through =
+          (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) ? 1 : 0;
+      KJ_REQUIRE(db.hasWalAdmission() && logWriter.position().through == through);
+      if (through) {
+        KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
+      }
+      if (test == BindingCase::REOPEN_IDLE) {
+        logWriter.onCheckpointAsked();
+        auto base = logWriter.position();
+        KJ_REQUIRE(base.frames == 0 && base.through == 1);
+        KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        finished->fulfill();
+        return;
+      }
+      if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
+        auto& limit = *db.getWalTransactionLimit();
+        auto budget = std::make_shared<SqlExecutionBudget>(1000000, [&] { return canceled.load(); });
+        limit.begin(budget);
+        KJ_DEFER(limit.abandon(db));
+        db.run("BEGIN");
+        db.run("CREATE TABLE first_write(id)");
+        limit.checkDeadline();
+        auto failure = kj::runCatchingExceptions([&] { db.run("COMMIT"); });
+        KJ_REQUIRE(failure != kj::none && sqlite3_get_autocommit(db) && limit.isRefusingWrites());
+        KJ_REQUIRE(budget->getCause() == canceled.load() && budget->getCause() != Cause::NONE);
+        limit.end(db, true);
+        KJ_REQUIRE(db.run("SELECT 1 FROM sqlite_schema WHERE name = 'first_write'").isDone());
+        KJ_REQUIRE(logWriter.position().through == 0);
+        logWriter.onCommit().wait(io.waitScope);
+        logWriter.reportAlarm(kj::none);
+        KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        finished->fulfill();
+        return;
+      }
+      auto failure = kj::runCatchingExceptions([&] { db.run("CREATE TABLE first_write(id)"); });
+      bool exists = !db.run("SELECT 1 FROM sqlite_schema WHERE name = 'first_write'").isDone();
+      if (test == BindingCase::REFUSE || test == BindingCase::DISCONNECT) {
+        KJ_REQUIRE(failure != kj::none && !exists && logWriter.position().through == 0,
+            "refused first change reached SQLite");
+        if (test == BindingCase::DISCONNECT) {
+          expectStorageUnavailable([&] {
+            kj::throwRecoverableException(kj::mv(KJ_REQUIRE_NONNULL(failure)));
+          });
+          KJ_REQUIRE(!log.ready());
+        } else {
+          KJ_REQUIRE(log.ready());
+          db.run("CREATE TABLE first_write(id)");
+          logWriter.onCommit().wait(io.waitScope);
+          KJ_REQUIRE(logWriter.position().through == 1);
+        }
+      } else {
+        KJ_IF_SOME(error, failure) kj::throwRecoverableException(kj::mv(error));
+        KJ_REQUIRE(exists && logWriter.position().through == through + 1);
+        auto saved = logWriter.position();
+        KJ_REQUIRE(saved.frames != 0);
+        if (test == BindingCase::REFUSE_ON_ACK) logWriter.onCheckpointAsked();
+        logWriter.onCommit().wait(io.waitScope);
+        if (failsCheckpoint) {
+          if (test == BindingCase::REFUSE_IDLE) logWriter.reportAlarm(kj::none);
+          auto closed = timer.timeoutAfter(kj::SECONDS, kj::mv(drain.promise)).wait(io.waitScope);
+          KJ_REQUIRE(closed == logWriter.getOpenId() && log.ready());
+          KJ_REQUIRE(db.needsWalRecovery());
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", logWriter.position());
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", db.run("INSERT INTO first_write VALUES(1)"));
 
-    kj::Function<void(kj::Function<void()>)> getThreadInitializer() override {
-      return [next = ExceptionCallback::getThreadInitializer(), &seen = seen](
-                 kj::Function<void()> run) mutable {
-        next([&] {
-          ExpectedDisconnect expected(seen);
-          run();
-        });
-      };
+          auto other = log.attachHome([](uint64_t, CloseReason) { KJ_FAIL_EXPECT("other closed"); });
+          auto neighbor = storage.walImage(StorageSession::NAMESPACE, StorageSession::OTHER, 0);
+          auto next = log.prepareOpen(kj::mv(neighbor.storageKey), 12, 0).wait(io.waitScope);
+          auto unrelated = next.open(storage, StorageSession::NAMESPACE,
+              {.objectName = kj::str("two"), .storageId = kj::str(StorageSession::OTHER)},
+              SqliteObserver::DEFAULT, timer, *other, 0, 1 << 20, kj::maxValue, {});
+          other->waitForOpen(unrelated.shipper->getOpenId(), timer).wait(io.waitScope);
+          unrelated.database->run("CREATE TABLE unaffected(id)");
+          unrelated.shipper->onCommit().wait(io.waitScope);
+          KJ_REQUIRE(unrelated.shipper->position().through == 1);
+        }
+        if (test == BindingCase::CHECKPOINT) {
+          logWriter.onCheckpointAsked();
+          auto base = logWriter.position();
+          KJ_REQUIRE(base.frames == 0 && base.through == 1);
+          KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        }
+      }
+      finished->fulfill();
+    } catch (...) {
+      finished->reject(kj::getCaughtExceptionAsKj());
     }
-
-   private:
-    std::atomic<bool>& seen;
+  });
+  link.ready(StorageSession::GENERATION);
+  DurablePosition point{"", 0, 0, 4096, 0};
+  if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
+    point = link.wait(kj::mv(prefix.promise));
+  }
+  uint64_t binding = 0;
+  uint64_t last = 0;
+  auto request = [&](Action action) {
+    auto input = link.receive();
+    KJ_REQUIRE(
+        input.size() >= 18 && input[0] == MSG_BINDING && input[17] == static_cast<uint8_t>(action),
+        "wrong binding action");
+    auto id = getLe64(input.begin() + 1);
+    if (binding == 0) binding = getLe64(input.begin() + 9);
+    KJ_REQUIRE(binding && getLe64(input.begin() + 9) == binding && id > last);
+    last = id;
+    return input;
   };
-  auto disk = kj::newDiskFilesystem();
-  const auto* tmpDir = getenv("TEST_TMPDIR");
-  auto temp = kj::str(tmpDir != nullptr ? tmpDir : "/tmp", "/threaded-wal.XXXXXX");
-  KJ_REQUIRE(mkdtemp(temp.begin()) != nullptr);
-  KJ_DEFER(disk->getRoot().remove(disk->getCurrentPath().evalNative(temp)));
-  auto wal = kj::str(temp, "/pending-wal");
-  KJ_SYSCALL(mkfifo(wal.cStr(), 0600));
+  auto answer = [&](Action action, uint8_t status = ACK_OK) {
+    Writer w;
+    w.u8(MSG_BINDING_REPLY);
+    w.u64(binding);
+    w.u8(static_cast<uint8_t>(action));
+    w.u8(status);
+    if (action == Action::SELECT) {
+      w.bytes(StorageSession::OTHER.asBytes());
+      w.bytes(StorageSession::ID.asBytes());
+      w.u32(0);
+      w.u64(point.openId);
+      w.u64(point.through);
+      w.u32(point.pageSize);
+      w.u32(point.through ? 2 : 0);
+      w.u32(point.frames);
+      w.bytes(kj::arrayPtr(point.end.data(), point.end.size()));
+    }
+    link.reply(w.finish(last));
+  };
 
+  request(Action::SELECT);
+  if (test == BindingCase::COALESCED) {
+    answer(Action::SELECT, ACK_QUOTA);
+    link.wait(kj::mv(done.promise));
+    return;
+  }
+  answer(Action::SELECT);
+  if (point.through) {
+    auto pages = request(Action::PAGES);
+    KJ_REQUIRE(pages.size() == 22 + 2 * 4096 && getLe32(pages.begin() + 18) == 1);
+    KJ_REQUIRE(memcmp(pages.begin() + 22, "SQLite format 3", 16) == 0);
+    answer(Action::PAGES);
+  }
+  request(Action::VERIFIED);
+  answer(Action::VERIFIED);
+  auto open = link.receive();
+  KJ_REQUIRE(open.size() >= 9 && open[0] == MSG_OPEN);
+  auto openId = getLe64(open.begin() + 1);
+  // Two file sizes and two timing fields follow the prepared frame count.
+  constexpr size_t tail = sizeof(uint32_t) + 4 * sizeof(uint64_t);
+  KJ_REQUIRE(open.size() >= tail && getLe32(open.end() - tail) == point.frames);
+  link.opened(openId);
+  auto attached = request(Action::ATTACH);
+  KJ_REQUIRE(attached.size() == (point.frames ? 62 : 30) &&
+      getLe64(attached.begin() + 18) == openId && getLe32(attached.begin() + 26) == point.frames);
+  answer(Action::ATTACH);
+  if (test == BindingCase::REOPEN_IDLE) {
+    auto file = wal.directory.openFile(wal.path);
+    auto base = request(Action::RECORD);
+    KJ_REQUIRE(base.size() == 58 && getLe64(base.begin() + 18) == openId &&
+        getLe64(base.begin() + 26) == 1 && !getLe32(base.begin() + 38));
+    KJ_EXPECT(file->stat().size == 32 + 2 * (4096 + 24));
+    answer(Action::RECORD);
+    link.receive(MSG_CHECKPOINT, openId);
+    KJ_EXPECT(file->stat().size == 0);
+    consumed.set_value();
+    link.wait(kj::mv(done.promise));
+    return;
+  }
+  auto offer = request(Action::PROPOSE);
+  // SQLite creates the main header when entering WAL mode.
+  KJ_REQUIRE(offer.size() == 54 && getLe64(offer.begin() + 26) == 1 &&
+      getLe32(offer.begin() + 34) == 4096 &&
+      getLe32(offer.begin() + 38) == (point.through ? 2 : 1) &&
+      getLe32(offer.begin() + 42) == (point.through ? 3 : 2) &&
+      getLe32(offer.begin() + 46) == point.frames + 1 && getLe32(offer.begin() + 50) == 2);
+  // SQLite is blocked in PROPOSE. An earlier uncommitted frame may be
+  // on disk, but the final frame's commit-size word must not be there.
+  KJ_IF_SOME(before, wal.directory.tryOpenFile(wal.path)) {
+    auto marker = 32 + (uint64_t(point.frames) + 1) * (4096 + 24) + 4;
+    KJ_EXPECT(before->stat().size <= marker, "WAL commit marker preceded the grant");
+  }
+  if (test == BindingCase::DISCONNECT) {
+    link.node = nullptr;
+  } else if (test == BindingCase::REFUSE) {
+    answer(Action::PROPOSE, ACK_QUOTA);
+    auto retry = request(Action::PROPOSE);
+    KJ_REQUIRE(retry.size() == offer.size() && getLe64(retry.begin() + 26) == 2);
+    answer(Action::PROPOSE);
+    auto committed = request(Action::COMMITTED);
+    KJ_REQUIRE(committed.slice(18) == retry.slice(18, 34));
+    auto frames = link.receive(MSG_FRAMES, openId);
+    KJ_REQUIRE(frames.size() >= 17 + 32 + 2 * (4096 + 24));
+    link.ack(getLe64(frames.begin() + 9));
+  } else if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
+    canceled = test == BindingCase::CANCEL ? Cause::DISCONNECTED : Cause::WALL;
+    answer(Action::PROPOSE);
+    auto rollback = request(Action::ROLLED_BACK);
+    KJ_REQUIRE(rollback.size() == 34 && rollback.slice(18) == offer.slice(18, 34));
+    // A later message on this same FIFO proves no FRAMES was sent.
+    link.receive(MSG_ALARM, openId);
+    consumed.set_value();
+  } else {
+    answer(Action::PROPOSE);
+    auto settlement = request(Action::COMMITTED);
+    KJ_REQUIRE(settlement.size() == 34 && settlement.slice(18) == offer.slice(18, 34));
+    // Deliberately send no reply. SQLite must return and the shipper
+    // must deliver the corresponding commit on the same connection.
+    auto frames = link.receive(MSG_FRAMES, openId);
+    auto file = wal.directory.openFile(wal.path);
+    auto published = file->readAllBytes();
+    constexpr size_t stride = 4096 + 24;
+    KJ_REQUIRE(published.size() == 32 + (point.frames + 2) * stride);
+    // Skip the identity, generation, salts and page size. The first
+    // delivery after reopening includes the header but no retained frame.
+    Writer identity;
+    identity.str("one/0"_kj);
+    identity.str("one"_kj);
+    identity.str(StorageSession::ID);
+    identity.u32(0);
+    identity.u32(0);
+    identity.str(""_kj);
+    auto first = 17 + identity.out.size() + 8 + 3 * 4;
+    auto flag = first + 3 * 4 + 3 * 8;
+    KJ_REQUIRE(frames.size() == flag + 1 + 32 + 2 * stride);
+    KJ_EXPECT(getLe32(frames.begin() + first) == point.frames + 1);
+    KJ_EXPECT(getLe32(frames.begin() + first + 4) == 2);
+    KJ_EXPECT(getLe32(frames.begin() + first + 8) == 1);
+    KJ_EXPECT(frames[flag] == 1);
+    KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
+    KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
+    // Fail the first lookup in walBytes(), before either RECORD. Keep
+    // SQLite's open file intact and restore its name before close.
+    kj::Path saved({"displaced-wal"});
+    if (test == BindingCase::FAIL_WAL_STAT) {
+      wal.directory.transfer(saved, kj::WriteMode::CREATE, wal.path, kj::TransferMode::MOVE);
+      wal.directory.openSubdir(wal.path, kj::WriteMode::CREATE);
+    }
+    link.ack(getLe64(frames.begin() + 9));
+    if (failsCheckpoint) {
+      if (test == BindingCase::REFUSE_IDLE) {
+        link.receive(MSG_ALARM, openId);
+        link.checkpoint(openId);
+      }
+      if (test != BindingCase::FAIL_WAL_STAT) {
+        auto cursor = request(Action::RECORD);
+        KJ_REQUIRE(getLe32(cursor.begin() + 38) == 2);
+        if (test == BindingCase::REFUSE_IDLE) {
+          answer(Action::RECORD);
+          auto base = request(Action::RECORD);
+          KJ_REQUIRE(getLe32(base.begin() + 38) == 0);
+        }
+        answer(Action::RECORD, ACK_QUOTA);
+      }
+      binding = 0;
+      request(Action::SELECT);
+      if (test == BindingCase::FAIL_WAL_STAT) {
+        wal.directory.remove(wal.path);
+        wal.directory.transfer(wal.path, kj::WriteMode::CREATE, saved, kj::TransferMode::MOVE);
+      }
+      KJ_EXPECT((file->readAllBytes().asPtr() == published.asPtr()));
+      answer(Action::SELECT);
+      request(Action::VERIFIED);
+      answer(Action::VERIFIED);
+      auto second = link.receive();
+      KJ_REQUIRE(second.size() >= 9 && second[0] == MSG_OPEN);
+      auto other = getLe64(second.begin() + 1);
+      KJ_REQUIRE(other != openId);
+      link.opened(other);
+      request(Action::ATTACH);
+      answer(Action::ATTACH);
+      request(Action::PROPOSE);
+      answer(Action::PROPOSE);
+      request(Action::COMMITTED);
+      auto delivery = link.receive(MSG_FRAMES, other);
+      KJ_REQUIRE(delivery.size() > 17);
+      link.ack(getLe64(delivery.begin() + 9));
+    }
+    if (test == BindingCase::CHECKPOINT) {
+      auto cursor = request(Action::RECORD);
+      KJ_REQUIRE(cursor.size() == 58 && getLe64(cursor.begin() + 18) == openId &&
+          getLe64(cursor.begin() + 26) == 1 && getLe32(cursor.begin() + 34) == 4096 &&
+          getLe32(cursor.begin() + 38) == 2);
+      // The complete salt and rolling checksum belong to frame two.
+      KJ_EXPECT(cursor.slice(42) == published.slice(32 + stride + 8, 32 + stride + 24));
+      answer(Action::RECORD);
+      auto base = request(Action::RECORD);
+      KJ_REQUIRE(base.size() == cursor.size() && cursor.slice(18, 38) == base.slice(18, 38) &&
+          !getLe32(base.begin() + 38) && !getLe64(base.begin() + 42) &&
+          !getLe64(base.begin() + 50));
+      // The node has not made the zero-frame record durable yet.
+      KJ_EXPECT((file->readAllBytes().asPtr() == published.asPtr()));
+      answer(Action::RECORD);
+      link.receive(MSG_CHECKPOINT, openId);
+      KJ_EXPECT(file->stat().size == 0);
+      consumed.set_value();
+    }
+  }
+  link.wait(kj::mv(done.promise));
+}
+
+void runBinding(BindingCase test) {
+  std::atomic<bool> disconnected = false;
+  // done signals the SQLite result. Join the writer and its WAL owner
+  // before checking a disconnect that can be logged during teardown.
+  exerciseBinding(test, disconnected);
+  KJ_EXPECT(disconnected.load() == (test == BindingCase::DISCONNECT));
+}
+
+KJ_TEST("writer binding admits the first SQLite change before any commit frame") {
+  runBinding(BindingCase::WRITE);
+}
+KJ_TEST("writer binding reports storage unavailable to a second waiter after failed selection") {
+  runBinding(BindingCase::COALESCED);
+}
+KJ_TEST("writer binding refuses publication at the last live check") {
+  runBinding(BindingCase::REFUSE);
+}
+KJ_TEST("writer binding loss during the live check rolls back the first write") {
+  runBinding(BindingCase::DISCONNECT);
+}
+KJ_TEST("writer binding rolls back a grant received after client cancellation") {
+  runBinding(BindingCase::CANCEL);
+}
+KJ_TEST("writer binding rolls back a grant received after the SQL deadline") {
+  runBinding(BindingCase::EXPIRE);
+}
+KJ_TEST("writer binding preserves a successful ACK when recording its WAL tip fails") {
+  runBinding(BindingCase::REFUSE_ON_ACK);
+}
+KJ_TEST("writer binding isolates a refused idle base record from another Home") {
+  runBinding(BindingCase::REFUSE_IDLE);
+}
+KJ_TEST("writer binding retires SQLite if measuring the WAL fails before checkpoint") {
+  runBinding(BindingCase::FAIL_WAL_STAT);
+}
+KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
+  runBinding(BindingCase::CHECKPOINT);
+}
+KJ_TEST("writer binding checkpoints a verified prefix before the first new write") {
+  runBinding(BindingCase::REOPEN_IDLE);
+}
+KJ_TEST("writer binding clips the tail and delivers from the verified prefix") {
+  runBinding(BindingCase::REOPEN);
+}
+
+KJ_TEST("threaded WAL open failures preserve the tenant storage error") {
   std::atomic<bool> sawDisconnect = false;
   {
     ExpectedDisconnect expected(sawDisconnect);
-    kj::AutoCloseFd writer;
     StorageSession test;
-    auto releaseScan = [&] {
-      int fd;
-      // Keep the FIFO open until the scanner joins, including during unwinding.
-      KJ_SYSCALL(fd = open(wal.cStr(), O_RDWR | O_CLOEXEC));
-      writer = kj::AutoCloseFd(fd);
-    };
-    KJ_ON_SCOPE_FAILURE(releaseScan());
-
     auto old = test.open(*test.oldHome, test.link.wait(test.prepare(1, 0)), 0);
     auto prepared = test.link.wait(test.prepare(3, 0, StorageSession::OTHER));
     auto reopening = test.prepare(2, 0).eagerlyEvaluate(nullptr);
     KJ_REQUIRE(!reopening.poll(test.link.io.waitScope));
 
-    // The scanner blocks in the FIFO open while subsequent preparations fill its queue.
-    auto scanning = test.log.prepareOpen(disk->getRoot(), disk->getCurrentPath().evalNative(wal),
-        kj::str("pending-scan"), 4, 0);
-    KJ_REQUIRE(!scanning.poll(test.link.io.waitScope));
-    kj::Vector<kj::Promise<ThreadedWalLog::PreparedOpen>> queued;
-    for (auto i: kj::zeroTo(1025u)) {
-      auto pending = test.prepare(3, i + 1, StorageSession::OTHER);
-      if (pending.poll(test.link.io.waitScope)) {
-        expectStorageUnavailable([&] { test.link.wait(kj::mv(pending)); });
-        break;
-      }
-      queued.add(kj::mv(pending));
-    }
-    KJ_REQUIRE(queued.size() < 1025, "expected the preparation queue to refuse an open");
-    queued.clear();
-
     test.link.node = nullptr;
     expectStorageUnavailable([&] { test.link.wait(kj::mv(reopening)); });
-    expectStorageUnavailable([&] { prepared.positionForOpen(); });
-
-    releaseScan();
-    expectStorageUnavailable([&] { test.link.wait(kj::mv(scanning)); });
+    expectStorageUnavailable([&] { prepared.checkReserved(); });
   }
   KJ_EXPECT(sawDisconnect.load());
 }

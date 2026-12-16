@@ -2975,6 +2975,7 @@ struct ThreadState {
     std::function<bool()> facetHasOrdinaryWebSocket;
     std::function<void(const kj::Exception *)> stopFacets;
     std::function<uint64_t()> rootOpenId;
+    bool requestWalClose(uint64_t openId);
     std::function<void(kj::StringPtr)> notifyReset;
     std::map<uint64_t, std::weak_ptr<DurableAttemptScope>> sockets;
     bool resetting = false;
@@ -4234,7 +4235,8 @@ struct ThreadedServer {
             .capacity = {.threads = maxDurableHomes,
               .descriptors = durableDescriptorBudget,
               .memory = admissionMemory},
-            .tree = {.descriptors = 4, .memory = 16 * 1024},
+            .tree = {.descriptors = server::DurableStorage::TREE_DESCRIPTORS,
+              .memory = 16 * 1024},
             .event = {.descriptors = 1, .memory = 4096},
             .residentTarget = uint32_t(configuredCount("COWORKERD_DO_RESIDENT_OBJECTS", 4096)),
             .mailboxDepth = uint32_t(boundedDurableSetting(
@@ -7342,8 +7344,7 @@ struct ThreadedServer {
       state.wal = durableLog->attachHome(
           [this, &state](uint64_t openId, server::ThreadedWalLog::CloseReason why) {
         for (auto& [id, root]: state.durableRoots) {
-          if (!root.rootOpenId || root.rootOpenId() != openId) continue;
-          root.closeRequested = true;
+          if (!root.requestWalClose(openId)) continue;
           if (why == server::ThreadedWalLog::CloseReason::CODE_UPDATED) {
             auto reason = jsg::tagCoworkerdRpcError(
                 KJ_EXCEPTION(DISCONNECTED,
@@ -10174,6 +10175,19 @@ bool hasDurableWalRegistrations(const DurableTreeContext& tree) {
   return !tree.shippers.empty();
 }
 
+bool ThreadState::DurableRoot::requestWalClose(uint64_t openId) {
+  // DRAIN identifies the connection that failed. A facet belongs to the
+  // same actor tree as its root and must not survive into the next call.
+  if (!tree || !openId) return false;
+  for (const auto& [_, shipper]: tree->shippers) {
+    if (shipper && shipper->getOpenId() == openId) {
+      closeRequested = true;
+      return true;
+    }
+  }
+  return false;
+}
+
 void beginDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation) {
   KJ_ASSERT(tree.socketUpgradeInvocations.emplace(invocation.begin(), invocation.end()).second);
 }
@@ -10458,7 +10472,7 @@ class DurableFacetReservation {
 
  private:
   static constexpr server::DurableAdmission::Resources cost{
-    .descriptors = 3,
+    .descriptors = server::DurableStorage::FACET_DESCRIPTORS,
     .memory = 16 * 1024,
   };
   const std::shared_ptr<DurableTreeContext> owner;
@@ -10551,7 +10565,7 @@ kj::Promise<server::ThreadedWalLog::PreparedOpen> prepareDurableWal(server::Thre
     server::DurableStorage::WalImage image,
     uint64_t tree,
     uint facet) {
-  return log.prepareOpen(image.directory, kj::mv(image.path), kj::mv(image.storageKey), tree, facet)
+  return log.prepareOpen(kj::mv(image.storageKey), tree, facet)
       .catch_([](kj::Exception &&error) -> kj::Promise<server::ThreadedWalLog::PreparedOpen> {
     return tagWalOpenError(kj::mv(error));
   });
@@ -11032,16 +11046,28 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
     }
     KJ_ASSERT(tree->server.durableLog.get() == nullptr || prepared != kj::none,
         "persistent SQLite open without WAL preparation");
-    server::DurableWalPosition position;
-    KJ_IF_SOME(open, prepared) {
+    kj::Own<SqliteDatabase> database;
+    kj::Own<server::DurableLogShipper> shipper;
+    if (tree->state.wal) {
       try {
-        position = open.positionForOpen();
+        auto bound = KJ_REQUIRE_NONNULL(prepared).open(tree->storage(), tree->uniqueKey,
+            {.objectName = kj::str(tree->objectName),
+              .storageId = kj::str(tree->storageId),
+              .facetId = facet,
+              .parentFacetId = parentFacet,
+              .facetName = kj::str(name)},
+            observer, tree->state.io.provider->getTimer(), *tree->state.wal, localOpenStartedNs,
+            sqlWalFrameLimitBytes, memoryLimit, std::move(sqliteProcessBudget));
+        database = kj::mv(bound.database);
+        shipper = kj::mv(bound.shipper);
       } catch (const kj::Exception &error) {
         kj::throwRecoverableException(tagWalOpenError(error.clone()));
       }
+    } else {
+      KJ_REQUIRE(tree->server.durableLog.get() == nullptr, "persistent SQLite requires a live WAL binding");
+      database = tree->storage().open(tree->uniqueKey, tree->storageId, observer, facet,
+          sqlWalFrameLimitBytes, memoryLimit, std::move(sqliteProcessBudget));
     }
-    auto database = tree->storage().open(tree->uniqueKey, tree->storageId, observer, facet,
-        sqlWalFrameLimitBytes, memoryLimit, std::move(sqliteProcessBudget));
     if (!platformDatabase) {
       KJ_REQUIRE(tree->sqliteConnections.emplace(facet, database.get()).second,
           "durable SQLite connection is already registered");
@@ -11052,16 +11078,6 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
       }));
     }
     if (tree->state.wal) {
-      kj::Maybe<kj::Function<void(SqliteDatabase::CloseOutcome)>> confirmClose;
-      KJ_IF_SOME(open, prepared) confirmClose = open.trackClose();
-      auto shipper = tree->storage().ship(tree->uniqueKey,
-          {.objectName = kj::str(tree->objectName),
-            .storageId = kj::str(tree->storageId),
-            .facetId = facet,
-            .parentFacetId = parentFacet,
-            .facetName = kj::str(name)},
-          *database, tree->state.io.provider->getTimer(), *tree->state.wal, position,
-          localOpenStartedNs, kj::mv(confirmClose));
       auto* current = shipper.get();
       KJ_REQUIRE(tree->shippers.emplace(facet, current).second, "durable facet is already open");
       shipper = kj::mv(shipper).attach(kj::defer([tree, facet] { tree->shippers.erase(facet); }));
@@ -13111,7 +13127,7 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
               (server.durableStorage ? "\r\nX-Coworkerd-Threaded-Protocol: 3"
                                      : "\r\nX-Coworkerd-Threaded-Protocol: 5") +
               (server.durableLog
-                      ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 1"
+                      ? "\r\nX-Coworkerd-Threaded-Role: durable\r\nX-Coworkerd-WAL-Protocol: 3"
                       : server.durableStorage ? "\r\nX-Coworkerd-Threaded-Role: durable-test" : "") +
               "\r\nX-Coworkerd-Execution-Session-Protocol: " +
               std::to_string(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL) +

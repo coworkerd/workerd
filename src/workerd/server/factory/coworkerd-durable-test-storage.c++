@@ -132,7 +132,7 @@ DurableStorage::WalImage DurableStorage::walImage(
   KJ_REQUIRE(uniqueKey.startsWith(ROOT_PREFIX) && isDigest(uniqueKey.slice(ROOT_PREFIX.size())) &&
           isDigest(storageId), "invalid durable storage identity");
   return {*directory, databasePath(uniqueKey, storageId, facet, "-wal"_kj),
-    databasePath(uniqueKey, storageId, 0).toString()};
+    databasePath(uniqueKey, storageId, 0).toString(), databasePath(uniqueKey, storageId, facet)};
 }
 
 kj::Own<FacetTreeIndex> DurableStorage::openFacetIndex(

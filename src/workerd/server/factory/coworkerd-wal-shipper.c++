@@ -247,7 +247,8 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
   bool closed = false;
   mutable DurableReaders readers;
   kj::Maybe<uint64_t> snapshotThrough;
-  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase;
+  kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase, saveWal;
+  uint64_t recordedThrough = 0;
   kj::Maybe<DurableImage> image;
 };
 
@@ -396,9 +397,13 @@ void DurableLogShipper::reportFacetDeleted(uint facet) {
 }
 
 void DurableLogShipper::startPositions(uint64_t through,
-    kj::Maybe<kj::Function<void(const DurablePosition&)>> save) {
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> save,
+    kj::Maybe<kj::Function<void(const DurablePosition&)>> saveWal) {
   KJ_REQUIRE(positions.get() == nullptr && broken == kj::none);
+  KJ_REQUIRE(saveWal == kj::none || save != kj::none);
   positions = kj::heap<Positions>(*db, databasePath.toString(), openId, through, kj::mv(save));
+  positions->saveWal = kj::mv(saveWal);
+  positions->recordedThrough = through;
 }
 
 DurableSnapshot DurableLogShipper::snapshot() const {
@@ -679,6 +684,12 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   // A positioned database must also wait for any possible refusal.
   if (positions.get() != nullptr &&
       (positions->closed || positions->readers.size() != 0 || hasPendingWrites())) return;
+  // Even opening the WAL to measure it can throw. Once Home stops
+  // shipping this writer it must be impossible to publish another change.
+  KJ_ON_SCOPE_FAILURE({
+    if (db->hasWalAdmission()) db->retireWalWriter();
+    onBreak("WAL checkpoint failed"_kj);
+  });
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;
@@ -692,7 +703,18 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
     auto memoryScope = db->enterMemoryScope();
     if (positions.get() != nullptr && positions->image != kj::none) {
       auto& current = KJ_ASSERT_NONNULL(positions->image);
-      KJ_ON_SCOPE_FAILURE(onBreak("WAL checkpoint failed"_kj));
+      KJ_IF_SOME(save, positions->saveWal) {
+        if (ackedFrames != hookFrames) return;
+        auto cursor = current.position();
+        if (cursor.through > positions->recordedThrough) {
+          save(cursor);
+          positions->recordedThrough = cursor.through;
+        }
+        // On a verified reopen the selected prefix is already durable.
+        // Arm this image even if no new commit needed a WAL record.
+        KJ_REQUIRE(cursor.through == positions->recordedThrough && current.recorded(cursor),
+            "WAL changed while recording its position");
+      }
       if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
       rc = SQLITE_OK;
     } else {

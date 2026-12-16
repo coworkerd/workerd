@@ -9581,9 +9581,72 @@ class TeardownWalChannel final: public server::ThreadedWalLog::HomeChannel {
   size_t registrations = 0;
 };
 
+// OPEN and CLOSED go to the observing Home above. The binding itself
+// negotiates on the inherited connection and needs an independent peer
+// while the actor's synchronous SQLite constructor waits for each reply.
+void serveTeardownBindings(int fd) {
+  using namespace server::wal;
+  auto io = kj::setupAsyncIo();
+  auto stream = io.lowLevelProvider->wrapSocketFd(fd);
+  auto receive = [&]() {
+    auto read = [&](kj::ArrayPtr<kj::byte> bytes) {
+      io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, stream->read(bytes)).wait(io.waitScope);
+    };
+    kj::byte size[4];
+    read(kj::arrayPtr(size, 4));
+    KJ_REQUIRE(getLe32(size) <= 4096);
+    auto body = kj::heapArray<kj::byte>(getLe32(size));
+    read(body);
+    return body;
+  };
+  auto send = [&](kj::Array<kj::byte> bytes) {
+    stream->write(bytes.asPtr()).wait(io.waitScope);
+  };
+  auto hello = receive();
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO &&
+      getLe32(hello.begin() + 13) == THREADED_WAL_REVISION);
+  server::wal::Writer ready;
+  ready.u8(MSG_READY);
+  ready.u32(THREADED_WAL_REVISION);
+  ready.u64(getLe64(hello.begin() + 17));
+  send(ready.finish());
+  for (uint facet: {0u, 1u}) {
+    using Action = BindingAction;
+    uint64_t binding = 0;
+    for (auto action: {Action::SELECT, Action::VERIFIED, Action::ATTACH}) {
+      auto call = receive();
+      KJ_REQUIRE(call.size() >= 18 && call[0] == MSG_BINDING && call[17] == uint8_t(action));
+      if (action == Action::SELECT) binding = getLe64(call.begin() + 9);
+      KJ_REQUIRE(binding && getLe64(call.begin() + 9) == binding);
+      server::wal::Writer reply;
+      reply.u8(MSG_BINDING_REPLY);
+      reply.u64(binding);
+      reply.u8(uint8_t(action));
+      reply.u8(ACK_OK);
+      if (action == Action::SELECT) {
+        constexpr auto id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_kj;
+        reply.bytes(id.asBytes());
+        reply.bytes(id.asBytes());
+        reply.u32(facet);
+        reply.u64(0);
+        reply.u64(0);
+        reply.u32(4096);
+        reply.u32(0);
+        reply.u32(0);
+        reply.u64(0);
+        reply.u64(0);
+      }
+      send(reply.finish(getLe64(call.begin() + 1)));
+    }
+  }
+}
+
 KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing the WAL Home") {
-  ThreadedServer server{
-    1, "", "teardown:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
+  int sockets[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
+  kj::AutoCloseFd peer(sockets[0]);
+  ThreadedServer server{1, "", "teardown:1", -1, kj::newInMemoryDirectory(kj::nullClock()),
+    kj::heap<server::ThreadedWalLog>(sockets[1], 1, 5 * kj::SECONDS), &initializeV8()};
   // The fixture owns the resources so it can record early handle release safely.
   TeardownWalChannel channel;
   auto& events = channel.events;
@@ -9619,10 +9682,22 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
           server::DurableIdleLifecycle::Time{}, std::chrono::seconds(70)),
     });
     auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
-    auto root =
-        makeDurableActor(tree, worker, kj::str("teardown"), "Store"_kj, Frankenvalue(), 0, 0);
-    auto facet = makeDurableActor(
-        tree, worker, kj::str("facet"), "Store"_kj, Frankenvalue(), 1, 1, nullptr, 0, "facet"_kj);
+    auto replies = std::async(std::launch::async, serveTeardownBindings, peer.get());
+    auto& log = *server.durableLog;
+    auto& timer = state.io.provider->getTimer();
+    auto ready = [&]() -> kj::Promise<void> {
+      while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
+    };
+    timer.timeoutAfter(5 * kj::SECONDS, ready()).wait(state.io.waitScope);
+    auto prepare = [&](uint facet) {
+      auto image = tree->storage().walImage(tree->uniqueKey, tree->storageId, facet);
+      return prepareDurableWal(log, kj::mv(image), tree->tree, facet).wait(state.io.waitScope);
+    };
+    auto root = makeDurableActor(tree, worker, kj::str("teardown"), "Store"_kj, Frankenvalue(),
+        0, 0, nullptr, 0, ""_kj, prepare(0));
+    auto facet = makeDurableActor(tree, worker, kj::str("facet"), "Store"_kj, Frankenvalue(),
+        1, 1, nullptr, 0, "facet"_kj, prepare(1));
+    replies.get();
     KJ_REQUIRE(state.durableActorTrees.size() == 2);
     KJ_EXPECT(state.durableActorTrees.contains(root.value.get()));
     KJ_EXPECT(state.durableActorTrees.contains(facet.value.get()));
@@ -9653,6 +9728,9 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
           .hooks = root.hooks,
           .idle = tree->idle,
         });
+    auto& placed = state.durableRoots.at(tree->tree);
+    KJ_EXPECT(!placed.requestWalClose(3) && !placed.closeRequested);
+    KJ_EXPECT(placed.requestWalClose(tree->shippers.at(1)->getOpenId()) && placed.closeRequested);
     state.tasks.add(kj::Promise<void>(kj::NEVER_DONE).attach(kj::mv(releaseOnCancel)));
     KJ_REQUIRE(!state.tasks.isEmpty());
     KJ_EXPECT(events.asPtr() == kj::arr("root OPEN"_kj, "facet OPEN"_kj).asPtr());

@@ -162,6 +162,7 @@ wd_cc_library(
     visibility = ["//src/workerd/threaded:__pkg__"],
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
+        ":coworkerd-durable-test-storage",
         ":coworkerd-wal",
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -183,6 +184,7 @@ wd_cc_library(
     testonly = True,
     textual_hdrs = ["coworkerd-threaded-wal.c++", "coworkerd-threaded-wal.h"],
     deps = [
+        ":coworkerd-durable-test-storage",
         ":coworkerd-wal",
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj:kj-async-io",

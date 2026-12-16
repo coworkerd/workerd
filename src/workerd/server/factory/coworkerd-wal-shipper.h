@@ -48,7 +48,7 @@ struct DurableWalPosition {
   uint32_t checksum1 = 0, checksum2 = 0, frames = 0;
 };
 
-// Reads the committed prefix of a cold image before its home opens SQLite.
+// Read the committed prefix after any exclusive recovery has completed.
 DurableWalPosition readDurableWalPosition(const kj::Directory& directory, const kj::Path& path);
 
 class DurableLogShipper;
@@ -126,9 +126,11 @@ class DurableLogShipper {
 
   // Call once at open, before the first write. Snapshot-only users need no
   // saveBase callback. Supplying one additionally gates every checkpoint on
-  // onRecorded(), separate from replication acknowledgements.
+  // onRecorded(), separate from replication acknowledgements. A threaded
+  // writer supplies saveWal to persist the exact confirmed tip on demand.
   void startPositions(uint64_t through,
-      kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase = kj::none);
+      kj::Maybe<kj::Function<void(const DurablePosition&)>> saveBase = kj::none,
+      kj::Maybe<kj::Function<void(const DurablePosition&)>> saveWal = kj::none);
   DurableSnapshot snapshot() const;
   DurablePosition position() const;
   bool onRecorded(const DurablePosition& recorded);

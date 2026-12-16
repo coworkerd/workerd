@@ -1,6 +1,6 @@
 #pragma once
 
-#include "coworkerd-wal-shipper.h"
+#include "coworkerd-durable-test-storage.h"
 
 #include <atomic>
 #include <memory>
@@ -35,7 +35,22 @@ class ThreadedWalLog {
   class PreparedOpen {
    public:
     // Check that this coalesced preparation has not already been used.
-    DurableWalPosition positionForOpen() const;
+    void checkReserved() const;
+
+    struct Writer {
+      kj::Own<SqliteDatabase> database;
+      kj::Own<DurableLogShipper> shipper;
+    };
+    Writer open(const DurableStorage& storage,
+        kj::StringPtr uniqueKey,
+        DurableObjectName name,
+        SqliteObserver& observer,
+        kj::Timer& timer,
+        DurableWalChannel& home,
+        uint64_t localOpenStartedNs,
+        uint64_t walFrameLimitBytes,
+        size_t memoryLimitBytes,
+        std::shared_ptr<SqliteProcessMemoryBudget> processBudget) const;
 
     // Bind a successful SQLite open to this reservation. Only a confirmed
     // SQLite close can then release it for a later preparation.
@@ -43,21 +58,15 @@ class ThreadedWalLog {
 
    private:
     friend class ThreadedWalLog;
-    PreparedOpen(DurableWalPosition position, std::shared_ptr<OpenReservation> reservation)
-        : position(position),
-          reservation(std::move(reservation)) {}
+    explicit PreparedOpen(std::shared_ptr<OpenReservation> reservation)
+        : reservation(std::move(reservation)) {}
 
-    DurableWalPosition position;
     std::shared_ptr<OpenReservation> reservation;
   };
 
   // storageKey is the root database path on the shared volume. Paths for
   // different facets of the same tree may be prepared independently.
-  kj::Promise<PreparedOpen> prepareOpen(const kj::Directory& directory,
-      kj::Path path,
-      kj::String storageKey,
-      uint64_t tree,
-      uint facet);
+  kj::Promise<PreparedOpen> prepareOpen(kj::String storageKey, uint64_t tree, uint facet);
 
  private:
   struct Impl;

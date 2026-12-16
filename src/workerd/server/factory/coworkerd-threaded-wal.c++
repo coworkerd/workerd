@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <list>
 #include <map>
@@ -220,6 +221,10 @@ struct Shared {
   void stop() {
     if (stopped.exchange(true, std::memory_order_acq_rel)) return;
     ready.store(false, std::memory_order_release);
+    {
+      std::lock_guard lock(callMutex);
+      for (auto& [id, call]: calls) call->signal.notify_one();
+    }
     commands.close();
     stopSignal.close();
     std::lock_guard lock(openMutex);
@@ -280,6 +285,56 @@ struct Shared {
     }
   }
 
+  // SQLite cannot yield in its WAL hook. Only the owning SQLite thread
+  // sleeps here. The independent session keeps routing replies, including
+  // those for unrelated Homes, while the node decides. Never retain the
+  // borrowed proposal or a pointer into a socket read.
+  kj::Array<kj::byte> exchange(
+      uint64_t binding, BindingAction action, kj::ArrayPtr<const kj::byte> body) {
+    const uint64_t id = ++nextId;
+    Writer request;
+    request.u8(MSG_BINDING);
+    request.u64(binding);
+    request.u8(static_cast<uint8_t>(action));
+    request.bytes(body);
+    Call call{.binding = binding, .action = action};
+    std::unique_lock lock(callMutex);
+    if (!negotiated() || id == 0) {
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+    }
+    auto inserted = calls.emplace(id, &call).second;
+    KJ_REQUIRE(inserted);
+    KJ_DEFER(calls.erase(id));
+    auto timeout = std::chrono::nanoseconds(confirmationTimeout / kj::NANOSECONDS);
+    if (!post({.bytes = request.finish(id), .openId = binding}, true) ||
+        !call.signal.wait_for(lock, timeout, [&] { return call.done || !negotiated(); }) ||
+        !call.done || !negotiated()) {
+      lock.unlock();
+      stop();
+      lock.lock();
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+    }
+    if (call.status != ACK_OK) {
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(ackRefusal(call.status))));
+    }
+    return kj::mv(call.payload);
+  }
+
+  void answer(kj::ArrayPtr<const kj::byte> reply) {
+    KJ_REQUIRE(reply.size() >= 19, "short WAL binding reply");
+    std::lock_guard lock(callMutex);
+    auto entry = calls.find(getLe64(reply.begin() + 1));
+    KJ_REQUIRE(entry != calls.end(), "unknown WAL binding request");
+    auto& call = *entry->second;
+    KJ_REQUIRE(!call.done && getLe64(reply.begin() + 9) == call.binding &&
+            reply[17] == static_cast<uint8_t>(call.action),
+        "mismatched WAL binding reply");
+    call.status = reply[18];
+    call.payload = kj::heapArray(reply.slice(19));
+    call.done = true;
+    call.signal.notify_one();
+  }
+
   const kj::Duration confirmationTimeout;
   Mailbox<Command> commands;
   Mailbox<bool> stopSignal;
@@ -289,6 +344,17 @@ struct Shared {
   std::atomic<uint64_t> unconfirmedCloseIdentities{0};
 
  private:
+  struct Call {
+    uint64_t binding;
+    BindingAction action;
+    std::condition_variable signal;
+    bool done = false;
+    uint8_t status = ACK_DISCONNECTED;
+    kj::Array<kj::byte> payload;
+  };
+  std::mutex callMutex;
+  std::map<uint64_t, Call*> calls;
+
   struct OpenStorage {
     uint64_t tree;
     bool closeUnconfirmed = false;
@@ -366,11 +432,16 @@ class Session {
     KJ_REQUIRE(reply.size() >= 1, "empty threaded WAL reply");
     const auto type = reply[0];
     if (!shared.negotiated()) {
-      KJ_REQUIRE(type == MSG_READY && reply.size() == 13 &&
-              getLe32(reply.begin() + 1) == THREADED_WAL_REVISION &&
-              getLe64(reply.begin() + 5) == generation,
-          "threaded WAL readiness mismatch");
+      KJ_REQUIRE(type == MSG_READY && reply.size() == 13, "invalid threaded WAL readiness");
+      KJ_REQUIRE(getLe32(reply.begin() + 1) == THREADED_WAL_REVISION,
+          "threaded WAL binding version mismatch", THREADED_WAL_REVISION,
+          getLe32(reply.begin() + 1));
+      KJ_REQUIRE(getLe64(reply.begin() + 5) == generation, "threaded WAL readiness mismatch");
       shared.ready.store(true, std::memory_order_release);
+      return;
+    }
+    if (type == MSG_BINDING_REPLY) {
+      shared.answer(reply);
       return;
     }
     if (type == MSG_ACK) {
@@ -567,7 +638,22 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
     if (status != ACK_OK) {
       kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(ackRefusal(status))));
     }
-    if (found != shippers.end()) found->second.shipper->onAcked(request);
+    if (found != shippers.end()) {
+      auto& shipper = *found->second.shipper;
+      withCheckpoint(shipper, [&] { shipper.onAcked(request); });
+    }
+  }
+
+  // An ACK has already settled its write. A failed checkpoint requires
+  // reopening this database, but cannot change the ACK or end the shared
+  // notice loop for the remaining databases.
+  void withCheckpoint(DurableLogShipper& shipper, kj::FunctionParam<void()> advance) {
+    try {
+      advance();
+    } catch (const kj::Exception&) {
+      shipper.onBreak("WAL checkpoint failed"_kj);
+      requestClose(shipper.getOpenId(), ThreadedWalLog::CloseReason::DRAIN);
+    }
   }
 
   kj::Promise<void> read() {
@@ -587,9 +673,15 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
       auto& registration = found->second;
       auto& shipper = *registration.shipper;
       switch (notice.type) {
-        case MSG_SEALED: shipper.onSealed(notice.salt1, notice.salt2, notice.upToFrame); break;
+        case MSG_SEALED:
+          withCheckpoint(shipper, [&] {
+            shipper.onSealed(notice.salt1, notice.salt2, notice.upToFrame);
+          });
+          break;
         case MSG_BREAK: shipper.onBreak(notice.reason); break;
-        case MSG_CHECKPOINT_ASKED: shipper.onCheckpointAsked(); break;
+        case MSG_CHECKPOINT_ASKED:
+          withCheckpoint(shipper, [&] { shipper.onCheckpointAsked(); });
+          break;
         case MSG_CLOSE_ASKED:
           requestClose(notice.openId, ThreadedWalLog::CloseReason::DRAIN);
           break;
@@ -614,6 +706,7 @@ struct ThreadedWalLog::OpenReservation {
   std::string key;
   uint64_t tree;
   uint facet;
+  bool selected = false;
   enum class State { WAITING, RESERVED, OPENED };
   State state = State::WAITING;
 
@@ -637,12 +730,11 @@ struct ThreadedWalLog::OpenReservation {
   }
 };
 
-DurableWalPosition ThreadedWalLog::PreparedOpen::positionForOpen() const {
-  if (reservation->state != OpenReservation::State::RESERVED) {
+void ThreadedWalLog::PreparedOpen::checkReserved() const {
+  if (reservation->state != OpenReservation::State::RESERVED || reservation->selected) {
     kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
   }
   reservation->shared->checkReservedOpen(reservation->key);
-  return position;
 }
 
 kj::Function<void(SqliteDatabase::CloseOutcome)> ThreadedWalLog::PreparedOpen::trackClose() const {
@@ -652,60 +744,290 @@ kj::Function<void(SqliteDatabase::CloseOutcome)> ThreadedWalLog::PreparedOpen::t
              SqliteDatabase::CloseOutcome outcome) { reservation->closed(outcome); };
 }
 
-struct ThreadedWalLog::Impl {
-  struct OpenPreparation {
-    const kj::Directory& directory;
-    kj::Path path;
-    kj::Own<kj::CrossThreadPromiseFulfiller<DurableWalPosition>> result;
-    // A canceled caller may leave its scan running until this item is dropped.
-    std::shared_ptr<OpenReservation> reservation;
+namespace {
+
+// One binding belongs to one selected database. Both SQLite's attempt
+// numbers and the shipper's open id are local to this binding.
+class WriterBinding {
+ public:
+  explicit WriterBinding(std::shared_ptr<Shared> shared)
+      : shared(std::move(shared)),
+        id(++this->shared->nextId) {
+    KJ_REQUIRE(id != 0);
+  }
+
+  // A refused selection never creates a binding. Between SELECT and
+  // ATTACH the child can still fail the local open or image verification.
+  void abandon() noexcept {
+    if (kj::runCatchingExceptions([&] {
+      Writer w;
+      w.u8(MSG_ABANDON);
+      KJ_REQUIRE(shared->post({.bytes = w.finish(id), .openId = id}, true));
+    }) != kj::none)
+      shared->stop();
+  }
+
+  struct Selection {
+    SqliteDatabase::WalDatabase identity;
+    DurablePosition cursor;
+    uint32_t count;
   };
 
+  Selection select(const DurableObjectName& name,
+      kj::StringPtr uniqueKey,
+      const DurableStorage::WalImage& image) {
+    Writer w;
+    w.str(name.objectName);
+    w.str(uniqueKey);
+    w.str(name.storageId);
+    w.u32(name.facetId);
+    w.u32(name.parentFacetId);
+    w.str(name.facetName);
+    auto reply = shared->exchange(id, BindingAction::SELECT, w.out.asPtr());
+    KJ_ON_SCOPE_FAILURE(abandon());
+    KJ_REQUIRE(reply.size() == 176, "invalid WAL selection");
+    auto p = reply.begin();
+    auto digest = [&]() {
+      auto text = kj::heapString(64);
+      for (auto& c: text) {
+        c = *p++;
+        KJ_REQUIRE(
+            (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "invalid WAL selection identity");
+      }
+      return text;
+    };
+    auto ns = digest();
+    auto object = digest();
+    const auto number = getLe32(p);
+    KJ_REQUIRE((number == 0) == (name.facetId == 0), "wrong database kind");
+    DurablePosition point{image.database.toString().cStr(), getLe64(p + 4), getLe64(p + 12),
+      getLe32(p + 20), getLe32(p + 28)};
+    auto count = getLe32(p + 24);
+    memcpy(point.end.data(), p + 32, point.end.size());
+    KJ_REQUIRE(point.pageSize >= 512 && point.pageSize <= 65536 &&
+            (point.pageSize & (point.pageSize - 1)) == 0 && (point.through || !count) &&
+            (point.frames ? point.openId && count : point.end == decltype(point.end){}),
+        "invalid WAL selection boundary");
+    return {{kj::mv(ns), kj::mv(object), number}, kj::mv(point), count};
+  }
+
+  // Ship bounded batches from the verification read transaction. The
+  // node compares each page and the final checksum against its selection.
+  void verify(const DurableSnapshot& snapshot, const Selection& selection) {
+    KJ_REQUIRE(snapshot.pageCount() == selection.count &&
+            snapshot.pageSize() == selection.cursor.pageSize &&
+            snapshot.through() == selection.cursor.through,
+        "wrong selected image");
+    Writer batch;
+    uint32_t next = 0;
+    auto flush = [&] {
+      if (next != 0) {
+        confirm(BindingAction::PAGES, batch);
+        batch.out.clear();
+        next = 0;
+      }
+    };
+    snapshot.pages([&](uint32_t number, kj::ArrayPtr<const kj::byte> page) {
+      if (number != next || batch.out.size() + page.size() > 4 + (256u << 10)) flush();
+      if (next == 0) batch.u32(number);
+      batch.bytes(page);
+      next = number + 1;
+    });
+    flush();
+    verified();
+  }
+
+  void verified() {
+    Writer w;
+    confirm(BindingAction::VERIFIED, w);
+  }
+
+  void attach(uint64_t openId, const DurableWalPosition& prepared) {
+    Writer w;
+    w.u64(openId);
+    w.u32(prepared.frames);
+    if (prepared.frames) w.bytes(kj::arrayPtr(prepared.header.data(), prepared.header.size()));
+    confirm(BindingAction::ATTACH, w);
+  }
+
+  void record(const DurablePosition& position) {
+    Writer w;
+    w.u64(position.openId);
+    w.u64(position.through);
+    w.u32(position.pageSize);
+    w.u32(position.frames);
+    w.bytes(kj::arrayPtr(position.end.data(), position.end.size()));
+    confirm(BindingAction::RECORD, w);
+  }
+
+  class Hold final: public SqliteDatabase::WalReservation {
+   public:
+    Hold(std::shared_ptr<WriterBinding> binding, const SqliteDatabase::WalProposal& proposal)
+        : binding(std::move(binding)),
+          attempt(proposal.attempt),
+          fields{proposal.pageSize, proposal.previousPageCount, proposal.finalPageCount,
+            proposal.firstFrame, proposal.frameCount} {}
+
+    void checkLive() override {
+      // SQLite has checked its local limit and has not yet made a
+      // commit marker replayable. Reserve and check the grant together.
+      Writer w;
+      identify(w);
+      for (auto value: fields) w.u32(value);
+      binding->confirm(BindingAction::PROPOSE, w);
+      granted = true;
+    }
+
+    void settle(SqliteDatabase::WalOutcome outcome) noexcept override {
+      if (!granted) return;
+      // An uncertain transfer stays on the original node ledger. Never
+      // manufacture a rollback after a successful local publication.
+      if (kj::runCatchingExceptions([&] {
+        // Queue before FRAMES on the same FIFO. No second round trip
+        // while the writer holds the Home thread inside SQLite.
+        using Outcome = SqliteDatabase::WalOutcome;
+        auto action = outcome == Outcome::COMMITTED ? BindingAction::COMMITTED
+            : outcome == Outcome::ROLLED_BACK      ? BindingAction::ROLLED_BACK
+                                                    : BindingAction::RECOVERY_REQUIRED;
+        Writer w;
+        w.u8(MSG_BINDING);
+        w.u64(binding->id);
+        w.u8(static_cast<uint8_t>(action));
+        identify(w);
+        auto& shared = *binding->shared;
+        auto request = ++shared.nextId;
+        KJ_REQUIRE(request && shared.negotiated() &&
+            shared.post({.bytes = w.finish(request), .openId = binding->id}, true));
+      }) != kj::none)
+        binding->shared->stop();
+    }
+
+   private:
+    std::shared_ptr<WriterBinding> binding;
+    SqliteDatabase::WalAttempt attempt;
+    std::array<uint32_t, 5> fields;
+    bool granted = false;
+
+    void identify(Writer& w) {
+      w.u64(attempt.open);
+      w.u64(attempt.sequence);
+    }
+  };
+
+ private:
+  std::shared_ptr<Shared> shared;
+  uint64_t id;
+
+  void confirm(BindingAction action, Writer& w) {
+    auto reply = shared->exchange(id, action, w.out.asPtr());
+    if (reply.size() != 0) {
+      shared->stop();
+      KJ_FAIL_REQUIRE("unexpected WAL binding payload");
+    }
+  }
+};
+
+}  // namespace
+
+ThreadedWalLog::PreparedOpen::Writer ThreadedWalLog::PreparedOpen::open(
+    const DurableStorage& storage,
+    kj::StringPtr uniqueKey,
+    DurableObjectName name,
+    SqliteObserver& observer,
+    kj::Timer& timer,
+    DurableWalChannel& home,
+    uint64_t localOpenStartedNs,
+    uint64_t walFrameLimitBytes,
+    size_t memoryLimitBytes,
+    std::shared_ptr<SqliteProcessMemoryBudget> processBudget) const {
+  checkReserved();
+  auto image = storage.walImage(uniqueKey, name.storageId, name.facetId);
+  KJ_REQUIRE(name.facetId == reservation->facet && reservation->key == image.storageKey.cStr(),
+      "foreign WAL preparation");
+  reservation->selected = true;
+  auto binding = std::make_shared<WriterBinding>(reservation->shared);
+  auto selection = binding->select(name, uniqueKey, image);
+  KJ_ON_SCOPE_FAILURE(binding->abandon());
+  const auto& saved = selection.cursor;
+  kj::Maybe<DurableStorage::Reopen> reopen;
+  if (selection.count != 0) {
+    reopen.emplace(saved, [&](const DurableSnapshot& snapshot) {
+      binding->verify(snapshot, selection);
+      return true;
+    });
+  } else {
+    // The node must install a fresh, empty slot. An unrelated main
+    // file or leftover WAL must never turn it into a local reopen.
+    KJ_REQUIRE(!image.directory.exists(image.database) && !image.directory.exists(image.path),
+        "nonempty local slot for empty selection");
+    binding->verified();
+  }
+  auto database = storage.open(uniqueKey, name.storageId, observer, name.facetId,
+      walFrameLimitBytes, memoryLimitBytes, std::move(processBudget), reopen);
+  // No sampling before exclusive recovery. Even the same length can
+  // belong to another generation, or end in a different transaction.
+  auto position = readDurableWalPosition(image.directory, image.path);
+  KJ_REQUIRE(position.frames == saved.frames, "WAL length changed after verified reopen");
+  if (position.frames) {
+    auto word = [&](uint offset) {
+      uint32_t value = 0;
+      for (uint i = 0; i < 4; ++i) value = (value << 8) | saved.end[offset + i];
+      return value;
+    };
+    KJ_REQUIRE(position.pageSize == saved.pageSize && position.salt1 == word(0) &&
+            position.salt2 == word(4) && position.checksum1 == word(8) &&
+            position.checksum2 == word(12),
+        "WAL tip changed after verified reopen");
+  }
+  auto shipper = storage.ship(
+      uniqueKey, kj::mv(name), *database, timer, home, position, localOpenStartedNs, trackClose());
+  database->setWalAdmission(kj::mv(selection.identity),
+      [binding](const SqliteDatabase::WalProposal& proposal) -> SqliteDatabase::WalDecision {
+    auto hold = kj::heap<WriterBinding::Hold>(binding, proposal);
+    return {proposal.attempt, kj::Own<SqliteDatabase::WalReservation>(kj::mv(hold))};
+  });
+  auto recorder = [&]() -> kj::Function<void(const DurablePosition&)> {
+    return [binding](const DurablePosition& value) { binding->record(value); };
+  };
+  shipper->startPositions(saved.through, recorder(), recorder());
+  binding->attach(shipper->getOpenId(), position);
+  return {kj::mv(database), kj::mv(shipper)};
+}
+
+struct ThreadedWalLog::Impl {
   Impl(int fd, uint64_t generation, kj::Duration confirmationTimeout)
       : shared(std::make_shared<Shared>(confirmationTimeout)),
         owner([state = shared, descriptor = kj::AutoCloseFd(fd), generation]() mutable {
-    KJ_DEFER(state->stop());
-    try {
-      auto io = kj::setupAsyncIo();
-      WalWire wire(*io.lowLevelProvider, descriptor.release());
-      Session session(*state, wire, generation);
-      session.run().wait(io.waitScope);
-    } catch (const kj::Exception& error) {
-      KJ_LOG(ERROR, "threaded WAL channel closed", error);
-    }
-  }), prepare([this] {
-    auto io = kj::setupAsyncIo();
-    for (;;) {
-      auto next = opens.next().wait(io.waitScope);
-      if (next == kj::none) return;
-      auto& open = KJ_ASSERT_NONNULL(next);
-      if (!open.result->isWaiting()) continue;
-      try {
-        open.result->fulfill(readDurableWalPosition(open.directory, open.path));
-      } catch (kj::Exception& error) {
-        open.result->reject(kj::mv(error));
-      }
-    }
-  }) {}
+          KJ_DEFER(state->stop());
+          try {
+            auto io = kj::setupAsyncIo();
+            WalWire wire(*io.lowLevelProvider, descriptor.release());
+            Session session(*state, wire, generation);
+            session.run().wait(io.waitScope);
+          } catch (const kj::Exception& error) {
+            KJ_LOG(ERROR, "threaded WAL channel closed", error);
+          }
+        }) {}
 
   ~Impl() noexcept(false) {
-    opens.close();
     shared->stop();
   }
 
   std::shared_ptr<Shared> shared;
-  Mailbox<OpenPreparation> opens;
   kj::Thread owner;
-  kj::Thread prepare;
 };
 
 ThreadedWalLog::ThreadedWalLog(int fd, uint64_t generation, kj::Duration confirmationTimeout)
     : impl(kj::heap<Impl>(fd, generation, confirmationTimeout)) {}
 ThreadedWalLog::~ThreadedWalLog() noexcept(false) = default;
 
-bool ThreadedWalLog::ready() const { return impl->shared->negotiated(); }
+bool ThreadedWalLog::ready() const {
+  return impl->shared->negotiated();
+}
 
-kj::Duration ThreadedWalLog::confirmationTimeout() const { return impl->shared->confirmationTimeout; }
+kj::Duration ThreadedWalLog::confirmationTimeout() const {
+  return impl->shared->confirmationTimeout;
+}
 
 uint64_t ThreadedWalLog::unconfirmedCloseIdentities() const {
   return impl->shared->unconfirmedCloseIdentities.load(std::memory_order_relaxed);
@@ -718,11 +1040,7 @@ kj::Own<ThreadedWalLog::HomeChannel> ThreadedWalLog::attachHome(
 }
 
 kj::Promise<ThreadedWalLog::PreparedOpen> ThreadedWalLog::prepareOpen(
-    const kj::Directory& directory,
-    kj::Path path,
-    kj::String storageKey,
-    uint64_t tree,
-    uint facet) {
+    kj::String storageKey, uint64_t tree, uint facet) {
   auto reservation = std::make_shared<OpenReservation>(impl->shared, storageKey, tree, facet);
   for (;;) {
     auto changed = kj::newPromiseAndCrossThreadFulfiller<void>();
@@ -732,16 +1050,7 @@ kj::Promise<ThreadedWalLog::PreparedOpen> ThreadedWalLog::prepareOpen(
     }
     co_await changed.promise;
   }
-  auto paf = kj::newPromiseAndCrossThreadFulfiller<DurableWalPosition>();
-  if (!ready() ||
-      !impl->opens.push({directory, kj::mv(path), kj::mv(paf.fulfiller), reservation}, 1, 1024)) {
-    kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
-  }
-  auto position = co_await paf.promise;
-  if (!ready()) {
-    kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
-  }
-  co_return PreparedOpen(position, std::move(reservation));
+  co_return PreparedOpen(std::move(reservation));
 }
 
 }  // namespace workerd::server

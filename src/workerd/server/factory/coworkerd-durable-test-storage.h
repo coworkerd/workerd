@@ -15,6 +15,12 @@ namespace workerd::server {
 // node-created volume and attaches its home-local WAL channel to each connection.
 class DurableStorage {
  public:
+  // Each SQLite connection (writer and pinned reader) holds the main
+  // file and WAL. They share one SHM file. Shipping reads the WAL on a
+  // separate descriptor. Each tree also owns one open facet index.
+  static constexpr uint FACET_DESCRIPTORS = 6;
+  static constexpr uint TREE_DESCRIPTORS = FACET_DESCRIPTORS + 1;
+
   DurableStorage();
   explicit DurableStorage(kj::Own<const kj::Directory> directory,
       uint64_t sqlDatabaseSpillBytes = 1ull << 30,
@@ -52,6 +58,7 @@ class DurableStorage {
     const kj::Directory& directory;
     kj::Path path;
     kj::String storageKey;
+    kj::Path database;
   };
   WalImage walImage(kj::StringPtr uniqueKey, kj::StringPtr storageId, uint facet) const;
 
