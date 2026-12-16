@@ -442,10 +442,11 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   Session session(shared, *link.child, 7);
   auto running = session.run().eagerlyEvaluate(nullptr);
   auto hello = link.receive();
-  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 4);
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO &&
+      getLe32(hello.begin() + 13) == THREADED_WAL_REVISION);
   Writer reply;
   reply.u8(MSG_READY);
-  reply.u32(3);
+  reply.u32(THREADED_WAL_REVISION - 1);
   reply.u64(7);
   link.reply(reply.finish());
   KJ_EXPECT_THROW_MESSAGE("WAL binding version mismatch", link.wait(kj::mv(running)));
