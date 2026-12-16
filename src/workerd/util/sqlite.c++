@@ -781,6 +781,9 @@ struct SqliteDatabase::WalAdmission {
         if (rc != SQLITE_OK) return;
       }
       self.pending->checkLive();
+      // Grant acquisition can block past cancellation. COMMIT itself is
+      // trusted SQL and does not carry the caller's statement regulator.
+      if (self.limit != nullptr && self.limit->isActive()) self.limit->checkDeadline();
     });
     if (self.refusal != kj::none) rc = SQLITE_ABORT_WAL_ADMISSION;
     if (rc == SQLITE_OK) return rc;
@@ -1252,8 +1255,18 @@ void SqliteDatabase::WalTransactionLimit::setPageSize(uint32_t pageSize) {
   wholeFrameBytes = frameBytes - frameBytes % frameSize;
 }
 
-void SqliteDatabase::WalTransactionLimit::begin() {
+void SqliteDatabase::WalTransactionLimit::checkDeadline() {
+  if (budget && budget->hasDeadline() && budget->checkDeadline()) {
+    noteInterruption();
+    kj::throwRecoverableException(regulator->sqlExecutionLimitException(*budget));
+  }
+}
+
+void SqliteDatabase::WalTransactionLimit::begin(
+    std::shared_ptr<SqlExecutionBudget> budget, StaticRegulator regulator) {
   KJ_ASSERT(!active && wholeFrameBytes != 0 && walSpillBytes == 0);
+  this->budget = kj::mv(budget);
+  this->regulator = regulator.get();
   active = true;
   committed = false;
   refusal = Refusal::NONE;
@@ -1326,6 +1339,7 @@ void SqliteDatabase::WalTransactionLimit::releaseWalSpill() noexcept {
 void SqliteDatabase::WalTransactionLimit::end(SqliteDatabase& db, bool rolledBack) {
   if (!active) return;
   active = false;
+  budget.reset();
   KJ_DEFER(releaseWalSpill());
   if (db.walRecoveryRequired) return;
   if (refusal == Refusal::NONE && !rolledBack) return;
@@ -1353,6 +1367,7 @@ void SqliteDatabase::WalTransactionLimit::end(SqliteDatabase& db, bool rolledBac
 void SqliteDatabase::WalTransactionLimit::abandon(SqliteDatabase& db) noexcept {
   const bool unfinishedRefusal = isRefusingWrites();
   active = false;
+  budget.reset();
   releaseWalSpill();
   if (unfinishedRefusal) {
     // Rollback can fail while another exception is unwinding. Record the

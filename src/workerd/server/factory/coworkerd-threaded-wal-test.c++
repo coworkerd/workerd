@@ -7,6 +7,8 @@
 
 #include <kj/test.h>
 
+#include <future>
+
 namespace workerd::server {
 namespace {
 
@@ -445,7 +447,7 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   KJ_EXPECT(!shared.negotiated());
 }
 
-enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN };
+enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, CANCEL, EXPIRE };
 
 // Run the production SQLite open on its own thread. The test owns the
 // opposite end of the inherited socket and decides each exchange.
@@ -458,7 +460,11 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   auto prefix = kj::newPromiseAndCrossThreadFulfiller<DurablePosition>();
   DurableStorage storage;
   auto wal = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
-  kj::Thread thread([test, &storage, fd = kj::mv(fd), finished = kj::mv(done.fulfiller),
+  std::promise<void> consumed;
+  using Cause = SqlExecutionBudget::Cause;
+  std::atomic<Cause> canceled = Cause::NONE;
+  kj::Thread thread([test, &storage, &canceled, &consumed, fd = kj::mv(fd),
+                        finished = kj::mv(done.fulfiller),
                         recorded = kj::mv(prefix.fulfiller)]() mutable {
     try {
       auto io = kj::setupAsyncIo();
@@ -495,6 +501,26 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       if (through) {
         KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
       }
+      if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
+        auto& limit = *db.getWalTransactionLimit();
+        auto budget = std::make_shared<SqlExecutionBudget>(1000000, [&] { return canceled.load(); });
+        limit.begin(budget);
+        KJ_DEFER(limit.abandon(db));
+        db.run("BEGIN");
+        db.run("CREATE TABLE first_write(id)");
+        limit.checkDeadline();
+        auto failure = kj::runCatchingExceptions([&] { db.run("COMMIT"); });
+        KJ_REQUIRE(failure != kj::none && sqlite3_get_autocommit(db) && limit.isRefusingWrites());
+        KJ_REQUIRE(budget->getCause() == canceled.load() && budget->getCause() != Cause::NONE);
+        limit.end(db, true);
+        KJ_REQUIRE(db.run("SELECT 1 FROM sqlite_schema WHERE name = 'first_write'").isDone());
+        KJ_REQUIRE(logWriter.position().through == 0);
+        logWriter.onCommit().wait(io.waitScope);
+        logWriter.reportAlarm(kj::none);
+        KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        finished->fulfill();
+        return;
+      }
       auto failure = kj::runCatchingExceptions([&] { db.run("CREATE TABLE first_write(id)"); });
       bool exists = !db.run("SELECT 1 FROM sqlite_schema WHERE name = 'first_write'").isDone();
       if (test == BindingCase::REFUSE || test == BindingCase::DISCONNECT) {
@@ -513,6 +539,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
           logWriter.onCheckpointAsked();
           auto base = logWriter.position();
           KJ_REQUIRE(base.frames == 0 && base.through == 1);
+          KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
         }
       }
       finished->fulfill();
@@ -585,6 +612,14 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     link.node = nullptr;
   } else if (test == BindingCase::REFUSE) {
     answer(Action::PROPOSE, ACK_QUOTA);
+  } else if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
+    canceled = test == BindingCase::CANCEL ? Cause::DISCONNECTED : Cause::WALL;
+    answer(Action::PROPOSE);
+    auto rollback = request(Action::ROLLED_BACK);
+    KJ_REQUIRE(rollback.size() == 34 && rollback.slice(18) == offer.slice(18, 34));
+    // A later message on this same FIFO proves no FRAMES was sent.
+    link.receive(MSG_ALARM, openId);
+    consumed.set_value();
   } else {
     answer(Action::PROPOSE);
     auto settlement = request(Action::COMMITTED);
@@ -629,6 +664,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       answer(Action::RECORD);
       link.receive(MSG_CHECKPOINT, openId);
       KJ_EXPECT(file->stat().size == 0);
+      consumed.set_value();
     }
   }
   link.wait(kj::mv(done.promise));
@@ -650,6 +686,12 @@ KJ_TEST("writer binding refuses publication at the last live check") {
 }
 KJ_TEST("writer binding loss during the live check rolls back the first write") {
   runBinding(BindingCase::DISCONNECT);
+}
+KJ_TEST("writer binding rolls back a grant received after client cancellation") {
+  runBinding(BindingCase::CANCEL);
+}
+KJ_TEST("writer binding rolls back a grant received after the SQL deadline") {
+  runBinding(BindingCase::EXPIRE);
 }
 KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
   runBinding(BindingCase::CHECKPOINT);

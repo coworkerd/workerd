@@ -1210,13 +1210,16 @@ class SqliteDatabase::WalTransactionLimit {
   void noteCommit() {
     if (active) committed = true;
   }
-  void begin();
+  void begin(std::shared_ptr<SqlExecutionBudget> budget = {}, StaticRegulator regulator = TRUSTED);
+  void checkDeadline();
   void end(SqliteDatabase& db, bool rolledBack = false);
   void abandon(SqliteDatabase& db) noexcept;
   int checkWrite(sqlite3_file* file, int64_t offset, uint64_t length) noexcept;
 
  private:
   const uint64_t frameBytes;
+  std::shared_ptr<SqlExecutionBudget> budget;
+  const Regulator* regulator = nullptr;
   kj::Maybe<SqliteSpillTracker> spill;
   uint64_t frameSize = 0;
   uint64_t wholeFrameBytes = 0;

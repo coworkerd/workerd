@@ -763,9 +763,10 @@ jsg::JsRef<jsg::JsValue> DurableObjectStorage::transactionSync(
       // Platform SQL needs the SQLite commit to happen here so both a spill
       // refusal and a refusal during the final commit can reach this caller.
       // The actor still owns WAL confirmation and locks its output gate.
-      limit->begin();
-      KJ_DEFER(limit->abandon(sqlite));
       auto budget = context.getLimitEnforcer().getSqlExecutionBudget();
+      static constexpr SqlStorageRegulator regulator;
+      limit->begin(budget, regulator);
+      KJ_DEFER(limit->abandon(sqlite));
       kj::Own<ActorCacheInterface::Transaction> txn;
       bool commitStarted = false;
       StoredExternalHandler::SyncNestedTransaction syncExternalTxn(
@@ -777,10 +778,7 @@ jsg::JsRef<jsg::JsValue> DurableObjectStorage::transactionSync(
         auto result = callback(js);
         JSG_REQUIRE(!sqlite.observedCriticalError(), Error,
             "Cannot commit transaction due to an earlier SQL critical error");
-        if (budget && budget->hasDeadline() && budget->checkDeadline()) {
-          static constexpr SqlStorageRegulator regulator;
-          kj::throwRecoverableException(regulator.sqlExecutionLimitException(*budget));
-        }
+        limit->checkDeadline();
         JSG_REQUIRE(!limit->isRefusingWrites(), Error, "Cannot commit a refused SQL transaction");
         commitStarted = true;
         KJ_REQUIRE(txn->commit() == kj::none, "synchronous SQL commit unexpectedly deferred");
