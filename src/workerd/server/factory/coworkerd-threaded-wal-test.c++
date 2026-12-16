@@ -1301,6 +1301,28 @@ KJ_TEST("threaded WAL decides at session receipt even if the Home timer runs fir
   }
 }
 
+KJ_TEST("a node timeout leaves the next root on the same Home usable") {
+  HomeSession test;
+  auto home = test.attachHome();
+  TestRoot first(test, *home, "blue/one/epoch"_kj);
+  TestRoot second(test, *home, "red/two/epoch"_kj);
+  acceptOpen(test, *home, first);
+  acceptOpen(test, *home, second);
+
+  // The node's deadline elapsed first. The transaction may be on
+  // disk. Do not report a definite refusal or queue another give-up.
+  auto request = home->nextRequest();
+  auto caller = sendFrames(test, *home, first, request);
+  test.link.ack(request, 255);
+  KJ_EXPECT_THROW_MESSAGE("the node did not confirm the write", test.link.wait(kj::mv(caller)));
+
+  auto next = home->nextRequest();
+  auto other = sendFrames(test, *home, second, next);
+  test.link.ack(request);
+  test.link.ack(next);
+  test.link.wait(kj::mv(other));
+}
+
 KJ_TEST("threaded WAL rejects a late ACK before the Home timer catches up") {
   HomeSession test;
   auto home = test.attachHome();
