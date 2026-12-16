@@ -4234,7 +4234,8 @@ struct ThreadedServer {
             .capacity = {.threads = maxDurableHomes,
               .descriptors = durableDescriptorBudget,
               .memory = admissionMemory},
-            .tree = {.descriptors = 4, .memory = 16 * 1024},
+            .tree = {.descriptors = server::DurableStorage::TREE_DESCRIPTORS,
+              .memory = 16 * 1024},
             .event = {.descriptors = 1, .memory = 4096},
             .residentTarget = uint32_t(configuredCount("COWORKERD_DO_RESIDENT_OBJECTS", 4096)),
             .mailboxDepth = uint32_t(boundedDurableSetting(
@@ -10458,7 +10459,7 @@ class DurableFacetReservation {
 
  private:
   static constexpr server::DurableAdmission::Resources cost{
-    .descriptors = 3,
+    .descriptors = server::DurableStorage::FACET_DESCRIPTORS,
     .memory = 16 * 1024,
   };
   const std::shared_ptr<DurableTreeContext> owner;

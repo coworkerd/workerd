@@ -116,6 +116,52 @@ class Channel final: public DurableWalChannel {
   }
 };
 
+KJ_TEST("positioned roots and facets stay within the descriptor reservation after shipping") {
+  auto io = kj::setupAsyncIo();
+  Volume volume;
+  DurableStorage storage(volume.directory->clone());
+  Channel channel;
+  auto descriptors = [] {
+    size_t n = 0;
+    for (auto& entry: std::filesystem::directory_iterator("/dev/fd")) {
+      (void)entry;
+      ++n;
+    }
+    return n;
+  };
+  struct Open {
+    kj::Own<SqliteDatabase> writer;
+    kj::Own<DurableLogShipper> log;
+  };
+  auto before = descriptors();
+  {
+    std::vector<kj::Own<FacetTreeIndex>> indexes;
+    std::vector<Open> active;
+    size_t reserved = 0;
+    constexpr auto key =
+        "coworkerd-do-root-v1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_kj;
+    for (auto digit: {'1', '2', '3'}) {
+      auto id = kj::str(std::string(64, digit).c_str());
+      indexes.push_back(storage.openFacetIndex(key, id));
+      for (uint facet: {0u, 1u, 2u}) {
+        auto writer = storage.open(key, id, SqliteObserver::DEFAULT, facet);
+        auto image = storage.walImage(key, id, facet);
+        auto log = storage.ship(key,
+            {.objectName = kj::str(id), .storageId = kj::str(id), .facetId = facet}, *writer,
+            io.provider->getTimer(), channel, readDurableWalPosition(image.directory, image.path), 0);
+        log->startPositions(0, kj::Function<void(const DurablePosition&)>([](auto&) {}));
+        writer->run("CREATE TABLE stored(value)");
+        log->onCommit().wait(io.waitScope);
+        active.push_back({kj::mv(writer), kj::mv(log)});
+        reserved += facet == 0 ? DurableStorage::TREE_DESCRIPTORS : DurableStorage::FACET_DESCRIPTORS;
+        KJ_EXPECT(descriptors() - before <= reserved, digit, facet);
+      }
+    }
+    KJ_EXPECT(descriptors() > before + 3 * (4 + 2 * 3));
+  }
+  KJ_EXPECT(descriptors() == before);
+}
+
 KJ_TEST("the storage factory verifies before use and the shipper resumes at the next commit") {
   constexpr auto key =
       "coworkerd-do-root-v1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_kj;
