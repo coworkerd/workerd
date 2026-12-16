@@ -37,6 +37,7 @@ struct Node {
   uint uncertain = 0;
   uint before = 0, after = 0, first = 0, count = 0, end = 0;
   uint64_t bytes = 0;
+  kj::Maybe<uint64_t> alarmDue;
   Db::WalAttempt last{};
   kj::Maybe<Db::WalDecision> delayed;
   Db::WalTransactionLimit* limit = nullptr;
@@ -76,6 +77,7 @@ struct Node {
     first = p.firstFrame;
     count = p.frameCount;
     bytes = p.frameBytes();
+    alarmDue = p.alarmDueUnixMs;
     if (action == LATE) {
       auto reply = kj::mv(KJ_REQUIRE_NONNULL(delayed));
       delayed = kj::none;
@@ -424,6 +426,67 @@ KJ_TEST("actor root and implicit transactions notify replication only after admi
   KJ_EXPECT(replicated == 2 && connection.run("SELECT sum(id) FROM t").getInt(0) == 6);
 }
 
+KJ_TEST("WAL admission carries only the surviving alarm setter for each commit") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteMetadata metadata(*db);
+  auto one = kj::UNIX_EPOCH + 1234 * kj::MILLISECONDS;
+  auto two = one + kj::SECONDS;
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->run("SAVEPOINT inner");
+  metadata.setAlarm(two, false);
+  db->run("ROLLBACK TO inner; RELEASE inner; COMMIT");
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 1234);
+  db->run("CREATE TABLE ordinary(x)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  db->run("BEGIN");
+  metadata.setAlarm(two, false);
+  metadata.setAlarm(kj::none, false);
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == kj::none);
+  node.action = Node::REFUSE;
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", metadata.setAlarm(two, false));
+  node.action = Node::ACCEPT;
+  db->run("INSERT INTO ordinary VALUES(0)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+  metadata.setAlarm(kj::UNIX_EPOCH, false);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 0);
+  db->run("INSERT INTO ordinary VALUES(1)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->run("ROLLBACK");
+  db->run("INSERT INTO ordinary VALUES(2)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  // Abort just the second setter. The outer transaction still commits
+  // the first value, unlike an admission refusal that rolls back both.
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->onWrite([](bool) { KJ_FAIL_REQUIRE("second setter"); });
+  KJ_EXPECT_THROW_MESSAGE("second setter", metadata.setAlarm(two, false));
+  db->onWrite([](bool) {});
+  db->run("COMMIT");
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 1234);
+  db->run("BEGIN");
+  metadata.setAlarm(two, false);
+  db->clearInTransaction();
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  Node facet;
+  facet.number = 1;
+  auto sibling = facet.open(vfs, "sibling"_kj);
+  SqliteMetadata other(*sibling);
+  KJ_EXPECT_THROW_MESSAGE("facet cannot set", other.setAlarm(one, false));
+  KJ_EXPECT(facet.requests == 0);
+}
+
 KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested alarm state") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
@@ -476,6 +539,7 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
       auto waiting = gate.wait(nullptr);
       KJ_EXPECT(!waiting.poll(ws));
       KJ_EXPECT(node.published == before + 1 && callbacks == 2);
+      KJ_EXPECT((removeAlarm ? node.alarmDue == kj::none : KJ_REQUIRE_NONNULL(node.alarmDue) == 13000));
       KJ_EXPECT(scheduler.confirmed == alarm);
       reply.fulfiller->fulfill();
       waiting.wait(ws);

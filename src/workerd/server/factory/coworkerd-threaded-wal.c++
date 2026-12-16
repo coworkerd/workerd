@@ -903,7 +903,8 @@ class WriterBinding {
         : binding(std::move(binding)),
           attempt(proposal.attempt),
           fields{proposal.pageSize, proposal.previousPageCount, proposal.finalPageCount,
-            proposal.firstFrame, proposal.frameCount} {}
+            proposal.firstFrame, proposal.frameCount},
+          alarmDue(proposal.alarmDueUnixMs) {}
 
     void checkLive() override {
       // SQLite has checked its local limit and has not yet made a
@@ -911,6 +912,8 @@ class WriterBinding {
       Writer w;
       identify(w);
       for (auto value: fields) w.u32(value);
+      w.u8(alarmDue != kj::none);
+      KJ_IF_SOME(due, alarmDue) w.u64(due);
       binding->confirm(BindingAction::PROPOSE, w);
       granted = true;
     }
@@ -943,6 +946,7 @@ class WriterBinding {
     std::shared_ptr<WriterBinding> binding;
     SqliteDatabase::WalAttempt attempt;
     std::array<uint32_t, 5> fields;
+    kj::Maybe<uint64_t> alarmDue;
     bool granted = false;
 
     void identify(Writer& w) {

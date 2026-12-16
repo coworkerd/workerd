@@ -746,6 +746,7 @@ struct SqliteDatabase::WalAdmission {
   bool published = false;
   bool closing = false;
   bool unconfirmedCommit = false;
+  kj::Maybe<uint64_t> alarmDueUnixMs = kj::none;
 
   static int admit(void* arg,
       sqlite3_file* file,
@@ -764,7 +765,8 @@ struct SqliteDatabase::WalAdmission {
     self.refusal = kj::runCatchingExceptions([&] {
       KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
       ++self.attempt.sequence;
-      auto reply = self.check({self.database, self.attempt, pageSize, before, after, first, count});
+      auto reply = self.check({self.database, self.attempt, pageSize, before, after, first, count,
+        self.alarmDueUnixMs});
       KJ_IF_SOME(reservation, reply.result.tryGet<kj::Own<WalReservation>>()) {
         self.pending = kj::mv(reservation);
       }
@@ -936,6 +938,31 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
     }
   }
   return rc;
+}
+
+void SqliteDatabase::requireAlarmRoot() const {
+  KJ_REQUIRE(!hasWalAdmission() || walAdmission->database.number == 0, "a facet cannot set an alarm");
+}
+
+void SqliteDatabase::writeAlarm(kj::Maybe<kj::Date> time, kj::FunctionParam<void()> write) {
+  if (!hasWalAdmission()) return write();
+  // An autocommit statement may reach the pager inside write(). The
+  // actor's write callback can instead start an implicit transaction.
+  // Never query SQLite from inside the pager's admission callback.
+  auto& due = walAdmission->alarmDueUnixMs;
+  auto previous = due;
+  due = time.map([](kj::Date t) -> uint64_t {
+    return t <= kj::UNIX_EPOCH ? 0 : (t - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+  });
+  KJ_ON_SCOPE_FAILURE({
+    due = inTransaction || !savepoints.empty() ? previous : kj::none;
+  });
+  write();
+  if (inTransaction || !savepoints.empty()) {
+    onRollback([this, previous] { walAdmission->alarmDueUnixMs = previous; });
+  } else {
+    due = kj::none;
+  }
 }
 
 void SqliteDatabase::setWalAdmission(WalDatabase database, WalCheck check) {
@@ -1511,6 +1538,7 @@ void SqliteDatabase::applyChange(const StateChange& change) {
         // Transaction stack is empty, so the transaction is committed. We can release the rollback
         // callbacks.
         rollbackCallbacks.clear();
+        if (hasWalAdmission()) walAdmission->alarmDueUnixMs = kj::none;
       }
     }
 
@@ -1551,6 +1579,7 @@ void SqliteDatabase::clearRolledBackTransaction() {
     rollbackCallbacks.back()();
     rollbackCallbacks.removeLast();
   }
+  if (hasWalAdmission()) walAdmission->alarmDueUnixMs = kj::none;
 }
 
 SqliteQueryId SqliteDatabase::generateQueryId() {
@@ -1791,6 +1820,8 @@ void SqliteDatabase::clearInTransaction() {
   KJ_REQUIRE(hasWalAdmission() && inTransaction && savepoints.empty() &&
           !walRecoveryRequired && !sqlite3_get_autocommit(*this),
       "clearing guarded storage requires the implicit write transaction");
+  // A preserving clear will set the alarm again in the same transaction.
+  walAdmission->alarmDueUnixMs = kj::none;
   auto memoryScope = enterMemoryScope();
   for (auto& listener: resetListeners) {
     listener.beforeSqliteClose(CloseReason::CLEAR);

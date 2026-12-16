@@ -1,7 +1,7 @@
 # Persistent SQLite on the threaded WAL connection
 
 One child generation shares one inherited socket across its Homes, objects
-and facets. The child and the node must both speak revision 3 in HELLO and
+and facets. The child and the node must both speak revision 4 in HELLO and
 READY. Failure to negotiate leaves the generation unavailable. This private
 connection does not define the storage or peer formats.
 
@@ -29,11 +29,18 @@ bytes. The node must retain its original ledger across connection loss.
 | 2 PAGES | First one-based page u32 and a consecutive run of whole pages |
 | 3 VERIFIED | Empty |
 | 4 ATTACH | Shipper open id u64, frame count u32, 32-byte WAL header only when the count is nonzero |
-| 5 PROPOSE | SQLite open and sequence as u64, page size, previous page count, final page count, first frame and frame count as u32 |
+| 5 PROPOSE | SQLite open and sequence as u64, page size, previous page count, final page count, first frame and frame count as u32, alarm presence u8 and only when present the due time u64 |
 | 6 COMMITTED | Same SQLite open and sequence |
 | 7 ROLLED_BACK | Same SQLite open and sequence |
 | 8 RECOVERY_REQUIRED | Same SQLite open and sequence |
 | 9 RECORD | Shipper open and commit as u64, page size and frame count as u32, 16 bytes of salts and rolling checksums from the last frame, all zero for a backfilled base |
+
+PROPOSE carries the final alarm setter from the same SQLite transaction
+on database zero. A one means the next eight bytes give Unix milliseconds
+(zero for due now). A zero means no setter survives. Rollback to a savepoint
+restores the earlier setter. Clearing an alarm removes the setter. Keep this
+value with the original reservation through recovery and delivery, even
+when the shipper batches commits or the child exits before MSG_ALARM.
 
 The node resolves SELECT against its registered route and chooses the
 database number, term and image. Neither side sends a filesystem path.

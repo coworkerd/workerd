@@ -46,16 +46,16 @@ kj::Maybe<kj::Date> SqliteMetadata::getAlarmUncached() {
 }
 
 void SqliteMetadata::setAlarmUncached(kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed) {
-  KJ_IF_SOME(t, currentTime) {
-    ensureInitialized(allowUnconfirmed)
-        .stmtSetAlarm.run(
-            {.allowUnconfirmed = allowUnconfirmed}, (t - kj::UNIX_EPOCH) / kj::NANOSECONDS);
-  } else {
-    // Our getter code also allows representing an empty alarm value as a
-    // missing row or table, but a null-value row seems efficient and simple.
-    ensureInitialized(allowUnconfirmed)
-        .stmtSetAlarm.run({.allowUnconfirmed = allowUnconfirmed}, nullptr);
-  }
+  db.requireAlarmRoot();
+  // Table creation can have its own commit. Only tag the metadata row.
+  auto& statement = ensureInitialized(allowUnconfirmed).stmtSetAlarm;
+  db.writeAlarm(currentTime, [&] {
+    KJ_IF_SOME(t, currentTime) {
+      statement.run({.allowUnconfirmed = allowUnconfirmed}, (t - kj::UNIX_EPOCH) / kj::NANOSECONDS);
+    } else {
+      statement.run({.allowUnconfirmed = allowUnconfirmed}, nullptr);
+    }
+  });
 }
 
 kj::Maybe<uint64_t> SqliteMetadata::getLocalDevelopmentBookmark() {

@@ -1,5 +1,7 @@
 #include "coworkerd-threaded-wal.c++"
 
+#include <workerd/util/sqlite-metadata.h>
+
 #include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/socket.h>
@@ -440,10 +442,10 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   Session session(shared, *link.child, 7);
   auto running = session.run().eagerlyEvaluate(nullptr);
   auto hello = link.receive();
-  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 3);
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO && getLe32(hello.begin() + 13) == 4);
   Writer reply;
   reply.u8(MSG_READY);
-  reply.u32(2);
+  reply.u32(3);
   reply.u64(7);
   link.reply(reply.finish());
   KJ_EXPECT_THROW_MESSAGE("WAL binding version mismatch", link.wait(kj::mv(running)));
@@ -468,7 +470,7 @@ KJ_TEST("writer binding times out a silent proposal and ignores its late grant")
 
 enum class BindingCase {
   WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED,
-  REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT, CLEAR
+  REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT, CLEAR, ALARM
 };
 
 // Run the production SQLite open on its own thread. The test owns the
@@ -476,7 +478,7 @@ enum class BindingCase {
 void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   using Action = BindingAction;
   bool reopen = test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE ||
-      test == BindingCase::CLEAR;
+      test == BindingCase::CLEAR || test == BindingCase::ALARM;
   bool failsCheckpoint = test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE ||
       test == BindingCase::FAIL_WAL_STAT;
   kj::AutoCloseFd fd;
@@ -543,9 +545,11 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       if (through) {
         KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
       }
-      if (test == BindingCase::CLEAR) {
+      if (test == BindingCase::CLEAR || test == BindingCase::ALARM) {
         db.run("BEGIN");
         db.clearInTransaction();
+        SqliteMetadata metadata(db);
+        if (test == BindingCase::ALARM) metadata.setAlarm(kj::UNIX_EPOCH + 1234 * kj::MILLISECONDS, false);
         db.run("COMMIT");
         KJ_REQUIRE(db.run("SELECT 1 FROM sqlite_schema WHERE name = 'retained'").isDone());
         KJ_REQUIRE(logWriter.position().through == 2);
@@ -713,8 +717,13 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     return;
   }
   auto offer = request(Action::PROPOSE);
-  if (test == BindingCase::CLEAR) {
-    KJ_REQUIRE(offer.size() == 54 && getLe32(offer.begin() + 46) == point.frames + 1);
+  if (test == BindingCase::CLEAR || test == BindingCase::ALARM) {
+    if (test == BindingCase::ALARM) {
+      KJ_REQUIRE(offer.size() == 63 && offer[54] == 1 && getLe64(offer.begin() + 55) == 1234);
+    } else {
+      KJ_REQUIRE(offer.size() == 55 && !offer[54]);
+    }
+    KJ_REQUIRE(getLe32(offer.begin() + 46) == point.frames + 1);
     const auto count = getLe32(offer.begin() + 50);
     KJ_REQUIRE(count > 0);
     answer(Action::PROPOSE);
@@ -731,7 +740,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     return;
   }
   // SQLite creates the main header when entering WAL mode.
-  KJ_REQUIRE(offer.size() == 54 && getLe64(offer.begin() + 26) == 1 &&
+  KJ_REQUIRE(offer.size() == 55 && !offer[54] && getLe64(offer.begin() + 26) == 1 &&
       getLe32(offer.begin() + 34) == 4096 &&
       getLe32(offer.begin() + 38) == (point.through ? 2 : 1) &&
       getLe32(offer.begin() + 42) == (point.through ? 3 : 2) &&
@@ -904,6 +913,9 @@ KJ_TEST("writer binding checkpoints a verified prefix before the first new write
 }
 KJ_TEST("guarded clear ships after the verified prefix without resetting its position") {
   runBinding(BindingCase::CLEAR);
+}
+KJ_TEST("writer binding sends the alarm time before granting a replayable commit") {
+  runBinding(BindingCase::ALARM);
 }
 KJ_TEST("writer binding clips the tail and delivers from the verified prefix") {
   runBinding(BindingCase::REOPEN);

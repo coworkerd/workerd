@@ -352,6 +352,9 @@ class SqliteDatabase {
     uint32_t finalPageCount;
     uint32_t firstFrame;  // One-based, in the current WAL.
     uint32_t frameCount;
+    // Final alarm setter in this transaction. Zero is due now. Clearing
+    // the alarm and unrelated writes have no new hint to publish.
+    kj::Maybe<uint64_t> alarmDueUnixMs = kj::none;
 
     // All raw frames including frame headers. The node adds its own envelope.
     uint64_t frameBytes() const {
@@ -691,6 +694,9 @@ class SqliteDatabase {
   struct WalFence;
   kj::Own<WalFence> walFence;
   bool walRecoveryRequired = false;
+  friend class SqliteMetadata;
+  void requireAlarmRoot() const;
+  void writeAlarm(kj::Maybe<kj::Date> time, kj::FunctionParam<void()> write);
   struct WalAdmission;
   kj::Own<WalAdmission> walAdmission;
   int step(sqlite3_stmt* statement);
