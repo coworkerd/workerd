@@ -55,18 +55,32 @@ struct Writer {
 
 // To the replicator.
 constexpr uint8_t MSG_HELLO = 1, MSG_FRAMES = 2, MSG_OPEN = 3, MSG_CHECKPOINT = 4, MSG_RESET = 5,
-                  MSG_DELETED = 6, MSG_CLOSED = 7, MSG_GAVE_UP = 8, MSG_ALARM = 9,
-                  MSG_ACTOR_RESET = 11;
+                  MSG_CLOSED = 7, MSG_GAVE_UP = 8, MSG_ALARM = 9, MSG_ACTOR_RESET = 11;
 // From the replicator.
 constexpr uint8_t MSG_ACK = 1, MSG_SEALED = 2, MSG_BREAK = 3, MSG_CHECKPOINT_ASKED = 4;
 constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_FOR_CODE_UPDATE = 8;
-// Revision 4 includes the transaction's alarm in the precommit binding.
-// These messages share the generation-scoped connection with MSG_FRAMES.
-constexpr uint32_t THREADED_WAL_REVISION = 4;
+// Revision 5 replaces the one-way local slot notification (6). DELETE_FACET
+// carries the exact child name on the parent binding. BEGIN_CLEAR carries a
+// uint64 ticket on the selected binding. One PROPOSE_CLEAR appends that ticket
+// to the ordinary proposal. Its FRAMES confirmation covers all permanent marks.
+// CANCEL_CLEAR returns an unused ticket without a reply. After admission only
+// the original SQLite attempt can settle it.
+constexpr uint32_t THREADED_WAL_REVISION = 5;
 constexpr uint8_t MSG_BINDING = 12, MSG_ABANDON = 13, MSG_BINDING_REPLY = 9;
-enum class BindingAction: uint8_t {
-  SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, COMMITTED, ROLLED_BACK,
-  RECOVERY_REQUIRED, RECORD
+enum class BindingAction : uint8_t {
+  SELECT = 1,
+  PAGES,
+  VERIFIED,
+  ATTACH,
+  PROPOSE,
+  COMMITTED,
+  ROLLED_BACK,
+  RECOVERY_REQUIRED,
+  RECORD,
+  DELETE_FACET,
+  BEGIN_CLEAR,
+  PROPOSE_CLEAR,
+  CANCEL_CLEAR
 };
 // An ACK's status. A refusal carries the code the caller sees: the node could not make the write durable, the
 // object is past its own size limit, or the tenant's Durable Object storage quota is exhausted. Reads are not

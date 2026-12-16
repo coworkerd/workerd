@@ -687,8 +687,14 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
   struct Tree final: ActorSqlite::Hooks {
     bool stored = true;
     uint holds = 0;
+    uint confirmations = 0;
+    void guardedClearConfirmed() override {
+      KJ_REQUIRE(holds == 1);
+      ++confirmations;
+    }
     kj::Own<void> beginGuardedClear() override {
       KJ_REQUIRE(!stored, "stored descendant");
+      KJ_REQUIRE(!holds, "second ticket for one implicit transaction");
       ++holds;
       return kj::heap(kj::defer([this] { --holds; }));
     }
@@ -713,10 +719,10 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
   KJ_REQUIRE(tree.holds == 1);
   auto& confirmation = KJ_REQUIRE_NONNULL(cleared.backpressure);
   KJ_EXPECT(!confirmation.poll(ws));
-  KJ_EXPECT(node.published == before + 1 && tree.holds == 1);
+  KJ_EXPECT(node.published == before + 1 && tree.holds == 1 && !tree.confirmations);
   reply.fulfiller->fulfill();
   confirmation.wait(ws);
-  KJ_EXPECT(!tree.holds);
+  KJ_EXPECT(!tree.holds && tree.confirmations == 1);
   tree.stored = true;
   KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
   KJ_EXPECT(node.published == before + 1);

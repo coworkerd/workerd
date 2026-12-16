@@ -433,6 +433,7 @@ kj::Promise<void> ActorSqlite::startImplicitTxnImpl(kj::Own<ImplicitTxn> txn) {
 
   // Move the commit span out immediately so new writes can capture a fresh span.
   co_await commitImpl(kj::mv(precommitAlarmState), kj::mv(currentCommitSpan));
+  if (clearGuard.get() != nullptr) hooks.guardedClearConfirmed();
 }
 
 void ActorSqlite::onWrite(bool allowUnconfirmed) {
@@ -967,16 +968,20 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   }
 
   kj::Own<void> hold;
-  if (guarded) hold = hooks.beginGuardedClear();
+  // A second clear in this implicit transaction has the same write and
+  // the same hold. Never ask the owner for a second ticket for it.
+  if (guarded &&
+      (!currentTxn.is<ImplicitTxn*>() ||
+          currentTxn.get<ImplicitTxn*>()->clearGuard.get() == nullptr)) {
+    hold = hooks.beginGuardedClear();
+  }
 
   // A refused preflight must leave an earlier implicit write intact.
   currentCommitSpan = kj::mv(traceSpan);
   kj::Maybe<kj::Promise<void>> confirmed;
   if (guarded) {
     onWrite(false);
-    // Repeated clears in one turn share one confirmation. Acquire the
-    // replacement before releasing the earlier hold.
-    currentTxn.get<ImplicitTxn*>()->clearGuard = kj::mv(hold);
+    if (hold.get() != nullptr) currentTxn.get<ImplicitTxn*>()->clearGuard = kj::mv(hold);
     confirmed = lastCommit.addBranch();
   } else if (!deleteAllCommitScheduled) {
     // Make sure a commit callback is queued for the deleteAll().

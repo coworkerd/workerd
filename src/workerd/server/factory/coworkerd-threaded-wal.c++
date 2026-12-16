@@ -887,6 +887,41 @@ class WriterBinding {
     confirm(BindingAction::ATTACH, w);
   }
 
+  void deleteFacet(kj::StringPtr name) {
+    Writer w;
+    w.str(name);
+    confirm(BindingAction::DELETE_FACET, w);
+  }
+
+  uint64_t beginClear() {
+    KJ_REQUIRE(!pendingClear, "another clear is awaiting admission");
+    auto ticket = ++shared->nextId;
+    KJ_REQUIRE(ticket);
+    Writer w;
+    w.u64(ticket);
+    confirm(BindingAction::BEGIN_CLEAR, w);
+    pendingClear = ticket;
+    return ticket;
+  }
+
+  // A local failure can end the implicit transaction before SQLite ever
+  // asks for admission. Once granted, settlement alone decides the write.
+  void cancelClear(uint64_t ticket) noexcept {
+    if (pendingClear != ticket) return;
+    pendingClear = 0;
+    if (kj::runCatchingExceptions([&] {
+      Writer w;
+      w.u8(MSG_BINDING);
+      w.u64(id);
+      w.u8(static_cast<uint8_t>(BindingAction::CANCEL_CLEAR));
+      w.u64(ticket);
+      auto request = ++shared->nextId;
+      KJ_REQUIRE(request && shared->negotiated() &&
+          shared->post({.bytes = w.finish(request), .openId = id}, true));
+    }) != kj::none)
+      shared->stop();
+  }
+
   void record(const DurablePosition& position) {
     Writer w;
     w.u64(position.openId);
@@ -914,7 +949,13 @@ class WriterBinding {
       for (auto value: fields) w.u32(value);
       w.u8(alarmDue != kj::none);
       KJ_IF_SOME(due, alarmDue) w.u64(due);
-      binding->confirm(BindingAction::PROPOSE, w);
+      if (auto ticket = binding->pendingClear) {
+        w.u64(ticket);
+        binding->confirm(BindingAction::PROPOSE_CLEAR, w);
+        binding->pendingClear = 0;
+      } else {
+        binding->confirm(BindingAction::PROPOSE, w);
+      }
       granted = true;
     }
 
@@ -958,6 +999,7 @@ class WriterBinding {
  private:
   std::shared_ptr<Shared> shared;
   uint64_t id;
+  uint64_t pendingClear = 0;
 
   void confirm(BindingAction action, Writer& w) {
     auto reply = shared->exchange(id, action, w.out.asPtr());
@@ -1031,6 +1073,11 @@ ThreadedWalLog::PreparedOpen::Writer ThreadedWalLog::PreparedOpen::open(
     return [binding](const DurablePosition& value) { binding->record(value); };
   };
   shipper->startPositions(saved.through, recorder(), recorder());
+  shipper->bindFacets([binding](kj::StringPtr child) { binding->deleteFacet(child); },
+      [binding]() -> kj::Own<void> {
+    auto ticket = binding->beginClear();
+    return kj::heap(kj::defer([binding, ticket] { binding->cancelClear(ticket); }));
+  });
   binding->attach(shipper->getOpenId(), position);
   return {kj::mv(database), kj::mv(shipper)};
 }
