@@ -615,6 +615,112 @@ KJ_TEST("rolling back a guarded clear restores cached tables and the prior alarm
   KJ_EXPECT(metadata.getAlarm() == alarm);
 }
 
+KJ_TEST("synchronous failure after dropping a view fences the partial guarded clear") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  uint callbacks = 0;
+  const auto table = kj::str("original", kj::repeat('x', 256));
+  auto read = kj::str("SELECT id FROM ", table);
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    auto setup = kj::str("CREATE TABLE ", table, "(id INTEGER); INSERT INTO ", table,
+        " VALUES(42); CREATE VIEW restored AS SELECT 42 AS id");
+    db->run({.regulator = Db::TRUSTED}, setup);
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) -> kj::Promise<void> {
+      ++callbacks;
+      return kj::READY_NOW;
+    });
+    auto before = node.published;
+    bool droppedView = false;
+    sqlite3_trace_v2(connection, SQLITE_TRACE_STMT,
+        [](unsigned, void* arg, void*, void* sql) -> int {
+      if (kj::StringPtr(static_cast<const char*>(sql)).startsWith("DROP VIEW"_kj)) {
+        *static_cast<bool*>(arg) = true;
+      }
+      return 0;
+    }, &droppedView);
+    // The view can be dropped. The generated DROP TABLE is too long.
+    auto limit = sqlite3_limit(connection, SQLITE_LIMIT_SQL_LENGTH, 192);
+    auto error = kj::runCatchingExceptions([&] { actor.deleteAll({}, nullptr); });
+    sqlite3_limit(connection, SQLITE_LIMIT_SQL_LENGTH, limit);
+    sqlite3_trace_v2(connection, 0, nullptr, nullptr);
+    KJ_REQUIRE(error != kj::none && droppedView);
+    KJ_EXPECT(kj::runCatchingExceptions([&] {
+      actor.put(kj::str("later"), kj::heapArray("value"_kj.asBytes()), {}, nullptr);
+    }) != kj::none);
+    KJ_EXPECT(kj::runCatchingExceptions([&] { gate.wait(nullptr).wait(ws); }) != kj::none);
+    KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);
+  }
+  auto reopened = node.open(vfs);
+  KJ_EXPECT(reopened->run({.regulator = Db::TRUSTED}, read).getInt(0) == 42);
+  auto view = reopened->run("SELECT sql FROM sqlite_schema WHERE name='restored'");
+  KJ_REQUIRE(!view.isDone());
+  KJ_EXPECT(view.getText(0) == "CREATE VIEW restored AS SELECT 42 AS id"_kj);
+  KJ_EXPECT(reopened->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+}
+
+KJ_TEST("a guarded clear shrinks to page one with or without auto vacuum") {
+  for (bool compact: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    if (!compact) {
+      // Reopen an existing database with a free list. Opening a writer
+      // must not silently change the page layout of a recovered file.
+      Db seed(vfs, kj::Path({"data"}), CREATE);
+      seed.run("PRAGMA page_size=1024; PRAGMA auto_vacuum=NONE; CREATE TABLE seed(x)");
+    }
+    auto populate = [](Db& db) {
+      db.run("BEGIN; CREATE TABLE data(value BLOB); "
+             "INSERT INTO data VALUES(randomblob(131072)); COMMIT");
+    };
+    uint pages;
+    uint cleared;
+    {
+      auto db = node.open(vfs);
+      KJ_REQUIRE(db->run("PRAGMA auto_vacuum").getInt(0) == int(compact));
+      populate(*db);
+      pages = db->run("PRAGMA page_count").getInt(0);
+      KJ_REQUIRE(pages > 128 && pages == node.after);
+      auto before = node.committed;
+      auto bytes = kj::heapArray(db->run("SELECT value FROM data").getBlob(0));
+      KJ_EXPECT(sqlite3_coworkerd_empty_wal(*db) == SQLITE_MISUSE);
+      db->run("BEGIN IMMEDIATE");
+      KJ_EXPECT(sqlite3_coworkerd_empty_wal(*db) == SQLITE_MISUSE);
+      db->clearInTransaction();
+      node.action = Node::REFUSE;
+      KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run("COMMIT"));
+      node.action = Node::ACCEPT;
+      KJ_REQUIRE(node.committed == before && node.before == pages && node.after == 1);
+      auto restored = db->run("SELECT value FROM data");
+      KJ_REQUIRE(!restored.isDone() && restored.getBlob(0) == bytes.asPtr());
+      restored.nextRow();
+      KJ_EXPECT(db->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+
+      db->run("BEGIN");
+      db->clearInTransaction();
+      db->run("COMMIT");
+      cleared = db->run("PRAGMA page_count").getInt(0);
+      KJ_EXPECT(node.committed == before + 1 && node.before == pages && node.after == cleared);
+      auto free = db->run("PRAGMA freelist_count").getInt(0);
+      KJ_EXPECT(cleared == 1 && free == 0);
+    }
+    auto reopened = node.open(vfs);
+    KJ_REQUIRE(reopened->run("SELECT name FROM sqlite_schema").isDone());
+    KJ_EXPECT(reopened->run("PRAGMA page_count").getInt(0) == cleared);
+    KJ_EXPECT(reopened->run("PRAGMA auto_vacuum").getInt(0) == int(compact));
+    populate(*reopened);
+    KJ_EXPECT(node.before == cleared && node.after <= pages);
+    KJ_EXPECT(reopened->run("SELECT length(value) FROM data").getInt(0) == 131072);
+    KJ_EXPECT(reopened->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+  }
+}
+
 KJ_TEST("guarded deleteAll refusal leaves the original database and no replication") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);

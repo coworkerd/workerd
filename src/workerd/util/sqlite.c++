@@ -1864,6 +1864,7 @@ void SqliteDatabase::clearInTransaction() {
   // An already empty database still needs a real commit for admission and
   // confirmation. Reset the application version in page one in the same write.
   run("PRAGMA main.user_version = 0");
+  SQLITE_CALL_NODB(sqlite3_coworkerd_empty_wal(*this));
 }
 
 void SqliteDatabase::reset() {

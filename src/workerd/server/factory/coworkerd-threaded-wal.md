@@ -78,11 +78,18 @@ In one turn on the durable log loop, the node reserves this attempt, checks
 the live grant and replies. A refusal or loss of the only reply prevents
 publication. A granted attempt has exactly one settlement. Actions 6–8
 are one-way notifications. They precede any FRAMES on the same FIFO.
-The control traffic per commit is a 58-byte proposal, a 23-byte reply and
+The control traffic per commit is a 59-byte proposal (67 with an alarm), a 23-byte reply and
 a 38-byte settlement including length prefixes. A lost settlement cannot justify
 refunding the reservation. Retire the writer and reconcile under exclusive
 recovery. COMMITTED transfers the charge to the log. The ordinary FRAMES
 and ACK exchange still controls client confirmation.
+
+A guarded clear drops the schema and reclaims the free list in the same
+WAL transaction, including on databases without auto-vacuum. Page one
+remains. An alarm preserved by the caller can grow the image again before
+admission. The proposal reports the final page count. Refusing it restores
+the earlier schema and pages. A partial clear that throws synchronously
+stops the actor before it can commit or accept another write.
 
 The node checks RECORD against the confirmed tip and persists it before
 responding. A full backfill sends another RECORD for the same commit
