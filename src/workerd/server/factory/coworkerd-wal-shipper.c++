@@ -684,6 +684,12 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   // A positioned database must also wait for any possible refusal.
   if (positions.get() != nullptr &&
       (positions->closed || positions->readers.size() != 0 || hasPendingWrites())) return;
+  // Even opening the WAL to measure it can throw. Once Home stops
+  // shipping this writer it must be impossible to publish another change.
+  KJ_ON_SCOPE_FAILURE({
+    if (db->hasWalAdmission()) db->retireWalWriter();
+    onBreak("WAL checkpoint failed"_kj);
+  });
   uint64_t bytes = walBytes();
   if (!checkpointAsked && bytes < settings().checkpointBytes) return;
   if (pendingCount != 0) return;
@@ -697,10 +703,6 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
     auto memoryScope = db->enterMemoryScope();
     if (positions.get() != nullptr && positions->image != kj::none) {
       auto& current = KJ_ASSERT_NONNULL(positions->image);
-      KJ_ON_SCOPE_FAILURE({
-        if (db->hasWalAdmission()) db->retireWalWriter();
-        onBreak("WAL checkpoint failed"_kj);
-      });
       KJ_IF_SOME(save, positions->saveWal) {
         if (ackedFrames != hookFrames) return;
         auto cursor = current.position();
