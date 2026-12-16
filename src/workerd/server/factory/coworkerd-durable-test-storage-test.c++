@@ -45,6 +45,44 @@ KJ_TEST("disposable durable SQLite refuses paths and malformed identities") {
   KJ_EXPECT_THROW_MESSAGE("invalid durable test storage identity", storage.open(key, "other"));
 }
 
+KJ_TEST("guarded clear finds cold descendants across an empty slot and ignores siblings") {
+  DurableStorage storage;
+  kj::Own<FacetTreeIndex> index;
+  KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, 0));
+  KJ_EXPECT(index.get() == nullptr);
+  index = storage.openFacetIndex(key, id);
+  const auto parent = index->getId(0, "parent");
+  const auto child = index->getId(parent, "child");
+  const auto grandchild = index->getId(child, "grandchild");
+  const auto sibling = index->getId(0, "sibling");
+  KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, 0));
+  auto put = [&](uint number) {
+    auto db = storage.open(key, id, SqliteObserver::DEFAULT, number);
+    db->run("CREATE TABLE kept(v); INSERT INTO kept VALUES(42)");
+  };
+  put(sibling);
+  KJ_EXPECT(storage.hasStoredDescendant(key, id, index, 0));
+  KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, parent));
+  put(grandchild);
+  index = nullptr;
+  KJ_REQUIRE(storage.hasStoredDescendant(key, id, index, parent));
+  KJ_EXPECT(storage.hasStoredDescendant(key, id, index, child));
+  KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, grandchild));
+  storage.deleteFacet(key, id, *index, grandchild);
+  KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, parent));
+  auto db = storage.open(key, id, SqliteObserver::DEFAULT, sibling);
+  KJ_EXPECT(db->run("SELECT v FROM kept").getInt(0) == 42);
+
+  auto wal = storage.walImage(key, id, grandchild);
+  auto fence = SqliteDatabase::walFencePath(wal.path);
+  for (auto path: {&wal.path, &fence}) {
+    wal.directory.openFile(*path, kj::WriteMode::CREATE);
+    KJ_EXPECT(storage.hasStoredDescendant(key, id, index, parent));
+    wal.directory.remove(*path);
+    KJ_EXPECT(!storage.hasStoredDescendant(key, id, index, parent));
+  }
+}
+
 KJ_TEST("disposable facet storage belongs to one root and survives reopening") {
   DurableStorage storage;
   uint source;

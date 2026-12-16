@@ -559,6 +559,50 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
   }
 }
 
+KJ_TEST("guarded deleteAll checks the subtree before writing and holds it through confirmation") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  struct Tree final: ActorSqlite::Hooks {
+    bool stored = true;
+    uint holds = 0;
+    kj::Own<void> beginGuardedClear() override {
+      KJ_REQUIRE(!stored, "stored descendant");
+      ++holds;
+      return kj::heap(kj::defer([this] { --holds; }));
+    }
+  } tree;
+  OutputGate gate;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE retained(v); INSERT INTO retained VALUES(42)");
+  auto& connection = *db;
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) {
+    return kj::mv(reply.promise);
+  }, tree);
+  auto before = node.published;
+  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT(!actor.isCommitScheduled() && !tree.holds && !gate.isBroken());
+  KJ_EXPECT(connection.run("SELECT v FROM retained").getInt(0) == 42);
+  KJ_EXPECT(node.published == before);
+
+  tree.stored = false;
+  auto cleared = actor.deleteAll({}, nullptr);
+  actor.deleteAll({}, nullptr);  // Drop the second caller's promise.
+  KJ_REQUIRE(tree.holds == 1);
+  auto& confirmation = KJ_REQUIRE_NONNULL(cleared.backpressure);
+  KJ_EXPECT(!confirmation.poll(ws));
+  KJ_EXPECT(node.published == before + 1 && tree.holds == 1);
+  reply.fulfiller->fulfill();
+  confirmation.wait(ws);
+  KJ_EXPECT(!tree.holds);
+  tree.stored = true;
+  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT(node.published == before + 1);
+}
+
 KJ_TEST("guarded deleteAll clears repeated writes in one turn and admits even an empty clear") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
@@ -733,13 +777,23 @@ KJ_TEST("guarded deleteAll refusal leaves the original database and no replicati
     auto db = node.open(vfs);
     db->run("CREATE TABLE original(id INTEGER); INSERT INTO original VALUES(42)");
     auto& connection = *db;
+    struct Tree final: ActorSqlite::Hooks {
+      bool closed = false;
+      kj::Own<void> beginGuardedClear() override {
+        closed = true;
+        return kj::heap(kj::defer([this] { closed = false; }));
+      }
+    } tree;
     ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) -> kj::Promise<void> {
       ++callbacks;
       return kj::READY_NOW;
-    });
+    }, tree);
     const auto before = node.published;
     node.action = Node::REFUSE;
-    actor.deleteAll({}, nullptr);
+    auto result = actor.deleteAll({}, nullptr);
+    KJ_REQUIRE(tree.closed);
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", KJ_REQUIRE_NONNULL(result.backpressure).wait(ws));
+    KJ_EXPECT(!tree.closed);
     KJ_EXPECT_THROW_MESSAGE("pending bytes", gate.wait(nullptr).wait(ws));
     KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);
     KJ_EXPECT(connection.run("SELECT id FROM original").getInt(0) == 42);

@@ -91,6 +91,14 @@ admission. The proposal reports the final page count. Refusing it restores
 the earlier schema and pages. A partial clear that throws synchronously
 stops the actor before it can commit or accept another write.
 
+Until the owner can delete descendants, a guarded clear refuses a busy
+or stored descendant before changing the selected database. The node
+currently excludes live facet registrations before opening a root writer.
+The Home also checks the local subtree, including unopened databases
+below an empty parent. An unused name in the local index is insufficient
+evidence of storage. A clear holds off child starts through confirmation,
+even when its caller drops the promise. No descendant files are removed.
+
 The node checks RECORD against the confirmed tip and persists it before
 responding. A full backfill sends another RECORD for the same commit
 with zero frames before SQLite may truncate. Neither record is a vote.

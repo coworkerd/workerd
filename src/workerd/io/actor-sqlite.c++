@@ -427,6 +427,8 @@ kj::Promise<void> ActorSqlite::startImplicitTxnImpl(kj::Own<ImplicitTxn> txn) {
   // occur while the callback is in progress are NOT included, therefore require a new commit
   // to be scheduled. So, we should drop `txn` to cause `currentTxn` to become NoTxn now,
   // rather than after the callback.
+  // Keep a clear's subtree closed until its own confirmation returns.
+  auto clearGuard = kj::mv(txn->clearGuard);
   { auto drop = kj::mv(txn); }
 
   // Move the commit span out immediately so new writes can capture a fresh span.
@@ -927,9 +929,6 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   db->requireObjectSqlTransaction();
   disableAllowUnconfirmed(options, "deleteAll is not supported");
 
-  // Capture trace span for the output gate lock (deleteAll always requires confirmation).
-  currentCommitSpan = kj::mv(traceSpan);
-
   // kv.deleteAll() clears the database, so we need to save and possibly restore alarm state in
   // the metadata table to maintain behavior from before the deleteAllDeletesAlarm compat flag.
   auto localAlarmState = metadata.getAlarm();
@@ -966,8 +965,18 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     }
   }
 
+  kj::Own<void> hold;
+  if (guarded) hold = hooks.beginGuardedClear();
+
+  // A refused preflight must leave an earlier implicit write intact.
+  currentCommitSpan = kj::mv(traceSpan);
+  kj::Maybe<kj::Promise<void>> confirmed;
   if (guarded) {
     onWrite(false);
+    // Repeated clears in one turn share one confirmation. Acquire the
+    // replacement before releasing the earlier hold.
+    currentTxn.get<ImplicitTxn*>()->clearGuard = kj::mv(hold);
+    confirmed = lastCommit.addBranch();
   } else if (!deleteAllCommitScheduled) {
     // Make sure a commit callback is queued for the deleteAll().
     commitTasks.add(outputGate.lockWhile(
@@ -1031,7 +1040,7 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   }
 
   return {
-    .backpressure = kj::none,
+    .backpressure = kj::mv(confirmed),
     .count = count,
   };
 }

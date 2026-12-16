@@ -1950,6 +1950,43 @@ KJ_TEST("lent heap leaves the ordinary admission ceiling available to a database
   KJ_EXPECT(budget->memoryReserved.load() == budget->admissionMaximum);
 }
 
+KJ_TEST("a guarded clear fences child starts and refuses stored descendants before clearing") {
+  ThreadedServer server{
+    1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
+  ThreadState state;
+  auto id = digest("guarded-clear"_kj.asBytes());
+  auto tree = std::make_shared<DurableTreeContext>(DurableTreeContext{
+    .state = state,
+    .server = server,
+    .tree = 1,
+    .uniqueKey = kj::str("coworkerd-do-root-v1-", id.c_str()),
+    .storageId = kj::str(id.c_str()),
+  });
+  auto& index = tree->facetIndex();
+  auto parent = index.getId(0, "parent");
+  auto child = index.getId(parent, "child");
+  auto leaf = index.getId(child, "leaf");
+  auto hooks = kj::refcounted<DurableActorHooks>(tree, parent, 1);
+  auto first = hooks->beginGuardedClear();
+  auto second = hooks->beginGuardedClear();
+  first = nullptr;
+  tree->requireFacetStart(0);
+  KJ_EXPECT_THROW_MESSAGE("parent is being cleared", tree->requireFacetStart(parent));
+  KJ_EXPECT_THROW_MESSAGE("parent is being cleared", hooks->getLocalFacet("new", []()
+      -> kj::Promise<Worker::Actor::FacetManager::StartInfo> { KJ_UNREACHABLE; }));
+  second = nullptr;
+  tree->requireFacetStart(parent);
+
+  auto& storage = tree->storage();
+  storage.open(tree->uniqueKey, tree->storageId, SqliteObserver::DEFAULT, leaf)
+      ->run("CREATE TABLE saved(v); INSERT INTO saved VALUES(42)");
+  tree->index = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("stored descendant facets", hooks->beginGuardedClear());
+  tree->requireFacetStart(parent);
+  auto db = storage.open(tree->uniqueKey, tree->storageId, SqliteObserver::DEFAULT, leaf);
+  KJ_EXPECT(db->run("SELECT v FROM saved").getInt(0) == 42);
+}
+
 struct ObjectAdmissionFixture {
   using Admission = server::DurableAdmission;
   using Status = Admission::Status;
