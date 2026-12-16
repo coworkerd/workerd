@@ -456,7 +456,9 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   ExpectedDisconnect expected(disconnected);
   auto done = kj::newPromiseAndCrossThreadFulfiller<void>();
   auto prefix = kj::newPromiseAndCrossThreadFulfiller<DurablePosition>();
-  kj::Thread thread([test, fd = kj::mv(fd), finished = kj::mv(done.fulfiller),
+  DurableStorage storage;
+  auto wal = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
+  kj::Thread thread([test, &storage, fd = kj::mv(fd), finished = kj::mv(done.fulfiller),
                         recorded = kj::mv(prefix.fulfiller)]() mutable {
     try {
       auto io = kj::setupAsyncIo();
@@ -467,7 +469,6 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       };
       timer.timeoutAfter(kj::SECONDS, ready()).wait(io.waitScope);
       auto home = log.attachHome([](uint64_t, CloseReason) { KJ_FAIL_EXPECT("unexpected close"); });
-      DurableStorage storage;
       auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
       if (test == BindingCase::REOPEN) {
         auto previous = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
@@ -591,7 +592,28 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     // Deliberately send no reply. SQLite must return and the shipper
     // must deliver the corresponding commit on the same connection.
     auto frames = link.receive(MSG_FRAMES, openId);
-    KJ_REQUIRE(frames.size() > 17);
+    auto file = wal.directory.openFile(wal.path);
+    auto published = file->readAllBytes();
+    constexpr size_t stride = 4096 + 24;
+    KJ_REQUIRE(published.size() == 32 + (point.frames + 2) * stride);
+    // Skip the identity, generation, salts and page size. The first
+    // delivery after reopening includes the header but no retained frame.
+    Writer identity;
+    identity.str("one/0"_kj);
+    identity.str("one"_kj);
+    identity.str(StorageSession::ID);
+    identity.u32(0);
+    identity.u32(0);
+    identity.str(""_kj);
+    auto first = 17 + identity.out.size() + 8 + 3 * 4;
+    auto flag = first + 3 * 4 + 3 * 8;
+    KJ_REQUIRE(frames.size() == flag + 1 + 32 + 2 * stride);
+    KJ_EXPECT(getLe32(frames.begin() + first) == point.frames + 1);
+    KJ_EXPECT(getLe32(frames.begin() + first + 4) == 2);
+    KJ_EXPECT(getLe32(frames.begin() + first + 8) == 1);
+    KJ_EXPECT(frames[flag] == 1);
+    KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
+    KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
     link.ack(getLe64(frames.begin() + 9));
     if (test == BindingCase::CHECKPOINT) {
       auto cursor = request(Action::RECORD);
@@ -602,7 +624,11 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       KJ_REQUIRE(base.size() == cursor.size() && cursor.slice(18, 38) == base.slice(18, 38) &&
           !getLe32(base.begin() + 38) && !getLe64(base.begin() + 42) &&
           !getLe64(base.begin() + 50));
+      // The node has not made the zero-frame record durable yet.
+      KJ_EXPECT(file->readAllBytes().asPtr() == published.asPtr());
       answer(Action::RECORD);
+      link.receive(MSG_CHECKPOINT, openId);
+      KJ_EXPECT(file->stat().size == 0);
     }
   }
   link.wait(kj::mv(done.promise));
