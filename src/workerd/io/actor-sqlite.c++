@@ -937,6 +937,7 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   // writes in that transaction, so two clears in one turn cannot roll back
   // the first clear. Only an unguarded reset replaces the database file.
   const bool guarded = db->hasWalAdmission();
+  JSG_REQUIRE(!guarded || !db->hasSavepoint(), Error, "Cannot call deleteAll() within a transaction");
   KJ_SWITCH_ONEOF(currentTxn) {
     KJ_CASE_ONEOF(_, NoTxn) {
       // good

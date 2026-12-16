@@ -84,6 +84,7 @@ refunding the reservation. Retire the writer and reconcile under exclusive
 recovery. COMMITTED transfers the charge to the log. The ordinary FRAMES
 and ACK exchange still controls client confirmation.
 
+By default, a guarded `deleteAll()` holds the input gate until the node confirms the write.
 A guarded clear drops the schema and reclaims the free list in the same
 WAL transaction, including on databases without auto-vacuum. Page one
 remains. An alarm preserved by the caller can grow the image again before

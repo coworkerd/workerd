@@ -490,6 +490,11 @@ class SqliteDatabase {
   // may throw if they depend on tables that haven't been recreated yet).
   void reset();
 
+  // transactionSync() nests a savepoint inside the implicit write.
+  bool hasSavepoint() const {
+    return !savepoints.empty();
+  }
+
   // Clear the main schema in the caller's guarded write transaction. As with
   // reset(), retire cursors and reprepare statements on their next use. Keep
   // the connection, its WAL, its admission hook and its replication position.

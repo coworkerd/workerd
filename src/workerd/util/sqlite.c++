@@ -1481,6 +1481,11 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
         }
         cb(errorMessage, maybeException.map([](const kj::Exception& e) { return e.clone(); }));
       }
+    } else if (hasWalAdmission() && !platformTransaction) {
+      // SQLite returned to autocommit on its own (e.g. OR ROLLBACK).
+      // Restore cached metadata and the pending alarm before another
+      // proposal. A platform transaction runs its own rollback callbacks.
+      clearRolledBackTransaction();
     }
   }
 }

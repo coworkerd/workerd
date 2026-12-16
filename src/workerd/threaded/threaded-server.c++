@@ -10821,17 +10821,6 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
     return kj::heap(kj::defer([tree = tree, entry] { tree->clearing.erase(entry); }));
   }
 
-  void resetStorage(SqliteDatabase& database, server::DurableLogShipper& shipper) {
-    for (auto& [name, child]: children) {
-      KJ_REQUIRE(!child->busy(), "cannot reset storage with a live descendant facet");
-    }
-    stop();
-    database.run("PRAGMA journal_mode=WAL;");
-    shipper.afterReset(database);
-    auto& index = tree->facetIndex();
-    index.forEachChild(facet, [&](uint child, kj::StringPtr) { deleteStoredFacet(index, child); });
-  }
-
  private:
   void deleteStoredFacet(server::FacetTreeIndex& index, uint target) {
     kj::Function<void(uint)> report = [&](uint deleted) {
@@ -11115,9 +11104,6 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
       auto* current = shipper.get();
       KJ_REQUIRE(tree->shippers.emplace(facet, current).second, "durable facet is already open");
       shipper = kj::mv(shipper).attach(kj::defer([tree, facet] { tree->shippers.erase(facet); }));
-      database->afterReset([current, borrowedHooks](SqliteDatabase& reset) {
-        borrowedHooks->resetStorage(reset, *current);
-      });
       auto alarms = kj::heap<DurableAlarmReporter>(*current, facet, *borrowedHooks);
       if (facet == 0) current->reportAlarm(server::readDurableAlarm(*database));
       auto& alarmHooks = *alarms;

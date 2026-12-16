@@ -487,6 +487,125 @@ KJ_TEST("WAL admission carries only the surviving alarm setter for each commit")
   KJ_EXPECT(facet.requests == 0);
 }
 
+KJ_TEST("SQLite conflict rollback forgets the alarm before the next WAL proposal") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteMetadata metadata(*db);
+  auto first = kj::UNIX_EPOCH + kj::SECONDS;
+  metadata.setAlarm(first, false);
+  db->run("CREATE TABLE ordinary(x UNIQUE); INSERT INTO ordinary VALUES(1)");
+  auto before = node.published;
+  db->run("BEGIN");
+  metadata.setAlarm(first + kj::SECONDS, false);
+  KJ_EXPECT_THROW_MESSAGE("UNIQUE constraint failed",
+      db->run("INSERT OR ROLLBACK INTO ordinary VALUES(1)"));
+  KJ_EXPECT(sqlite3_get_autocommit(*db) && node.published == before);
+  db->run("INSERT INTO ordinary VALUES(2)");
+  KJ_EXPECT(node.published == before + 1 && node.alarmDue == kj::none);
+  KJ_EXPECT(metadata.getAlarm() == first);
+
+  // A statement-only abort must leave the enclosing transaction intact.
+  db->run("BEGIN");
+  metadata.setAlarm(first + kj::SECONDS, false);
+  KJ_EXPECT_THROW_MESSAGE("UNIQUE constraint failed",
+      db->run("INSERT OR ABORT INTO ordinary VALUES(1)"));
+  KJ_REQUIRE(!sqlite3_get_autocommit(*db));
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == 2000 && metadata.getAlarm() == first + kj::SECONDS);
+}
+
+KJ_TEST("guarded deleteAll refuses a synchronous savepoint before taking the hold") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  struct Tree final: ActorSqlite::Hooks {
+    uint attempts = 0;
+    kj::Own<void> beginGuardedClear() override {
+      ++attempts;
+      return {};
+    }
+  } tree;
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> {
+      return kj::READY_NOW;
+    }, tree);
+    actor.put(kj::str("kept"), kj::heapArray("one"_kj.asBytes()), {}, nullptr);
+    connection.run("SAVEPOINT _cf_sync_savepoint");
+    KJ_EXPECT_THROW_MESSAGE("Cannot call deleteAll() within a transaction", actor.deleteAll({}, nullptr));
+    KJ_EXPECT(!tree.attempts && !gate.isBroken());
+    connection.run("RELEASE _cf_sync_savepoint");
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(!gate.isBroken() && node.published == 1);
+  }
+  auto db = node.open(vfs);
+  SqliteKv kv(*db);
+  KJ_EXPECT(kv.get("kept"_kj, [](auto v) { KJ_EXPECT(v == "one"_kj.asBytes()); }));
+}
+
+KJ_TEST("guarded deleteAll commits after clearing a deferred orphan in the same turn") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool pragma: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    {
+      OutputGate gate;
+      auto db = node.open(vfs);
+      db->run("PRAGMA foreign_keys=ON");
+      auto& connection = *db;
+      ActorSqlite actor(kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> {
+        return kj::READY_NOW;
+      });
+      connection.run("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+      if (pragma) {
+        connection.run("PRAGMA defer_foreign_keys=ON");
+        connection.run("CREATE TABLE child(id REFERENCES parent(id))");
+      } else {
+        connection.run("CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)");
+      }
+      connection.run("INSERT INTO child VALUES(1)");
+      KJ_REQUIRE(!connection.run("PRAGMA foreign_key_check").isDone() && !node.published);
+      auto cleared = actor.deleteAll({}, nullptr);
+      KJ_REQUIRE_NONNULL(cleared.backpressure).wait(ws);
+      gate.wait(nullptr).wait(ws);
+      KJ_EXPECT(!gate.isBroken() && node.published == 1);
+      KJ_EXPECT(connection.run("PRAGMA foreign_keys").getInt(0) == 1);
+    }
+    auto db = node.open(vfs);
+    KJ_EXPECT(db->run("SELECT name FROM sqlite_schema").isDone());
+    KJ_EXPECT(db->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+  }
+}
+
+KJ_TEST("a guarded main clear cannot erase a deferred violation in temp") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  // The wrapper restricts temp. Exercise the connection-wide counters
+  // directly against the patched SQLite entry point.
+  SqliteMemoryAccount memory;
+  SqliteMemoryScope scope(memory, kj::maxValue);
+  sqlite3* db = nullptr;
+  KJ_REQUIRE(sqlite3_open_v2("main", &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE,
+      vfs.getName().cStr()) == SQLITE_OK);
+  KJ_DEFER(sqlite3_close(db));
+  auto run = [&](const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr); };
+  KJ_REQUIRE(run("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; "
+                 "CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY); "
+                 "CREATE TEMP TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); "
+                 "BEGIN; INSERT INTO temp.child VALUES(1); PRAGMA main.user_version=0") == SQLITE_OK);
+  KJ_EXPECT(sqlite3_coworkerd_empty_wal(db) == SQLITE_CONSTRAINT_FOREIGNKEY);
+  KJ_EXPECT(run("COMMIT") == SQLITE_CONSTRAINT);
+  KJ_REQUIRE(run("ROLLBACK") == SQLITE_OK);
+}
+
 KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested alarm state") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);

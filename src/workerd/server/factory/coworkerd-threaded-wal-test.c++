@@ -716,6 +716,29 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     link.wait(kj::mv(done.promise));
     return;
   }
+  constexpr size_t stride = 4096 + 24;
+  auto verifySuffix = [&](kj::ArrayPtr<const kj::byte> frames,
+                          kj::ArrayPtr<const kj::byte> published, uint32_t count) {
+    KJ_REQUIRE(published.size() == 32 + (point.frames + count) * stride);
+    // Skip the identity, generation, salts and page size. The first
+    // delivery after reopening includes the header but no retained frame.
+    Writer identity;
+    identity.str("one/0"_kj);
+    identity.str("one"_kj);
+    identity.str(StorageSession::ID);
+    identity.u32(0);
+    identity.u32(0);
+    identity.str(""_kj);
+    auto first = 17 + identity.out.size() + 8 + 3 * 4;
+    auto flag = first + 3 * 4 + 3 * 8;
+    KJ_REQUIRE(frames.size() == flag + 1 + 32 + count * stride);
+    KJ_EXPECT(getLe32(frames.begin() + first) == point.frames + 1);
+    KJ_EXPECT(getLe32(frames.begin() + first + 4) == count);
+    KJ_EXPECT(getLe32(frames.begin() + first + 8) == 1);
+    KJ_EXPECT(frames[flag] == 1);
+    KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
+    KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
+  };
   auto offer = request(Action::PROPOSE);
   if (test == BindingCase::CLEAR || test == BindingCase::ALARM) {
     if (test == BindingCase::ALARM) {
@@ -731,10 +754,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     KJ_REQUIRE(settlement.slice(18) == offer.slice(18, 34));
     auto frames = link.receive(MSG_FRAMES, openId);
     auto walBytes = wal.directory.openFile(wal.path)->readAllBytes();
-    KJ_REQUIRE(walBytes.size() == 32 + (point.frames + count) * (4096 + 24));
-    auto tail = walBytes.slice(32 + point.frames * (4096 + 24));
-    KJ_REQUIRE(frames.size() > tail.size());
-    KJ_EXPECT(frames.slice(frames.size() - tail.size()) == tail);
+    verifySuffix(frames, walBytes, count);
     link.ack(getLe64(frames.begin() + 9));
     link.wait(kj::mv(done.promise));
     return;
@@ -780,26 +800,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     auto frames = link.receive(MSG_FRAMES, openId);
     auto file = wal.directory.openFile(wal.path);
     auto published = file->readAllBytes();
-    constexpr size_t stride = 4096 + 24;
-    KJ_REQUIRE(published.size() == 32 + (point.frames + 2) * stride);
-    // Skip the identity, generation, salts and page size. The first
-    // delivery after reopening includes the header but no retained frame.
-    Writer identity;
-    identity.str("one/0"_kj);
-    identity.str("one"_kj);
-    identity.str(StorageSession::ID);
-    identity.u32(0);
-    identity.u32(0);
-    identity.str(""_kj);
-    auto first = 17 + identity.out.size() + 8 + 3 * 4;
-    auto flag = first + 3 * 4 + 3 * 8;
-    KJ_REQUIRE(frames.size() == flag + 1 + 32 + 2 * stride);
-    KJ_EXPECT(getLe32(frames.begin() + first) == point.frames + 1);
-    KJ_EXPECT(getLe32(frames.begin() + first + 4) == 2);
-    KJ_EXPECT(getLe32(frames.begin() + first + 8) == 1);
-    KJ_EXPECT(frames[flag] == 1);
-    KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
-    KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
+    verifySuffix(frames, published, 2);
     // Fail the first lookup in walBytes(), before either RECORD. Keep
     // SQLite's open file intact and restore its name before close.
     kj::Path saved({"displaced-wal"});
@@ -1330,7 +1331,12 @@ KJ_TEST("a node timeout leaves the next root on the same Home usable") {
 
   auto next = home->nextRequest();
   auto other = sendFrames(test, *home, second, next);
-  test.link.ack(request);
+  test.link.ack(request, 255);
+  // OPENED follows the duplicate refusal on the same inbound stream.
+  // The second request must still be waiting once the session reads it.
+  TestRoot barrier(test, *home, "green/three/epoch"_kj);
+  acceptOpen(test, *home, barrier);
+  KJ_REQUIRE(!other.poll(test.link.io.waitScope));
   test.link.ack(next);
   test.link.wait(kj::mv(other));
 }

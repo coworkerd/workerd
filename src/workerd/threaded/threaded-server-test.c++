@@ -1950,23 +1950,110 @@ KJ_TEST("lent heap leaves the ordinary admission ceiling available to a database
   KJ_EXPECT(budget->memoryReserved.load() == budget->admissionMaximum);
 }
 
-KJ_TEST("a guarded clear fences child starts and refuses stored descendants before clearing") {
+struct GuardedClearFixture {
   ThreadedServer server{
     1, "", "d0:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
   ThreadState state;
-  auto id = digest("guarded-clear"_kj.asBytes());
-  auto tree = std::make_shared<DurableTreeContext>(DurableTreeContext{
+  std::shared_ptr<Slot> slot = std::make_shared<Slot>();
+  const std::string id = digest("guarded-clear"_kj.asBytes());
+  std::shared_ptr<DurableTreeContext> tree = std::make_shared<DurableTreeContext>(DurableTreeContext{
     .state = state,
     .server = server,
+    .slot = slot,
     .tree = 1,
     .uniqueKey = kj::str("coworkerd-do-root-v1-", id.c_str()),
     .storageId = kj::str(id.c_str()),
   });
+  uint parent = tree->facetIndex().getId(0, "parent");
+  kj::PromiseFulfillerPair<void> parentReply = kj::newPromiseAndFulfiller<void>();
+  bool entered = false;
+  bool resumed = false;
+  kj::Own<DurableActorHooks> hooks = kj::refcounted<DurableActorHooks>(tree, parent, 1);
+
+  kj::Rc<LocalFacet> child() {
+    return hooks->getLocalFacet("child", [this]() -> kj::Promise<LocalFacet::StartInfo> {
+      entered = true;
+      co_await kj::mv(parentReply.promise);
+      resumed = true;
+      co_return LocalFacet::StartInfo{
+        .actorClass = kj::rc<LocalActorClass>(slot, "Child"_kj, Frankenvalue()),
+        .id = kj::str("child"),
+      };
+    });
+  }
+};
+
+KJ_TEST("a guarded clear refuses a start through a previously returned child handle") {
+  GuardedClearFixture test;
+  auto child = test.child();
+  auto hold = test.hooks->beginGuardedClear();
+  auto start = child->openSocketFacet(0, "{}"_kj);
+  KJ_REQUIRE(start.poll(test.state.io.waitScope));
+  KJ_EXPECT_THROW_MESSAGE("parent is being cleared", start.wait(test.state.io.waitScope));
+  KJ_EXPECT(!test.entered && !child->busy());
+}
+
+KJ_TEST("a guarded clear rechecks a child start that outlives its caller") {
+  GuardedClearFixture test;
+  auto& ws = test.state.io.waitScope;
+  auto child = test.child();
+  {
+    auto start = child->openSocketFacet(0, "{}"_kj);
+    KJ_REQUIRE(!start.poll(ws) && test.entered && child->busy());
+  }
+  // The invocation was cancelled, but the shared initialization still
+  // awaits the parent. Resume it while the clear owns the hold.
+  KJ_REQUIRE(!child->busy());
+  auto hold = test.hooks->beginGuardedClear();
+  test.parentReply.fulfiller->fulfill();
+  ws.poll();
+  KJ_REQUIRE(test.resumed);
+  hold = nullptr;
+  // Join after release so only initialize(), not ensureStarted(), can
+  // have rejected the in-flight start.
+  auto result = child->openSocketFacet(0, "{}"_kj);
+  KJ_REQUIRE(result.poll(ws));
+  KJ_EXPECT_THROW_MESSAGE("parent is being cleared", result.wait(ws));
+}
+
+KJ_TEST("a guarded deleteAll refuses a child waiting on its parent before writing") {
+  GuardedClearFixture test;
+  auto& ws = test.state.io.waitScope;
+  auto child = test.child();
+  auto waiting = child->openSocketFacet(0, "{}"_kj);
+  KJ_REQUIRE(!waiting.poll(ws) && test.entered && child->busy());
+
+  auto& tree = *test.tree;
+  auto db = tree.storage().open(tree.uniqueKey, tree.storageId, SqliteObserver::DEFAULT, test.parent);
+  db->run("PRAGMA journal_mode=WAL; CREATE TABLE saved(v); INSERT INTO saved VALUES(42)");
+  auto& connection = *db;
+  db->setWalAdmission({kj::str(tree.uniqueKey), kj::str(tree.storageId), test.parent},
+      [](const SqliteDatabase::WalProposal&) -> SqliteDatabase::WalDecision {
+    KJ_FAIL_REQUIRE("a refused clear must not propose a write");
+  });
+  struct Guard final: ActorSqlite::Hooks {
+    DurableActorHooks& owner;
+    explicit Guard(DurableActorHooks& owner): owner(owner) {}
+    kj::Own<void> beginGuardedClear() override { return owner.beginGuardedClear(); }
+  } guard(*test.hooks);
+  OutputGate gate;
+  ActorSqlite actor(kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> {
+    return kj::READY_NOW;
+  }, guard);
+  KJ_EXPECT_THROW_MESSAGE("busy descendant facet", actor.deleteAll({}, nullptr));
+  KJ_EXPECT(!actor.isCommitScheduled() && !gate.isBroken() && tree.clearing.empty());
+  KJ_EXPECT(connection.run("SELECT v FROM saved").getInt(0) == 42);
+  KJ_EXPECT(!waiting.poll(ws) && !test.resumed);
+}
+
+KJ_TEST("a guarded clear fences child starts and refuses stored descendants before clearing") {
+  GuardedClearFixture test;
+  auto& tree = test.tree;
+  auto& hooks = test.hooks;
+  auto parent = test.parent;
   auto& index = tree->facetIndex();
-  auto parent = index.getId(0, "parent");
   auto child = index.getId(parent, "child");
   auto leaf = index.getId(child, "leaf");
-  auto hooks = kj::refcounted<DurableActorHooks>(tree, parent, 1);
   auto first = hooks->beginGuardedClear();
   auto second = hooks->beginGuardedClear();
   first = nullptr;
