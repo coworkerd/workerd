@@ -487,6 +487,11 @@ class SqliteDatabase {
   // may throw if they depend on tables that haven't been recreated yet).
   void reset();
 
+  // Clear the main schema in the caller's guarded write transaction. As with
+  // reset(), retire cursors and reprepare statements on their next use. Keep
+  // the connection, its WAL, its admission hook and its replication position.
+  void clearInTransaction();
+
   // Closes the underlying SQLite connection without reopening it. Every subsequent attempt to
   // use the database, including through existing Statements and Queries, throws. Any open
   // transaction is rolled back (never committed). Idempotent.
@@ -506,6 +511,8 @@ class SqliteDatabase {
   enum class CloseReason {
     // reset(): the database file is deleted and a fresh connection opened.
     RESET,
+    // clearInTransaction(): schema invalidation without closing the WAL.
+    CLEAR,
     // close(): the connection is gone for good.
     CLOSE,
   };

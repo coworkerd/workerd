@@ -468,13 +468,15 @@ KJ_TEST("writer binding times out a silent proposal and ignores its late grant")
 
 enum class BindingCase {
   WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED,
-  REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT
+  REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT, CLEAR
 };
 
 // Run the production SQLite open on its own thread. The test owns the
 // opposite end of the inherited socket and decides each exchange.
 void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   using Action = BindingAction;
+  bool reopen = test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE ||
+      test == BindingCase::CLEAR;
   bool failsCheckpoint = test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE ||
       test == BindingCase::FAIL_WAL_STAT;
   kj::AutoCloseFd fd;
@@ -487,7 +489,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   std::promise<void> consumed;
   using Cause = SqlExecutionBudget::Cause;
   std::atomic<Cause> canceled = Cause::NONE;
-  kj::Thread thread([test, failsCheckpoint, &storage, &canceled, &consumed, fd = kj::mv(fd),
+  kj::Thread thread([test, reopen, failsCheckpoint, &storage, &canceled, &consumed, fd = kj::mv(fd),
                         finished = kj::mv(done.fulfiller),
                         recorded = kj::mv(prefix.fulfiller)]() mutable {
     try {
@@ -505,7 +507,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         drain.fulfiller->fulfill(kj::mv(id));
       });
       auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
-      if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
+      if (reopen) {
         auto previous = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
         previous->run("PRAGMA journal_mode = WAL");
         KJ_REQUIRE(sqlite3_db_config(*previous, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) ==
@@ -536,11 +538,20 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       auto& db = *writer.database;
       auto& logWriter = *writer.shipper;
       home->waitForOpen(logWriter.getOpenId(), timer).wait(io.waitScope);
-      const uint64_t through =
-          (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) ? 1 : 0;
+      const uint64_t through = reopen ? 1 : 0;
       KJ_REQUIRE(db.hasWalAdmission() && logWriter.position().through == through);
       if (through) {
         KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
+      }
+      if (test == BindingCase::CLEAR) {
+        db.run("BEGIN");
+        db.clearInTransaction();
+        db.run("COMMIT");
+        KJ_REQUIRE(db.run("SELECT 1 FROM sqlite_schema WHERE name = 'retained'").isDone());
+        KJ_REQUIRE(logWriter.position().through == 2);
+        logWriter.onCommit().wait(io.waitScope);
+        finished->fulfill();
+        return;
       }
       if (test == BindingCase::REOPEN_IDLE) {
         logWriter.onCheckpointAsked();
@@ -626,7 +637,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   });
   link.ready(StorageSession::GENERATION);
   DurablePosition point{"", 0, 0, 4096, 0};
-  if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
+  if (reopen) {
     point = link.wait(kj::mv(prefix.promise));
   }
   uint64_t binding = 0;
@@ -702,6 +713,23 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     return;
   }
   auto offer = request(Action::PROPOSE);
+  if (test == BindingCase::CLEAR) {
+    KJ_REQUIRE(offer.size() == 54 && getLe32(offer.begin() + 46) == point.frames + 1);
+    const auto count = getLe32(offer.begin() + 50);
+    KJ_REQUIRE(count > 0);
+    answer(Action::PROPOSE);
+    auto settlement = request(Action::COMMITTED);
+    KJ_REQUIRE(settlement.slice(18) == offer.slice(18, 34));
+    auto frames = link.receive(MSG_FRAMES, openId);
+    auto walBytes = wal.directory.openFile(wal.path)->readAllBytes();
+    KJ_REQUIRE(walBytes.size() == 32 + (point.frames + count) * (4096 + 24));
+    auto tail = walBytes.slice(32 + point.frames * (4096 + 24));
+    KJ_REQUIRE(frames.size() > tail.size());
+    KJ_EXPECT(frames.slice(frames.size() - tail.size()) == tail);
+    link.ack(getLe64(frames.begin() + 9));
+    link.wait(kj::mv(done.promise));
+    return;
+  }
   // SQLite creates the main header when entering WAL mode.
   KJ_REQUIRE(offer.size() == 54 && getLe64(offer.begin() + 26) == 1 &&
       getLe32(offer.begin() + 34) == 4096 &&
@@ -873,6 +901,9 @@ KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
 }
 KJ_TEST("writer binding checkpoints a verified prefix before the first new write") {
   runBinding(BindingCase::REOPEN_IDLE);
+}
+KJ_TEST("guarded clear ships after the verified prefix without resetting its position") {
+  runBinding(BindingCase::CLEAR);
 }
 KJ_TEST("writer binding clips the tail and delivers from the verified prefix") {
   runBinding(BindingCase::REOPEN);

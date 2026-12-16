@@ -925,9 +925,6 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
   requireNotBroken();
   db->requireObjectSqlTransaction();
-  // The file-reset path cannot be vetoed once it unlinks the database.
-  // Reject it before touching the pending transaction or scheduling output.
-  KJ_REQUIRE(!db->hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
   disableAllowUnconfirmed(options, "deleteAll is not supported");
 
   // Capture trace span for the output gate lock (deleteAll always requires confirmation).
@@ -937,8 +934,10 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   // the metadata table to maintain behavior from before the deleteAllDeletesAlarm compat flag.
   auto localAlarmState = metadata.getAlarm();
 
-  // deleteAll() cannot be part of a transaction because it deletes the database altogether. So,
-  // we have to close our transactions or fail.
+  // A guarded clear is an ordinary confirmed write. Keep any earlier implicit
+  // writes in that transaction, so two clears in one turn cannot roll back
+  // the first clear. Only an unguarded reset replaces the database file.
+  const bool guarded = db->hasWalAdmission();
   KJ_SWITCH_ONEOF(currentTxn) {
     KJ_CASE_ONEOF(_, NoTxn) {
       // good
@@ -946,8 +945,10 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     KJ_CASE_ONEOF(implicit, ImplicitTxn*) {
       // Whatever the implicit transaction did, it's about to be blown away anyway. Roll it back
       // so we don't waste time flushing these writes anywhere.
-      implicit->rollback();
-      currentTxn = NoTxn();
+      if (!guarded) {
+        implicit->rollback();
+        currentTxn = NoTxn();
+      }
     }
     KJ_CASE_ONEOF(exp, ExplicitTxn*) {
       // Keep in mind:
@@ -965,7 +966,9 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     }
   }
 
-  if (!deleteAllCommitScheduled) {
+  if (guarded) {
+    onWrite(false);
+  } else if (!deleteAllCommitScheduled) {
     // Make sure a commit callback is queued for the deleteAll().
     commitTasks.add(outputGate.lockWhile(
         kj::evalLater([weakThis = addWeakToThis()]() mutable -> kj::Promise<void> {
@@ -994,6 +997,11 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     deleteAllCommitScheduled = true;
   }
 
+  // No partial schema or un-restored alarm may escape if the application
+  // catches a synchronous error halfway through a guarded clear.
+  KJ_ON_SCOPE_FAILURE({
+    if (guarded) shutdown(kj::none);
+  });
   uint count = kv.deleteAll();
 
   // Reset alarm state, if necessary.  If no alarm is set, OK to just leave metadata table

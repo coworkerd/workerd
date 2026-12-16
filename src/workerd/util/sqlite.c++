@@ -1787,6 +1787,54 @@ void SqliteDatabase::executeWithRegulator(
   func();
 }
 
+void SqliteDatabase::clearInTransaction() {
+  KJ_REQUIRE(hasWalAdmission() && inTransaction && savepoints.empty() &&
+          !walRecoveryRequired && !sqlite3_get_autocommit(*this),
+      "clearing guarded storage requires the implicit write transaction");
+  auto memoryScope = enterMemoryScope();
+  for (auto& listener: resetListeners) {
+    listener.beforeSqliteClose(CloseReason::CLEAR);
+  }
+
+  // DROP TABLE can run implicit deletes, including RESTRICT actions against
+  // other tables being removed. Suppress these only while dropping the schema.
+  // PRAGMA foreign_keys would silently do nothing inside the transaction.
+  int foreignKeys;
+  SQLITE_CALL_NODB(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &foreignKeys));
+  SQLITE_CALL_NODB(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, 0, nullptr));
+  KJ_DEFER(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, foreignKeys, nullptr));
+
+  // Remove views before table_list can attempt to resolve their expressions
+  // in trusted scope. SQLite drops associated triggers and indexes. Virtual
+  // tables own their shadow tables. Finish each scan before changing schema.
+  for (bool views: {true, false}) {
+    kj::Vector<kj::String> statements;
+    {
+      // Use the pragma directly. A user table named pragma_table_list can
+      // shadow its table-valued equivalent.
+      auto rows = views ? run("SELECT name FROM main.sqlite_schema WHERE type='view'")
+                        : run("PRAGMA main.table_list");
+      for (; !rows.isDone(); rows.nextRow()) {
+        auto name = rows.getCheckedText(views ? 0 : 1);
+        if (!views) {
+          auto kind = rows.getCheckedText(2);
+          if (kind == "shadow"_kj || name.startsWith("sqlite_"_kj)) continue;
+          KJ_REQUIRE(kind == "table"_kj || kind == "virtual"_kj);
+        }
+        auto sql = sqlite3_mprintf(
+            views ? R"(DROP VIEW main."%w")" : R"(DROP TABLE main."%w")", name.cStr());
+        KJ_REQUIRE(sql != nullptr, "failed to quote SQLite object name");
+        KJ_DEFER(sqlite3_free(sql));
+        statements.add(kj::str(sql));
+      }
+    }
+    for (auto& sql: statements) run({.regulator = TRUSTED}, sql);
+  }
+  // An already empty database still needs a real commit for admission and
+  // confirmation. Reset the application version in page one in the same write.
+  run("PRAGMA main.user_version = 0");
+}
+
 void SqliteDatabase::reset() {
   KJ_REQUIRE(!readOnly, "can't reset() read-only database");
   KJ_REQUIRE(!walRecoveryRequired, "WAL recovery required");
@@ -2361,6 +2409,7 @@ void SqliteDatabase::Statement::beforeSqliteClose(CloseReason reason) {
   // StatementAndEffect) so that the connection can be closed.
   KJ_IF_SOME(prepared, stmt.tryGet<StatementAndEffect>()) {
     switch (reason) {
+      case CloseReason::CLEAR:
       case CloseReason::RESET:
         // Keep the SQL text so that the statement can be reprepared against the new database.
         stmt = kj::str(sqlite3_sql(prepared.statement));

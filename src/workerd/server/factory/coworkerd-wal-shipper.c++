@@ -232,6 +232,7 @@ class DurableLogShipper::Positions final: public SqliteDatabase::ResetListener {
   }
 
   void beforeSqliteClose(SqliteDatabase::CloseReason reason) override {
+    if (reason == SqliteDatabase::CloseReason::CLEAR) return;
     KJ_REQUIRE(reason != SqliteDatabase::CloseReason::RESET,
         "clear a positioned database in a WAL transaction");
     retire();

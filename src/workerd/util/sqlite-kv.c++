@@ -206,7 +206,11 @@ uint SqliteKv::deleteAll() {
             .run(SqliteDatabase::Statement::StatementOptions{.queryId = db.generateQueryId()})
             .getInt(0)
       : 0;
-  db.reset();
+  if (db.hasWalAdmission()) {
+    db.clearInTransaction();
+  } else {
+    db.reset();
+  }
   return count;
 }
 
@@ -277,7 +281,13 @@ void SqliteKv::putExternals(kj::StringPtr key, kj::Array<kj::Array<byte>> tokens
 }
 
 void SqliteKv::beforeSqliteClose(SqliteDatabase::CloseReason reason) {
-  if (reason == SqliteDatabase::CloseReason::RESET) {
+  if (reason == SqliteDatabase::CloseReason::CLEAR) {
+    db.onRollback([this, kv = tableCreated, externals = externalsTableCreated] {
+      tableCreated = kv;
+      externalsTableCreated = externals;
+    });
+  }
+  if (reason != SqliteDatabase::CloseReason::CLOSE) {
     // The tables are deleted along with the database and will need to be recreated on the next
     // operation.
     tableCreated = false;

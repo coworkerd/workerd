@@ -101,11 +101,17 @@ SqliteMetadata::Initialized& SqliteMetadata::ensureInitialized(bool allowUnconfi
 }
 
 void SqliteMetadata::beforeSqliteClose(SqliteDatabase::CloseReason reason) {
-  // Drop the alarm cache in both cases. After a reset() the alarm is gone; after a close() the
+  if (reason == SqliteDatabase::CloseReason::CLEAR) {
+    db.onRollback([this, created = tableCreated, cached = cacheState] {
+      tableCreated = created;
+      cacheState = cached;
+    });
+  }
+  // Drop the alarm cache in all cases. After a reset() the alarm is gone; after a close() the
   // next read must reach the closed connection and throw rather than report a stale value.
   cacheState = kj::none;
 
-  if (reason == SqliteDatabase::CloseReason::RESET) {
+  if (reason != SqliteDatabase::CloseReason::CLOSE) {
     // The table is deleted along with the database and will need to be recreated on the next
     // operation. Leave `tableCreated` alone on close(): the table still exists in the file, and
     // clearing the flag would make getAlarmUncached() report "no alarm" without consulting the
