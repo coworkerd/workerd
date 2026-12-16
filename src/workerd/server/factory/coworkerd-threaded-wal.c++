@@ -299,7 +299,9 @@ struct Shared {
     request.bytes(body);
     Call call{.binding = binding, .action = action};
     std::unique_lock lock(callMutex);
-    KJ_REQUIRE(negotiated() && id != 0, STORAGE_UNAVAILABLE);
+    if (!negotiated() || id == 0) {
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
+    }
     auto inserted = calls.emplace(id, &call).second;
     KJ_REQUIRE(inserted);
     KJ_DEFER(calls.erase(id));
@@ -310,7 +312,7 @@ struct Shared {
       lock.unlock();
       stop();
       lock.lock();
-      KJ_FAIL_REQUIRE(STORAGE_UNAVAILABLE);
+      kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
     }
     if (call.status != ACK_OK) {
       kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(ackRefusal(call.status))));
@@ -708,7 +710,7 @@ struct ThreadedWalLog::OpenReservation {
 };
 
 void ThreadedWalLog::PreparedOpen::checkReserved() const {
-  if (reservation->state != OpenReservation::State::RESERVED) {
+  if (reservation->state != OpenReservation::State::RESERVED || reservation->selected) {
     kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
   }
   reservation->shared->checkReservedOpen(reservation->key);
@@ -921,7 +923,6 @@ ThreadedWalLog::PreparedOpen::Writer ThreadedWalLog::PreparedOpen::open(
   auto image = storage.walImage(uniqueKey, name.storageId, name.facetId);
   KJ_REQUIRE(name.facetId == reservation->facet && reservation->key == image.storageKey.cStr(),
       "foreign WAL preparation");
-  KJ_REQUIRE(!reservation->selected, "reused WAL preparation");
   reservation->selected = true;
   auto binding = std::make_shared<WriterBinding>(reservation->shared);
   auto selection = binding->select(name, uniqueKey, image);

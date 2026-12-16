@@ -447,7 +447,25 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   KJ_EXPECT(!shared.negotiated());
 }
 
-enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE };
+KJ_TEST("writer binding times out a silent proposal and ignores its late grant") {
+  Shared shared(kj::MILLISECONDS);
+  shared.ready = true;
+  auto propose = [&] { shared.exchange(19, BindingAction::PROPOSE, nullptr); };
+  expectStorageUnavailable(propose);
+  KJ_REQUIRE(!shared.negotiated());
+  Writer reply;
+  reply.u8(MSG_BINDING_REPLY);
+  reply.u64(19);
+  reply.u8(uint8_t(BindingAction::PROPOSE));
+  reply.u8(ACK_OK);
+  auto late = reply.finish(shared.nextId.load());
+  KJ_EXPECT_THROW_MESSAGE("unknown WAL binding request", shared.answer(late.slice(4)));
+  expectStorageUnavailable(propose);
+}
+
+enum class BindingCase {
+  WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED
+};
 
 // Run the production SQLite open on its own thread. The test owns the
 // opposite end of the inherited socket and decides each exchange.
@@ -490,9 +508,20 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         recorded->fulfill(kj::mv(cursor));
       }
       auto prepared = log.prepareOpen(kj::mv(image.storageKey), 11, 0).wait(io.waitScope);
-      auto writer = prepared.open(storage, StorageSession::NAMESPACE,
-          {.objectName = kj::str("one"), .storageId = kj::str(StorageSession::ID)},
-          SqliteObserver::DEFAULT, timer, *home, 0, 1 << 20, kj::maxValue, {});
+      auto open = [&](const ThreadedWalLog::PreparedOpen& reservation) {
+        return reservation.open(storage, StorageSession::NAMESPACE,
+            {.objectName = kj::str("one"), .storageId = kj::str(StorageSession::ID)},
+            SqliteObserver::DEFAULT, timer, *home, 0, 1 << 20, kj::maxValue, {});
+      };
+      if (test == BindingCase::COALESCED) {
+        auto second = prepared;
+        KJ_EXPECT_THROW_MESSAGE("QUOTA_EXCEEDED", open(prepared));
+        expectStorageUnavailable([&] { open(second); });
+        KJ_REQUIRE(log.ready());
+        finished->fulfill();
+        return;
+      }
+      auto writer = open(prepared);
       auto& db = *writer.database;
       auto& logWriter = *writer.shipper;
       home->waitForOpen(logWriter.getOpenId(), timer).wait(io.waitScope);
@@ -536,7 +565,15 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         KJ_REQUIRE(failure != kj::none && !exists && logWriter.position().through == 0,
             "refused first change reached SQLite");
         if (test == BindingCase::DISCONNECT) {
+          expectStorageUnavailable([&] {
+            kj::throwRecoverableException(kj::mv(KJ_REQUIRE_NONNULL(failure)));
+          });
           KJ_REQUIRE(!log.ready());
+        } else {
+          KJ_REQUIRE(log.ready());
+          db.run("CREATE TABLE first_write(id)");
+          logWriter.onCommit().wait(io.waitScope);
+          KJ_REQUIRE(logWriter.position().through == 1);
         }
       } else {
         KJ_IF_SOME(error, failure) kj::throwRecoverableException(kj::mv(error));
@@ -595,6 +632,11 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   };
 
   request(Action::SELECT);
+  if (test == BindingCase::COALESCED) {
+    answer(Action::SELECT, ACK_QUOTA);
+    link.wait(kj::mv(done.promise));
+    return;
+  }
   answer(Action::SELECT);
   if (point.through) {
     auto pages = request(Action::PAGES);
@@ -607,6 +649,9 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   auto open = link.receive();
   KJ_REQUIRE(open.size() >= 9 && open[0] == MSG_OPEN);
   auto openId = getLe64(open.begin() + 1);
+  // Two file sizes and two timing fields follow the prepared frame count.
+  constexpr size_t tail = sizeof(uint32_t) + 4 * sizeof(uint64_t);
+  KJ_REQUIRE(open.size() >= tail && getLe32(open.end() - tail) == point.frames);
   link.opened(openId);
   auto attached = request(Action::ATTACH);
   KJ_REQUIRE(attached.size() == (point.frames ? 62 : 30) &&
@@ -636,6 +681,14 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     link.node = nullptr;
   } else if (test == BindingCase::REFUSE) {
     answer(Action::PROPOSE, ACK_QUOTA);
+    auto retry = request(Action::PROPOSE);
+    KJ_REQUIRE(retry.size() == offer.size() && getLe64(retry.begin() + 26) == 2);
+    answer(Action::PROPOSE);
+    auto committed = request(Action::COMMITTED);
+    KJ_REQUIRE(committed.slice(18) == retry.slice(18, 34));
+    auto frames = link.receive(MSG_FRAMES, openId);
+    KJ_REQUIRE(frames.size() >= 17 + 32 + 2 * (4096 + 24));
+    link.ack(getLe64(frames.begin() + 9));
   } else if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
     canceled = test == BindingCase::CANCEL ? Cause::DISCONNECTED : Cause::WALL;
     answer(Action::PROPOSE);
@@ -704,6 +757,9 @@ void runBinding(BindingCase test) {
 
 KJ_TEST("writer binding admits the first SQLite change before any commit frame") {
   runBinding(BindingCase::WRITE);
+}
+KJ_TEST("writer binding reports storage unavailable to a second waiter after failed selection") {
+  runBinding(BindingCase::COALESCED);
 }
 KJ_TEST("writer binding refuses publication at the last live check") {
   runBinding(BindingCase::REFUSE);
