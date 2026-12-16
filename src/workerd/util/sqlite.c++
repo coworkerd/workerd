@@ -746,6 +746,7 @@ struct SqliteDatabase::WalAdmission {
   bool published = false;
   bool closing = false;
   bool unconfirmedCommit = false;
+  kj::Maybe<uint64_t> alarmDueUnixMs = kj::none;
 
   static int admit(void* arg,
       sqlite3_file* file,
@@ -764,7 +765,8 @@ struct SqliteDatabase::WalAdmission {
     self.refusal = kj::runCatchingExceptions([&] {
       KJ_REQUIRE(self.attempt.sequence != kj::maxValue, "WAL admission sequence exhausted");
       ++self.attempt.sequence;
-      auto reply = self.check({self.database, self.attempt, pageSize, before, after, first, count});
+      auto reply = self.check({self.database, self.attempt, pageSize, before, after, first, count,
+        self.alarmDueUnixMs});
       KJ_IF_SOME(reservation, reply.result.tryGet<kj::Own<WalReservation>>()) {
         self.pending = kj::mv(reservation);
       }
@@ -936,6 +938,31 @@ int SqliteDatabase::step(sqlite3_stmt* statement) {
     }
   }
   return rc;
+}
+
+void SqliteDatabase::requireAlarmRoot() const {
+  KJ_REQUIRE(!hasWalAdmission() || walAdmission->database.number == 0, "a facet cannot set an alarm");
+}
+
+void SqliteDatabase::writeAlarm(kj::Maybe<kj::Date> time, kj::FunctionParam<void()> write) {
+  if (!hasWalAdmission()) return write();
+  // An autocommit statement may reach the pager inside write(). The
+  // actor's write callback can instead start an implicit transaction.
+  // Never query SQLite from inside the pager's admission callback.
+  auto& due = walAdmission->alarmDueUnixMs;
+  auto previous = due;
+  due = time.map([](kj::Date t) -> uint64_t {
+    return t <= kj::UNIX_EPOCH ? 0 : (t - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+  });
+  KJ_ON_SCOPE_FAILURE({
+    due = inTransaction || !savepoints.empty() ? previous : kj::none;
+  });
+  write();
+  if (inTransaction || !savepoints.empty()) {
+    onRollback([this, previous] { walAdmission->alarmDueUnixMs = previous; });
+  } else {
+    due = kj::none;
+  }
 }
 
 void SqliteDatabase::setWalAdmission(WalDatabase database, WalCheck check) {
@@ -1454,6 +1481,11 @@ void SqliteDatabase::handleCriticalError(kj::Maybe<int> errorCode,
         }
         cb(errorMessage, maybeException.map([](const kj::Exception& e) { return e.clone(); }));
       }
+    } else if (hasWalAdmission() && !platformTransaction) {
+      // SQLite returned to autocommit on its own (e.g. OR ROLLBACK).
+      // Restore cached metadata and the pending alarm before another
+      // proposal. A platform transaction runs its own rollback callbacks.
+      clearRolledBackTransaction();
     }
   }
 }
@@ -1511,6 +1543,7 @@ void SqliteDatabase::applyChange(const StateChange& change) {
         // Transaction stack is empty, so the transaction is committed. We can release the rollback
         // callbacks.
         rollbackCallbacks.clear();
+        if (hasWalAdmission()) walAdmission->alarmDueUnixMs = kj::none;
       }
     }
 
@@ -1551,6 +1584,7 @@ void SqliteDatabase::clearRolledBackTransaction() {
     rollbackCallbacks.back()();
     rollbackCallbacks.removeLast();
   }
+  if (hasWalAdmission()) walAdmission->alarmDueUnixMs = kj::none;
 }
 
 SqliteQueryId SqliteDatabase::generateQueryId() {
@@ -1785,6 +1819,57 @@ void SqliteDatabase::executeWithRegulator(
 
   auto memoryScope = enterMemoryScope();
   func();
+}
+
+void SqliteDatabase::clearInTransaction() {
+  KJ_REQUIRE(hasWalAdmission() && inTransaction && savepoints.empty() &&
+          !walRecoveryRequired && !sqlite3_get_autocommit(*this),
+      "clearing guarded storage requires the implicit write transaction");
+  // A preserving clear will set the alarm again in the same transaction.
+  walAdmission->alarmDueUnixMs = kj::none;
+  auto memoryScope = enterMemoryScope();
+  for (auto& listener: resetListeners) {
+    listener.beforeSqliteClose(CloseReason::CLEAR);
+  }
+
+  // DROP TABLE can run implicit deletes, including RESTRICT actions against
+  // other tables being removed. Suppress these only while dropping the schema.
+  // PRAGMA foreign_keys would silently do nothing inside the transaction.
+  int foreignKeys;
+  SQLITE_CALL_NODB(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &foreignKeys));
+  SQLITE_CALL_NODB(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, 0, nullptr));
+  KJ_DEFER(sqlite3_db_config(*this, SQLITE_DBCONFIG_ENABLE_FKEY, foreignKeys, nullptr));
+
+  // Remove views before table_list can attempt to resolve their expressions
+  // in trusted scope. SQLite drops associated triggers and indexes. Virtual
+  // tables own their shadow tables. Finish each scan before changing schema.
+  for (bool views: {true, false}) {
+    kj::Vector<kj::String> statements;
+    {
+      // Use the pragma directly. A user table named pragma_table_list can
+      // shadow its table-valued equivalent.
+      auto rows = views ? run("SELECT name FROM main.sqlite_schema WHERE type='view'")
+                        : run("PRAGMA main.table_list");
+      for (; !rows.isDone(); rows.nextRow()) {
+        auto name = rows.getCheckedText(views ? 0 : 1);
+        if (!views) {
+          auto kind = rows.getCheckedText(2);
+          if (kind == "shadow"_kj || name.startsWith("sqlite_"_kj)) continue;
+          KJ_REQUIRE(kind == "table"_kj || kind == "virtual"_kj);
+        }
+        auto sql = sqlite3_mprintf(
+            views ? R"(DROP VIEW main."%w")" : R"(DROP TABLE main."%w")", name.cStr());
+        KJ_REQUIRE(sql != nullptr, "failed to quote SQLite object name");
+        KJ_DEFER(sqlite3_free(sql));
+        statements.add(kj::str(sql));
+      }
+    }
+    for (auto& sql: statements) run({.regulator = TRUSTED}, sql);
+  }
+  // An already empty database still needs a real commit for admission and
+  // confirmation. Reset the application version in page one in the same write.
+  run("PRAGMA main.user_version = 0");
+  SQLITE_CALL_NODB(sqlite3_coworkerd_empty_wal(*this));
 }
 
 void SqliteDatabase::reset() {
@@ -2361,6 +2446,7 @@ void SqliteDatabase::Statement::beforeSqliteClose(CloseReason reason) {
   // StatementAndEffect) so that the connection can be closed.
   KJ_IF_SOME(prepared, stmt.tryGet<StatementAndEffect>()) {
     switch (reason) {
+      case CloseReason::CLEAR:
       case CloseReason::RESET:
         // Keep the SQL text so that the statement can be reprepared against the new database.
         stmt = kj::str(sqlite3_sql(prepared.statement));

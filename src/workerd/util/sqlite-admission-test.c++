@@ -37,6 +37,7 @@ struct Node {
   uint uncertain = 0;
   uint before = 0, after = 0, first = 0, count = 0, end = 0;
   uint64_t bytes = 0;
+  kj::Maybe<uint64_t> alarmDue;
   Db::WalAttempt last{};
   kj::Maybe<Db::WalDecision> delayed;
   Db::WalTransactionLimit* limit = nullptr;
@@ -76,6 +77,7 @@ struct Node {
     first = p.firstFrame;
     count = p.frameCount;
     bytes = p.frameBytes();
+    alarmDue = p.alarmDueUnixMs;
     if (action == LATE) {
       auto reply = kj::mv(KJ_REQUIRE_NONNULL(delayed));
       delayed = kj::none;
@@ -381,14 +383,13 @@ KJ_TEST("actor root and implicit transactions notify replication only after admi
     db->run("CREATE TABLE t(id INTEGER)");
     auto& connection = *db;
     ActorSqlite actor(kj::mv(db), gate, confirm);
-    KJ_EXPECT_THROW_MESSAGE("guarded database", actor.deleteAll({}, nullptr));
-    KJ_EXPECT(!actor.isCommitScheduled());
     KJ_EXPECT_THROW_MESSAGE("guarded database", connection.reset());
     node.action = Node::REFUSE;
     {
       auto txn = KJ_REQUIRE_NONNULL(
           actor.startTransaction().tryGet<kj::Own<ActorCacheInterface::Transaction>>());
       connection.run("INSERT INTO t VALUES(1)");
+      KJ_EXPECT_THROW_MESSAGE("Cannot call deleteAll", actor.deleteAll({}, nullptr));
       KJ_EXPECT_THROW_MESSAGE("pending bytes", txn->commit());
     }
     KJ_EXPECT(connection.run("SELECT count(*) FROM t").getInt(0) == 0);
@@ -423,6 +424,502 @@ KJ_TEST("actor root and implicit transactions notify replication only after admi
   connection.run("INSERT INTO t VALUES(4)");
   gate.wait(nullptr).wait(ws);
   KJ_EXPECT(replicated == 2 && connection.run("SELECT sum(id) FROM t").getInt(0) == 6);
+}
+
+KJ_TEST("WAL admission carries only the surviving alarm setter for each commit") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteMetadata metadata(*db);
+  auto one = kj::UNIX_EPOCH + 1234 * kj::MILLISECONDS;
+  auto two = one + kj::SECONDS;
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->run("SAVEPOINT inner");
+  metadata.setAlarm(two, false);
+  db->run("ROLLBACK TO inner; RELEASE inner; COMMIT");
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 1234);
+  db->run("CREATE TABLE ordinary(x)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  db->run("BEGIN");
+  metadata.setAlarm(two, false);
+  metadata.setAlarm(kj::none, false);
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == kj::none);
+  node.action = Node::REFUSE;
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", metadata.setAlarm(two, false));
+  node.action = Node::ACCEPT;
+  db->run("INSERT INTO ordinary VALUES(0)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+  metadata.setAlarm(kj::UNIX_EPOCH, false);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 0);
+  db->run("INSERT INTO ordinary VALUES(1)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->run("ROLLBACK");
+  db->run("INSERT INTO ordinary VALUES(2)");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  // Abort just the second setter. The outer transaction still commits
+  // the first value, unlike an admission refusal that rolls back both.
+  db->run("BEGIN");
+  metadata.setAlarm(one, false);
+  db->onWrite([](bool) { KJ_FAIL_REQUIRE("second setter"); });
+  KJ_EXPECT_THROW_MESSAGE("second setter", metadata.setAlarm(two, false));
+  db->onWrite([](bool) {});
+  db->run("COMMIT");
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(node.alarmDue) == 1234);
+  db->run("BEGIN");
+  metadata.setAlarm(two, false);
+  db->clearInTransaction();
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == kj::none);
+
+  Node facet;
+  facet.number = 1;
+  auto sibling = facet.open(vfs, "sibling"_kj);
+  SqliteMetadata other(*sibling);
+  KJ_EXPECT_THROW_MESSAGE("facet cannot set", other.setAlarm(one, false));
+  KJ_EXPECT(facet.requests == 0);
+}
+
+KJ_TEST("SQLite conflict rollback forgets the alarm before the next WAL proposal") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteMetadata metadata(*db);
+  auto first = kj::UNIX_EPOCH + kj::SECONDS;
+  metadata.setAlarm(first, false);
+  db->run("CREATE TABLE ordinary(x UNIQUE); INSERT INTO ordinary VALUES(1)");
+  auto before = node.published;
+  db->run("BEGIN");
+  metadata.setAlarm(first + kj::SECONDS, false);
+  KJ_EXPECT_THROW_MESSAGE("UNIQUE constraint failed",
+      db->run("INSERT OR ROLLBACK INTO ordinary VALUES(1)"));
+  KJ_EXPECT(sqlite3_get_autocommit(*db) && node.published == before);
+  db->run("INSERT INTO ordinary VALUES(2)");
+  KJ_EXPECT(node.published == before + 1 && node.alarmDue == kj::none);
+  KJ_EXPECT(metadata.getAlarm() == first);
+
+  // A statement-only abort must leave the enclosing transaction intact.
+  db->run("BEGIN");
+  metadata.setAlarm(first + kj::SECONDS, false);
+  KJ_EXPECT_THROW_MESSAGE("UNIQUE constraint failed",
+      db->run("INSERT OR ABORT INTO ordinary VALUES(1)"));
+  KJ_REQUIRE(!sqlite3_get_autocommit(*db));
+  db->run("COMMIT");
+  KJ_EXPECT(node.alarmDue == 2000 && metadata.getAlarm() == first + kj::SECONDS);
+}
+
+KJ_TEST("guarded deleteAll refuses a synchronous savepoint before taking the hold") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  struct Tree final: ActorSqlite::Hooks {
+    uint attempts = 0;
+    kj::Own<void> beginGuardedClear() override {
+      ++attempts;
+      return {};
+    }
+  } tree;
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> {
+      return kj::READY_NOW;
+    }, tree);
+    actor.put(kj::str("kept"), kj::heapArray("one"_kj.asBytes()), {}, nullptr);
+    connection.run("SAVEPOINT _cf_sync_savepoint");
+    KJ_EXPECT_THROW_MESSAGE("Cannot call deleteAll() within a transaction", actor.deleteAll({}, nullptr));
+    KJ_EXPECT(!tree.attempts && !gate.isBroken());
+    connection.run("RELEASE _cf_sync_savepoint");
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(!gate.isBroken() && node.published == 1);
+  }
+  auto db = node.open(vfs);
+  SqliteKv kv(*db);
+  KJ_EXPECT(kv.get("kept"_kj, [](auto v) { KJ_EXPECT(v == "one"_kj.asBytes()); }));
+}
+
+KJ_TEST("guarded deleteAll commits after clearing a deferred orphan in the same turn") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool pragma: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    {
+      OutputGate gate;
+      auto db = node.open(vfs);
+      db->run("PRAGMA foreign_keys=ON");
+      auto& connection = *db;
+      ActorSqlite actor(kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> {
+        return kj::READY_NOW;
+      });
+      connection.run("CREATE TABLE parent(id INTEGER PRIMARY KEY)");
+      if (pragma) {
+        connection.run("PRAGMA defer_foreign_keys=ON");
+        connection.run("CREATE TABLE child(id REFERENCES parent(id))");
+      } else {
+        connection.run("CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)");
+      }
+      connection.run("INSERT INTO child VALUES(1)");
+      KJ_REQUIRE(!connection.run("PRAGMA foreign_key_check").isDone() && !node.published);
+      auto cleared = actor.deleteAll({}, nullptr);
+      KJ_REQUIRE_NONNULL(cleared.backpressure).wait(ws);
+      gate.wait(nullptr).wait(ws);
+      KJ_EXPECT(!gate.isBroken() && node.published == 1);
+      KJ_EXPECT(connection.run("PRAGMA foreign_keys").getInt(0) == 1);
+    }
+    auto db = node.open(vfs);
+    KJ_EXPECT(db->run("SELECT name FROM sqlite_schema").isDone());
+    KJ_EXPECT(db->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+  }
+}
+
+KJ_TEST("a guarded main clear cannot erase a deferred violation in temp") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  // The wrapper restricts temp. Exercise the connection-wide counters
+  // directly against the patched SQLite entry point.
+  SqliteMemoryAccount memory;
+  SqliteMemoryScope scope(memory, kj::maxValue);
+  sqlite3* db = nullptr;
+  KJ_REQUIRE(sqlite3_open_v2("main", &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE,
+      vfs.getName().cStr()) == SQLITE_OK);
+  KJ_DEFER(sqlite3_close(db));
+  auto run = [&](const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr); };
+  KJ_REQUIRE(run("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; "
+                 "CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY); "
+                 "CREATE TEMP TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); "
+                 "BEGIN; INSERT INTO temp.child VALUES(1); PRAGMA main.user_version=0") == SQLITE_OK);
+  KJ_EXPECT(sqlite3_coworkerd_empty_wal(db) == SQLITE_CONSTRAINT_FOREIGNKEY);
+  KJ_EXPECT(run("COMMIT") == SQLITE_CONSTRAINT);
+  KJ_REQUIRE(run("ROLLBACK") == SQLITE_OK);
+}
+
+KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested alarm state") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  const auto alarm = kj::UNIX_EPOCH + 13 * kj::SECONDS;
+  for (bool removeAlarm: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    struct Scheduler final: ActorSqlite::Hooks {
+      kj::Maybe<kj::Date> confirmed;
+      bool hasConfirmedAlarmScheduler() const override { return true; }
+      void alarmConfirmed(kj::Maybe<kj::Date> value) override { confirmed = value; }
+    } scheduler;
+    uint callbacks = 0;
+    auto reply = kj::newPromiseAndFulfiller<void>();
+    auto confirm = [&](SpanParent) -> kj::Promise<void> {
+      if (++callbacks == 2) return kj::mv(reply.promise);
+      return kj::READY_NOW;
+    };
+    {
+      OutputGate gate;
+      auto db = node.open(vfs);
+      db->run("PRAGMA foreign_keys=ON");
+      auto& connection = *db;
+      ActorSqlite actor(kj::mv(db), gate, confirm, scheduler);
+      actor.put(kj::str("key"), kj::heapArray("value"_kj.asBytes()), {}, nullptr);
+      actor.setAlarm(alarm, {}, nullptr);
+      connection.run(R"(
+        CREATE TABLE "a""b"(id INTEGER PRIMARY KEY AUTOINCREMENT);
+        INSERT INTO "a""b" DEFAULT VALUES;
+        CREATE TABLE child(id INTEGER REFERENCES "a""b" ON DELETE RESTRICT);
+        INSERT INTO child VALUES(1);
+        CREATE VIEW v AS SELECT id FROM child;
+        CREATE TABLE pragma_table_list(userdata INTEGER);
+        CREATE INDEX i ON child(id);
+        CREATE TRIGGER x AFTER DELETE ON child BEGIN SELECT 1; END;
+        CREATE VIRTUAL TABLE docs USING fts5(body);
+        INSERT INTO docs VALUES('text');
+      )");
+      gate.wait(nullptr).wait(ws);
+      KJ_REQUIRE(callbacks == 1 && scheduler.confirmed == alarm);
+      const auto before = node.published;
+      auto statement = connection.prepare("SELECT id FROM child");
+      auto cursor = statement.run();
+      KJ_REQUIRE(cursor.getInt(0) == 1);
+      auto cleared = actor.deleteAll({}, nullptr, {.deleteAlarm = removeAlarm});
+      KJ_EXPECT_THROW_MESSAGE("query canceled", cursor.nextRow());
+      KJ_EXPECT_THROW_MESSAGE("no such table", statement.run());
+      KJ_EXPECT(cleared.count.wait(ws) == 1);
+      auto waiting = gate.wait(nullptr);
+      KJ_EXPECT(!waiting.poll(ws));
+      KJ_EXPECT(node.published == before + 1 && callbacks == 2);
+      KJ_EXPECT((removeAlarm ? node.alarmDue == kj::none : KJ_REQUIRE_NONNULL(node.alarmDue) == 13000));
+      KJ_EXPECT(scheduler.confirmed == alarm);
+      reply.fulfiller->fulfill();
+      waiting.wait(ws);
+      KJ_EXPECT(scheduler.confirmed == (removeAlarm ? kj::Maybe<kj::Date>() : alarm));
+      KJ_EXPECT(connection.run("PRAGMA foreign_keys").getInt(0) == 1);
+      KJ_EXPECT(connection.run("PRAGMA journal_mode").getText(0) == "wal"_kj);
+      KJ_EXPECT(connection.hasWalAdmission());
+      auto read = actor.get(kj::str("key"), {});
+      KJ_EXPECT(KJ_REQUIRE_NONNULL(read.tryGet<kj::Maybe<ActorSqlite::Value>>()) == kj::none);
+    }
+    auto reopened = node.open(vfs);
+    KJ_EXPECT(reopened->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+    KJ_EXPECT(reopened->run("SELECT count(*) FROM sqlite_schema WHERE "
+        "name NOT GLOB 'sqlite_*' AND name != '_cf_METADATA'").getInt(0) == 0);
+    SqliteMetadata metadata(*reopened);
+    KJ_EXPECT(metadata.getAlarm() == (removeAlarm ? kj::Maybe<kj::Date>() : alarm));
+  }
+}
+
+KJ_TEST("guarded deleteAll checks the subtree before writing and holds it through confirmation") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  struct Tree final: ActorSqlite::Hooks {
+    bool stored = true;
+    uint holds = 0;
+    kj::Own<void> beginGuardedClear() override {
+      KJ_REQUIRE(!stored, "stored descendant");
+      ++holds;
+      return kj::heap(kj::defer([this] { --holds; }));
+    }
+  } tree;
+  OutputGate gate;
+  auto db = node.open(vfs);
+  db->run("CREATE TABLE retained(v); INSERT INTO retained VALUES(42)");
+  auto& connection = *db;
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) {
+    return kj::mv(reply.promise);
+  }, tree);
+  auto before = node.published;
+  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT(!actor.isCommitScheduled() && !tree.holds && !gate.isBroken());
+  KJ_EXPECT(connection.run("SELECT v FROM retained").getInt(0) == 42);
+  KJ_EXPECT(node.published == before);
+
+  tree.stored = false;
+  auto cleared = actor.deleteAll({}, nullptr);
+  actor.deleteAll({}, nullptr);  // Drop the second caller's promise.
+  KJ_REQUIRE(tree.holds == 1);
+  auto& confirmation = KJ_REQUIRE_NONNULL(cleared.backpressure);
+  KJ_EXPECT(!confirmation.poll(ws));
+  KJ_EXPECT(node.published == before + 1 && tree.holds == 1);
+  reply.fulfiller->fulfill();
+  confirmation.wait(ws);
+  KJ_EXPECT(!tree.holds);
+  tree.stored = true;
+  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT(node.published == before + 1);
+}
+
+KJ_TEST("guarded deleteAll clears repeated writes in one turn and admits even an empty clear") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  uint callbacks = 0;
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) -> kj::Promise<void> {
+      ++callbacks;
+      return kj::READY_NOW;
+    });
+    actor.put(kj::str("a"), kj::heapArray("one"_kj.asBytes()), {}, nullptr);
+    auto first = actor.deleteAll({}, nullptr);
+    actor.put(kj::str("b"), kj::heapArray("two"_kj.asBytes()), {}, nullptr);
+    auto second = actor.deleteAll({}, nullptr);
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(first.count.wait(ws) == 1 && second.count.wait(ws) == 1);
+    KJ_EXPECT(node.published == 1 && callbacks == 1);
+    KJ_EXPECT(connection.run("SELECT name FROM sqlite_schema").isDone());
+    actor.deleteAll({}, nullptr);
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(node.published == 2 && callbacks == 2);
+    actor.put(kj::str("c"), kj::heapArray("three"_kj.asBytes()), {}, nullptr);
+    gate.wait(nullptr).wait(ws);
+    KJ_EXPECT(node.published == 3 && callbacks == 3);
+  }
+  auto db = node.open(vfs);
+  KJ_EXPECT(db->run("SELECT count(*) FROM _cf_KV").getInt(0) == 1);
+  KJ_EXPECT(db->run("SELECT key FROM _cf_KV").getText(0) == "c"_kj);
+}
+
+KJ_TEST("rolling back a guarded clear restores cached tables and the prior alarm") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteKv kv(*db);
+  SqliteMetadata metadata(*db);
+  auto alarm = kj::UNIX_EPOCH + kj::SECONDS;
+  kv.put("key"_kj, "value"_kj.asBytes());
+  metadata.setAlarm(alarm, false);
+  const auto before = node.published;
+  db->run("BEGIN");
+  KJ_EXPECT(kv.deleteAll() == 1);
+  KJ_EXPECT(!kv.get("key"_kj, [](auto) {}));
+  KJ_EXPECT(metadata.getAlarm() == kj::none);
+  db->run("ROLLBACK");
+  KJ_EXPECT(node.published == before);
+  KJ_EXPECT(kv.get("key"_kj, [](auto v) { KJ_EXPECT(v == "value"_kj.asBytes()); }));
+  KJ_EXPECT(metadata.getAlarm() == alarm);
+}
+
+KJ_TEST("synchronous failure after dropping a view fences the partial guarded clear") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  uint callbacks = 0;
+  const auto table = kj::str("original", kj::repeat('x', 256));
+  auto read = kj::str("SELECT id FROM ", table);
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    auto setup = kj::str("CREATE TABLE ", table, "(id INTEGER); INSERT INTO ", table,
+        " VALUES(42); CREATE VIEW restored AS SELECT 42 AS id");
+    db->run({.regulator = Db::TRUSTED}, setup);
+    auto& connection = *db;
+    ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) -> kj::Promise<void> {
+      ++callbacks;
+      return kj::READY_NOW;
+    });
+    auto before = node.published;
+    bool droppedView = false;
+    sqlite3_trace_v2(connection, SQLITE_TRACE_STMT,
+        [](unsigned, void* arg, void*, void* sql) -> int {
+      if (kj::StringPtr(static_cast<const char*>(sql)).startsWith("DROP VIEW"_kj)) {
+        *static_cast<bool*>(arg) = true;
+      }
+      return 0;
+    }, &droppedView);
+    // The view can be dropped. The generated DROP TABLE is too long.
+    auto limit = sqlite3_limit(connection, SQLITE_LIMIT_SQL_LENGTH, 192);
+    auto error = kj::runCatchingExceptions([&] { actor.deleteAll({}, nullptr); });
+    sqlite3_limit(connection, SQLITE_LIMIT_SQL_LENGTH, limit);
+    sqlite3_trace_v2(connection, 0, nullptr, nullptr);
+    KJ_REQUIRE(error != kj::none && droppedView);
+    KJ_EXPECT(kj::runCatchingExceptions([&] {
+      actor.put(kj::str("later"), kj::heapArray("value"_kj.asBytes()), {}, nullptr);
+    }) != kj::none);
+    KJ_EXPECT(kj::runCatchingExceptions([&] { gate.wait(nullptr).wait(ws); }) != kj::none);
+    KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);
+  }
+  auto reopened = node.open(vfs);
+  KJ_EXPECT(reopened->run({.regulator = Db::TRUSTED}, read).getInt(0) == 42);
+  auto view = reopened->run("SELECT sql FROM sqlite_schema WHERE name='restored'");
+  KJ_REQUIRE(!view.isDone());
+  KJ_EXPECT(view.getText(0) == "CREATE VIEW restored AS SELECT 42 AS id"_kj);
+  KJ_EXPECT(reopened->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+}
+
+KJ_TEST("a guarded clear shrinks to page one with or without auto vacuum") {
+  for (bool compact: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    if (!compact) {
+      // Reopen an existing database with a free list. Opening a writer
+      // must not silently change the page layout of a recovered file.
+      Db seed(vfs, kj::Path({"data"}), CREATE);
+      seed.run("PRAGMA page_size=1024; PRAGMA auto_vacuum=NONE; CREATE TABLE seed(x)");
+    }
+    auto populate = [](Db& db) {
+      db.run("BEGIN; CREATE TABLE data(value BLOB); "
+             "INSERT INTO data VALUES(randomblob(131072)); COMMIT");
+    };
+    uint pages;
+    uint cleared;
+    {
+      auto db = node.open(vfs);
+      KJ_REQUIRE(db->run("PRAGMA auto_vacuum").getInt(0) == int(compact));
+      populate(*db);
+      pages = db->run("PRAGMA page_count").getInt(0);
+      KJ_REQUIRE(pages > 128 && pages == node.after);
+      auto before = node.committed;
+      auto bytes = kj::heapArray(db->run("SELECT value FROM data").getBlob(0));
+      KJ_EXPECT(sqlite3_coworkerd_empty_wal(*db) == SQLITE_MISUSE);
+      db->run("BEGIN IMMEDIATE");
+      KJ_EXPECT(sqlite3_coworkerd_empty_wal(*db) == SQLITE_MISUSE);
+      db->clearInTransaction();
+      node.action = Node::REFUSE;
+      KJ_EXPECT_THROW_MESSAGE("pending bytes", db->run("COMMIT"));
+      node.action = Node::ACCEPT;
+      KJ_REQUIRE(node.committed == before && node.before == pages && node.after == 1);
+      auto restored = db->run("SELECT value FROM data");
+      KJ_REQUIRE(!restored.isDone() && restored.getBlob(0) == bytes.asPtr());
+      restored.nextRow();
+      KJ_EXPECT(db->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+
+      db->run("BEGIN");
+      db->clearInTransaction();
+      db->run("COMMIT");
+      cleared = db->run("PRAGMA page_count").getInt(0);
+      KJ_EXPECT(node.committed == before + 1 && node.before == pages && node.after == cleared);
+      auto free = db->run("PRAGMA freelist_count").getInt(0);
+      KJ_EXPECT(cleared == 1 && free == 0);
+    }
+    auto reopened = node.open(vfs);
+    KJ_REQUIRE(reopened->run("SELECT name FROM sqlite_schema").isDone());
+    KJ_EXPECT(reopened->run("PRAGMA page_count").getInt(0) == cleared);
+    KJ_EXPECT(reopened->run("PRAGMA auto_vacuum").getInt(0) == int(compact));
+    populate(*reopened);
+    KJ_EXPECT(node.before == cleared && node.after <= pages);
+    KJ_EXPECT(reopened->run("SELECT length(value) FROM data").getInt(0) == 131072);
+    KJ_EXPECT(reopened->run("PRAGMA integrity_check").getText(0) == "ok"_kj);
+  }
+}
+
+KJ_TEST("guarded deleteAll refusal leaves the original database and no replication") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  uint callbacks = 0;
+  {
+    OutputGate gate;
+    auto db = node.open(vfs);
+    db->run("CREATE TABLE original(id INTEGER); INSERT INTO original VALUES(42)");
+    auto& connection = *db;
+    struct Tree final: ActorSqlite::Hooks {
+      bool closed = false;
+      kj::Own<void> beginGuardedClear() override {
+        closed = true;
+        return kj::heap(kj::defer([this] { closed = false; }));
+      }
+    } tree;
+    ActorSqlite actor(kj::mv(db), gate, [&](SpanParent) -> kj::Promise<void> {
+      ++callbacks;
+      return kj::READY_NOW;
+    }, tree);
+    const auto before = node.published;
+    node.action = Node::REFUSE;
+    auto result = actor.deleteAll({}, nullptr);
+    KJ_REQUIRE(tree.closed);
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", KJ_REQUIRE_NONNULL(result.backpressure).wait(ws));
+    KJ_EXPECT(!tree.closed);
+    KJ_EXPECT_THROW_MESSAGE("pending bytes", gate.wait(nullptr).wait(ws));
+    KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);
+    KJ_EXPECT(connection.run("SELECT id FROM original").getInt(0) == 42);
+  }
+  node.action = Node::ACCEPT;
+  auto reopened = node.open(vfs);
+  KJ_EXPECT(reopened->run("SELECT id FROM original").getInt(0) == 42);
 }
 
 KJ_TEST("discarded RETURNING publishes before the next statement even without admission") {

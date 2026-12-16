@@ -7,6 +7,7 @@
 #include <sqlite3.h>
 
 #include <kj/debug.h>
+#include <kj/vector.h>
 
 #include <algorithm>
 
@@ -141,6 +142,45 @@ kj::Own<FacetTreeIndex> DurableStorage::openFacetIndex(
   auto path = kj::Path({kj::str(uniqueKey), kj::str(storageId, ".facets")});
   return kj::heap<FacetTreeIndex>(
       directory->openFile(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY));
+}
+
+bool DurableStorage::hasStoredDescendant(kj::StringPtr uniqueKey,
+    kj::StringPtr storageId,
+    kj::Own<FacetTreeIndex>& index,
+    uint facet) const {
+  KJ_REQUIRE(uniqueKey.startsWith(ROOT_PREFIX) && isDigest(uniqueKey.slice(ROOT_PREFIX.size())) &&
+          isDigest(storageId),
+      "invalid durable storage identity");
+  if (index.get() == nullptr) {
+    auto path = kj::Path({kj::str(uniqueKey), kj::str(storageId, ".facets")});
+    KJ_IF_SOME(file, directory->tryOpenFile(path, kj::WriteMode::MODIFY)) {
+      index = kj::heap<FacetTreeIndex>(kj::mv(file));
+    } else {
+      return false;
+    }
+  }
+
+  // An intermediate facet may have no file of its own. Walk the
+  // persisted tree, including the children of those empty slots.
+  kj::Vector<uint> pending;
+  pending.add(facet);
+  while (!pending.empty()) {
+    auto parent = pending.back();
+    pending.removeLast();
+    bool stored = false;
+    index->forEachChild(parent, [&](uint child, kj::StringPtr) {
+      if (stored) return;
+      for (auto suffix: {""_kj, "-wal"_kj, "-wal-pending"_kj}) {
+        if (directory->exists(databasePath(uniqueKey, storageId, child, suffix))) {
+          stored = true;
+          return;
+        }
+      }
+      pending.add(child);
+    });
+    if (stored) return true;
+  }
+  return false;
 }
 
 void DurableStorage::deleteFacet(

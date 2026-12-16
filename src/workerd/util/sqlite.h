@@ -352,6 +352,9 @@ class SqliteDatabase {
     uint32_t finalPageCount;
     uint32_t firstFrame;  // One-based, in the current WAL.
     uint32_t frameCount;
+    // Final alarm setter in this transaction. Zero is due now. Clearing
+    // the alarm and unrelated writes have no new hint to publish.
+    kj::Maybe<uint64_t> alarmDueUnixMs = kj::none;
 
     // All raw frames including frame headers. The node adds its own envelope.
     uint64_t frameBytes() const {
@@ -487,6 +490,16 @@ class SqliteDatabase {
   // may throw if they depend on tables that haven't been recreated yet).
   void reset();
 
+  // transactionSync() nests a savepoint inside the implicit write.
+  bool hasSavepoint() const {
+    return !savepoints.empty();
+  }
+
+  // Clear the main schema in the caller's guarded write transaction. As with
+  // reset(), retire cursors and reprepare statements on their next use. Keep
+  // the connection, its WAL, its admission hook and its replication position.
+  void clearInTransaction();
+
   // Closes the underlying SQLite connection without reopening it. Every subsequent attempt to
   // use the database, including through existing Statements and Queries, throws. Any open
   // transaction is rolled back (never committed). Idempotent.
@@ -506,6 +519,8 @@ class SqliteDatabase {
   enum class CloseReason {
     // reset(): the database file is deleted and a fresh connection opened.
     RESET,
+    // clearInTransaction(): schema invalidation without closing the WAL.
+    CLEAR,
     // close(): the connection is gone for good.
     CLOSE,
   };
@@ -684,6 +699,9 @@ class SqliteDatabase {
   struct WalFence;
   kj::Own<WalFence> walFence;
   bool walRecoveryRequired = false;
+  friend class SqliteMetadata;
+  void requireAlarmRoot() const;
+  void writeAlarm(kj::Maybe<kj::Date> time, kj::FunctionParam<void()> write);
   struct WalAdmission;
   kj::Own<WalAdmission> walAdmission;
   int step(sqlite3_stmt* statement);

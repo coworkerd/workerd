@@ -10143,12 +10143,20 @@ struct DurableTreeContext {
   std::map<uint, server::DurableLogShipper*> shippers;
   std::map<uint, SqliteDatabase *> sqliteConnections;
   uint liveFacets = 0;
+  // Several clears of one database may share a commit or await
+  // different confirmations. Each guard releases only its own entry.
+  std::multiset<uint> clearing;
   std::shared_ptr<DurableNodeSockets> nodeSockets;
   std::map<uint, SocketManager> socketManagers;
   std::set<std::string, std::less<>> socketUpgradeInvocations;
   std::map<uint, PropsMessage> facetStarts;
   kj::Maybe<DurableSocketAdoption> adoption;
   std::map<uint, std::vector<threaded::rpc::ThreadedSocketSnapshot::Reader>> dormantSockets;
+
+  void requireFacetStart(uint parent) const {
+    JSG_REQUIRE(!clearing.contains(parent), Error,
+        "Cannot start a facet while its parent is being cleared.");
+  }
 
   void installSocketManager(Worker::Actor &actor, uint facet);
   void restoreSockets(DurableSocketAdoption response);
@@ -10536,8 +10544,10 @@ struct DurableActorHandle {
 
 class DurableAlarmReporter final: public ActorSqlite::Hooks {
  public:
-  explicit DurableAlarmReporter(server::DurableLogShipper& shipper, uint facet)
-      : shipper(shipper), facet(facet) {}
+  DurableAlarmReporter(server::DurableLogShipper& shipper, uint facet, DurableActorHooks& actor)
+      : shipper(shipper), facet(facet), actor(actor) {}
+
+  kj::Own<void> beginGuardedClear() override;
 
   kj::Promise<void> scheduleRun(kj::Maybe<kj::Date>, kj::Promise<void>) override {
     JSG_FAIL_REQUIRE(Error, "Facets currently cannot set alarms.");
@@ -10552,6 +10562,7 @@ class DurableAlarmReporter final: public ActorSqlite::Hooks {
  private:
   server::DurableLogShipper& shipper;
   uint facet;
+  DurableActorHooks& actor;
 };
 
 kj::Exception tagWalOpenError(kj::Exception error) {
@@ -10682,6 +10693,7 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
 
   kj::Rc<LocalFacet> getLocalFacet(
       kj::StringPtr name, kj::Function<kj::Promise<StartInfo>()> getStartInfo) {
+    tree->requireFacetStart(facet);
     const std::string key(name.begin(), name.size());
     auto at = children.find(key);
     if (at != children.end()) {
@@ -10795,15 +10807,18 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
     }
   }
 
-  void resetStorage(SqliteDatabase& database, server::DurableLogShipper& shipper) {
+  kj::Own<void> beginGuardedClear() {
+    // The node currently admits a root writer only after excluding live
+    // bucket registrations. A local descendant may still be in flight or
+    // on disk. Never replace an owner deletion decision with an unlink.
     for (auto& [name, child]: children) {
-      KJ_REQUIRE(!child->busy(), "cannot reset storage with a live descendant facet");
+      JSG_REQUIRE(!child->busy(), Error, "Cannot clear storage with a busy descendant facet.");
     }
-    stop();
-    database.run("PRAGMA journal_mode=WAL;");
-    shipper.afterReset(database);
-    auto& index = tree->facetIndex();
-    index.forEachChild(facet, [&](uint child, kj::StringPtr) { deleteStoredFacet(index, child); });
+    JSG_REQUIRE(!tree->storage().hasStoredDescendant(
+        tree->uniqueKey, tree->storageId, tree->index, facet), Error,
+        "Cannot clear storage with stored descendant facets until the owner can delete them.");
+    auto entry = tree->clearing.insert(facet);
+    return kj::heap(kj::defer([tree = tree, entry] { tree->clearing.erase(entry); }));
   }
 
  private:
@@ -10826,6 +10841,10 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
   uint depth;
   std::map<std::string, kj::Rc<LocalFacet>> children;
 };
+
+kj::Own<void> DurableAlarmReporter::beginGuardedClear() {
+  return actor.beginGuardedClear();
+}
 
 bool LocalFacet::busy(bool includeBackground) {
   if (running != 0) return true;
@@ -10963,6 +10982,8 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
     prepared = co_await prepareDurableWal(*tree->server.durableLog, kj::mv(wal), tree->tree, facet);
     KJ_REQUIRE(!stopped, "durable facet closed during WAL preparation");
   }
+  // A startup can outlive its request while awaiting the WAL reservation.
+  tree->requireFacetStart(parentFacet);
   actor = makeDurableActor(tree, *KJ_REQUIRE_NONNULL(slot->worker), kj::mv(id), className,
       kj::mv(props), facet, depth, reservation, parentFacet, name, kj::mv(prepared));
   if (tree->state.wal) co_await tree->state.wal->waitForOpen(
@@ -10973,6 +10994,8 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
 }
 
 kj::Promise<void> LocalFacet::ensureStarted(kj::StringPtr descriptor) {
+  // A previously returned handle bypasses getLocalFacet().
+  tree->requireFacetStart(parentFacet);
   if (actor == kj::none && starting == kj::none) starting = initialize(kj::str(descriptor)).fork();
   KJ_IF_SOME(load, starting) {
     co_await load.addBranch();
@@ -11081,10 +11104,7 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
       auto* current = shipper.get();
       KJ_REQUIRE(tree->shippers.emplace(facet, current).second, "durable facet is already open");
       shipper = kj::mv(shipper).attach(kj::defer([tree, facet] { tree->shippers.erase(facet); }));
-      database->afterReset([current, borrowedHooks](SqliteDatabase& reset) {
-        borrowedHooks->resetStorage(reset, *current);
-      });
-      auto alarms = kj::heap<DurableAlarmReporter>(*current, facet);
+      auto alarms = kj::heap<DurableAlarmReporter>(*current, facet, *borrowedHooks);
       if (facet == 0) current->reportAlarm(server::readDurableAlarm(*database));
       auto& alarmHooks = *alarms;
       return kj::heap<ActorSqlite>(kj::mv(database), gate,

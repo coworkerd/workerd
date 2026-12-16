@@ -1,7 +1,7 @@
 # Persistent SQLite on the threaded WAL connection
 
 One child generation shares one inherited socket across its Homes, objects
-and facets. The child and the node must both speak revision 3 in HELLO and
+and facets. The child and the node must both speak revision 4 in HELLO and
 READY. Failure to negotiate leaves the generation unavailable. This private
 connection does not define the storage or peer formats.
 
@@ -29,11 +29,18 @@ bytes. The node must retain its original ledger across connection loss.
 | 2 PAGES | First one-based page u32 and a consecutive run of whole pages |
 | 3 VERIFIED | Empty |
 | 4 ATTACH | Shipper open id u64, frame count u32, 32-byte WAL header only when the count is nonzero |
-| 5 PROPOSE | SQLite open and sequence as u64, page size, previous page count, final page count, first frame and frame count as u32 |
+| 5 PROPOSE | SQLite open and sequence as u64, page size, previous page count, final page count, first frame and frame count as u32, alarm presence u8 and only when present the due time u64 |
 | 6 COMMITTED | Same SQLite open and sequence |
 | 7 ROLLED_BACK | Same SQLite open and sequence |
 | 8 RECOVERY_REQUIRED | Same SQLite open and sequence |
 | 9 RECORD | Shipper open and commit as u64, page size and frame count as u32, 16 bytes of salts and rolling checksums from the last frame, all zero for a backfilled base |
+
+PROPOSE carries the final alarm setter from the same SQLite transaction
+on database zero. A one means the next eight bytes give Unix milliseconds
+(zero for due now). A zero means no setter survives. Rollback to a savepoint
+restores the earlier setter. Clearing an alarm removes the setter. Keep this
+value with the original reservation through recovery and delivery, even
+when the shipper batches commits or the child exits before MSG_ALARM.
 
 The node resolves SELECT against its registered route and chooses the
 database number, term and image. Neither side sends a filesystem path.
@@ -71,11 +78,27 @@ In one turn on the durable log loop, the node reserves this attempt, checks
 the live grant and replies. A refusal or loss of the only reply prevents
 publication. A granted attempt has exactly one settlement. Actions 6–8
 are one-way notifications. They precede any FRAMES on the same FIFO.
-The control traffic per commit is a 58-byte proposal, a 23-byte reply and
+The control traffic per commit is a 59-byte proposal (67 with an alarm), a 23-byte reply and
 a 38-byte settlement including length prefixes. A lost settlement cannot justify
 refunding the reservation. Retire the writer and reconcile under exclusive
 recovery. COMMITTED transfers the charge to the log. The ordinary FRAMES
 and ACK exchange still controls client confirmation.
+
+By default, a guarded `deleteAll()` holds the input gate until the node confirms the write.
+A guarded clear drops the schema and reclaims the free list in the same
+WAL transaction, including on databases without auto-vacuum. Page one
+remains. An alarm preserved by the caller can grow the image again before
+admission. The proposal reports the final page count. Refusing it restores
+the earlier schema and pages. A partial clear that throws synchronously
+stops the actor before it can commit or accept another write.
+
+Until the owner can delete descendants, a guarded clear refuses a busy
+or stored descendant before changing the selected database. The node
+currently excludes live facet registrations before opening a root writer.
+The Home also checks the local subtree, including unopened databases
+below an empty parent. An unused name in the local index is insufficient
+evidence of storage. A clear holds off child starts through confirmation,
+even when its caller drops the promise. No descendant files are removed.
 
 The node checks RECORD against the confirmed tip and persists it before
 responding. A full backfill sends another RECORD for the same commit

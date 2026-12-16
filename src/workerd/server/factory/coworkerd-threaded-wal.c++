@@ -206,12 +206,46 @@ class Inbox {
   Mailbox<bool> wake;
 };
 
+// A synchronous binding call on another database can stall a Home past the
+// deadline. Its timer and cross-thread wake are only notifications. Record the
+// actual result on the session thread, before waking the Home.
+class AckReceipt {
+ public:
+  explicit AckReceipt(kj::TimePoint deadline): deadline(deadline) {}
+
+  uint8_t receive(const kj::MonotonicClock& clock, uint8_t status) {
+    std::lock_guard lock(mutex);
+    result = clock.now() < deadline ? status : ACK_TIMEOUT;
+    return result;
+  }
+
+  kj::Promise<uint8_t> wait(kj::Timer& timer, kj::Promise<uint8_t> answer) {
+    return answer.catch_([](kj::Exception&&) {
+      return uint8_t(ACK_DISCONNECTED);
+    }).exclusiveJoin(timer.atTime(deadline).then([this] {
+      std::lock_guard lock(mutex);
+      return result;
+    }));
+  }
+
+  const kj::TimePoint deadline;
+
+ private:
+  std::mutex mutex;
+  uint8_t result = ACK_TIMEOUT;
+};
+
+struct PendingAck {
+  std::shared_ptr<AckReceipt> receipt;
+  kj::Own<kj::CrossThreadPromiseFulfiller<uint8_t>> wake;
+};
+
 struct Command {
   kj::Array<kj::byte> bytes;
   uint64_t openId;
   uint64_t request = 0;
   bool unconditional = false;
-  kj::Own<kj::CrossThreadPromiseFulfiller<uint8_t>> ack;
+  PendingAck ack;
   std::shared_ptr<Inbox> inbox;
 };
 
@@ -380,12 +414,13 @@ struct Shared {
 
 class Session {
  public:
-  Session(Shared& shared, WalWire& wire, uint64_t generation)
-      : shared(shared), wire(wire), generation(generation) {}
+  Session(Shared& shared, WalWire& wire, uint64_t generation,
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
+      : shared(shared), wire(wire), generation(generation), clock(clock) {}
 
   ~Session() noexcept(false) {
     shared.stop();
-    for (auto& [request, fulfiller]: pending) fulfiller->fulfill(uint8_t(ACK_DISCONNECTED));
+    for (auto& [request, ack]: pending) ack.wake->fulfill(uint8_t(ACK_DISCONNECTED));
     for (auto& [openId, inbox]: routes) inbox->close();
   }
 
@@ -399,8 +434,9 @@ class Session {
   Shared& shared;
   WalWire& wire;
   uint64_t generation;
+  const kj::MonotonicClock& clock;
   std::map<uint64_t, std::shared_ptr<Inbox>> routes;
-  std::map<uint64_t, kj::Own<kj::CrossThreadPromiseFulfiller<uint8_t>>> pending;
+  std::map<uint64_t, PendingAck> pending;
 
   kj::Promise<void> write() {
     Writer hello;
@@ -420,7 +456,7 @@ class Session {
         if (!waiting && !command.unconditional) continue;
       }
       if (type == MSG_OPEN) routes.emplace(command.openId, kj::mv(command.inbox));
-      if (command.ack.get() != nullptr) pending.emplace(command.request, kj::mv(command.ack));
+      if (command.ack.wake.get() != nullptr) pending.emplace(command.request, kj::mv(command.ack));
       co_await wire.write(kj::mv(command.bytes));
       // Only the SQLite close path posts CLOSED. Unregistering a shipper just
       // releases its Home inbox slots. The command FIFO keeps CLOSED before OPEN.
@@ -449,7 +485,8 @@ class Session {
       const auto request = getLe64(reply.begin() + 1);
       auto entry = pending.find(request);
       if (entry == pending.end()) return;
-      entry->second->fulfill(uint8_t(reply[9]));
+      auto& ack = entry->second;
+      ack.wake->fulfill(ack.receipt->receive(clock, reply[9]));
       pending.erase(entry);
       return;
     }
@@ -570,13 +607,17 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
       kj::Array<kj::byte> message, uint64_t request, kj::Timer& timer) override {
     const auto openId = shipper.getOpenId();
     auto paf = kj::newPromiseAndCrossThreadFulfiller<uint8_t>();
+    // The Home timer can still hold its pre-JavaScript time after synchronous SQL.
+    auto receipt = std::make_shared<AckReceipt>(
+        kj::max(clock.now(), timer.now()) + shared->confirmationTimeout);
     if (!shared->post({.bytes = kj::mv(message), .openId = openId,
-          .request = request, .ack = kj::mv(paf.fulfiller)}, false)) {
+          .request = request, .ack = {receipt, kj::mv(paf.fulfiller)}}, false)) {
       gaveUp(openId, request, shipper.getKey(), true);
       shipper.onRefused(request);
       return kj::Promise<void>(KJ_EXCEPTION(FAILED, kj::str(STORAGE_UNAVAILABLE)));
     }
-    auto ack = waitForAck(openId, request, kj::str(shipper.getKey()), timer, kj::mv(paf.promise)).fork();
+    auto ack = waitForAck(openId, request, kj::str(shipper.getKey()), timer,
+        kj::mv(receipt), kj::mv(paf.promise)).fork();
     // A canceled caller releases its branch. The committed transaction still needs
     // a definite acknowledgement or the give-up record, independent of that caller.
     tasks.add(ack.addBranch().catch_([](kj::Exception&&) {}));
@@ -618,12 +659,8 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
   }
 
   kj::Promise<void> waitForAck(uint64_t openId, uint64_t request, kj::String key,
-      kj::Timer& timer, kj::Promise<uint8_t> answer) {
-    // The home timer can still hold its pre-JavaScript time after synchronous SQL.
-    const auto deadline = kj::max(clock.now(), timer.now()) + shared->confirmationTimeout;
-    const auto status = co_await answer.catch_([](kj::Exception&&) {
-      return uint8_t(ACK_DISCONNECTED);
-    }).exclusiveJoin(timer.atTime(deadline).then([] { return uint8_t(ACK_TIMEOUT); }));
+      kj::Timer& timer, std::shared_ptr<AckReceipt> receipt, kj::Promise<uint8_t> answer) {
+    const auto status = co_await receipt->wait(timer, kj::mv(answer));
     const auto found = shippers.find(openId);
     if (status != ACK_OK && found != shippers.end()) found->second.shipper->onRefused(request);
     if (status == ACK_TIMEOUT) {
@@ -866,7 +903,8 @@ class WriterBinding {
         : binding(std::move(binding)),
           attempt(proposal.attempt),
           fields{proposal.pageSize, proposal.previousPageCount, proposal.finalPageCount,
-            proposal.firstFrame, proposal.frameCount} {}
+            proposal.firstFrame, proposal.frameCount},
+          alarmDue(proposal.alarmDueUnixMs) {}
 
     void checkLive() override {
       // SQLite has checked its local limit and has not yet made a
@@ -874,6 +912,8 @@ class WriterBinding {
       Writer w;
       identify(w);
       for (auto value: fields) w.u32(value);
+      w.u8(alarmDue != kj::none);
+      KJ_IF_SOME(due, alarmDue) w.u64(due);
       binding->confirm(BindingAction::PROPOSE, w);
       granted = true;
     }
@@ -906,6 +946,7 @@ class WriterBinding {
     std::shared_ptr<WriterBinding> binding;
     SqliteDatabase::WalAttempt attempt;
     std::array<uint32_t, 5> fields;
+    kj::Maybe<uint64_t> alarmDue;
     bool granted = false;
 
     void identify(Writer& w) {

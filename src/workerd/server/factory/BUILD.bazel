@@ -197,6 +197,7 @@ kj_test(
     deps = [
         ":coworkerd-durable-test-storage",
         ":coworkerd-threaded-wal-source",
+        "//src/workerd/util:sqlite",
         "@sqlite3",
     ],
 )

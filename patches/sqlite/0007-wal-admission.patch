@@ -160,7 +160,7 @@ diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h
  #define SQLITE_CONSTRAINT_CHECK        (SQLITE_CONSTRAINT | (1<<8))
  #define SQLITE_CONSTRAINT_COMMITHOOK   (SQLITE_CONSTRAINT | (2<<8))
  #define SQLITE_CONSTRAINT_FOREIGNKEY   (SQLITE_CONSTRAINT | (3<<8))
-@@ -10094,6 +10095,21 @@
+@@ -10094,6 +10095,24 @@
    void*
  );
 
@@ -175,6 +175,9 @@ diff -u3 -r sqlite-src-pristine/src/sqlite.h.in sqlite-src-modified/src/sqlite.h
 +  void (*xFinish)(void*, int rc, int cleanupRc);
 +} sqlite3_wal_admission;
 +int sqlite3_wal_admission_hook(sqlite3*, const sqlite3_wal_admission*);
++
++/* Reclaim the cleared main schema in the current WAL write transaction. */
++int sqlite3_coworkerd_empty_wal(sqlite3*);
 +
 +/* For exclusive verification of a previously clipped WAL only. */
 +void sqlite3_coworkerd_verify_wal(sqlite3*, int);
@@ -294,3 +297,79 @@ diff -u3 -r sqlite-src-pristine/src/wal.c sqlite-src-modified/src/wal.c
      rc = walWriteOneFrame(&w, p, nDbSize, iOffset);
      if( rc ) return rc;
      pLast = p;
+diff -u3 -r sqlite-src-pristine/src/btree.c sqlite-src-modified/src/btree.c
+--- sqlite-src-pristine/src/btree.c
++++ sqlite-src-modified/src/btree.c
+@@ -3587,8 +3587,72 @@
+   p->pBt->nPage = 0;
+   rc = newDatabase(p->pBt);
+   sqlite3BtreeLeave(p);
++  return rc;
++}
++
++/* Finish an empty main schema inside the caller's WAL transaction.
++** DROP alone leaves a freelist as large as the former database when
++** auto-vacuum is off. Use the same one-page image as an empty backup,
++** but leave admission, rollback and the commit itself to the caller.
++*/
++int sqlite3_coworkerd_empty_wal(sqlite3 *db){
++  Btree *p;
++  BtShared *pBt;
++  HashElem *item;
++  u32 cookie;
++  int rc = SQLITE_MISUSE;
++  sqlite3_mutex_enter(db->mutex);
++  p = db->aDb[0].pBt;
++  if( !p || db->autoCommit || db->nSavepoint || db->nVdbeActive
++   || db->nSchemaLock || p->inTrans!=TRANS_WRITE
++  ) goto finished;
++  /* Deferred violations are counted per connection. They can only
++  ** belong to main if no other schema has been written. */
++  if( db->nDeferredCons || db->nDeferredImmCons ){
++    int i;
++    for(i=1; i<db->nDb; ++i){
++      if( sqlite3BtreeTxnState(db->aDb[i].pBt)==SQLITE_TXN_WRITE ){
++        rc = SQLITE_CONSTRAINT_FOREIGNKEY;
++        goto finished;
++      }
++    }
++  }
++  sqlite3BtreeEnter(p);
++  pBt = p->pBt;
++  if( pBt->pCursor || sqlite3BtreeIsInBackup(p)
++   || sqlite3PagerGetJournalMode(pBt->pPager)!=PAGER_JOURNALMODE_WAL
++   || !DbHasProperty(db,0,DB_SchemaLoaded)
++  ) goto leave;
++  for(item=sqliteHashFirst(&db->aDb[0].pSchema->tblHash);
++      item; item=sqliteHashNext(item)){
++    Table *t = sqliteHashData(item);
++    if( sqlite3_strnicmp(t->zName,"sqlite_",7)!=0 ) goto leave;
++  }
++  sqlite3BtreeGetMeta(p, BTREE_SCHEMA_VERSION, &cookie);
++  rc = sqlite3PagerWrite(pBt->pPage1->pDbPage);
++  if( rc!=SQLITE_OK ) goto leave;
++  memset(pBt->pPage1->aData+100, 0, pBt->usableSize-100);
++  rc = sqlite3BtreeNewDb(p);
++  if( rc==SQLITE_OK ) rc = sqlite3BtreeUpdateMeta(p, BTREE_SCHEMA_VERSION, cookie+1);
++  if( rc==SQLITE_OK ) rc = sqlite3BtreeSetVersion(p, 2);
++  if( rc==SQLITE_OK ){
++    /* As in incremental vacuum, defer truncation until phase one. A
++    ** preserving clear may still allocate pages for the alarm table. */
++    pBt->bDoTruncate = 1;
++    /* The schema is empty. DROP ran with foreign keys disabled, so
++    ** it did not subtract violations from earlier in this transaction. */
++    db->nDeferredCons = 0;
++    db->nDeferredImmCons = 0;
++    sqlite3ResetAllSchemasOfConnection(db);
++    db->mDbFlags |= DBFLAG_SchemaChange;
++    sqlite3ExpirePreparedStatements(db, 0);
++  }
++leave:
++  sqlite3BtreeLeave(p);
++finished:
++  sqlite3_mutex_leave(db->mutex);
+   return rc;
+ }
+
+ /*
+ ** Attempt to start a new transaction. A write-transaction

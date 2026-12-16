@@ -21,8 +21,7 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
   //   here is easier and not too costly.
 
  public:
-  // Hooks to configure ActorSqlite behavior, right now only used to allow plugging in a backend
-  // for alarm operations.
+  // Hooks for alarm scheduling and guarded storage operations.
   class Hooks {
    public:
     // Makes a request to the alarm manager to run the alarm handler at the given time, returning
@@ -47,6 +46,13 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
       return false;
     }
     virtual void alarmConfirmed(kj::Maybe<kj::Date>) {}
+
+    // Refuse synchronously before touching the schema, or keep the subtree
+    // closed through confirmation. The transaction owns the hold even if
+    // the caller drops the promise returned by deleteAll().
+    virtual kj::Own<void> beginGuardedClear() {
+      return {};
+    }
 
     static const Hooks DEFAULT;
 
@@ -174,6 +180,8 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
 
   class ImplicitTxn {
    public:
+    kj::Own<void> clearGuard;
+
     explicit ImplicitTxn(ActorSqlite& parent);
     ~ImplicitTxn() noexcept(false);
     KJ_DISALLOW_COPY_AND_MOVE(ImplicitTxn);
