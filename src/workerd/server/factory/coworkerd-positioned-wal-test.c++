@@ -141,6 +141,19 @@ KJ_TEST("a checkpoint at the snapshot tip cannot hide the next WAL delivery") {
   f.ship(3);
 }
 
+KJ_TEST("the resident WAL pin leaves room for SQL in the same SQLite account") {
+  DurableStorage storage;
+  auto writer = storage.open(KEY, ID, SqliteObserver::DEFAULT, 0, 0, 1024 * 1024);
+  writer->run("PRAGMA journal_mode=WAL");
+  writer->run("PRAGMA page_count");
+  auto before = writer->getSqliteMemoryBytes();
+  DurableImage image(*writer, "object", 1, 0, writer.get());
+  auto pinned = writer->getSqliteMemoryBytes();
+  // Four 64 KiB reservations per held object, including the writer.
+  KJ_EXPECT(pinned > before && pinned <= 256 * 1024, before, pinned);
+  KJ_EXPECT(writer->run("SELECT length(hex(zeroblob(250000)))").getInt(0) == 500000);
+}
+
 KJ_TEST("snapshot and checkpoint readers charge and release the writer's SQLite account") {
   for (bool reuse: {false, true}) {
     Fixture f;

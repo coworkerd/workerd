@@ -60,7 +60,8 @@ SqliteMemoryScope DurableSnapshot::memoryScope() const {
   return SqliteMemoryScope(standaloneMemory, kj::maxValue);
 }
 
-DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through, DurableReaders* readers)
+DurableSnapshot::DurableSnapshot(
+    sqlite3* writer, uint64_t through, DurableReaders* readers, Purpose purpose)
     : readers(readers),
       commit(through) {
   auto scope = memoryScope();
@@ -73,6 +74,14 @@ DurableSnapshot::DurableSnapshot(sqlite3* writer, uint64_t through, DurableReade
       sqlite3_open_v2(file, &reader, SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE, vfs->zName));
   if (readers != nullptr && readers->verifying) sqlite3_coworkerd_verify_wal(reader, 1);
   preserveWal(reader);
+  if (purpose == Purpose::PIN_WAL) {
+    // Only the read transaction needs to stay resident. Release the schema
+    // read's initial page allocation before BEGIN, then keep a one-page cache
+    // for the geometry queries. The pin stays on the writer's memory account.
+    check(sqlite3_db_config(reader, SQLITE_DBCONFIG_LOOKASIDE, static_cast<void*>(nullptr), 0, 0));
+    check(sqlite3_exec(reader, "PRAGMA main.cache_size=1", nullptr, nullptr, nullptr));
+    check(sqlite3_db_release_memory(reader));
+  }
   check(sqlite3_exec(reader, "BEGIN", nullptr, nullptr, nullptr));
   // BEGIN alone is deferred. Force the first pager read before returning to
   // the event loop, while the writer still has the supplied commit number.
@@ -171,7 +180,7 @@ DurableImage::DurableImage(sqlite3* writer,
   KJ_REQUIRE(openId != 0);
   preserveWal(writer);
   frames = walFrames(writer);
-  pin = kj::heap<DurableSnapshot>(writer, through, &readers);
+  pin = kj::heap<DurableSnapshot>(writer, through, &readers, DurableSnapshot::Purpose::PIN_WAL);
 }
 
 void DurableImage::committed(uint32_t end) noexcept {
@@ -229,7 +238,7 @@ bool DurableImage::checkpoint(kj::FunctionParam<void(const DurablePosition&)> sa
   int log, copied;
   int rc = sqlite3_wal_checkpoint_v2(writer, "main", SQLITE_CHECKPOINT_FULL, &log, &copied);
   if (rc == SQLITE_BUSY && copied >= 0 && copied < log) {
-    pin = kj::heap<DurableSnapshot>(writer, through, &readers);
+    pin = kj::heap<DurableSnapshot>(writer, through, &readers, DurableSnapshot::Purpose::PIN_WAL);
     failed = false;
     return false;
   }
@@ -238,7 +247,7 @@ bool DurableImage::checkpoint(kj::FunctionParam<void(const DurablePosition&)> sa
   saveBase(base);
   check(sqlite3_wal_checkpoint_v2(writer, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr));
   frames = 0;
-  pin = kj::heap<DurableSnapshot>(writer, through, &readers);
+  pin = kj::heap<DurableSnapshot>(writer, through, &readers, DurableSnapshot::Purpose::PIN_WAL);
   failed = false;
   return true;
 }

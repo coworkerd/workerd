@@ -26,7 +26,11 @@ class DurableReaders;
 // using a raw SQLite connection must keep the VFS alive through the read.
 class DurableSnapshot {
  public:
-  DurableSnapshot(sqlite3* writer, uint64_t through, DurableReaders* readers = nullptr);
+  enum class Purpose { READ_PAGES, PIN_WAL };
+  DurableSnapshot(sqlite3* writer,
+      uint64_t through,
+      DurableReaders* readers = nullptr,
+      Purpose purpose = Purpose::READ_PAGES);
   ~DurableSnapshot() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(DurableSnapshot);
 
