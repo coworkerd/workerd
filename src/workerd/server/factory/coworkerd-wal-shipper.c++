@@ -703,9 +703,12 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
         auto cursor = current.position();
         if (cursor.through > positions->recordedThrough) {
           save(cursor);
-          KJ_REQUIRE(current.recorded(cursor), "WAL changed while recording its position");
           positions->recordedThrough = cursor.through;
         }
+        // On a verified reopen the selected prefix is already durable.
+        // Arm this image even if no new commit needed a WAL record.
+        KJ_REQUIRE(cursor.through == positions->recordedThrough && current.recorded(cursor),
+            "WAL changed while recording its position");
       }
       if (!current.checkpoint(KJ_ASSERT_NONNULL(positions->saveBase))) return;
       rc = SQLITE_OK;

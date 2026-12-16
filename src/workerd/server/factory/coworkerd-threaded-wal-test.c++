@@ -447,7 +447,7 @@ KJ_TEST("writer binding rejects an incompatible node before opening storage") {
   KJ_EXPECT(!shared.negotiated());
 }
 
-enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, CANCEL, EXPIRE };
+enum class BindingCase { WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE };
 
 // Run the production SQLite open on its own thread. The test owns the
 // opposite end of the inherited socket and decides each exchange.
@@ -476,7 +476,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       timer.timeoutAfter(kj::SECONDS, ready()).wait(io.waitScope);
       auto home = log.attachHome([](uint64_t, CloseReason) { KJ_FAIL_EXPECT("unexpected close"); });
       auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
-      if (test == BindingCase::REOPEN) {
+      if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
         auto previous = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
         previous->run("PRAGMA journal_mode = WAL");
         KJ_REQUIRE(sqlite3_db_config(*previous, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) ==
@@ -496,10 +496,19 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       auto& db = *writer.database;
       auto& logWriter = *writer.shipper;
       home->waitForOpen(logWriter.getOpenId(), timer).wait(io.waitScope);
-      const uint64_t through = test == BindingCase::REOPEN ? 1 : 0;
+      const uint64_t through =
+          (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) ? 1 : 0;
       KJ_REQUIRE(db.hasWalAdmission() && logWriter.position().through == through);
       if (through) {
         KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
+      }
+      if (test == BindingCase::REOPEN_IDLE) {
+        logWriter.onCheckpointAsked();
+        auto base = logWriter.position();
+        KJ_REQUIRE(base.frames == 0 && base.through == 1);
+        KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        finished->fulfill();
+        return;
       }
       if (test == BindingCase::CANCEL || test == BindingCase::EXPIRE) {
         auto& limit = *db.getWalTransactionLimit();
@@ -549,7 +558,9 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   });
   link.ready(StorageSession::GENERATION);
   DurablePosition point{"", 0, 0, 4096, 0};
-  if (test == BindingCase::REOPEN) point = link.wait(kj::mv(prefix.promise));
+  if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
+    point = link.wait(kj::mv(prefix.promise));
+  }
   uint64_t binding = 0;
   uint64_t last = 0;
   auto request = [&](Action action) {
@@ -601,6 +612,19 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
   KJ_REQUIRE(attached.size() == (point.frames ? 62 : 30) &&
       getLe64(attached.begin() + 18) == openId && getLe32(attached.begin() + 26) == point.frames);
   answer(Action::ATTACH);
+  if (test == BindingCase::REOPEN_IDLE) {
+    auto file = wal.directory.openFile(wal.path);
+    auto base = request(Action::RECORD);
+    KJ_REQUIRE(base.size() == 58 && getLe64(base.begin() + 18) == openId &&
+        getLe64(base.begin() + 26) == 1 && !getLe32(base.begin() + 38));
+    KJ_EXPECT(file->stat().size == 32 + 2 * (4096 + 24));
+    answer(Action::RECORD);
+    link.receive(MSG_CHECKPOINT, openId);
+    KJ_EXPECT(file->stat().size == 0);
+    consumed.set_value();
+    link.wait(kj::mv(done.promise));
+    return;
+  }
   auto offer = request(Action::PROPOSE);
   // SQLite creates the main header when entering WAL mode.
   KJ_REQUIRE(offer.size() == 54 && getLe64(offer.begin() + 26) == 1 &&
@@ -695,6 +719,9 @@ KJ_TEST("writer binding rolls back a grant received after the SQL deadline") {
 }
 KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
   runBinding(BindingCase::CHECKPOINT);
+}
+KJ_TEST("writer binding checkpoints a verified prefix before the first new write") {
+  runBinding(BindingCase::REOPEN_IDLE);
 }
 KJ_TEST("writer binding clips the tail and delivers from the verified prefix") {
   runBinding(BindingCase::REOPEN);
