@@ -73,11 +73,11 @@ struct WirePair {
     reply(response.finish());
   }
 
-  void ack(uint64_t request) {
+  void ack(uint64_t request, uint8_t status = ACK_OK) {
     Writer response;
     response.u8(MSG_ACK);
     response.u64(request);
-    response.u8(ACK_OK);
+    response.u8(status);
     reply(response.finish());
   }
 
@@ -142,7 +142,10 @@ KJ_TEST("threaded WAL routes interleaved home writes and ignores an old open and
     frame.u8(MSG_FRAMES);
     frame.u64(request);
     KJ_REQUIRE(shared.post({.bytes = frame.finish(openId), .openId = openId,
-                            .request = request, .ack = kj::mv(paf.fulfiller)}, false));
+                            .request = request,
+                            .ack = {std::make_shared<AckReceipt>(
+                                        kj::systemPreciseMonotonicClock().now() + kj::SECONDS),
+                              kj::mv(paf.fulfiller)}}, false));
     auto observed = link.receive();
     KJ_ASSERT(observed[0] == MSG_FRAMES && getLe64(observed.begin() + 1) == openId &&
         getLe64(observed.begin() + 9) == request);
@@ -217,7 +220,7 @@ struct HomeSession {
   WirePair link;
   kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
   std::shared_ptr<Shared> shared = std::make_shared<Shared>(CONFIRMATION_TIMEOUT);
-  Session session{*shared, *link.child, 7};
+  Session session{*shared, *link.child, 7, clock};
   kj::Promise<void> running = session.run().eagerlyEvaluate(nullptr);
 
   explicit HomeSession(bool limitSendBuffer = false): link(limitSendBuffer) {
@@ -1241,6 +1244,50 @@ KJ_TEST("threaded WAL starts confirmation after synchronous work with a stale ho
   KJ_EXPECT(!caller.poll(test.link.io.waitScope));
   test.link.ack(request);
   test.link.wait(kj::mv(caller));
+}
+
+KJ_TEST("threaded WAL decides at session receipt even if the Home timer runs first") {
+  HomeSession test;
+  for (auto status: {ACK_OK, ACK_QUOTA}) {
+    // Keep the Home's cross-thread wake pending until after its timer fires.
+    // The socket session continues reading while another database blocks the Home.
+    kj::TimerImpl home{test.clock.now()};
+    auto receipt = std::make_shared<AckReceipt>(home.now() + CONFIRMATION_TIMEOUT);
+    auto delivery = kj::newPromiseAndCrossThreadFulfiller<uint8_t>();
+    const auto request = ++test.shared->nextId;
+    Writer frame;
+    frame.u8(MSG_FRAMES);
+    frame.u64(request);
+    KJ_REQUIRE(test.shared->post({.bytes = frame.finish(1), .openId = 1, .request = request,
+        .ack = {receipt, kj::mv(delivery.fulfiller)}}, false));
+    test.link.receive(MSG_FRAMES, 1);
+    auto answer = receipt->wait(home, kj::NEVER_DONE);
+    test.advance(JUST_BEFORE_TIMEOUT);
+    test.link.ack(request, status);
+    KJ_REQUIRE(test.link.wait(kj::mv(delivery.promise)) == status);
+    home.advanceTo(home.now() + 2 * CONFIRMATION_TIMEOUT);
+    KJ_EXPECT(test.link.wait(kj::mv(answer)) == status);
+  }
+}
+
+KJ_TEST("threaded WAL rejects a late ACK before the Home timer catches up") {
+  HomeSession test;
+  auto home = test.attachHome();
+  TestRoot root(test, *home, "namespace/stalled/epoch"_kj);
+  acceptOpen(test, *home, root);
+
+  kj::TimerImpl stalled{test.clock.now()};
+  const auto request = home->nextRequest();
+  Writer frame;
+  frame.u8(MSG_FRAMES);
+  frame.u64(request);
+  auto caller = home->sendFrames(root.shipper, frame.finish(root.id()), request, stalled);
+  test.link.receive(MSG_FRAMES, root.id());
+  test.advance(CONFIRMATION_TIMEOUT);
+  test.link.ack(request);
+  KJ_EXPECT_THROW_MESSAGE("the node did not confirm the write", test.link.wait(kj::mv(caller)));
+  root.shipper.reportAlarm(kj::none);
+  test.link.receive(MSG_ALARM, root.id());
 }
 
 KJ_TEST("threaded WAL home suppresses a timed-out give-up when the session receives a late ACK") {
