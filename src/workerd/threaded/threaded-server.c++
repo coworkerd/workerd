@@ -2975,6 +2975,7 @@ struct ThreadState {
     std::function<bool()> facetHasOrdinaryWebSocket;
     std::function<void(const kj::Exception *)> stopFacets;
     std::function<uint64_t()> rootOpenId;
+    bool requestWalClose(uint64_t openId);
     std::function<void(kj::StringPtr)> notifyReset;
     std::map<uint64_t, std::weak_ptr<DurableAttemptScope>> sockets;
     bool resetting = false;
@@ -7343,8 +7344,7 @@ struct ThreadedServer {
       state.wal = durableLog->attachHome(
           [this, &state](uint64_t openId, server::ThreadedWalLog::CloseReason why) {
         for (auto& [id, root]: state.durableRoots) {
-          if (!root.rootOpenId || root.rootOpenId() != openId) continue;
-          root.closeRequested = true;
+          if (!root.requestWalClose(openId)) continue;
           if (why == server::ThreadedWalLog::CloseReason::CODE_UPDATED) {
             auto reason = jsg::tagCoworkerdRpcError(
                 KJ_EXCEPTION(DISCONNECTED,
@@ -10173,6 +10173,19 @@ void trimIdleObjectSqlite(DurableTreeContext &tree) {
 
 bool hasDurableWalRegistrations(const DurableTreeContext& tree) {
   return !tree.shippers.empty();
+}
+
+bool ThreadState::DurableRoot::requestWalClose(uint64_t openId) {
+  // DRAIN identifies the connection that failed. A facet belongs to the
+  // same actor tree as its root and must not survive into the next call.
+  if (!tree || !openId) return false;
+  for (const auto& [_, shipper]: tree->shippers) {
+    if (shipper && shipper->getOpenId() == openId) {
+      closeRequested = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 void beginDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation) {

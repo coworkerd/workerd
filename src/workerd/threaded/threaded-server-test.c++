@@ -9728,6 +9728,9 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
           .hooks = root.hooks,
           .idle = tree->idle,
         });
+    auto& placed = state.durableRoots.at(tree->tree);
+    KJ_EXPECT(!placed.requestWalClose(3) && !placed.closeRequested);
+    KJ_EXPECT(placed.requestWalClose(tree->shippers.at(1)->getOpenId()) && placed.closeRequested);
     state.tasks.add(kj::Promise<void>(kj::NEVER_DONE).attach(kj::mv(releaseOnCancel)));
     KJ_REQUIRE(!state.tasks.isEmpty());
     KJ_EXPECT(events.asPtr() == kj::arr("root OPEN"_kj, "facet OPEN"_kj).asPtr());
