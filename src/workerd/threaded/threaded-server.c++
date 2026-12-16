@@ -10548,6 +10548,7 @@ class DurableAlarmReporter final: public ActorSqlite::Hooks {
       : shipper(shipper), facet(facet), actor(actor) {}
 
   kj::Own<void> beginGuardedClear() override;
+  void guardedClearConfirmed() override;
 
   kj::Promise<void> scheduleRun(kj::Maybe<kj::Date>, kj::Promise<void>) override {
     JSG_FAIL_REQUIRE(Error, "Facets currently cannot set alarms.");
@@ -10759,10 +10760,16 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
   }
 
   void deleteFacet(kj::StringPtr name) override {
+    tree->requireFacetStart(facet);
     requireIdle(name);
     stopFacet(name, KJ_EXCEPTION(DISCONNECTED, "Facet was deleted."));
+    // The owner's registration may exist even on a completely cold Home.
+    // Ask with the original name before consulting or removing local files.
+    if (tree->state.wal) parentWriter().deleteFacet(name);
     auto &index = tree->facetIndex();
-    deleteStoredFacet(index, index.getId(facet, name));
+    index.forEachChild(facet, [&](uint target, kj::StringPtr stored) {
+      if (stored == name) deleteStoredFacet(index, target);
+    });
   }
 
   void cloneFacet(kj::StringPtr source, kj::StringPtr destination) override {
@@ -10808,26 +10815,37 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
   }
 
   kj::Own<void> beginGuardedClear() {
-    // The node currently admits a root writer only after excluding live
-    // bucket registrations. A local descendant may still be in flight or
-    // on disk. Never replace an owner deletion decision with an unlink.
     for (auto& [name, child]: children) {
       JSG_REQUIRE(!child->busy(), Error, "Cannot clear storage with a busy descendant facet.");
     }
-    JSG_REQUIRE(!tree->storage().hasStoredDescendant(
-        tree->uniqueKey, tree->storageId, tree->index, facet), Error,
-        "Cannot clear storage with stored descendant facets until the owner can delete them.");
     auto entry = tree->clearing.insert(facet);
-    return kj::heap(kj::defer([tree = tree, entry] { tree->clearing.erase(entry); }));
+    auto local = kj::defer([tree = tree, entry] { tree->clearing.erase(entry); });
+    if (!tree->state.wal) {
+      JSG_REQUIRE(!tree->storage().hasStoredDescendant(
+                      tree->uniqueKey, tree->storageId, tree->index, facet),
+          Error, "Cannot clear storage with stored descendant facets without an owner.");
+      return kj::heap(kj::mv(local));
+    }
+    stop(KJ_EXCEPTION(DISCONNECTED, "The parent storage was cleared."));
+    JSG_REQUIRE(children.empty(), Error, "Cannot clear storage with a busy descendant facet.");
+    auto ticket = parentWriter().beginClear();
+    return kj::mv(ticket).attach(kj::mv(local));
+  }
+
+  void guardedClearConfirmed() {
+    auto &index = tree->facetIndex();
+    index.forEachChild(facet, [&](uint child, kj::StringPtr) { deleteStoredFacet(index, child); });
   }
 
  private:
+  server::DurableLogShipper &parentWriter() {
+    auto it = tree->shippers.find(facet);
+    KJ_REQUIRE(it != tree->shippers.end(), "missing bound parent writer");
+    return *it->second;
+  }
+
   void deleteStoredFacet(server::FacetTreeIndex& index, uint target) {
-    kj::Function<void(uint)> report = [&](uint deleted) {
-      tree->forgetFacetSockets(deleted);
-      auto shipper = tree->shippers.find(facet);
-      if (shipper != tree->shippers.end()) shipper->second->reportFacetDeleted(deleted);
-    };
+    kj::Function<void(uint)> report = [&](uint deleted) { tree->forgetFacetSockets(deleted); };
     tree->storage().deleteFacet(tree->uniqueKey, tree->storageId, index, target, report);
   }
 
@@ -10844,6 +10862,10 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
 
 kj::Own<void> DurableAlarmReporter::beginGuardedClear() {
   return actor.beginGuardedClear();
+}
+
+void DurableAlarmReporter::guardedClearConfirmed() {
+  actor.guardedClearConfirmed();
 }
 
 bool LocalFacet::busy(bool includeBackground) {

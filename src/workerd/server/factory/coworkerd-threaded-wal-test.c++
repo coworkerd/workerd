@@ -546,6 +546,12 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         KJ_REQUIRE(logWriter.position().frames == 2 && db.run("SELECT * FROM retained").isDone());
       }
       if (test == BindingCase::CLEAR || test == BindingCase::ALARM) {
+        if (test == BindingCase::CLEAR) {
+          logWriter.deleteFacet("Cold/leaf");
+          auto cancelled = logWriter.beginClear();
+          cancelled = nullptr;  // Refused locally before asking SQLite to write.
+        }
+        auto guard = logWriter.beginClear();
         db.run("BEGIN");
         db.clearInTransaction();
         SqliteMetadata metadata(db);
@@ -739,17 +745,32 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
     KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
   };
-  auto offer = request(Action::PROPOSE);
+  if (test == BindingCase::CLEAR) {
+    auto removal = request(Action::DELETE_FACET);
+    KJ_REQUIRE(removal.size() == 29 && removal[18] == 9 && removal[19] == 0 &&
+        removal.slice(20) == "Cold/leaf"_kj.asBytes());
+    answer(Action::DELETE_FACET);
+    auto refused = request(Action::BEGIN_CLEAR);
+    KJ_REQUIRE(refused.size() == 26);
+    answer(Action::BEGIN_CLEAR);
+    auto cancel = request(Action::CANCEL_CLEAR);
+    KJ_REQUIRE(cancel.slice(18) == refused.slice(18));
+  }
   if (test == BindingCase::CLEAR || test == BindingCase::ALARM) {
+    auto begin = request(Action::BEGIN_CLEAR);
+    KJ_REQUIRE(begin.size() == 26 && getLe64(begin.begin() + 18));
+    answer(Action::BEGIN_CLEAR);
+    auto offer = request(Action::PROPOSE_CLEAR);
     if (test == BindingCase::ALARM) {
-      KJ_REQUIRE(offer.size() == 63 && offer[54] == 1 && getLe64(offer.begin() + 55) == 1234);
+      KJ_REQUIRE(offer.size() == 71 && offer[54] == 1 && getLe64(offer.begin() + 55) == 1234);
     } else {
-      KJ_REQUIRE(offer.size() == 55 && !offer[54]);
+      KJ_REQUIRE(offer.size() == 63 && !offer[54]);
     }
+    KJ_REQUIRE(offer.slice(offer.size() - 8) == begin.slice(18));
     KJ_REQUIRE(getLe32(offer.begin() + 46) == point.frames + 1);
     const auto count = getLe32(offer.begin() + 50);
     KJ_REQUIRE(count > 0);
-    answer(Action::PROPOSE);
+    answer(Action::PROPOSE_CLEAR);
     auto settlement = request(Action::COMMITTED);
     KJ_REQUIRE(settlement.slice(18) == offer.slice(18, 34));
     auto frames = link.receive(MSG_FRAMES, openId);
@@ -759,6 +780,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     link.wait(kj::mv(done.promise));
     return;
   }
+  auto offer = request(Action::PROPOSE);
   // SQLite creates the main header when entering WAL mode.
   KJ_REQUIRE(offer.size() == 55 && !offer[54] && getLe64(offer.begin() + 26) == 1 &&
       getLe32(offer.begin() + 34) == 4096 &&
@@ -912,7 +934,7 @@ KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
 KJ_TEST("writer binding checkpoints a verified prefix before the first new write") {
   runBinding(BindingCase::REOPEN_IDLE);
 }
-KJ_TEST("guarded clear ships after the verified prefix without resetting its position") {
+KJ_TEST("bound facet deletion and guarded clear keep the exact name, ticket and position") {
   runBinding(BindingCase::CLEAR);
 }
 KJ_TEST("writer binding sends the alarm time before granting a replayable commit") {

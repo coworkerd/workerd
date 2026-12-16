@@ -53,6 +53,9 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
     virtual kj::Own<void> beginGuardedClear() {
       return {};
     }
+    // Only after the ordinary commit callback confirms this clear, while
+    // the same transaction still holds the subtree closed.
+    virtual void guardedClearConfirmed() {}
 
     static const Hooks DEFAULT;
 

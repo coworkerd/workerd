@@ -112,7 +112,12 @@ class DurableLogShipper {
   void afterReset(SqliteDatabase& db);
   void reportAlarm(kj::Maybe<kj::Date> scheduledTime);
   void reportActorReset(kj::StringPtr code);
-  void reportFacetDeleted(uint facet);
+
+  // Bound to this verified database until SQLite closes. The child cannot
+  // identify a durable facet by its process-local index.
+  void bindFacets(kj::Function<void(kj::StringPtr)> remove, kj::Function<kj::Own<void>()> clear);
+  void deleteFacet(kj::StringPtr name);
+  kj::Own<void> beginClear();
 
   kj::StringPtr getKey() {
     return key;
@@ -154,6 +159,8 @@ class DurableLogShipper {
   uint64_t openId = 0;
   class Positions;
   kj::Own<Positions> positions;
+  kj::Maybe<kj::Function<void(kj::StringPtr)>> removeFacet;
+  kj::Maybe<kj::Function<kj::Own<void>()>> clearSubtree;
   kj::Array<kj::byte>* deferredClose = nullptr;
 
   // The WAL generation being read: its header, how far it has been read (always a commit frame) and the running

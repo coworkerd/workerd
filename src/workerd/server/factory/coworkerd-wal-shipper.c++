@@ -166,14 +166,6 @@ DurableWalPosition readDurableWalPosition(const kj::Directory& directory, const 
 
 namespace {
 
-kj::Array<kj::byte> deletedFacetMessage(kj::StringPtr objectName, uint facetId, uint64_t openId) {
-  Writer w;
-  w.u8(MSG_DELETED);
-  w.str(kj::str(objectName, "/", facetId));
-  w.u64(monoNs());
-  return w.finish(openId);
-}
-
 kj::Array<kj::byte> alarmMessage(kj::StringPtr objectName, uint facetId,
     kj::Maybe<kj::Date> scheduledTime, uint64_t openId) {
   Writer w;
@@ -393,8 +385,21 @@ void DurableLogShipper::reportAlarm(kj::Maybe<kj::Date> scheduledTime) {
   channel.send(openId, alarmMessage(name.objectName, name.facetId, scheduledTime, openId));
 }
 
-void DurableLogShipper::reportFacetDeleted(uint facet) {
-  channel.send(openId, deletedFacetMessage(name.objectName, facet, openId));
+void DurableLogShipper::bindFacets(
+    kj::Function<void(kj::StringPtr)> remove, kj::Function<kj::Own<void>()> clear) {
+  KJ_REQUIRE(removeFacet == kj::none && clearSubtree == kj::none);
+  removeFacet = kj::mv(remove);
+  clearSubtree = kj::mv(clear);
+}
+
+void DurableLogShipper::deleteFacet(kj::StringPtr name) {
+  KJ_REQUIRE(broken == kj::none && !db->needsWalRecovery());
+  KJ_REQUIRE_NONNULL(removeFacet)(name);
+}
+
+kj::Own<void> DurableLogShipper::beginClear() {
+  KJ_REQUIRE(broken == kj::none && !db->needsWalRecovery());
+  return KJ_REQUIRE_NONNULL(clearSubtree)();
 }
 
 void DurableLogShipper::startPositions(uint64_t through,
