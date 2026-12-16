@@ -464,7 +464,7 @@ KJ_TEST("writer binding times out a silent proposal and ignores its late grant")
 }
 
 enum class BindingCase {
-  WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED
+  WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED, REFUSE_ON_ACK, REFUSE_IDLE
 };
 
 // Run the production SQLite open on its own thread. The test owns the
@@ -492,7 +492,12 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
       };
       timer.timeoutAfter(kj::SECONDS, ready()).wait(io.waitScope);
-      auto home = log.attachHome([](uint64_t, CloseReason) { KJ_FAIL_EXPECT("unexpected close"); });
+      auto drain = kj::newPromiseAndFulfiller<uint64_t>();
+      auto home = log.attachHome([&](uint64_t id, CloseReason reason) {
+        KJ_REQUIRE(test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE);
+        KJ_REQUIRE(reason == CloseReason::DRAIN);
+        drain.fulfiller->fulfill(kj::mv(id));
+      });
       auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
       if (test == BindingCase::REOPEN || test == BindingCase::REOPEN_IDLE) {
         auto previous = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
@@ -580,7 +585,27 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
         KJ_REQUIRE(exists && logWriter.position().through == through + 1);
         auto saved = logWriter.position();
         KJ_REQUIRE(saved.frames != 0);
+        if (test == BindingCase::REFUSE_ON_ACK) logWriter.onCheckpointAsked();
         logWriter.onCommit().wait(io.waitScope);
+        if (test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE) {
+          if (test == BindingCase::REFUSE_IDLE) logWriter.reportAlarm(kj::none);
+          auto closed = timer.timeoutAfter(kj::SECONDS, kj::mv(drain.promise)).wait(io.waitScope);
+          KJ_REQUIRE(closed == logWriter.getOpenId() && log.ready());
+          KJ_REQUIRE(db.needsWalRecovery());
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", logWriter.position());
+          KJ_EXPECT_THROW_MESSAGE("WAL recovery required", db.run("INSERT INTO first_write VALUES(1)"));
+
+          auto other = log.attachHome([](uint64_t, CloseReason) { KJ_FAIL_EXPECT("other closed"); });
+          auto neighbor = storage.walImage(StorageSession::NAMESPACE, StorageSession::OTHER, 0);
+          auto next = log.prepareOpen(kj::mv(neighbor.storageKey), 12, 0).wait(io.waitScope);
+          auto unrelated = next.open(storage, StorageSession::NAMESPACE,
+              {.objectName = kj::str("two"), .storageId = kj::str(StorageSession::OTHER)},
+              SqliteObserver::DEFAULT, timer, *other, 0, 1 << 20, kj::maxValue, {});
+          other->waitForOpen(unrelated.shipper->getOpenId(), timer).wait(io.waitScope);
+          unrelated.database->run("CREATE TABLE unaffected(id)");
+          unrelated.shipper->onCommit().wait(io.waitScope);
+          KJ_REQUIRE(unrelated.shipper->position().through == 1);
+        }
         if (test == BindingCase::CHECKPOINT) {
           logWriter.onCheckpointAsked();
           auto base = logWriter.position();
@@ -727,6 +752,39 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
     KJ_EXPECT(frames.slice(flag + 1, flag + 33) == published.first(32));
     KJ_EXPECT(frames.slice(flag + 33) == published.slice(32 + point.frames * stride));
     link.ack(getLe64(frames.begin() + 9));
+    if (test == BindingCase::REFUSE_ON_ACK || test == BindingCase::REFUSE_IDLE) {
+      if (test == BindingCase::REFUSE_IDLE) {
+        link.receive(MSG_ALARM, openId);
+        link.checkpoint(openId);
+      }
+      auto cursor = request(Action::RECORD);
+      KJ_REQUIRE(getLe32(cursor.begin() + 38) == 2);
+      if (test == BindingCase::REFUSE_IDLE) {
+        answer(Action::RECORD);
+        auto base = request(Action::RECORD);
+        KJ_REQUIRE(getLe32(base.begin() + 38) == 0);
+      }
+      answer(Action::RECORD, ACK_QUOTA);
+      binding = 0;
+      request(Action::SELECT);
+      KJ_EXPECT((file->readAllBytes().asPtr() == published.asPtr()));
+      answer(Action::SELECT);
+      request(Action::VERIFIED);
+      answer(Action::VERIFIED);
+      auto second = link.receive();
+      KJ_REQUIRE(second.size() >= 9 && second[0] == MSG_OPEN);
+      auto other = getLe64(second.begin() + 1);
+      KJ_REQUIRE(other != openId);
+      link.opened(other);
+      request(Action::ATTACH);
+      answer(Action::ATTACH);
+      request(Action::PROPOSE);
+      answer(Action::PROPOSE);
+      request(Action::COMMITTED);
+      auto delivery = link.receive(MSG_FRAMES, other);
+      KJ_REQUIRE(delivery.size() > 17);
+      link.ack(getLe64(delivery.begin() + 9));
+    }
     if (test == BindingCase::CHECKPOINT) {
       auto cursor = request(Action::RECORD);
       KJ_REQUIRE(cursor.size() == 58 && getLe64(cursor.begin() + 18) == openId &&
@@ -737,7 +795,7 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
           !getLe32(base.begin() + 38) && !getLe64(base.begin() + 42) &&
           !getLe64(base.begin() + 50));
       // The node has not made the zero-frame record durable yet.
-      KJ_EXPECT(file->readAllBytes().asPtr() == published.asPtr());
+      KJ_EXPECT((file->readAllBytes().asPtr() == published.asPtr()));
       answer(Action::RECORD);
       link.receive(MSG_CHECKPOINT, openId);
       KJ_EXPECT(file->stat().size == 0);
@@ -772,6 +830,12 @@ KJ_TEST("writer binding rolls back a grant received after client cancellation") 
 }
 KJ_TEST("writer binding rolls back a grant received after the SQL deadline") {
   runBinding(BindingCase::EXPIRE);
+}
+KJ_TEST("writer binding preserves a successful ACK when recording its WAL tip fails") {
+  runBinding(BindingCase::REFUSE_ON_ACK);
+}
+KJ_TEST("writer binding isolates a refused idle base record from another Home") {
+  runBinding(BindingCase::REFUSE_IDLE);
 }
 KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
   runBinding(BindingCase::CHECKPOINT);

@@ -638,7 +638,22 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
     if (status != ACK_OK) {
       kj::throwRecoverableException(KJ_EXCEPTION(FAILED, kj::str(ackRefusal(status))));
     }
-    if (found != shippers.end()) found->second.shipper->onAcked(request);
+    if (found != shippers.end()) {
+      auto& shipper = *found->second.shipper;
+      withCheckpoint(shipper, [&] { shipper.onAcked(request); });
+    }
+  }
+
+  // An ACK has already settled its write. A failed checkpoint requires
+  // reopening this database, but cannot change the ACK or end the shared
+  // notice loop for the remaining databases.
+  void withCheckpoint(DurableLogShipper& shipper, kj::FunctionParam<void()> advance) {
+    try {
+      advance();
+    } catch (const kj::Exception&) {
+      shipper.onBreak("WAL checkpoint failed"_kj);
+      requestClose(shipper.getOpenId(), ThreadedWalLog::CloseReason::DRAIN);
+    }
   }
 
   kj::Promise<void> read() {
@@ -658,9 +673,15 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
       auto& registration = found->second;
       auto& shipper = *registration.shipper;
       switch (notice.type) {
-        case MSG_SEALED: shipper.onSealed(notice.salt1, notice.salt2, notice.upToFrame); break;
+        case MSG_SEALED:
+          withCheckpoint(shipper, [&] {
+            shipper.onSealed(notice.salt1, notice.salt2, notice.upToFrame);
+          });
+          break;
         case MSG_BREAK: shipper.onBreak(notice.reason); break;
-        case MSG_CHECKPOINT_ASKED: shipper.onCheckpointAsked(); break;
+        case MSG_CHECKPOINT_ASKED:
+          withCheckpoint(shipper, [&] { shipper.onCheckpointAsked(); });
+          break;
         case MSG_CLOSE_ASKED:
           requestClose(notice.openId, ThreadedWalLog::CloseReason::DRAIN);
           break;

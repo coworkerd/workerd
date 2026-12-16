@@ -392,6 +392,11 @@ class SqliteDatabase {
   // file before interpreting the WAL. Only exclusive recovery may open
   // the clipped prefix for verification while the fence still exists.
   void enableWalFence();
+  // A failed positioned checkpoint may already have backfilled the WAL.
+  // Prevent SQLite from recycling its header before the next admission.
+  void retireWalWriter() {
+    walRecoveryRequired = true;
+  }
   bool needsWalRecovery() const {
     return walRecoveryRequired;
   }

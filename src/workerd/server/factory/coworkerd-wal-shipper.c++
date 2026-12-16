@@ -697,7 +697,10 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
     auto memoryScope = db->enterMemoryScope();
     if (positions.get() != nullptr && positions->image != kj::none) {
       auto& current = KJ_ASSERT_NONNULL(positions->image);
-      KJ_ON_SCOPE_FAILURE(onBreak("WAL checkpoint failed"_kj));
+      KJ_ON_SCOPE_FAILURE({
+        if (db->hasWalAdmission()) db->retireWalWriter();
+        onBreak("WAL checkpoint failed"_kj);
+      });
       KJ_IF_SOME(save, positions->saveWal) {
         if (ackedFrames != hookFrames) return;
         auto cursor = current.position();
