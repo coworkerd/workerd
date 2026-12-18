@@ -1882,6 +1882,10 @@ void SqliteDatabase::reset() {
   // confused at best, or lose data at worst. Let's just not allow this.
   KJ_REQUIRE(!inTransaction && savepoints.empty(), "can't reset() a database during a transaction");
 
+  KJ_IF_SOME(prepare, beforeResetCallback) {
+    prepare();
+  }
+
   auto memoryScope = enterMemoryScope();
 
   // Temporarily disable the on-write callback while resetting.

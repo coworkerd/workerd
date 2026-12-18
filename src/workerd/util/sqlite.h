@@ -560,8 +560,14 @@ class SqliteDatabase {
     friend class SqliteDatabase;
   };
 
+  // Runs after the reset checks, before invalidating cursors or closing the database.
+  // A failure here leaves the connection and its contents intact.
+  void beforeReset(kj::Function<void()> callback) {
+    beforeResetCallback = kj::mv(callback);
+  }
+
   // Registers a callback to call after a reset completes. This can be used to do basic database
-  // initialization, e.g. set WAL mode. (To get notified *before* a reset, use `ResetListener`.)
+  // initialization, e.g. set WAL mode.
   //
   // Note that the on-write callback is disabled during reset(), including while calling the
   // after-reset callback. So, queries performed by the after-reset callback will not trigger the
@@ -671,6 +677,7 @@ class SqliteDatabase {
   kj::Maybe<kj::Function<void(bool allowUnconfirmed)>> onWriteCallback;
   kj::Maybe<kj::Function<void(kj::StringPtr errorMessage, kj::Maybe<kj::Exception> maybeException)>>
       onCriticalErrorCallback;
+  kj::Maybe<kj::Function<void()>> beforeResetCallback;
   kj::Maybe<kj::Function<void(SqliteDatabase&)>> afterResetCallback;
   kj::Vector<kj::Function<void(CloseOutcome)>> afterCloseCallbacks;
   kj::Maybe<kj::String> errorContext;

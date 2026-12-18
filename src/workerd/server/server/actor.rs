@@ -786,7 +786,7 @@ impl ActorNamespaceHandle {
         self.namespace().map_or(Ok(()), |ns| ns.require_lease())
     }
 
-    pub(crate) fn database_reset(&self, file: &str) {
+    pub(crate) fn stop_descendants(&self, file: &str) {
         let Some(ns) = self.namespace() else {
             return;
         };
@@ -798,6 +798,12 @@ impl ActorNamespaceHandle {
                 container.abort_facet(&name, kj::failed!("jsg.Error: Facet was deleted."));
             }
         }
+    }
+
+    pub(crate) fn database_reset(&self, file: &str) {
+        let Some(ns) = self.namespace() else {
+            return;
+        };
         if let (Some(node), Some(unique_key)) = (ns.cluster(), ns.unique_key()) {
             node.cluster.database_reset(unique_key, file);
         }

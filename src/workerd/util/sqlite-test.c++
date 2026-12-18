@@ -983,6 +983,24 @@ KJ_TEST("DELETE with LIMIT") {
   KJ_EXPECT(q.getInt(0) == 3);
 }
 
+KJ_TEST("a failed reset preflight keeps the database and its statements usable") {
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase db(vfs, kj::Path({"parent"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  db.run("PRAGMA journal_mode=WAL; CREATE TABLE saved(v); INSERT INTO saved VALUES (42)");
+  auto stmt = db.prepare("SELECT v FROM saved");
+  auto query = stmt.run();
+  uint attempts = 0;
+  db.beforeReset([&]() {
+    KJ_REQUIRE(++attempts > 1, "descendant cleanup failed");
+  });
+  KJ_EXPECT_THROW_MESSAGE("descendant cleanup failed", db.reset());
+  KJ_EXPECT(query.getInt(0) == 42);
+  db.reset();
+  KJ_EXPECT(attempts == 2);
+  KJ_EXPECT_THROW_MESSAGE("no such table: saved", stmt.run());
+}
+
 KJ_TEST("reset database") {
   auto dir = kj::newInMemoryDirectory(kj::nullClock());
   SqliteDatabase::Vfs vfs(*dir);

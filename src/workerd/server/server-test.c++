@@ -9062,6 +9062,21 @@ KJ_TEST("Server: Durable Object facets") {
                 `
                 `      // Delete a facet name that never existed, to make sure this doesn't throw.
                 `      this.ctx.facets.delete("no-such-facet-ever");
+                `    } else if (request.url.endsWith("/seed-clear")) {
+                `      await this.ctx.storage.put("parent", 42);
+                `      let bar = this.ctx.facets.get("bar", () => ({class: this.env.NESTED}));
+                `      results.push(await bar.increment("foo", true));
+                `    } else if (request.url.endsWith("/clear")) {
+                `      try {
+                `        await this.ctx.storage.deleteAll();
+                `      } catch (e) {
+                `        results.push(e.message.includes("Descendant facets may already be deleted"));
+                `        results.push(await this.ctx.storage.get("parent"));
+                `        return new Response(results.join(" "));
+                `      }
+                `      results.push(await this.ctx.storage.get("parent") === undefined);
+                `      let bar = this.ctx.facets.get("bar", () => ({class: this.env.NESTED}));
+                `      results.push(await bar.increment("foo", true));
                 `    } else if (request.url.endsWith("/props")) {
                 `      results.push(JSON.stringify(this.ctx.props));
                 `
@@ -9183,7 +9198,7 @@ KJ_TEST("Server: Durable Object facets") {
   }
 
   // Verify the expected files exist.
-  auto nsDir = dir->openSubdir(kj::Path({"mykey"}));
+  auto nsDir = dir->openSubdir(kj::Path({"mykey"}), kj::WriteMode::MODIFY);
   KJ_EXPECT(nsDir->exists(
       kj::Path({"3652ef6221834806dc8df802d1d216e27b7d07e0a6b7adf6cfdaeec90f06459a.sqlite"})));
   KJ_EXPECT(nsDir->exists(
@@ -9235,6 +9250,33 @@ KJ_TEST("Server: Durable Object facets") {
       kj::Path({"3652ef6221834806dc8df802d1d216e27b7d07e0a6b7adf6cfdaeec90f06459a.3.sqlite"})));
   KJ_EXPECT(!nsDir->exists(
       kj::Path({"3652ef6221834806dc8df802d1d216e27b7d07e0a6b7adf6cfdaeec90f06459a.4.sqlite"})));
+
+  // A cold descendant lookup can fail before the parent is reset. A retry
+  // must remove cold and live descendants, even under an already empty root.
+  {
+    TestServer test(config);
+    test.root.symlink(kj::Path({"do-storage"_kj}), dir.path, kj::WriteMode::CREATE);
+    test.server.allowExperimental();
+    test.start();
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/seed-clear", "0");
+  }
+  {
+    TestServer test(config);
+    test.root.symlink(kj::Path({"do-storage"_kj}), dir.path, kj::WriteMode::CREATE);
+    test.server.allowExperimental();
+    test.start();
+    auto conn = test.connect("test-addr");
+    auto index = nsDir->openFile(
+        kj::Path({"3652ef6221834806dc8df802d1d216e27b7d07e0a6b7adf6cfdaeec90f06459a.facets"}),
+        kj::WriteMode::MODIFY);
+    auto entries = index->readAllBytes();
+    index->writeAll("unreadable facet index");
+    conn.httpGet200("/clear", "true 42");
+    index->writeAll(entries);
+    conn.httpGet200("/clear", "true 0");
+    conn.httpGet200("/clear", "true 0");
+  }
 
   // Test facets can have custom ctx.props.
   {
