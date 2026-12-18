@@ -159,6 +159,11 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
   // See ActorCacheInterface
 
  private:
+  DeleteAllResults deleteAllImpl(WriteOptions options,
+      SpanParent traceSpan,
+      DeleteAllOptions deleteAllOptions,
+      kj::FunctionParam<void()> onDeleteDescendants);
+
   kj::Own<SqliteDatabase> db;
   OutputGate& outputGate;
   kj::Function<kj::Promise<void>(SpanParent)> commitCallback;

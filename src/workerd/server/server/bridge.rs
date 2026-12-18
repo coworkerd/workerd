@@ -1227,6 +1227,8 @@ pub mod ffi {
         fn check_open(self: &ActorNamespaceHandle) -> Result<()>;
         /// A write SQLite made to one of the namespace's WAL files.
         fn wal_write(self: &ActorNamespaceHandle, file: &str, offset: u64, data: &[u8]);
+        /// Stop the live descendants of `file` before removing their storage.
+        fn stop_descendants(self: &ActorNamespaceHandle, file: &str);
         /// The database `file`, a root actor's or a facet's, was deleted with the facet's
         /// descendants.
         fn database_reset(self: &ActorNamespaceHandle, file: &str);

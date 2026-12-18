@@ -92,13 +92,14 @@ admission. The proposal reports the final page count. Refusing it restores
 the earlier schema and pages. A partial clear that throws synchronously
 stops the actor before it can commit or accept another write.
 
-Until the owner can delete descendants, a guarded clear refuses a busy
-or stored descendant before changing the selected database. The node
-currently excludes live facet registrations before opening a root writer.
-The Home also checks the local subtree, including unopened databases
-below an empty parent. An unused name in the local index is insufficient
-evidence of storage. A clear holds off child starts through confirmation,
-even when its caller drops the promise. No descendant files are removed.
+A guarded clear refuses a busy descendant. Without an owner, it also
+refuses a stored descendant. With an owner, the Home stops the subtree
+and requests a clear ticket before proposing the WAL write. The owner
+confirms the deletion requests and settles the descendants before
+granting the ticket. Child starts stay fenced through confirmation even
+if the caller drops its promise. A refused parent write can therefore
+leave descendants deleted. Repeating the clear also visits stored
+descendants of an empty database.
 
 The node checks RECORD against the confirmed tip and persists it before
 responding. A full backfill sends another RECORD for the same commit

@@ -507,15 +507,17 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
 
     auto db = kj::heap<SqliteDatabase>(storage->vfs, storage->getSqlitePath(rootKey, selfId),
         kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-    // The database runs in WAL mode, also after `reset()` (which `deleteAll()` uses, and which
-    // also deletes the child facets' storage; that is not transactional with the reset, as it is
-    // in production).
+    // A local reset replaces the parent file. Stop live descendants and remove even
+    // cold descendants first, so a fresh parent cannot reopen their previous data.
     db->run("PRAGMA journal_mode=WAL;");
+    db->beforeReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId]() mutable {
+      storage->actors->stop_descendants(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
+      storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
+    });
     db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                        SqliteDatabase& db) mutable {
       storage->actors->database_reset(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
       db.run("PRAGMA journal_mode=WAL;");
-      storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
     });
     kj::Function<kj::Promise<void>(SpanParent)> commit = [](SpanParent) -> kj::Promise<void> {
       return kj::READY_NOW;

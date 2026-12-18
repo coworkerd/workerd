@@ -516,6 +516,50 @@ KJ_TEST("SQLite conflict rollback forgets the alarm before the next WAL proposal
   KJ_EXPECT(node.alarmDue == 2000 && metadata.getAlarm() == first + kj::SECONDS);
 }
 
+KJ_TEST("deleteAll inside a transaction keeps the original error before descendant deletion") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool guarded: {false, true}) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    Db::Vfs vfs(*dir);
+    Node node;
+    OutputGate gate;
+    auto db = guarded ? node.open(vfs) : kj::heap<Db>(vfs, kj::Path({"data"}), CREATE);
+    db->beforeReset([] { KJ_FAIL_ASSERT("unexpected descendant deletion"); });
+    ActorSqlite actor(
+        kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> { return kj::READY_NOW; });
+    auto txn = KJ_REQUIRE_NONNULL(
+        actor.startTransaction().tryGet<kj::Own<ActorCacheInterface::Transaction>>());
+    auto error = kj::runCatchingExceptions([&] { actor.deleteAll({}, nullptr); });
+    // KJ_REQUIRE can prefix the condition before the tunneled JS error.
+    auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+    auto jsError = message.slice(KJ_REQUIRE_NONNULL(message.find("jsg."_kj)));
+    KJ_EXPECT(jsError == "jsg.Error: Cannot call deleteAll() within a transaction"_kj);
+    txn->commit();
+    gate.wait(nullptr).wait(ws);
+  }
+}
+
+KJ_TEST("deleteAll preserves chained reset reasons without exposing internal details") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  OutputGate gate;
+  auto db = kj::heap<Db>(vfs, kj::Path({"data"}), CREATE);
+  db->beforeReset([] {
+    kj::throwFatalException(KJ_EXCEPTION(
+        FAILED, "broken.inputGateBroken; broken.other; jsg-internal.Error: private failure"));
+  });
+  ActorSqlite actor(
+      kj::mv(db), gate, [](SpanParent) -> kj::Promise<void> { return kj::READY_NOW; });
+  auto error = kj::runCatchingExceptions([&] { actor.deleteAll({}, nullptr); });
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription() ==
+      "broken.inputGateBroken; broken.other; jsg.Error: deleteAll() failed. "
+      "Descendant facets may already be deleted."_kj);
+  gate.wait(nullptr).wait(ws);
+}
+
 KJ_TEST("guarded deleteAll refuses a synchronous savepoint before taking the hold") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
@@ -538,7 +582,9 @@ KJ_TEST("guarded deleteAll refuses a synchronous savepoint before taking the hol
     }, tree);
     actor.put(kj::str("kept"), kj::heapArray("one"_kj.asBytes()), {}, nullptr);
     connection.run("SAVEPOINT _cf_sync_savepoint");
-    KJ_EXPECT_THROW_MESSAGE("Cannot call deleteAll() within a transaction", actor.deleteAll({}, nullptr));
+    auto error = kj::runCatchingExceptions([&] { actor.deleteAll({}, nullptr); });
+    KJ_EXPECT(KJ_REQUIRE_NONNULL(error).getDescription().endsWith(
+        "jsg.Error: Cannot call deleteAll() within a transaction"_kj));
     KJ_EXPECT(!tree.attempts && !gate.isBroken());
     connection.run("RELEASE _cf_sync_savepoint");
     gate.wait(nullptr).wait(ws);
@@ -708,7 +754,7 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
     return kj::mv(reply.promise);
   }, tree);
   auto before = node.published;
-  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT_THROW_MESSAGE("Descendant facets may already be deleted", actor.deleteAll({}, nullptr));
   KJ_EXPECT(!actor.isCommitScheduled() && !tree.holds && !gate.isBroken());
   KJ_EXPECT(connection.run("SELECT v FROM retained").getInt(0) == 42);
   KJ_EXPECT(node.published == before);
@@ -724,7 +770,7 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
   confirmation.wait(ws);
   KJ_EXPECT(!tree.holds && tree.confirmations == 1);
   tree.stored = true;
-  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT_THROW_MESSAGE("Descendant facets may already be deleted", actor.deleteAll({}, nullptr));
   KJ_EXPECT(node.published == before + 1);
 }
 
@@ -917,7 +963,10 @@ KJ_TEST("guarded deleteAll refusal leaves the original database and no replicati
     node.action = Node::REFUSE;
     auto result = actor.deleteAll({}, nullptr);
     KJ_REQUIRE(tree.closed);
-    KJ_EXPECT_THROW_MESSAGE("pending bytes", KJ_REQUIRE_NONNULL(result.backpressure).wait(ws));
+    auto error = kj::runCatchingExceptions([&] { KJ_REQUIRE_NONNULL(result.backpressure).wait(ws); });
+    auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+    KJ_EXPECT(message.contains("Descendant facets may already be deleted"_kj));
+    KJ_EXPECT(!message.contains("pending bytes"_kj));
     KJ_EXPECT(!tree.closed);
     KJ_EXPECT_THROW_MESSAGE("pending bytes", gate.wait(nullptr).wait(ws));
     KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);

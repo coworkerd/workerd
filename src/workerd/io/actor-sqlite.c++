@@ -924,8 +924,44 @@ kj::OneOf<kj::Own<ActorCacheInterface::Transaction>, kj::Promise<void>> ActorSql
   }
 }
 
+// A failed parent write cannot roll back deletion of a different database.
+// Preserve public errors and keep internal diagnostics out of the JS message.
+static void describeClearFailure(kj::Exception& e) {
+  constexpr auto warning = "Descendant facets may already be deleted."_kj;
+  auto info = jsg::tunneledErrorType(e.getDescription());
+  if (!info.isInternal) {
+    e.setDescription(kj::str(e.getDescription(), " ", warning));
+  } else {
+    auto original = e.getDescription();
+    // Keep the complete chain of reset reasons. The parser strips both that chain
+    // and any jsg-internal. tag from the message it returns.
+    size_t prefixSize = 0;
+    if (info.isDurableObjectReset) {
+      prefixSize = original.size() - info.message.size();
+      if (info.isJsgError) prefixSize -= "jsg-internal."_kj.size();
+    }
+    e.wrapContext(__FILE__, __LINE__, kj::str(original));
+    e.setDescription(
+        kj::str(original.slice(0, prefixSize), "jsg.Error: deleteAll() failed. ", warning));
+  }
+}
+
 ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
     WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
+  bool mayHaveDeleted = false;
+  try {
+    return deleteAllImpl(
+        options, kj::mv(traceSpan), deleteAllOptions, [&] { mayHaveDeleted = true; });
+  } catch (kj::Exception& e) {
+    if (mayHaveDeleted) describeClearFailure(e);
+    throw;
+  }
+}
+
+ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAllImpl(WriteOptions options,
+    SpanParent traceSpan,
+    DeleteAllOptions deleteAllOptions,
+    kj::FunctionParam<void()> onDeleteDescendants) {
   requireNotBroken();
   db->requireObjectSqlTransaction();
   disableAllowUnconfirmed(options, "deleteAll is not supported");
@@ -970,10 +1006,12 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   kj::Own<void> hold;
   // A second clear in this implicit transaction has the same write and
   // the same hold. Never ask the owner for a second ticket for it.
-  if (guarded &&
-      (!currentTxn.is<ImplicitTxn*>() ||
-          currentTxn.get<ImplicitTxn*>()->clearGuard.get() == nullptr)) {
-    hold = hooks.beginGuardedClear();
+  if (guarded) {
+    onDeleteDescendants();
+    if (!currentTxn.is<ImplicitTxn*>() ||
+        currentTxn.get<ImplicitTxn*>()->clearGuard.get() == nullptr) {
+      hold = hooks.beginGuardedClear();
+    }
   }
 
   // A refused preflight must leave an earlier implicit write intact.
@@ -982,7 +1020,10 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   if (guarded) {
     onWrite(false);
     if (hold.get() != nullptr) currentTxn.get<ImplicitTxn*>()->clearGuard = kj::mv(hold);
-    confirmed = lastCommit.addBranch();
+    confirmed = lastCommit.addBranch().catch_([](kj::Exception&& e) -> kj::Promise<void> {
+      describeClearFailure(e);
+      return kj::mv(e);
+    });
   } else if (!deleteAllCommitScheduled) {
     // Make sure a commit callback is queued for the deleteAll().
     commitTasks.add(outputGate.lockWhile(
@@ -1017,7 +1058,7 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   KJ_ON_SCOPE_FAILURE({
     if (guarded) shutdown(kj::none);
   });
-  uint count = kv.deleteAll();
+  uint count = kv.deleteAll(onDeleteDescendants);
 
   // Reset alarm state, if necessary.  If no alarm is set, OK to just leave metadata table
   // uninitialized.

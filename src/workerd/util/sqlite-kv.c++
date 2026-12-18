@@ -196,7 +196,7 @@ void SqliteKv::clearExternalsIfPresent(KeyPtr key, SqliteQueryId queryId) {
   stmts.stmtDeleteExternals.run({.allowUnconfirmed = true, .queryId = queryId}, key);
 }
 
-uint SqliteKv::deleteAll() {
+uint SqliteKv::deleteAll(kj::FunctionParam<void()> onPrepareReset) {
   // TODO(perf): Consider introducing a compatibility flag that causes deleteAll() to always return
   //   1. Apps almost certainly don't care about the return value but historically we returned the
   //   count of keys deleted, so now we're stuck counting the table size for no good reason.
@@ -209,7 +209,7 @@ uint SqliteKv::deleteAll() {
   if (db.hasWalAdmission()) {
     db.clearInTransaction();
   } else {
-    db.reset();
+    db.reset(onPrepareReset);
   }
   return count;
 }
