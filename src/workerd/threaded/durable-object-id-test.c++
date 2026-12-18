@@ -15,6 +15,19 @@ namespace {
 
 constexpr auto SPACE = "0000000000000000000000000000000000000000000000000000000000000000"_kj;
 
+KJ_TEST("alarm name lookup accepts a string root and only follows a global root ID") {
+  using Id = kj::OneOf<kj::Own<ActorIdFactory::ActorId>, kj::String>;
+  Id local(kj::str("retired"));
+  KJ_EXPECT(alarmRootId(local, 0) == kj::none);
+  KJ_EXPECT(alarmRootId(local, 1) == kj::none);
+  Id global(ObjectIdFactory(SPACE).idFromName(kj::str("room")));
+  KJ_EXPECT(alarmRootId(global, 1) == kj::none);
+  auto& borrowed = KJ_REQUIRE_NONNULL(alarmRootId(global, 0));
+  Id owned(kj::mv(global));
+  KJ_EXPECT(&borrowed == &KJ_REQUIRE_NONNULL(alarmRootId(owned, 0)));
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(borrowed.getName()) == "room"_kj);
+}
+
 KJ_TEST("a named load keeps the routed ID and its clone retains the name") {
   ObjectIdFactory factory(SPACE);
   auto caller = factory.idFromName(kj::str("room"));
