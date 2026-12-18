@@ -487,6 +487,42 @@ KJ_TEST("WAL admission carries only the surviving alarm setter for each commit")
   KJ_EXPECT(facet.requests == 0);
 }
 
+KJ_TEST("an alarm and its optional instance name commit and roll back together") {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  auto db = node.open(vfs);
+  SqliteMetadata metadata(*db);
+  auto one = kj::UNIX_EPOCH + kj::SECONDS;
+  auto two = one + kj::SECONDS;
+
+  // A pre-upgrade alarm may acquire its name even when the time stays the same.
+  metadata.setAlarm(one, false);
+  KJ_EXPECT(metadata.getAlarmName() == kj::none);
+  auto before = node.published;
+  KJ_EXPECT(metadata.setAlarm(one, false, ""_kj));
+  KJ_EXPECT(node.published == before + 1 && node.alarmDue == 1000);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(metadata.getAlarmName()).size() == 0);
+  KJ_EXPECT(!metadata.setAlarm(one, false, ""_kj));
+  KJ_EXPECT(metadata.setAlarm(two, false));
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(metadata.getAlarmName()).size() == 0);
+
+  db->run("BEGIN");
+  metadata.setAlarm(one, false, "room"_kj);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(metadata.getAlarmName()) == "room"_kj);
+  db->run("ROLLBACK");
+  KJ_EXPECT(metadata.getAlarm() == two);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(metadata.getAlarmName()).size() == 0);
+
+  metadata.setAlarm(kj::none, false);
+  metadata.setAlarm(one, false);
+  KJ_EXPECT(metadata.getAlarmName() == kj::none);
+  node.action = Node::REFUSE;
+  KJ_EXPECT_THROW_MESSAGE("pending bytes", metadata.setAlarm(two, false, "refused"_kj));
+  KJ_EXPECT(metadata.getAlarm() == one);
+  KJ_EXPECT(metadata.getAlarmName() == kj::none);
+}
+
 KJ_TEST("SQLite conflict rollback forgets the alarm before the next WAL proposal") {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   Db::Vfs vfs(*dir);
@@ -662,6 +698,8 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
     Node node;
     struct Scheduler final: ActorSqlite::Hooks {
       kj::Maybe<kj::Date> confirmed;
+      kj::Maybe<kj::StringPtr> name = "room"_kj;
+      kj::Maybe<kj::StringPtr> getActorName() const override { return name; }
       bool hasConfirmedAlarmScheduler() const override { return true; }
       void alarmConfirmed(kj::Maybe<kj::Date> value) override { confirmed = value; }
     } scheduler;
@@ -697,6 +735,8 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
       auto statement = connection.prepare("SELECT id FROM child");
       auto cursor = statement.run();
       KJ_REQUIRE(cursor.getInt(0) == 1);
+      // A clear must preserve the existing alarm name even without a name from the caller.
+      scheduler.name = kj::none;
       auto cleared = actor.deleteAll({}, nullptr, {.deleteAlarm = removeAlarm});
       KJ_EXPECT_THROW_MESSAGE("query canceled", cursor.nextRow());
       KJ_EXPECT_THROW_MESSAGE("no such table", statement.run());
@@ -721,6 +761,12 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
         "name NOT GLOB 'sqlite_*' AND name != '_cf_METADATA'").getInt(0) == 0);
     SqliteMetadata metadata(*reopened);
     KJ_EXPECT(metadata.getAlarm() == (removeAlarm ? kj::Maybe<kj::Date>() : alarm));
+    if (removeAlarm) {
+      metadata.setAlarm(alarm, false);
+      KJ_EXPECT(metadata.getAlarmName() == kj::none);
+    } else {
+      KJ_EXPECT(KJ_REQUIRE_NONNULL(metadata.getAlarmName()) == "room"_kj);
+    }
   }
 }
 

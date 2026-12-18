@@ -46,6 +46,10 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
       return false;
     }
     virtual void alarmConfirmed(kj::Maybe<kj::Date>) {}
+    // The ID that loaded this instance supplies the name for new alarms.
+    virtual kj::Maybe<kj::StringPtr> getActorName() const {
+      return kj::none;
+    }
 
     // Refuse synchronously before touching the schema, or keep the subtree
     // closed through confirmation. The transaction owns the hold even if
