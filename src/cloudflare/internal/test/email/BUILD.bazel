@@ -1,0 +1,6 @@
+load("//:build/wd_test.bzl", "wd_test")
+
+wd_test(
+    src = "email-api-test.wd-test",
+    data = ["email-api-test.js"],
+)
