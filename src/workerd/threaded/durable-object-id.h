@@ -12,8 +12,21 @@
 #include <openssl/sha.h>
 
 #include <kj/encoding.h>
+#include <kj/one-of.h>
 
 namespace workerd::threaded {
+
+// Worker::Actor::Id may also hold a local string, including on a root.
+// Only a global root ID can supply an instance name to the alarm reporter.
+inline kj::Maybe<const ActorIdFactory::ActorId &> alarmRootId(
+    const kj::OneOf<kj::Own<ActorIdFactory::ActorId>, kj::String> &id, uint facet) {
+  if (facet == 0) {
+    KJ_IF_SOME(global, id.tryGet<kj::Own<ActorIdFactory::ActorId>>()) {
+      return *global;
+    }
+  }
+  return kj::none;
+}
 
 // Coworkerd's persisted namespace IDs use SHA-256(namespace bytes || "name" ||
 // UTF-8 name). Changing this factory would select different durable data.

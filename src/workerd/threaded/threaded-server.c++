@@ -11035,8 +11035,7 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
   auto observer = kj::refcounted<DurableActorObserver>(tree, facet);
   auto *borrowedObserver = observer.get();
   if (reservation) observer = kj::mv(observer).attachToThisReference(std::move(reservation));
-  kj::Maybe<const ActorIdFactory::ActorId&> rootId;
-  if (facet == 0) rootId = *id.get<kj::Own<ActorIdFactory::ActorId>>();
+  auto rootId = threaded::alarmRootId(id, facet);
   auto makeCache = [tree, facet, parentFacet, rootId, name = kj::str(facetName),
                        prepared = kj::mv(prepared), borrowedHooks, platformDatabase,
                        sqlWalFrameLimitBytes](const ActorCache::SharedLru &, OutputGate &gate,
