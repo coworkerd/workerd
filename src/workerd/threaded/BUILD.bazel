@@ -81,6 +81,7 @@ kj_test(
         ":protocol_capnp",
         "//src/workerd/util:sqlite",
         "@capnp-cpp//src/capnp",
+        "@capnp-cpp//src/capnp:capnp-rpc",
     ],
 )
 
