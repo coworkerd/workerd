@@ -7,6 +7,7 @@
 #include <workerd/io/actor-id.h>
 #include <workerd/jsg/exception.h>
 #include <workerd/util/entropy.h>
+#include <workerd/util/sentry.h>
 
 #include <openssl/sha.h>
 
@@ -33,7 +34,11 @@ class ObjectIdFactory final: public ActorIdFactory {
       KJ_IF_SOME(value, supplied) {
         if (value.size() > MAX_NAME_BYTES) return;
         auto derived = ObjectIdFactory(space).idFromName(kj::str(value));
-        KJ_REQUIRE(equals(*derived), "Durable Object name does not match its routed ID");
+        if (!equals(*derived)) {
+          // A stale label must not prevent alarm delivery or interrupt socket adoption.
+          LOG_WARNING_ONCE("Ignoring a Durable Object name that does not match the routed ID");
+          return;
+        }
         name = kj::str(value);
       }
     }
