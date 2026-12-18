@@ -688,6 +688,58 @@ KJ_TEST("a guarded main clear cannot erase a deferred violation in temp") {
   KJ_REQUIRE(run("ROLLBACK") == SQLITE_OK);
 }
 
+KJ_TEST("a cold alarm keeps its name across an unnamed reschedule and a retry until success") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  Db::Vfs vfs(*dir);
+  Node node;
+  struct Scheduler final: ActorSqlite::Hooks {
+    kj::Maybe<kj::StringPtr> name;
+    kj::Maybe<kj::StringPtr> getActorName() const override { return name; }
+    bool hasConfirmedAlarmScheduler() const override { return true; }
+    void alarmConfirmed(kj::Maybe<kj::Date>) override {}
+  } scheduler;
+  auto confirm = [](SpanParent) -> kj::Promise<void> { return kj::READY_NOW; };
+  auto first = kj::UNIX_EPOCH + kj::SECONDS;
+  auto due = first + kj::SECONDS;
+  auto name = "a\0b"_kj;
+  {
+    scheduler.name = name;
+    OutputGate gate;
+    ActorSqlite actor(node.open(vfs), gate, confirm, scheduler);
+    actor.setAlarm(first, {}, nullptr);
+    gate.wait(nullptr).wait(ws);
+  }
+  {
+    scheduler.name = kj::none;
+    OutputGate gate;
+    ActorSqlite actor(node.open(vfs), gate, confirm, scheduler);
+    actor.setAlarm(due, {}, nullptr);
+    gate.wait(nullptr).wait(ws);
+  }
+  for (bool retry: {true, false}) {
+    OutputGate gate;
+    ActorSqlite actor(node.open(vfs), gate, confirm, scheduler);
+    auto stored = KJ_REQUIRE_NONNULL(actor.getStoredAlarmName());
+    KJ_REQUIRE(stored == name);
+    scheduler.name = stored.asPtr();
+    {
+      auto armed = actor.armAlarmHandler(due, nullptr, due);
+      KJ_REQUIRE(armed.is<ActorSqlite::RunAlarmHandler>());
+      if (retry) actor.cancelDeferredAlarmDeletion();
+    }
+    gate.wait(nullptr).wait(ws);
+    scheduler.name = kj::none;
+  }
+  // Scheduling again without a name must not recover the completed alarm's name.
+  auto reopened = node.open(vfs);
+  SqliteMetadata metadata(*reopened);
+  KJ_EXPECT(metadata.getAlarm() == kj::none);
+  metadata.setAlarm(due, false);
+  KJ_EXPECT(metadata.getAlarmName() == kj::none);
+}
+
 KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested alarm state") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
