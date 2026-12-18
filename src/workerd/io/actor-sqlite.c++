@@ -887,7 +887,7 @@ kj::Maybe<kj::Promise<void>> ActorSqlite::setAlarm(
   // Only increment version counter if the alarm value actually changed. This is important because
   // if the value didn't change, no SQLite write occurs, so no implicit transaction is started,
   // and we don't want to invalidate in-flight commits without a replacement commit.
-  if (metadata.setAlarm(newAlarmTime, options.allowUnconfirmed)) {
+  if (metadata.setAlarm(newAlarmTime, options.allowUnconfirmed, hooks.getActorName())) {
     ++alarmVersion;
     if (debugAlarmSync) {
       KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: setAlarm called", logDate(newAlarmTime), alarmVersion);
@@ -969,6 +969,9 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAllImpl(WriteOptions op
   // kv.deleteAll() clears the database, so we need to save and possibly restore alarm state in
   // the metadata table to maintain behavior from before the deleteAllDeletesAlarm compat flag.
   auto localAlarmState = metadata.getAlarm();
+  // Restore the name stored with the alarm, even if this instance was loaded by string.
+  kj::Maybe<kj::String> savedName;
+  if (!deleteAllOptions.deleteAlarm) savedName = metadata.getAlarmName();
 
   // A guarded clear is an ordinary confirmed write. Keep any earlier implicit
   // writes in that transaction, so two clears in one turn cannot roll back
@@ -1076,7 +1079,8 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAllImpl(WriteOptions op
       // event of a failure here, between deleteAll() and setAlarm(), we could theoretically lose the
       // current alarm state when running under workerd.  Not sure if there's a practical way to avoid
       // this.
-      if (metadata.setAlarm(localAlarmState, options.allowUnconfirmed)) {
+      if (metadata.setAlarm(localAlarmState, options.allowUnconfirmed,
+              savedName.map([](auto& name) { return name.asPtr(); }))) {
         ++alarmVersion;
         if (debugAlarmSync) {
           KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: deleteAll restored alarm",

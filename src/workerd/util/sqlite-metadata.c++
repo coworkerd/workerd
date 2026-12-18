@@ -20,13 +20,25 @@ kj::Maybe<kj::Date> SqliteMetadata::getAlarm() {
   return KJ_ASSERT_NONNULL(cacheState).alarmTime;
 }
 
-bool SqliteMetadata::setAlarm(kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed) {
+kj::Maybe<kj::String> SqliteMetadata::getAlarmName() {
+  if (getAlarm() == kj::none) return kj::none;
+  auto query = db.run("SELECT value FROM _cf_METADATA WHERE key = ?", ALARM_NAME_KEY);
+  if (query.isDone() || query.isNull(0)) return kj::none;
+  return kj::str(query.getCheckedText(0));
+}
+
+bool SqliteMetadata::setAlarm(
+    kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed, kj::Maybe<kj::StringPtr> name) {
+  if (currentTime == kj::none) name = kj::none;
   KJ_IF_SOME(c, cacheState) {
     if (c.alarmTime == currentTime) {
-      return false;
+      if (name == kj::none) return false;
+      KJ_IF_SOME(previous, getAlarmName()) {
+        if (previous == KJ_ASSERT_NONNULL(name)) return false;
+      }
     }
   }
-  setAlarmUncached(currentTime, allowUnconfirmed);
+  setAlarmUncached(currentTime, allowUnconfirmed, name);
   db.onRollback([this, oldCacheState = cacheState]() { cacheState = oldCacheState; });
   cacheState = Cache{.alarmTime = currentTime};
   return true;
@@ -45,15 +57,21 @@ kj::Maybe<kj::Date> SqliteMetadata::getAlarmUncached() {
   }
 }
 
-void SqliteMetadata::setAlarmUncached(kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed) {
+void SqliteMetadata::setAlarmUncached(
+    kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed, kj::Maybe<kj::StringPtr> name) {
   db.requireAlarmRoot();
-  // Table creation can have its own commit. Only tag the metadata row.
+  // Table creation can have its own commit. Only tag the alarm write.
   auto& statement = ensureInitialized(allowUnconfirmed).stmtSetAlarm;
   db.writeAlarm(currentTime, [&] {
     KJ_IF_SOME(t, currentTime) {
-      statement.run({.allowUnconfirmed = allowUnconfirmed}, (t - kj::UNIX_EPOCH) / kj::NANOSECONDS);
+      auto nanos = (t - kj::UNIX_EPOCH) / kj::NANOSECONDS;
+      KJ_IF_SOME(value, name) {
+        statement.run({.allowUnconfirmed = allowUnconfirmed}, nanos, ALARM_NAME_KEY, value);
+      } else {
+        statement.run({.allowUnconfirmed = allowUnconfirmed}, nanos, ALARM_NAME_KEY, nullptr);
+      }
     } else {
-      statement.run({.allowUnconfirmed = allowUnconfirmed}, nullptr);
+      statement.run({.allowUnconfirmed = allowUnconfirmed}, nullptr, ALARM_NAME_KEY, nullptr);
     }
   });
 }

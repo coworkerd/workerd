@@ -71,6 +71,7 @@ struct ThreadedSocketPropChannel {
   hasObject @1 :Bool;
   objectId @2 :Text;
   props @3 :Props;
+  actorName @4 :Text;
 }
 
 struct ThreadedSocketOpen @0x807618c69c531b73 {
@@ -87,10 +88,10 @@ interface ThreadedSocketControl @0xdc432f018090bcc4 {
   send @0 (authority :ThreadedSocketAuthority, frame :ThreadedSocketFrame) -> () $Cxx.allowCancellation;
   setAutoResponse @1 (authority :ThreadedSocketAuthority, enabled :Bool, request :Text, response :Text) -> (accepted :Bool);
   park @2 (open :ThreadedSocketOpen, sockets :List(ThreadedSocketSnapshot), attempt :UInt64,
-      facets :List(ThreadedSocketFacet))
+      facets :List(ThreadedSocketFacet), rootName :Text)
       -> (accepted :Bool) $Cxx.allowCancellation;
   adopt @3 (open :ThreadedSocketOpen, attempt :UInt64, resolveOnly :Bool)
-      -> (sockets :List(ThreadedSocketSnapshot), accepted :Bool, facets :List(ThreadedSocketFacet))
+      -> (sockets :List(ThreadedSocketSnapshot), accepted :Bool, facets :List(ThreadedSocketFacet), rootName :Text)
       $Cxx.allowCancellation;
   resolvePark @4 (open :ThreadedSocketOpen, attempt :UInt64) -> (accepted :Bool);
   closeAborted @5 (open :ThreadedSocketOpen, socketIds :List(Text)) -> () $Cxx.allowCancellation;

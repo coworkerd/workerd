@@ -46,6 +46,10 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
       return false;
     }
     virtual void alarmConfirmed(kj::Maybe<kj::Date>) {}
+    // The ID that loaded this instance supplies the name for new alarms.
+    virtual kj::Maybe<kj::StringPtr> getActorName() const {
+      return kj::none;
+    }
 
     // Refuse synchronously before touching the schema, or keep the subtree
     // closed through confirmation. The transaction owns the hold even if
@@ -152,6 +156,11 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
   kj::Maybe<kj::Date> confirmedAlarmTime() const {
     requireNotBroken();
     return lastConfirmedAlarmDbState;
+  }
+  // Called on a newly opened root before delivering its first alarm.
+  kj::Maybe<kj::String> getStoredAlarmName() {
+    requireNotBroken();
+    return metadata.getAlarmName();
   }
   kj::Maybe<kj::Promise<void>> onNoPendingFlush(SpanParent parentSpan) override;
   kj::Promise<kj::String> getCurrentBookmark(SpanParent parentSpan) override;

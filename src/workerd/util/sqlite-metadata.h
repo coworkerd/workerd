@@ -25,9 +25,14 @@ class SqliteMetadata final: private SqliteDatabase::ResetListener {
   // Return currently set alarm time, or none.
   kj::Maybe<kj::Date> getAlarm();
 
-  // Sets current alarm time, or none. Returns true if the value changed, false if it was already
-  // set to the same value.
-  bool setAlarm(kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed);
+  // An empty name is distinct from an alarm scheduled without a name.
+  kj::Maybe<kj::String> getAlarmName();
+
+  // An unnamed reschedule keeps the previous name. Clearing the time clears both values.
+  // Returns true if either value changed, including adding a name at the same time.
+  bool setAlarm(kj::Maybe<kj::Date> currentTime,
+      bool allowUnconfirmed,
+      kj::Maybe<kj::StringPtr> name = kj::none);
 
   // Return the current local development bookmark, or none if no bookmark has been set.
   kj::Maybe<uint64_t> getLocalDevelopmentBookmark();
@@ -36,6 +41,9 @@ class SqliteMetadata final: private SqliteDatabase::ResetListener {
   void setLocalDevelopmentBookmark(uint64_t);
 
  private:
+  // Coworkerd reserves this key away from the small sequential keys allocated by upstream.
+  static constexpr int64_t ALARM_NAME_KEY = 0x434f5701;
+
   struct Uninitialized {};
   struct Initialized {
     SqliteDatabase& db;
@@ -43,9 +51,13 @@ class SqliteMetadata final: private SqliteDatabase::ResetListener {
     SqliteDatabase::Statement stmtGetAlarm = db.prepare(R"(
       SELECT value FROM _cf_METADATA WHERE key = 1
     )");
+    // A single statement also keeps the pair atomic for autocommit callers. Skip the
+    // name row on an unnamed reschedule. A clear writes NULL to both keys.
     SqliteDatabase::Statement stmtSetAlarm = db.prepare(R"(
-      INSERT INTO _cf_METADATA VALUES(1, ?)
-        ON CONFLICT DO UPDATE SET value = excluded.value;
+      INSERT INTO _cf_METADATA(key, value)
+        SELECT 1, ?1
+        UNION ALL SELECT ?2, ?3 WHERE ?3 IS NOT NULL OR ?1 IS NULL
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     )");
 
     SqliteDatabase::Statement stmtGetLocalDevelopmentBookmark = db.prepare(R"(
@@ -68,7 +80,8 @@ class SqliteMetadata final: private SqliteDatabase::ResetListener {
   kj::Maybe<Cache> cacheState;
 
   kj::Maybe<kj::Date> getAlarmUncached();
-  void setAlarmUncached(kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed);
+  void setAlarmUncached(
+      kj::Maybe<kj::Date> currentTime, bool allowUnconfirmed, kj::Maybe<kj::StringPtr> name);
 
   Initialized& ensureInitialized(bool allowUnconfirmed);
   // Make sure the metadata table is created and prepared statements are ready. Not called until the

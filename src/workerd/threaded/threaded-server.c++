@@ -5,6 +5,7 @@
 #include "fatal-attribution.h"
 #include "execution-deadline.h"
 #include "durable-reply.h"
+#include "durable-object-id.h"
 #include "protocol.h"
 #include "session-read-boundary.h"
 
@@ -2968,6 +2969,8 @@ struct ThreadState {
   size_t durableReopenWaiters = 0;
   struct DurableRoot {
     kj::Own<Worker::Actor> actor;
+    // Owned by actor. Adoption finishes before the first event constructs the JS instance.
+    threaded::ObjectIdFactory::Id* instanceId = nullptr;
     std::shared_ptr<DurableTreeContext> tree;
     DurableActorHooks *hooks;
     std::shared_ptr<server::DurableIdleLifecycle> idle;
@@ -3491,79 +3494,7 @@ std::string decode64(kj::StringPtr input) {
   return value;
 }
 
-// Coworkerd's persisted namespace IDs use SHA-256(namespace bytes || "name" ||
-// UTF-8 name). Changing this factory would select different durable data.
-class ObjectIdFactory final: public ActorIdFactory {
- public:
-  struct Id final: ActorId {
-    Id(kj::String space, kj::String id, kj::Maybe<kj::String> name)
-        : space(kj::mv(space)),
-          id(kj::mv(id)),
-          name(kj::mv(name)) {}
-    kj::String space, id;
-    kj::Maybe<kj::String> name;
-    kj::String toString() const override {
-      return kj::str(id);
-    }
-    kj::Maybe<kj::StringPtr> getName() const override {
-      return name;
-    }
-    kj::Maybe<kj::StringPtr> getJurisdiction() const override {
-      return kj::none;
-    }
-    bool equals(const ActorId &other) const override {
-      auto &value = kj::downcast<const Id>(other);
-      return id == value.id;
-    }
-    kj::Own<ActorId> clone() const override {
-      return kj::heap<Id>(
-          kj::str(space), kj::str(id), name.map([](auto &value) { return kj::str(value); }));
-    }
-  };
-  explicit ObjectIdFactory(kj::StringPtr space): space(kj::str(space)) {}
-  kj::String space;
-  void requireAvailable() {
-    JSG_REQUIRE(space.size() == 64, Error,
-        "DO_NAMESPACE_UNAVAILABLE: the Durable Object namespace cannot "
-        "be used");
-  }
-  kj::Own<ActorId> newUniqueId(kj::Maybe<kj::StringPtr> jurisdiction) override {
-    requireAvailable();
-    JSG_REQUIRE(
-        jurisdiction == kj::none, TypeError, "Durable Object jurisdictions are not supported");
-    kj::byte bytes[32];
-    getEntropy(bytes);
-    return kj::heap<Id>(kj::str(space), kj::encodeHex(kj::arrayPtr(bytes)), kj::none);
-  }
-  kj::Own<ActorId> idFromName(kj::String name) override {
-    requireAvailable();
-    auto prefix = kj::decodeHex(space);
-    KJ_REQUIRE(!prefix.hadErrors && prefix.size() == 32);
-    auto bytes = kj::heapArray<kj::byte>(32 + 4 + name.size());
-    memcpy(bytes.begin(), prefix.begin(), 32);
-    memcpy(bytes.begin() + 32, "name", 4);
-    memcpy(bytes.begin() + 36, name.begin(), name.size());
-    return kj::heap<Id>(kj::str(space), kj::str(digest(bytes).c_str()), kj::mv(name));
-  }
-  kj::Own<ActorId> idFromString(kj::String id) override {
-    requireAvailable();
-    bool valid = id.size() == 64;
-    for (char c: id) valid = valid && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
-    JSG_REQUIRE(valid, TypeError, "Invalid Durable Object ID: 64 lowercase hexadecimal digits");
-    return kj::heap<Id>(kj::str(space), kj::mv(id), kj::none);
-  }
-  bool matchesJurisdiction(const ActorId &) override {
-    return true;
-  }
-  kj::Own<ActorIdFactory> cloneWithJurisdiction(kj::Maybe<kj::StringPtr> jurisdiction) override {
-    JSG_REQUIRE(
-        jurisdiction == kj::none, TypeError, "Durable Object jurisdictions are not supported");
-    return kj::heap<ObjectIdFactory>(space);
-  }
-  kj::Maybe<kj::Own<ActorIdFactory>> cloneForSnapshot() const override {
-    return kj::heap<ObjectIdFactory>(space);
-  }
-};
+using threaded::ObjectIdFactory;
 
 struct ThreadedServer;
 using BudgetLifetime = std::shared_ptr<void>;
@@ -8794,7 +8725,8 @@ class DurableNodeSockets final {
   }
 
   kj::Promise<SocketParkResult> park(
-      kj::Array<DurableSocketSnapshot> sockets, DurableFacetStarts::Reader facets) {
+      kj::Array<DurableSocketSnapshot> sockets, DurableFacetStarts::Reader facets,
+      kj::Maybe<kj::String> rootName) {
     if (sockets.size() == 0) co_return SocketParkResult::PARKED;
     co_await ready();
     const auto parkAttempt = ++lastParkAttempt;
@@ -8802,6 +8734,7 @@ class DurableNodeSockets final {
     writeOpen(call.initOpen());
     call.setAttempt(parkAttempt);
     call.setFacets(facets);
+    KJ_IF_SOME(name, rootName) { call.setRootName(name); }
     auto entries = call.initSockets(sockets.size());
     for (auto index: kj::indices(sockets)) {
       auto entry = entries[index];
@@ -9402,7 +9335,8 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     KJ_FAIL_REQUIRE("DO_NAMESPACE_UNAVAILABLE: the Durable Object namespace "
                     "cannot be used");
   }
-  kj::String objectEnvelope(uint channel, kj::StringPtr objectId) {
+  kj::String objectEnvelope(uint channel, kj::StringPtr objectId,
+      kj::Maybe<kj::StringPtr> actorName = kj::none) {
     auto route = objectRoute(channel);
     KJ_REQUIRE(route.space.size() != 0,
         "jsg.Error: DO_NAMESPACE_UNAVAILABLE: the Durable Object "
@@ -9416,7 +9350,11 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto target = field(input(), "durableObject");
     const auto callerNamespace = target.isObject() ? text(target, "namespaceId") : kj::str("");
     const auto callerObject = target.isObject() ? text(target, "objectId") : kj::str("");
-    auto object = kj::str("{\"namespaceId\":", quoted(route.space),
+    kj::String nameField;
+    KJ_IF_SOME(name, actorName) {
+      nameField = kj::str(",\"actorName\":", quoted(name));
+    }
+    auto object = kj::str("{\"namespaceId\":", quoted(route.space), nameField,
         ",\"className\":", quoted(route.className), ",\"objectId\":", quoted(objectId),
         ",\"callerNamespaceId\":", quoted(callerNamespace),
         ",\"callerObjectId\":", quoted(callerObject),
@@ -9525,11 +9463,13 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     Bound(kj::Rc<Channels> owner,
         uint channel,
         kj::Maybe<kj::String> object,
-        kj::Maybe<Frankenvalue> props = kj::none)
+        kj::Maybe<Frankenvalue> props = kj::none,
+        kj::Maybe<kj::String> actorName = kj::none)
         : owner(kj::mv(owner)),
           channel(channel),
           object(kj::mv(object)),
-          props(kj::mv(props)) {}
+          props(kj::mv(props)),
+          actorName(kj::mv(actorName)) {}
     kj::Own<WorkerInterface> startRequest(SubrequestMetadata metadata) override {
       auto current = owner.addRef();
       // Serialized facet props retain their binding selections. Calls from the same
@@ -9541,8 +9481,10 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         }
       }
       KJ_IF_SOME(id, object) {
+        auto envelope = current->objectEnvelope(channel, id,
+            actorName.map([](auto& name) { return name.asPtr(); }));
         return newPromisedWorkerInterface(
-            current->queuedRequest(false, current->objectEnvelope(channel, id)).attach(current.addRef()));
+            current->queuedRequest(false, kj::mv(envelope)).attach(current.addRef()));
       }
       return current->startRequest(
           channel, kj::mv(metadata), props.map([](Frankenvalue &value) { return value.clone(); }));
@@ -9556,6 +9498,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     uint channel;
     kj::Maybe<kj::String> object;
     kj::Maybe<Frankenvalue> props;
+    kj::Maybe<kj::String> actorName;
   };
   kj::Rc<SubrequestChannel> getSubrequestChannelResolved(
       uint channel, kj::Maybe<Frankenvalue> props, kj::Maybe<VersionRequest>, Persistent) override {
@@ -9598,7 +9541,11 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto route = objectRoute(channel);
     JSG_REQUIRE(
         object.space == route.space, TypeError, "ID is not for this Durable Object namespace.");
-    return kj::rc<Bound>(addRefToThis(), channel, id.toString());
+    kj::Maybe<kj::String> actorName;
+    KJ_IF_SOME(name, id.getName()) {
+      if (name.size() <= ObjectIdFactory::MAX_NAME_BYTES) actorName = kj::str(name);
+    }
+    return kj::rc<Bound>(addRefToThis(), channel, id.toString(), kj::none, kj::mv(actorName));
   }
   kj::Rc<ActorChannel> getColoLocalActor(uint, kj::StringPtr, SpanParent) override {
     unsupported("local actor");
@@ -10160,7 +10107,7 @@ struct DurableTreeContext {
 
   void installSocketManager(Worker::Actor &actor, uint facet);
   void restoreSockets(DurableSocketAdoption response);
-  kj::Promise<SocketParkResult> parkSockets();
+  kj::Promise<SocketParkResult> parkSockets(kj::Maybe<kj::String> rootName);
   void forgetFacetSockets(uint facet);
   void abortFacetSockets(uint facet, kj::Vector<kj::String> &ids);
   void requireRestorableUpgrade(uint facet);
@@ -10316,7 +10263,7 @@ void DurableTreeContext::restoreSockets(DurableSocketAdoption response) {
   if (!dormantSockets.empty()) adoption = kj::mv(response);
 }
 
-kj::Promise<SocketParkResult> DurableTreeContext::parkSockets() {
+kj::Promise<SocketParkResult> DurableTreeContext::parkSockets(kj::Maybe<kj::String> rootName) {
   kj::Vector<DurableSocketSnapshot> sockets;
   bool release = true;
   KJ_DEFER(if (release) {
@@ -10345,7 +10292,8 @@ kj::Promise<SocketParkResult> DurableTreeContext::parkSockets() {
   auto facets = message.initRoot<DurableFacetStarts>(starts.size());
   size_t index = 0;
   for (const auto &[_, start]: starts) facets.setWithCaveats(index++, start);
-  const auto result = co_await nodeSockets->park(sockets.releaseAsArray(), facets.asReader());
+  const auto result = co_await nodeSockets->park(sockets.releaseAsArray(), facets.asReader(),
+      kj::mv(rootName));
   release = result == SocketParkResult::REFUSED;
   co_return result;
 }
@@ -10376,6 +10324,7 @@ struct FacetPropChannel {
   uint channel;
   kj::Maybe<kj::StringPtr> object;
   kj::Maybe<Frankenvalue&> props;
+  kj::Maybe<kj::StringPtr> actorName;
 };
 
 bool writeFacetProps(Frankenvalue &value, rpc::Frankenvalue::Builder out, size_t &remaining,
@@ -10385,7 +10334,7 @@ bool writeFacetProps(Frankenvalue &value, rpc::Frankenvalue::Builder out, size_t
   if (bytes > remaining) return false;
   remaining -= bytes;
   // Every channel adds data and pointer words even if it has no ID or own props.
-  constexpr size_t CHANNEL_BYTES = 3 * sizeof(capnp::word);
+  constexpr size_t CHANNEL_BYTES = 4 * sizeof(capnp::word);
   if (caps.size() > remaining / CHANNEL_BYTES) return false;
   remaining -= caps.size() * CHANNEL_BYTES;
   value.toCapnp(out);
@@ -10403,6 +10352,11 @@ bool writeFacetProps(Frankenvalue &value, rpc::Frankenvalue::Builder out, size_t
       remaining -= object.size();
       channel.setHasObject(true);
       channel.setObjectId(object);
+      KJ_IF_SOME(name, bound.actorName) {
+        if (name.size() > remaining) return false;
+        remaining -= name.size();
+        channel.setActorName(name);
+      }
     }
     KJ_IF_SOME(props, bound.props) {
       if (!writeFacetProps(props, channel.initProps(), remaining, describe)) return false;
@@ -10413,7 +10367,7 @@ bool writeFacetProps(Frankenvalue &value, rpc::Frankenvalue::Builder out, size_t
 
 Frankenvalue readFacetProps(rpc::Frankenvalue::Reader value,
     kj::FunctionParam<kj::Own<Frankenvalue::CapTableEntry>(uint, kj::Maybe<kj::String>,
-        kj::Maybe<Frankenvalue>)> bind) {
+        kj::Maybe<Frankenvalue>, kj::Maybe<kj::String>)> bind) {
   kj::Vector<kj::Own<Frankenvalue::CapTableEntry>> caps;
   for (auto channel:
       value.getCapTable().getAs<capnp::List<threaded::rpc::ThreadedSocketPropChannel>>()) {
@@ -10421,7 +10375,9 @@ Frankenvalue readFacetProps(rpc::Frankenvalue::Reader value,
     if (channel.getHasObject()) object = kj::str(channel.getObjectId());
     kj::Maybe<Frankenvalue> props;
     if (channel.hasProps()) props = readFacetProps(channel.getProps(), bind);
-    caps.add(bind(channel.getChannel(), kj::mv(object), kj::mv(props)));
+    kj::Maybe<kj::String> actorName;
+    if (channel.hasActorName()) actorName = kj::str(channel.getActorName());
+    caps.add(bind(channel.getChannel(), kj::mv(object), kj::mv(props), kj::mv(actorName)));
   }
   return Frankenvalue::fromCapnp(value, kj::mv(caps));
 }
@@ -10544,8 +10500,9 @@ struct DurableActorHandle {
 
 class DurableAlarmReporter final: public ActorSqlite::Hooks {
  public:
-  DurableAlarmReporter(server::DurableLogShipper& shipper, uint facet, DurableActorHooks& actor)
-      : shipper(shipper), facet(facet), actor(actor) {}
+  DurableAlarmReporter(server::DurableLogShipper& shipper, uint facet, DurableActorHooks& actor,
+      kj::Maybe<const ActorIdFactory::ActorId&> rootId)
+      : shipper(shipper), facet(facet), actor(actor), rootId(rootId) {}
 
   kj::Own<void> beginGuardedClear() override;
   void guardedClearConfirmed() override;
@@ -10559,11 +10516,17 @@ class DurableAlarmReporter final: public ActorSqlite::Hooks {
   void alarmConfirmed(kj::Maybe<kj::Date> time) override {
     shipper.reportAlarm(time);
   }
+  kj::Maybe<kj::StringPtr> getActorName() const override {
+    KJ_IF_SOME(id, rootId) { return id.getName(); }
+    return kj::none;
+  }
 
  private:
   server::DurableLogShipper& shipper;
   uint facet;
   DurableActorHooks& actor;
+  // Worker::Actor owns its ID until after its storage is destroyed.
+  kj::Maybe<const ActorIdFactory::ActorId&> rootId;
 };
 
 kj::Exception tagWalOpenError(kj::Exception error) {
@@ -10940,8 +10903,9 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
     }
     auto channels = kj::rc<Channels>(tree->state, tree->server, slot, descriptor);
     props = readFacetProps(start.getProps(), [&](uint channel, kj::Maybe<kj::String> object,
-                              kj::Maybe<Frankenvalue> props) {
-      return kj::rc<Channels::Bound>(channels.addRef(), channel, kj::mv(object), kj::mv(props)).toOwn();
+                              kj::Maybe<Frankenvalue> props, kj::Maybe<kj::String> actorName) {
+      return kj::rc<Channels::Bound>(channels.addRef(), channel, kj::mv(object), kj::mv(props),
+          kj::mv(actorName)).toOwn();
     });
   } else {
     auto info = co_await startFacet();
@@ -10990,7 +10954,8 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
         auto* bound = dynamic_cast<Channels::Bound*>(&cap);
         if (bound == nullptr || bound->owner->slot != slot) return kj::none;
         return FacetPropChannel{bound->channel, bound->object.map([](auto& id) { return id.asPtr(); }),
-          bound->props.map([](auto& props) -> Frankenvalue& { return props; })};
+          bound->props.map([](auto& props) -> Frankenvalue& { return props; }),
+          bound->actorName.map([](auto& name) { return name.asPtr(); })};
       };
       if (!writeFacetProps(props, start.initProps(), remaining, describe) ||
           start.asReader().totalSize().wordCount > threaded::rpc::THREADED_SOCKET_FACET_MAX_WORDS) {
@@ -11070,7 +11035,9 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
   auto observer = kj::refcounted<DurableActorObserver>(tree, facet);
   auto *borrowedObserver = observer.get();
   if (reservation) observer = kj::mv(observer).attachToThisReference(std::move(reservation));
-  auto makeCache = [tree, facet, parentFacet, name = kj::str(facetName),
+  kj::Maybe<const ActorIdFactory::ActorId&> rootId;
+  if (facet == 0) rootId = *id.get<kj::Own<ActorIdFactory::ActorId>>();
+  auto makeCache = [tree, facet, parentFacet, rootId, name = kj::str(facetName),
                        prepared = kj::mv(prepared), borrowedHooks, platformDatabase,
                        sqlWalFrameLimitBytes](const ActorCache::SharedLru &, OutputGate &gate,
                        ActorCache::Hooks &,
@@ -11126,7 +11093,7 @@ DurableActorHandle makeDurableActor(const std::shared_ptr<DurableTreeContext> &t
       auto* current = shipper.get();
       KJ_REQUIRE(tree->shippers.emplace(facet, current).second, "durable facet is already open");
       shipper = kj::mv(shipper).attach(kj::defer([tree, facet] { tree->shippers.erase(facet); }));
-      auto alarms = kj::heap<DurableAlarmReporter>(*current, facet, *borrowedHooks);
+      auto alarms = kj::heap<DurableAlarmReporter>(*current, facet, *borrowedHooks, rootId);
       if (facet == 0) current->reportAlarm(server::readDurableAlarm(*database));
       auto& alarmHooks = *alarms;
       return kj::heap<ActorSqlite>(kj::mv(database), gate,
@@ -11283,6 +11250,11 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     requireLiveCopy();
     auto actorId = ObjectIdFactory(kj::StringPtr(route.key.namespaceId.c_str()))
                        .idFromString(kj::str(route.key.objectId.c_str()));
+    // Only the call that opens this root chooses the instance name. Subsequent
+    // events reuse the same ID even when addressed through a different API.
+    auto& instanceId = kj::downcast<ObjectIdFactory::Id>(*actorId);
+    auto supplied = field(field(input, "durableObject"), "actorName");
+    if (supplied.isString()) instanceId.restoreName(supplied.getString());
     const auto jitter = std::hash<std::string>{}(route.key.objectId) % 71;
     auto idle = std::make_shared<server::DurableIdleLifecycle>(
         durableIdleNow(), std::chrono::seconds(70 + jitter));
@@ -11301,10 +11273,17 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     auto actor = makeDurableActor(tree, *KJ_REQUIRE_NONNULL(slot->worker),
         Worker::Actor::Id(kj::mv(actorId)), route.open.className.c_str(), Frankenvalue(), 0, 0,
         nullptr, 0, ""_kj, kj::mv(prepared), platformDatabase, sqlWalFrameLimitBytes);
+    // SQLite is now open, but the root has not been published or constructed in JS.
+    if (field(input, "durableAlarm").isObject()) {
+      auto& storage = kj::downcast<ActorSqlite>(KJ_REQUIRE_NONNULL(actor.value->getPersistent()));
+      auto stored = storage.getStoredAlarmName();
+      instanceId.restoreName(stored.map([](auto& name) { return name.asPtr(); }));
+    }
     found = state.durableRoots
                 .emplace(ticket.tree,
                     ThreadState::DurableRoot{
                       .actor = kj::mv(actor.value),
+                      .instanceId = &instanceId,
                       .tree = tree,
                       .hooks = actor.hooks,
                       .idle = std::move(idle),
@@ -11355,7 +11334,9 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
       auto sockets = std::make_shared<DurableNodeSockets>(state, kj::str(server.bindingAddresses.forOwner(0)),
           route, root.rootOpenId(), root.idle);
       root.tree->nodeSockets = sockets;
-      root.parkSockets = [tree = root.tree] { return tree->parkSockets(); };
+      root.parkSockets = [tree = root.tree, id = root.instanceId] {
+        return tree->parkSockets(id->getName().map([](auto name) { return kj::str(name); }));
+      };
       root.hasLocalSockets = [tree = root.tree] {
         auto manager = tree->socketManagers.find(0);
         return manager != tree->socketManagers.end() && manager->second.manager->hasLocalSockets();
@@ -11374,6 +11355,12 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
         KJ_REQUIRE(
             current != state.durableRoots.end(), "the Durable Object WebSocket home has ended");
         KJ_IF_SOME(response, restored) {
+          if (response.getSockets().size() != 0) {
+            // The parked instance takes precedence over the request that woke it.
+            kj::Maybe<kj::StringPtr> name;
+            if (response.hasRootName()) name = response.getRootName();
+            current->second.instanceId->restoreName(name);
+          }
           current->second.tree->restoreSockets(kj::mv(response));
           current->second.tree->installSocketManager(*current->second.actor, 0);
           current->second.socketsRestored = true;
