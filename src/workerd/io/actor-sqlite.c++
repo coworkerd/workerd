@@ -924,7 +924,31 @@ kj::OneOf<kj::Own<ActorCacheInterface::Transaction>, kj::Promise<void>> ActorSql
   }
 }
 
+// A failed parent write cannot roll back deletion of a different database.
+// Preserve public errors and keep internal diagnostics out of the JS message.
+static void describeClearFailure(kj::Exception& e) {
+  constexpr auto warning = "Descendant facets may already be deleted."_kj;
+  auto info = jsg::tunneledErrorType(e.getDescription());
+  if (!info.isInternal) {
+    e.setDescription(kj::str(e.getDescription(), " ", warning));
+  } else {
+    e.wrapContext(__FILE__, __LINE__, kj::str(e.getDescription()));
+    e.setDescription(kj::str(info.isDurableObjectReset ? "broken.outputGateBroken; " : "",
+        "jsg.Error: deleteAll() failed. ", warning));
+  }
+}
+
 ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
+    WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
+  try {
+    return deleteAllImpl(options, kj::mv(traceSpan), deleteAllOptions);
+  } catch (kj::Exception& e) {
+    describeClearFailure(e);
+    throw;
+  }
+}
+
+ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAllImpl(
     WriteOptions options, SpanParent traceSpan, DeleteAllOptions deleteAllOptions) {
   requireNotBroken();
   db->requireObjectSqlTransaction();
@@ -982,7 +1006,10 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   if (guarded) {
     onWrite(false);
     if (hold.get() != nullptr) currentTxn.get<ImplicitTxn*>()->clearGuard = kj::mv(hold);
-    confirmed = lastCommit.addBranch();
+    confirmed = lastCommit.addBranch().catch_([](kj::Exception&& e) -> kj::Promise<void> {
+      describeClearFailure(e);
+      return kj::mv(e);
+    });
   } else if (!deleteAllCommitScheduled) {
     // Make sure a commit callback is queued for the deleteAll().
     commitTasks.add(outputGate.lockWhile(

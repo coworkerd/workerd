@@ -708,7 +708,7 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
     return kj::mv(reply.promise);
   }, tree);
   auto before = node.published;
-  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT_THROW_MESSAGE("Descendant facets may already be deleted", actor.deleteAll({}, nullptr));
   KJ_EXPECT(!actor.isCommitScheduled() && !tree.holds && !gate.isBroken());
   KJ_EXPECT(connection.run("SELECT v FROM retained").getInt(0) == 42);
   KJ_EXPECT(node.published == before);
@@ -724,7 +724,7 @@ KJ_TEST("guarded deleteAll checks the subtree before writing and holds it throug
   confirmation.wait(ws);
   KJ_EXPECT(!tree.holds && tree.confirmations == 1);
   tree.stored = true;
-  KJ_EXPECT_THROW_MESSAGE("stored descendant", actor.deleteAll({}, nullptr));
+  KJ_EXPECT_THROW_MESSAGE("Descendant facets may already be deleted", actor.deleteAll({}, nullptr));
   KJ_EXPECT(node.published == before + 1);
 }
 
@@ -917,7 +917,10 @@ KJ_TEST("guarded deleteAll refusal leaves the original database and no replicati
     node.action = Node::REFUSE;
     auto result = actor.deleteAll({}, nullptr);
     KJ_REQUIRE(tree.closed);
-    KJ_EXPECT_THROW_MESSAGE("pending bytes", KJ_REQUIRE_NONNULL(result.backpressure).wait(ws));
+    auto error = kj::runCatchingExceptions([&] { KJ_REQUIRE_NONNULL(result.backpressure).wait(ws); });
+    auto message = KJ_REQUIRE_NONNULL(error).getDescription();
+    KJ_EXPECT(message.contains("Descendant facets may already be deleted"_kj));
+    KJ_EXPECT(!message.contains("pending bytes"_kj));
     KJ_EXPECT(!tree.closed);
     KJ_EXPECT_THROW_MESSAGE("pending bytes", gate.wait(nullptr).wait(ws));
     KJ_EXPECT(gate.isBroken() && callbacks == 0 && node.published == before);
