@@ -9319,23 +9319,28 @@ KJ_TEST("facet WebSocket startup props round-trip nested binding channels and ob
     uint channel;
     kj::Maybe<kj::String> object;
     kj::Maybe<Frankenvalue> props;
+    kj::Maybe<kj::String> actorName;
   };
   auto bind = [](uint channel, kj::Maybe<kj::String> object,
-                  kj::Maybe<Frankenvalue> props) -> kj::Own<Frankenvalue::CapTableEntry> {
-    return kj::refcounted<Binding>(channel, kj::mv(object), kj::mv(props));
+                  kj::Maybe<Frankenvalue> props, kj::Maybe<kj::String> name)
+      -> kj::Own<Frankenvalue::CapTableEntry> {
+    auto result = kj::refcounted<Binding>(channel, kj::mv(object), kj::mv(props));
+    result->actorName = kj::mv(name);
+    return result;
   };
   auto describe = [](Frankenvalue::CapTableEntry& entry) -> kj::Maybe<FacetPropChannel> {
     auto& binding = kj::downcast<Binding>(entry);
     return FacetPropChannel{binding.channel,
       binding.object.map([](auto& id) { return id.asPtr(); }),
-      binding.props.map([](auto& props) -> Frankenvalue& { return props; })};
+      binding.props.map([](auto& props) -> Frankenvalue& { return props; }),
+      binding.actorName.map([](auto& name) { return name.asPtr(); })};
   };
   Frankenvalue serviceProps;
   serviceProps.setProperty(kj::str("nested"), Frankenvalue::fromCapability(42,
-      bind(15, kj::str("original-object"), kj::none)));
+      bind(15, kj::str("original-object"), kj::none, kj::str("room"))));
   Frankenvalue input;
   input.setProperty(kj::str("service"), Frankenvalue::fromCapability(42,
-      bind(12, kj::none, kj::mv(serviceProps))));
+      bind(12, kj::none, kj::mv(serviceProps), kj::none)));
 
   capnp::MallocMessageBuilder message;
   auto outbound = message.initRoot<rpc::Frankenvalue>();
@@ -9351,6 +9356,7 @@ KJ_TEST("facet WebSocket startup props round-trip nested binding channels and ob
   auto& object = kj::downcast<Binding>(*nested[0]);
   KJ_EXPECT(object.channel == 15 && KJ_REQUIRE_NONNULL(object.object) == "original-object");
   KJ_EXPECT(object.props == kj::none);
+  KJ_EXPECT(KJ_REQUIRE_NONNULL(object.actorName) == "room");
 
   remaining = 32;
   KJ_EXPECT(!writeFacetProps(input, outbound, remaining, describe));

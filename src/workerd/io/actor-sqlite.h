@@ -157,6 +157,11 @@ class ActorSqlite final: public ActorCacheInterface, private kj::TaskSet::ErrorH
     requireNotBroken();
     return lastConfirmedAlarmDbState;
   }
+  // Called on a newly opened root before delivering its first alarm.
+  kj::Maybe<kj::String> getStoredAlarmName() {
+    requireNotBroken();
+    return metadata.getAlarmName();
+  }
   kj::Maybe<kj::Promise<void>> onNoPendingFlush(SpanParent parentSpan) override;
   kj::Promise<kj::String> getCurrentBookmark(SpanParent parentSpan) override;
   kj::Promise<void> waitForBookmark(kj::StringPtr bookmark, SpanParent parentSpan) override;

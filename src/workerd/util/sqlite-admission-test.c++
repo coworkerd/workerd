@@ -731,6 +731,7 @@ KJ_TEST("guarded deleteAll waits for confirmation and reopens with the requested
       )");
       gate.wait(nullptr).wait(ws);
       KJ_REQUIRE(callbacks == 1 && scheduler.confirmed == alarm);
+      KJ_EXPECT(KJ_REQUIRE_NONNULL(actor.getStoredAlarmName()) == "room"_kj);
       const auto before = node.published;
       auto statement = connection.prepare("SELECT id FROM child");
       auto cursor = statement.run();

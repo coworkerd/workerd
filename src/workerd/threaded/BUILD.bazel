@@ -9,6 +9,7 @@ THREADED_DEPS = [
     ":execution-deadline",
     ":native-web-socket",
     ":durable-reply",
+    ":durable-object-id",
     ":fatal-attribution",
     ":protocol_capnp",
     "//src/workerd/api:memory-cache",
@@ -56,6 +57,28 @@ wd_cc_library(
         ":protocol_capnp",
         "//src/workerd/io:worker-interface_capnp",
         "@capnp-cpp//src/capnp/compat:http-over-capnp",
+    ],
+)
+
+wd_cc_library(
+    name = "durable-object-id",
+    hdrs = ["durable-object-id.h"],
+    deps = [
+        "//src/workerd/io:actor-id",
+        "//src/workerd/jsg:exception",
+        "//src/workerd/util:entropy",
+        "@capnp-cpp//src/kj",
+        "@ssl",
+    ],
+)
+
+kj_test(
+    size = "small",
+    src = "durable-object-id-test.c++",
+    deps = [
+        ":durable-object-id",
+        ":protocol_capnp",
+        "@capnp-cpp//src/capnp",
     ],
 )
 
