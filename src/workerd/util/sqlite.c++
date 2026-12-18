@@ -1872,7 +1872,7 @@ void SqliteDatabase::clearInTransaction() {
   SQLITE_CALL_NODB(sqlite3_coworkerd_empty_wal(*this));
 }
 
-void SqliteDatabase::reset() {
+void SqliteDatabase::reset(kj::FunctionParam<void()> onPrepare) {
   KJ_REQUIRE(!readOnly, "can't reset() read-only database");
   KJ_REQUIRE(!walRecoveryRequired, "WAL recovery required");
   KJ_REQUIRE(!hasWalAdmission(), "a guarded database must be cleared by a WAL transaction");
@@ -1883,6 +1883,7 @@ void SqliteDatabase::reset() {
   KJ_REQUIRE(!inTransaction && savepoints.empty(), "can't reset() a database during a transaction");
 
   KJ_IF_SOME(prepare, beforeResetCallback) {
+    onPrepare();
     prepare();
   }
 

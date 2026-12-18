@@ -488,7 +488,9 @@ class SqliteDatabase {
   // reset() will cancel all outstanding queries (further attempts to use the cursors will throw).
   // Prepared statements will be automatically reprepared the next time they are executed (which
   // may throw if they depend on tables that haven't been recreated yet).
-  void reset();
+  // onPrepare runs only when the beforeReset callback is about to start. This lets callers
+  // distinguish a rejected reset from a failure after external changes may have begun.
+  void reset(kj::FunctionParam<void()> onPrepare = [] {});
 
   // transactionSync() nests a savepoint inside the implicit write.
   bool hasSavepoint() const {

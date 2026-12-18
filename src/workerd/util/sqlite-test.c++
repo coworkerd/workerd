@@ -994,7 +994,14 @@ KJ_TEST("a failed reset preflight keeps the database and its statements usable")
   db.beforeReset([&]() {
     KJ_REQUIRE(++attempts > 1, "descendant cleanup failed");
   });
-  KJ_EXPECT_THROW_MESSAGE("descendant cleanup failed", db.reset());
+  bool started = false;
+  auto onPrepare = [&] { started = true; };
+  db.run("BEGIN");
+  KJ_EXPECT_THROW_MESSAGE("during a transaction", db.reset(onPrepare));
+  KJ_EXPECT(!started && attempts == 0);
+  db.run("ROLLBACK");
+  KJ_EXPECT_THROW_MESSAGE("descendant cleanup failed", db.reset(onPrepare));
+  KJ_EXPECT(started);
   KJ_EXPECT(query.getInt(0) == 42);
   db.reset();
   KJ_EXPECT(attempts == 2);

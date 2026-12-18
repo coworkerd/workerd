@@ -82,7 +82,7 @@ class SqliteKv: private SqliteDatabase::ResetListener {
   bool delete_(KeyPtr key);
   bool delete_(KeyPtr key, WriteOptions options);
 
-  uint deleteAll();
+  uint deleteAll(kj::FunctionParam<void()> onPrepareReset = [] {});
 
   // TODO(perf): Should we provide multi-get, multi-put, and multi-delete? It's a bit tricky to
   //   implement them as single SQL queries, while still using prepared statements. The c-array
