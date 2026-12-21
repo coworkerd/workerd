@@ -46,6 +46,11 @@ class DurableSnapshot {
   // One-based, in database order, omitting SQLite's lock page. The buffer is
   // borrowed only for the call. An exception invalidates the whole export.
   void pages(kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
+  // Read a batch without restarting the transaction or rescanning preceding
+  // pages. The lock page counts toward length but is never sent to visit.
+  void readPages(uint32_t first,
+      uint32_t length,
+      kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
 
  private:
   friend class DurableReaders;

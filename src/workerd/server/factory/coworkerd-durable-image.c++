@@ -106,8 +106,17 @@ void DurableSnapshot::close() noexcept {
 
 void DurableSnapshot::pages(
     kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const {
+  if (count != 0) readPages(1, count, visit);
+}
+
+void DurableSnapshot::readPages(uint32_t first,
+    uint32_t length,
+    kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const {
+  const uint64_t end = uint64_t(first) + length;
+  KJ_REQUIRE(first != 0 && length != 0 && end <= uint64_t(count) + 1, "invalid snapshot range");
+  KJ_REQUIRE(reader != nullptr, "snapshot reader closed");
   auto page = kj::heapArray<kj::byte>(size);
-  for (uint64_t i = 1; i <= count; ++i) {
+  for (uint64_t i = first; i < end; ++i) {
     if (i == 0x40000000u / size + 1) continue;
     // The visitor may run a different database's operations or close this
     // writer. End its allocation scope and recheck the reader on every page.
