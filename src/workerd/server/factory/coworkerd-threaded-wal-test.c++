@@ -314,6 +314,67 @@ void expectStorageUnavailable(kj::Function<void()> call) {
       error);
 }
 
+KJ_TEST("a live threaded snapshot keeps its pages while WAL writes are confirmed") {
+  StorageSession test;
+  auto root = test.open(*test.oldHome, test.link.wait(test.prepare(1, 0)), 0);
+  auto id = root.shipper->getOpenId();
+  root.shipper->startPositions(0);
+  auto commit = [&] {
+    auto ack = root.shipper->onCommit();
+    auto frames = test.link.receive(MSG_FRAMES, id);
+    test.link.ack(getLe64(frames.begin() + 9));
+    test.link.wait(kj::mv(ack));
+  };
+  auto ask = [&](uint64_t pin, uint32_t first, uint32_t length) {
+    Writer message;
+    message.u8(MSG_SNAPSHOT);
+    message.u64(pin);
+    message.u32(first);
+    message.u32(length);
+    test.link.reply(message.finish(id));
+  };
+  auto read = [&](uint64_t pin, uint32_t first, uint32_t length) {
+    ask(pin, first, length);
+    auto response = test.link.receive(MSG_SNAPSHOT_REPLY, id);
+    KJ_REQUIRE(response.size() >= 26 && getLe64(response.begin() + 9) == pin &&
+        getLe32(response.begin() + 17) == first && getLe32(response.begin() + 21) == length);
+    return response;
+  };
+  root.database->run("CREATE TABLE live AS SELECT zeroblob(9000) AS data");
+  commit();
+  kj::Vector<kj::byte> original;
+  root.shipper->snapshot().pages(
+      [&](uint32_t, kj::ArrayPtr<const kj::byte> page) { original.addAll(page); });
+  auto info = read(1, 0, 0);
+  KJ_REQUIRE(info.size() == 42 && info[25] == 0 && getLe64(info.begin() + 26) == 1);
+  auto size = getLe32(info.begin() + 34);
+  auto count = getLe32(info.begin() + 38);
+  KJ_REQUIRE(count > 1 && original.size() == size * count);
+  auto head = read(1, 1, 1);
+  KJ_EXPECT(head[25] == 0 && head.slice(26) == original.asPtr().first(size));
+  root.database->run("UPDATE live SET data = zeroblob(18000)");
+  commit();
+  auto tail = read(1, 2, count - 1);
+  KJ_EXPECT(tail[25] == 0 && tail.slice(26) == original.asPtr().slice(size));
+
+  auto newer = read(2, 0, 0);
+  KJ_REQUIRE(newer.size() == 42 && getLe64(newer.begin() + 26) == 2);
+  ask(1, 1, 0);  // Late release cannot retire a newer transaction.
+  KJ_EXPECT(read(2, 1, 1)[25] == 0);
+  KJ_EXPECT(read(2, 1, SNAPSHOT_BATCH_BYTES / size + 1)[25] != 0);
+  KJ_REQUIRE(read(3, 0, 0)[25] == 0);
+  ask(3, 1, 0);
+  // Order the release before the next request through a real commit.
+  root.database->run("DELETE FROM live");
+  commit();
+  KJ_EXPECT(read(3, 1, 1)[25] != 0);
+  root.close();
+  test.link.receive(MSG_CLOSED, id);
+  ask(4, 0, 0);
+  auto next = test.open(*test.nextHome, test.link.wait(test.prepare(2, 0)), 0);
+  KJ_EXPECT(next.shipper->getOpenId() != id);
+}
+
 KJ_TEST("threaded WAL waits before opening for a retained root and facet") {
   StorageSession test;
   auto oldPreparation = test.link.wait(test.prepare(1, 0));
