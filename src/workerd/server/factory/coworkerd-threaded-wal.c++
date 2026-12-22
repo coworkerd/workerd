@@ -155,6 +155,7 @@ class Inbox {
       // One outstanding read per open. Only cancellation or a fresh
       // attempt can overtake it. The new pin supersedes the old reader.
       if (notice.type == MSG_SNAPSHOT) {
+        if (notice.pin < queued->pin) return;
         *queued = kj::mv(notice);
         notices.splice(notices.end(), notices, queued);
         return;
@@ -647,6 +648,13 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
     kj::ForkedPromise<void> ready;
     uint64_t pin = 0;
     std::unique_ptr<DurableSnapshot> snapshot;
+    kj::TimePoint expires = kj::origin<kj::TimePoint>();
+    kj::Promise<void> expiry = nullptr;
+
+    void clearSnapshot() {
+      expiry = nullptr;
+      snapshot.reset();
+    }
   };
   std::shared_ptr<Shared> shared;
   const kj::MonotonicClock& clock;
@@ -656,28 +664,58 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
   kj::Function<void(uint64_t, ThreadedWalLog::CloseReason)> requestClose;
   kj::TaskSet tasks;
 
+  void finishSnapshot(Registration& reg) {
+    if (!reg.snapshot) return;
+    reg.snapshot.reset();
+    if (shared->negotiated()) {
+      withCheckpoint(*reg.shipper, [&] { reg.shipper->onSnapshotReleased(); });
+    }
+  }
+
+  void releaseSnapshot(Registration& reg) {
+    reg.expiry = nullptr;
+    finishSnapshot(reg);
+  }
+
+  void armExpiry(Registration& reg) {
+    // Registration owns one cancellable timer, including during a long export.
+    auto& timer = reg.shipper->snapshotTimer();
+    reg.expires = kj::max(clock.now(), timer.now()) + shared->confirmationTimeout;
+    reg.expiry = timer.atTime(reg.expires).then([this, &reg] {
+      // Let this promise complete without cancelling its own callback.
+      finishSnapshot(reg);
+    }).eagerlyEvaluate(nullptr);
+  }
+
   void snapshot(Registration& reg, const Notification& request) {
     if (request.length == 0 && request.first == 1) {
       // A cancelled new open may have displaced its own acquisition in
       // the inbox. Retire any older reader as well, never a newer one.
       if (request.pin >= reg.pin) {
         reg.pin = request.pin;
-        reg.snapshot.reset();
+        releaseSnapshot(reg);
       }
       return;
     }
+    // A synchronous statement may have kept the timer callback from running.
+    if (reg.snapshot && clock.now() >= reg.expires) {
+      releaseSnapshot(reg);
+    }
+    auto header = [&](Writer& response) {
+      response.u8(MSG_SNAPSHOT_REPLY);
+      response.u64(request.pin);
+      response.u32(request.first);
+      response.u32(request.length);
+    };
     Writer response;
-    response.u8(MSG_SNAPSHOT_REPLY);
-    response.u64(request.pin);
-    response.u32(request.first);
-    response.u32(request.length);
+    header(response);
     const auto status = response.out.size();
     response.u8(0);
     auto error = kj::runCatchingExceptions([&] {
       if (request.first == 0) {
         KJ_REQUIRE(!request.length && request.pin > reg.pin);
         reg.pin = request.pin;
-        reg.snapshot.reset();
+        releaseSnapshot(reg);
         reg.snapshot.reset(new DurableSnapshot(reg.shipper->snapshot()));
         response.u64(reg.snapshot->through());
         response.u32(reg.snapshot->pageSize());
@@ -688,20 +726,27 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
         reg.snapshot->readPages(request.first, request.length,
             [&](uint32_t, kj::ArrayPtr<const kj::byte> bytes) { response.bytes(bytes); });
       }
+      armExpiry(reg);
     });
     KJ_IF_SOME(failure, error) {
-      if (reg.pin == request.pin) reg.snapshot.reset();
       response.out.truncate(status);
       response.u8(1);
       KJ_LOG(WARNING, "snapshot read failed", request.openId, request.pin, failure);
     }
-    // Keep room for a full WAL record. If a batch cannot fit, abandon
-    // just this reader. The node times out without breaking the writer.
+    // Reserve space for WAL frames. Only the small failure reply can
+    // fall back to control capacity, never a batch of pages.
     auto bytes = response.finish(request.openId);
     const auto size = bytes.size();
-    if (!shared->commands.push({.bytes = kj::mv(bytes), .openId = request.openId}, size, 4u << 20)
-        && reg.pin == request.pin) {
-      reg.snapshot.reset();
+    if (shared->commands.push({.bytes = kj::mv(bytes), .openId = request.openId}, size, 4u << 20)) {
+      if (error == kj::none) return;
+    } else {
+      Writer failed;
+      header(failed);
+      failed.u8(1);
+      shared->post({.bytes = failed.finish(request.openId), .openId = request.openId}, true);
+    }
+    if (reg.pin == request.pin) {
+      releaseSnapshot(reg);
     }
   }
 
@@ -765,7 +810,7 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
       auto next = co_await inbox->next();
       if (next == kj::none) {
         for (auto& [id, registration]: shippers) {
-          registration.snapshot.reset();
+          registration.clearSnapshot();
           if (registration.opening->isWaiting()) {
             registration.opening->reject(KJ_EXCEPTION(DISCONNECTED, kj::str(STORAGE_UNAVAILABLE)));
           }
@@ -783,7 +828,10 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
             shipper.onSealed(notice.salt1, notice.salt2, notice.upToFrame);
           });
           break;
-        case MSG_BREAK: shipper.onBreak(notice.reason); break;
+        case MSG_BREAK:
+          registration.clearSnapshot();
+          shipper.onBreak(notice.reason);
+          break;
         case MSG_CHECKPOINT_ASKED:
           withCheckpoint(shipper, [&] { shipper.onCheckpointAsked(); });
           break;

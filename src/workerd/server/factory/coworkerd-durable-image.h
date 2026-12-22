@@ -127,6 +127,7 @@ class DurableImage {
   void committed(uint32_t frames) noexcept;
   DurablePosition position() const;
   DurableSnapshot snapshot() const;
+  bool hasExportedReaders() const { return readers.size() > 1; }
 
   // The node calls this only after atomically recording the position. A late
   // answer can release a checkpoint only for the exact live tip.

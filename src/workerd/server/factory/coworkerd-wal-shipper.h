@@ -146,6 +146,8 @@ class DurableLogShipper {
   void onSealed(uint32_t salt1, uint32_t salt2, uint32_t upToFrame);
   void onBreak(kj::StringPtr reason);
   void onCheckpointAsked();
+  void onSnapshotReleased() { maybeCheckpoint("snapshot-released"_kj); }
+  kj::Timer& snapshotTimer() { return timer; }
 
  private:
   const kj::Directory& directory;

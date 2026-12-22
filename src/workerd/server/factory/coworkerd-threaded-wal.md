@@ -1,7 +1,7 @@
 # Persistent SQLite on the threaded WAL connection
 
 One child generation shares one inherited socket across its Homes, objects
-and facets. The child and the node must both speak revision 4 in HELLO and
+and facets. The child and the node must both speak revision 6 in HELLO and
 READY. Failure to negotiate leaves the generation unavailable. This private
 connection does not define the storage or peer formats.
 
@@ -104,3 +104,23 @@ descendants of an empty database.
 The node checks RECORD against the confirmed tip and persists it before
 responding. A full backfill sends another RECORD for the same commit
 with zero frames before SQLite may truncate. Neither record is a vote.
+
+## Live image reads
+
+| Direction | Fields following the length |
+| --- | --- |
+| Node request | Type 10, shipper open u64, pin u64, first page u32, count u32 |
+| Child reply | Type 14, same open, pin, first page and count, status u8, result |
+
+The node uses increasing nonzero pin ids and one outstanding read per
+open. A range of (0, 0) starts a read transaction and returns the commit
+u64, page size u32 and page count u32. A positive count requests up to
+128 KiB of consecutive one-based pages. The reply packs the page bytes
+in order, omitting the SQLite lock page. Status zero means success.
+A failed read returns a nonzero status and no result. A range of (1, 0)
+releases the pin without a reply.
+
+A newer pin replaces the old one. A late release cannot displace a newer
+request. The child retires an idle pin after one confirmation timeout
+since the last successful request. A reader delays both checkpoint RECORDs.
+On release the writer retries any due checkpoint, even without a new write.
