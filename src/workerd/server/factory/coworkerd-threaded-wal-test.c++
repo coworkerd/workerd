@@ -96,6 +96,21 @@ struct WirePair {
     reply(response.finish(openId));
   }
 
+  void askSnapshot(uint64_t id, uint64_t pin, uint32_t first, uint32_t length) {
+    Writer message;
+    message.u8(MSG_SNAPSHOT);
+    message.u64(pin);
+    message.u32(first);
+    message.u32(length);
+    reply(message.finish(id));
+  }
+  kj::Array<kj::byte> readSnapshot(uint64_t id, uint64_t pin, uint32_t first, uint32_t length) {
+    askSnapshot(id, pin, first, length);
+    auto response = receive(MSG_SNAPSHOT_REPLY, id);
+    KJ_REQUIRE(response.size() >= 26 && getLe64(response.begin() + 9) == pin &&
+        getLe32(response.begin() + 17) == first && getLe32(response.begin() + 21) == length);
+    return response;
+  }
   void checkpoint(uint64_t openId) {
     Writer response;
     response.u8(MSG_CHECKPOINT_ASKED);
@@ -314,6 +329,158 @@ void expectStorageUnavailable(kj::Function<void()> call) {
       error);
 }
 
+KJ_TEST("a threaded image reader defers both RECORDs until one idle confirmation timeout") {
+  HomeSession test;
+  auto home = test.attachHome();
+  DurableStorage storage;
+  auto db = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
+  auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
+  auto shipper = storage.ship(StorageSession::NAMESPACE,
+      {.objectName = kj::str("live"), .storageId = kj::str(StorageSession::ID)}, *db,
+      test.clock, *home, readDurableWalPosition(image.directory, image.path), 0);
+  auto id = shipper->getOpenId();
+  test.link.receive(MSG_OPEN, id);
+  test.link.opened(id);
+  test.link.wait(home->waitForOpen(id, test.clock));
+  uint walRecords = 0, baseRecords = 0;
+  using Record = kj::Function<void(const DurablePosition&)>;
+  shipper->startPositions(0, Record([&](const DurablePosition& base) {
+    ++baseRecords;
+    KJ_EXPECT(base.through == 3 && base.frames == 0);
+  }), Record([&](const DurablePosition& cursor) {
+    ++walRecords;
+    KJ_EXPECT(cursor.through == 3 && cursor.frames != 0);
+  }));
+  auto commit = [&] {
+    auto ack = shipper->onCommit();
+    auto frames = test.link.receive(MSG_FRAMES, id);
+    test.link.ack(getLe64(frames.begin() + 9));
+    test.link.wait(kj::mv(ack));
+  };
+  db->run("CREATE TABLE live (n INTEGER)");
+  commit();
+  KJ_REQUIRE(test.link.readSnapshot(id, 1, 0, 0)[25] == 0);
+  // Cross the default 4 MiB threshold, then confirm another quiet write.
+  for (uint i = 0; i < 2; ++i) {
+    if (i == 0) db->run("INSERT INTO live VALUES (zeroblob(4300000))");
+    else db->run("INSERT INTO live VALUES (1)");
+    commit();
+    KJ_EXPECT(walRecords == 0 && baseRecords == 0, walRecords, baseRecords);
+  }
+  test.advance(JUST_BEFORE_TIMEOUT);
+  KJ_REQUIRE(test.link.readSnapshot(id, 1, 1, 1)[25] == 0);
+  test.advance(JUST_BEFORE_TIMEOUT);
+  KJ_EXPECT(walRecords == 0 && baseRecords == 0);
+  test.advance(kj::MILLISECONDS);
+  KJ_REQUIRE(walRecords == 1 && baseRecords == 1, walRecords, baseRecords);
+  test.link.receive(MSG_CHECKPOINT, id);
+  KJ_EXPECT(shipper->position().frames == 0);
+  KJ_EXPECT(test.link.readSnapshot(id, 1, 1, 1)[25] != 0);
+  KJ_REQUIRE(test.link.readSnapshot(id, 2, 0, 0)[25] == 0);
+  test.advance(CONFIRMATION_TIMEOUT);
+  KJ_EXPECT(test.link.readSnapshot(id, 2, 1, 1)[25] != 0);
+  KJ_EXPECT(walRecords == 1 && baseRecords == 1);
+}
+
+KJ_TEST("a full snapshot queue fails the batch promptly and keeps the Home usable") {
+  auto io = kj::setupAsyncIo();
+  kj::TimerImpl clock(kj::origin<kj::TimePoint>());
+  auto shared = std::make_shared<Shared>(CONFIRMATION_TIMEOUT);
+  shared->ready = true;
+  auto inbox = std::make_shared<Inbox>();
+  Home home(shared, [](uint64_t, CloseReason) { KJ_FAIL_EXPECT("unexpected close"); },
+      clock, kj::none, inbox);
+  DurableStorage storage;
+  auto db = storage.open(StorageSession::NAMESPACE, StorageSession::ID);
+  auto image = storage.walImage(StorageSession::NAMESPACE, StorageSession::ID, 0);
+  auto shipper = storage.ship(StorageSession::NAMESPACE,
+      {.objectName = kj::str("queue"), .storageId = kj::str(StorageSession::ID)}, *db,
+      clock, home, readDurableWalPosition(image.directory, image.path), 0);
+  auto id = shipper->getOpenId();
+  auto pop = [&] {
+    auto entry = io.provider->getTimer().timeoutAfter(kj::SECONDS, shared->commands.next())
+                     .wait(io.waitScope);
+    return kj::mv(KJ_REQUIRE_NONNULL(entry).bytes);
+  };
+  KJ_REQUIRE(pop()[4] == MSG_OPEN);
+  inbox->push({.type = MSG_OPENED, .status = ACK_OK, .openId = id});
+  home.waitForOpen(id, clock).wait(io.waitScope);
+  shipper->startPositions(0);
+  db->run("CREATE TABLE live(n)");
+  auto ask = [&](uint64_t pin, uint32_t page) {
+    inbox->push({.type = MSG_SNAPSHOT, .openId = id, .pin = pin, .first = page, .length = page});
+    io.waitScope.poll();
+  };
+  ask(1, 0);
+  KJ_REQUIRE(pop()[29] == 0);
+  // Leave the consumer paused and charge the queue exactly its batch limit.
+  KJ_REQUIRE(shared->commands.push({}, 4u << 20, QUEUED_RECORD_BYTES));
+  ask(1, 1);
+  KJ_REQUIRE(pop().size() == 0);
+  auto failure = pop();
+  KJ_REQUIRE(failure.size() == 30 && failure[4] == MSG_SNAPSHOT_REPLY && failure[29] == 1);
+  KJ_EXPECT(getLe64(failure.begin() + 13) == 1 && getLe32(failure.begin() + 21) == 1);
+  ask(1, 1);
+  KJ_EXPECT(pop()[29] == 1);
+  ask(2, 0);
+  KJ_REQUIRE(pop()[29] == 0);
+  inbox->push({.type = MSG_BREAK, .openId = id, .reason = kj::str("retired")});
+  ask(2, 1);
+  KJ_EXPECT(pop()[29] == 1 && shared->negotiated());
+}
+
+KJ_TEST("a live threaded snapshot keeps its pages while WAL writes are confirmed") {
+  StorageSession test;
+  auto root = test.open(*test.oldHome, test.link.wait(test.prepare(1, 0)), 0);
+  auto id = root.shipper->getOpenId();
+  root.shipper->startPositions(0);
+  auto commit = [&] {
+    auto ack = root.shipper->onCommit();
+    auto frames = test.link.receive(MSG_FRAMES, id);
+    test.link.ack(getLe64(frames.begin() + 9));
+    test.link.wait(kj::mv(ack));
+  };
+  auto read = [&](uint64_t pin, uint32_t first, uint32_t length) {
+    return test.link.readSnapshot(id, pin, first, length);
+  };
+  root.database->run("CREATE TABLE live AS SELECT zeroblob(9000) AS data");
+  commit();
+  kj::Vector<kj::byte> original;
+  root.shipper->snapshot().pages(
+      [&](uint32_t, kj::ArrayPtr<const kj::byte> page) { original.addAll(page); });
+  auto info = read(1, 0, 0);
+  KJ_REQUIRE(info.size() == 42 && info[25] == 0 && getLe64(info.begin() + 26) == 1);
+  auto size = getLe32(info.begin() + 34);
+  auto count = getLe32(info.begin() + 38);
+  KJ_REQUIRE(count > 1 && original.size() == size * count);
+  auto head = read(1, 1, 1);
+  KJ_EXPECT(head[25] == 0 && head.slice(26) == original.asPtr().first(size));
+  root.database->run("UPDATE live SET data = zeroblob(18000)");
+  commit();
+  auto tail = read(1, 2, count - 1);
+  KJ_EXPECT(tail[25] == 0 && tail.slice(26) == original.asPtr().slice(size));
+
+  auto newer = read(2, 0, 0);
+  KJ_REQUIRE(newer.size() == 42 && getLe64(newer.begin() + 26) == 2);
+  test.link.askSnapshot(id, 1, 1, 0);  // Late release cannot retire a newer transaction.
+  root.database->run("UPDATE live SET data = zeroblob(19000)");
+  commit();
+  KJ_EXPECT(read(2, 1, 1)[25] == 0);
+  KJ_EXPECT(read(2, 1, SNAPSHOT_BATCH_BYTES / size + 1)[25] != 0);
+  KJ_REQUIRE(read(3, 0, 0)[25] == 0);
+  test.link.askSnapshot(id, 3, 1, 0);
+  // Order the release before the next request through a real commit.
+  root.database->run("DELETE FROM live");
+  commit();
+  KJ_EXPECT(read(3, 1, 1)[25] != 0);
+  KJ_REQUIRE(read(4, 0, 0)[25] == 0);
+  root.close();
+  test.link.receive(MSG_CLOSED, id);
+  test.link.askSnapshot(id, 5, 0, 0);
+  auto next = test.open(*test.nextHome, test.link.wait(test.prepare(2, 0)), 0);
+  KJ_EXPECT(next.shipper->getOpenId() != id);
+}
+
 KJ_TEST("threaded WAL waits before opening for a retained root and facet") {
   StorageSession test;
   auto oldPreparation = test.link.wait(test.prepare(1, 0));
@@ -470,7 +637,7 @@ KJ_TEST("writer binding times out a silent proposal and ignores its late grant")
 }
 
 enum class BindingCase {
-  WRITE, REFUSE, DISCONNECT, CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED,
+  WRITE, REFUSE, DISCONNECT, CHECKPOINT, PINNED_CHECKPOINT, REOPEN, REOPEN_IDLE, CANCEL, EXPIRE, COALESCED,
   REFUSE_ON_ACK, REFUSE_IDLE, FAIL_WAL_STAT, CLEAR, ALARM
 };
 
@@ -634,8 +801,19 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
           unrelated.shipper->onCommit().wait(io.waitScope);
           KJ_REQUIRE(unrelated.shipper->position().through == 1);
         }
-        if (test == BindingCase::CHECKPOINT) {
+        if (test == BindingCase::CHECKPOINT || test == BindingCase::PINNED_CHECKPOINT) {
           logWriter.onCheckpointAsked();
+          if (test == BindingCase::PINNED_CHECKPOINT) {
+            KJ_REQUIRE(logWriter.position().frames == 2);
+            // This message orders the peer's release after the fold attempt.
+            logWriter.reportAlarm(kj::none);
+            auto untilFolded = [&]() -> kj::Promise<void> {
+              while (logWriter.position().frames != 0) {
+                co_await timer.afterDelay(kj::MILLISECONDS);
+              }
+            };
+            timer.timeoutAfter(kj::SECONDS, untilFolded()).wait(io.waitScope);
+          }
           auto base = logWriter.position();
           KJ_REQUIRE(base.frames == 0 && base.through == 1);
           KJ_REQUIRE(consumed.get_future().wait_for(std::chrono::seconds(1)) == std::future_status::ready);
@@ -831,6 +1009,9 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       wal.directory.transfer(saved, kj::WriteMode::CREATE, wal.path, kj::TransferMode::MOVE);
       wal.directory.openSubdir(wal.path, kj::WriteMode::CREATE);
     }
+    if (test == BindingCase::PINNED_CHECKPOINT) {
+      KJ_REQUIRE(link.readSnapshot(openId, 1, 0, 0)[25] == 0);
+    }
     link.ack(getLe64(frames.begin() + 9));
     if (failsCheckpoint) {
       if (test == BindingCase::REFUSE_IDLE) {
@@ -871,7 +1052,13 @@ void exerciseBinding(BindingCase test, std::atomic<bool>& disconnected) {
       KJ_REQUIRE(delivery.size() > 17);
       link.ack(getLe64(delivery.begin() + 9));
     }
-    if (test == BindingCase::CHECKPOINT) {
+    if (test == BindingCase::PINNED_CHECKPOINT) {
+      // The wire is FIFO. No RECORD may precede the alarm, then the
+      // release alone must produce exactly the WAL and base RECORDs.
+      link.receive(MSG_ALARM, openId);
+      link.askSnapshot(openId, 1, 1, 0);
+    }
+    if (test == BindingCase::CHECKPOINT || test == BindingCase::PINNED_CHECKPOINT) {
       auto cursor = request(Action::RECORD);
       KJ_REQUIRE(cursor.size() == 58 && getLe64(cursor.begin() + 18) == openId &&
           getLe64(cursor.begin() + 26) == 1 && getLe32(cursor.begin() + 34) == 4096 &&
@@ -931,6 +1118,9 @@ KJ_TEST("writer binding retires SQLite if measuring the WAL fails before checkpo
 }
 KJ_TEST("writer binding records both checkpoint boundaries before WAL reuse") {
   runBinding(BindingCase::CHECKPOINT);
+}
+KJ_TEST("writer binding sends no RECORD until the live snapshot is released") {
+  runBinding(BindingCase::PINNED_CHECKPOINT);
 }
 KJ_TEST("writer binding checkpoints a verified prefix before the first new write") {
   runBinding(BindingCase::REOPEN_IDLE);
@@ -1135,6 +1325,8 @@ KJ_TEST("a full threaded WAL home inbox leaves another home ready and drains in 
 
   // Every kind now has a pending slot. Repeated advisory traffic still fits,
   // and a fresh open cannot claim another slot on the paused home.
+  test.link.askSnapshot(heldId, 2, 1, 1);
+  test.link.askSnapshot(heldId, 1, 1, 0);
   tellSeal(2, 18);
   tellBreak("a second report"_kj);
   for (auto i KJ_UNUSED: kj::zeroTo(16)) {
@@ -1174,6 +1366,8 @@ KJ_TEST("a full threaded WAL home inbox leaves another home ready and drains in 
   auto seal = take(MSG_SEALED);
   KJ_EXPECT(seal.salt1 == 2 && seal.upToFrame == 20);
   take(MSG_CLOSE_FOR_CODE_UPDATE);
+  auto read = take(MSG_SNAPSHOT);
+  KJ_EXPECT(read.pin == 2 && read.first == 1 && read.length == 1);
   auto noMore = paused->next();
   KJ_EXPECT(!noMore.poll(test.link.io.waitScope));
 

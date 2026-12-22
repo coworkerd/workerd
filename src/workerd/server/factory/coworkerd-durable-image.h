@@ -46,6 +46,13 @@ class DurableSnapshot {
   // One-based, in database order, omitting SQLite's lock page. The buffer is
   // borrowed only for the call. An exception invalidates the whole export.
   void pages(kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
+  // Long-lived sequential exports keep only a one-page cache between batches.
+  void limitCacheForStreaming();
+  // Read a batch without restarting the transaction or rescanning preceding
+  // pages. The lock page counts toward length but is never sent to visit.
+  void readPages(uint32_t first,
+      uint32_t length,
+      kj::FunctionParam<void(uint32_t, kj::ArrayPtr<const kj::byte>)> visit) const;
 
  private:
   friend class DurableReaders;
@@ -122,6 +129,7 @@ class DurableImage {
   void committed(uint32_t frames) noexcept;
   DurablePosition position() const;
   DurableSnapshot snapshot() const;
+  bool hasExportedReaders() const { return readers.size() > 1; }
 
   // The node calls this only after atomically recording the position. A late
   // answer can release a checkpoint only for the exact live tip.

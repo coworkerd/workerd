@@ -688,8 +688,14 @@ void DurableLogShipper::maybeCheckpoint(kj::StringPtr reason) {
   // restart lock. A subsequent writer could then recycle the WAL behind
   // readFrames. Leave the request pending until the last view is gone.
   // A positioned database must also wait for any possible refusal.
-  if (positions.get() != nullptr &&
-      (positions->closed || positions->readers.size() != 0 || hasPendingWrites())) return;
+  if (positions.get() != nullptr) {
+    if (positions->closed || positions->readers.size() != 0 || hasPendingWrites()) return;
+    // Positioned writers with a base recorder export from the image's own
+    // reader list. Do not synchronously RECORD a tip we cannot fold.
+    KJ_IF_SOME(image, positions->image) {
+      if (image.hasExportedReaders()) return;
+    }
+  }
   // Even opening the WAL to measure it can throw. Once Home stops
   // shipping this writer it must be impossible to publish another change.
   KJ_ON_SCOPE_FAILURE({

@@ -279,6 +279,37 @@ KJ_TEST("snapshot pins its commit and every page without local reuse") {
   KJ_EXPECT(read(DurableSnapshot(writer.db, 85)) == writer.bytes());
 }
 
+KJ_TEST("page batches keep one pinned commit across writes and stop on close") {
+  Volume volume;
+  Connection writer(volume, ROOT, CREATE);
+  writer.run(APPEND);
+  auto before = writer.bytes();
+  DurableReaders readers(nullptr);
+  DurableSnapshot snapshot(writer.db, 81, &readers);
+  KJ_REQUIRE(snapshot.pageCount() > 3);
+  Bytes collected;
+  auto collect = [&](uint32_t page, kj::ArrayPtr<const kj::byte> bytes) {
+    KJ_REQUIRE(page == collected.size() / snapshot.pageSize() + 1);
+    collected.insert(collected.end(), bytes.begin(), bytes.end());
+  };
+  snapshot.readPages(1, 2, collect);
+  KJ_EXPECT(collected.size() == 2 * snapshot.pageSize());
+  writer.run(SHRINK);
+  writer.run("VACUUM");
+  writer.run(NEXT);
+  snapshot.readPages(3, snapshot.pageCount() - 2, collect);
+  KJ_EXPECT(snapshot.through() == 81 && collected == before);
+  KJ_EXPECT(writer.bytes() != before);
+
+  KJ_EXPECT_THROW_MESSAGE("invalid snapshot range", snapshot.readPages(0, 1, collect));
+  KJ_EXPECT_THROW_MESSAGE("invalid snapshot range", snapshot.readPages(1, 0, collect));
+  KJ_EXPECT_THROW_MESSAGE("invalid snapshot range", snapshot.readPages(snapshot.pageCount(), 2, collect));
+  KJ_EXPECT_THROW_MESSAGE("invalid snapshot range", snapshot.readPages(2, UINT32_MAX, collect));
+  readers.close();
+  KJ_EXPECT_THROW_MESSAGE("snapshot reader closed", snapshot.readPages(1, 1, collect));
+  KJ_EXPECT(collected == before);
+}
+
 KJ_TEST("only the recorded tip of the current open releases a checkpoint") {
   Volume volume;
   Connection writer(volume, ROOT, CREATE);

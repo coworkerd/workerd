@@ -65,7 +65,13 @@ constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_
 // to the ordinary proposal. Its FRAMES confirmation covers all permanent marks.
 // CANCEL_CLEAR returns an unused ticket without a reply. After admission only
 // the original SQLite attempt can settle it.
-constexpr uint32_t THREADED_WAL_REVISION = 5;
+// Revision 6 adds optional snapshot reads on an exact open. The node
+// sends (pin, first, length): (0,0) for the page range opens a pin and
+// (1,0) releases it. A reply echoes the range, followed by a status and
+// either (through, pageSize, count) or packed pages without the lock page.
+constexpr uint32_t THREADED_WAL_REVISION = 6;
+constexpr uint8_t MSG_SNAPSHOT = 10, MSG_SNAPSHOT_REPLY = 14;
+constexpr size_t SNAPSHOT_BATCH_BYTES = 128u << 10;
 constexpr uint8_t MSG_BINDING = 12, MSG_ABANDON = 13, MSG_BINDING_REPLY = 9;
 enum class BindingAction : uint8_t {
   SELECT = 1,
