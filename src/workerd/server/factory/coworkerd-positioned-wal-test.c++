@@ -172,6 +172,19 @@ KJ_TEST("snapshot and checkpoint readers charge and release the writer's SQLite 
       KJ_EXPECT(f.db->getSqliteMemoryBytes() > opened);
     }
     KJ_EXPECT(f.db->getSqliteMemoryBytes() == baseline);
+    {
+      auto stream = f.log->snapshot();
+      stream.limitCacheForStreaming();
+      auto opened = f.db->getSqliteMemoryBytes();
+      KJ_EXPECT(opened > baseline);
+      KJ_REQUIRE(stream.pageCount() > 32);
+      for (uint32_t page = 1; page <= stream.pageCount(); ++page) {
+        stream.readPages(page, 1, [](uint32_t, kj::ArrayPtr<const kj::byte>) {});
+        // Allow pager bookkeeping, but never retain the scanned 256 KiB.
+        KJ_EXPECT(f.db->getSqliteMemoryBytes() <= opened + 4 * stream.pageSize());
+      }
+    }
+    KJ_EXPECT(f.db->getSqliteMemoryBytes() == baseline);
     if (reuse) {
       KJ_REQUIRE(f.log->onRecorded(f.log->position()));
     }

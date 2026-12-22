@@ -75,12 +75,13 @@ DurableSnapshot::DurableSnapshot(
   if (readers != nullptr && readers->verifying) sqlite3_coworkerd_verify_wal(reader, 1);
   preserveWal(reader);
   if (purpose == Purpose::PIN_WAL) {
+    // Only the read transaction needs to stay resident. Release the schema
+    // read's initial page allocation before BEGIN, then keep a one-page cache
+    // for the geometry queries. The pin stays on the writer's memory account.
     check(sqlite3_db_config(reader, SQLITE_DBCONFIG_LOOKASIDE, static_cast<void*>(nullptr), 0, 0));
+    check(sqlite3_exec(reader, "PRAGMA main.cache_size=1", nullptr, nullptr, nullptr));
+    check(sqlite3_db_release_memory(reader));
   }
-  // Both the private pin and sequential exports share the writer's account.
-  // Keep the transaction, without retaining a second cache of scanned pages.
-  check(sqlite3_exec(reader, "PRAGMA main.cache_size=1", nullptr, nullptr, nullptr));
-  check(sqlite3_db_release_memory(reader));
   check(sqlite3_exec(reader, "BEGIN", nullptr, nullptr, nullptr));
   // BEGIN alone is deferred. Force the first pager read before returning to
   // the event loop, while the writer still has the supplied commit number.
@@ -101,6 +102,13 @@ void DurableSnapshot::close() noexcept {
   reader = nullptr;
   if (readers != nullptr) readers->active.remove(*this);
   readers = nullptr;
+}
+
+void DurableSnapshot::limitCacheForStreaming() {
+  KJ_REQUIRE(reader != nullptr, "snapshot reader closed");
+  auto scope = memoryScope();
+  check(sqlite3_exec(reader, "PRAGMA main.cache_size=1", nullptr, nullptr, nullptr));
+  check(sqlite3_db_release_memory(reader));
 }
 
 void DurableSnapshot::pages(

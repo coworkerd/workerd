@@ -717,6 +717,7 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
         reg.pin = request.pin;
         releaseSnapshot(reg);
         reg.snapshot.reset(new DurableSnapshot(reg.shipper->snapshot()));
+        reg.snapshot->limitCacheForStreaming();
         response.u64(reg.snapshot->through());
         response.u32(reg.snapshot->pageSize());
         response.u32(reg.snapshot->pageCount());
