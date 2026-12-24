@@ -10490,6 +10490,48 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
 }
 
 
+// HttpServer cancels the entire CONNECT handler on hang-up, before the
+// handler can read queued bytes. Like the node's KernelConnection, let the
+// stand-in read the records through the end of the stream instead.
+class RelayConnection final: public kj::AsyncIoStream {
+ public:
+  explicit RelayConnection(kj::Own<kj::AsyncIoStream> stream): stream(kj::mv(stream)) {}
+  kj::Promise<void> whenWriteDisconnected() override {
+    if (tunnel) return stream->whenWriteDisconnected();
+    return stream->whenWriteDisconnected().then([this]() -> kj::Promise<void> {
+      if (tunnel) return kj::NEVER_DONE;
+      return kj::READY_NOW;
+    });
+  }
+  kj::Promise<size_t> tryRead(void* data, size_t min, size_t max) override {
+    return stream->tryRead(data, min, max);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+    return stream->write(bytes);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    return stream->write(pieces);
+  }
+  void shutdownWrite() override { stream->shutdownWrite(); }
+  void startTunnel() { tunnel = true; }
+
+ private:
+  bool tunnel = false;
+  kj::Own<kj::AsyncIoStream> stream;
+};
+
+class RelayListener final: public kj::ConnectionReceiver {
+ public:
+  explicit RelayListener(kj::ConnectionReceiver& inner): inner(inner) {}
+  kj::Promise<kj::Own<kj::AsyncIoStream>> accept() override {
+    co_return kj::heap<RelayConnection>(co_await inner.accept());
+  }
+  kj::uint getPort() override { return inner.getPort(); }
+
+ private:
+  kj::ConnectionReceiver& inner;
+};
+
 void runSocketWorker(kj::StringPtr source, bool trusted) {
   if (trusted) threaded::test::setTrust();
   KJ_DEFER(threaded::loadEgressRoots(kj::AutoCloseFd()));
@@ -10508,18 +10550,23 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
   PackageServer worker(modules, compatibilityFields(REGISTRY_SELECTIONS[1], flags));
   auto& state = worker.state;
   auto& wait = state.io.waitScope;
-  struct Relay final: kj::HttpService {
-    explicit Relay(ThreadState& state): state(state) {}
-    ThreadState& state;
+  struct Observations {
     kj::String source;
     unsigned accepted = 0;
     unsigned ends = 0;
     unsigned transfers = 0;
     kj::PromiseFulfillerPair<void> allTransfers = kj::newPromiseAndFulfiller<void>();
+  } relay;
+  struct Relay final: kj::HttpService {
+    Relay(ThreadState& state, Observations& observed, RelayConnection& connection)
+        : state(state), observed(observed), connection(connection) {}
+    ThreadState& state;
+    Observations& observed;
+    RelayConnection& connection;
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr,
         const kj::HttpHeaders& headers, kj::AsyncInputStream&, Response& response) override {
-      KJ_REQUIRE(method == kj::HttpMethod::GET && accepted == 33 && ends == 0);
-      KJ_REQUIRE(KJ_REQUIRE_NONNULL(headers.get(state.egressSource)) == source);
+      KJ_REQUIRE(method == kj::HttpMethod::GET && observed.accepted == 33 && observed.ends == 0);
+      KJ_REQUIRE(KJ_REQUIRE_NONNULL(headers.get(state.egressSource)) == observed.source);
       auto output = response.send(200, "OK", kj::HttpHeaders(*state.headers), 9);
       co_await output->write("unchanged"_kj.asBytes());
     }
@@ -10527,7 +10574,7 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
         kj::AsyncIoStream& pipe, ConnectResponse& response, kj::HttpConnectSettings) override {
       auto host = kj::str(authority);
       auto identity = KJ_REQUIRE_NONNULL(headers.get(state.egressSource));
-      if (source.size() == 0) source = kj::str(identity);
+      if (observed.source.size() == 0) observed.source = kj::str(identity);
       if (host == "mail.test:25") {
         kj::HttpHeaders error(*state.headers);
         error.setPtr(state.egressError, "EGRESS_DENIED: port");
@@ -10535,7 +10582,7 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
         response.reject(403, "Denied", error, uint64_t(0));
         co_return;
       }
-      KJ_REQUIRE(identity == source);
+      KJ_REQUIRE(identity == observed.source);
       struct Refusal {
         kj::StringPtr host;
         kj::StringPtr reason;
@@ -10555,6 +10602,7 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
         response.reject(502, "Failed", error, uint64_t(0));
         co_return;
       }
+      connection.startTunnel();
       response.accept(200, "OK", kj::HttpHeaders(*state.headers));
       if (host.endsWith(":7443")) {
         auto serve = threaded::test::serveTls(state.io.provider->getNetwork(), pipe);
@@ -10599,12 +10647,12 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
           KJ_REQUIRE(co_await framed->tryRead(&extra, 1, 1) == 0);
           if (host == "transfer-writer.test:1234") co_await framed->finishWrite();
         }
-        if (++transfers == 3) allTransfers.fulfiller->fulfill();
+        if (++observed.transfers == 3) observed.allTransfers.fulfiller->fulfill();
         co_return;
       }
       bool hold = host.startsWith("hold.");
       bool sent = host.startsWith("sent-");
-      if (hold) ++accepted;
+      if (hold) ++observed.accepted;
       auto end = [&]() -> kj::Promise<void> {
         kj::byte marker[4];
         co_await pipe.read(marker);
@@ -10612,7 +10660,7 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
       };
       if (sent || hold) co_await end();
       if (hold) {
-        ++ends;
+        ++observed.ends;
         co_return;
       }
       co_await pipe.write("\0\0\0\3abc"_kj.asBytes());
@@ -10620,11 +10668,15 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
       co_await pipe.write("\0\0\0\0"_kj.asBytes());
       if (!sent && !host.startsWith("immediate.")) co_await end();
     }
-  } relay(state);
+  };
   auto listener = state.io.provider->getNetwork().parseAddress(address).wait(wait)->listen();
   auto& timer = state.io.provider->getTimer();
-  kj::HttpServer http(timer, *state.headers, relay);
-  auto listening = http.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  kj::HttpServer http(timer, *state.headers,
+      [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
+    return kj::heap<Relay>(state, relay, kj::downcast<RelayConnection>(connection));
+  });
+  RelayListener draining(*listener);
+  auto listening = http.listenHttp(draining).eagerlyEvaluate(nullptr);
   Invocation invocation(worker.server, state, worker.background, worker.descriptor(), Frankenvalue(),
       {}, kj::none);
   auto client = kj::newHttpClient(invocation);
