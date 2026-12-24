@@ -10496,6 +10496,8 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
 class RelayConnection final: public kj::AsyncIoStream {
  public:
   explicit RelayConnection(kj::Own<kj::AsyncIoStream> stream): stream(kj::mv(stream)) {}
+  explicit RelayConnection(kj::AsyncIoStream& tlsPipe)
+      : tunnel(true), tlsTarget(true), stream(kj::attachRef(tlsPipe)) {}
   kj::Promise<void> whenWriteDisconnected() override {
     if (tunnel) return stream->whenWriteDisconnected();
     return stream->whenWriteDisconnected().then([this]() -> kj::Promise<void> {
@@ -10510,13 +10512,30 @@ class RelayConnection final: public kj::AsyncIoStream {
     return stream->write(bytes);
   }
   kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    if (tlsTarget && pieces.size() == 2 && pieces[0] == "\0\0\0\0"_kj.asBytes() &&
+        pieces[1].size() == 0) {
+      return sendTargetEnd(pieces);
+    }
     return stream->write(pieces);
   }
   void shutdownWrite() override { stream->shutdownWrite(); }
   void startTunnel() { tunnel = true; }
 
  private:
+  // After receiving close_notify, socket.close() can drop the Unix connection
+  // before the relay sends the target's final end record. Only that reverse
+  // write may race a disconnect. Keep both client-to-target checks in serveTls().
+  kj::Promise<void> sendTargetEnd(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) {
+    KJ_TRY {
+      co_await stream->write(pieces);
+    }
+    KJ_CATCH(e) {
+      if (e.getType() != kj::Exception::Type::DISCONNECTED) kj::throwFatalException(kj::mv(e));
+    }
+  }
+
   bool tunnel = false;
+  bool tlsTarget = false;
   kj::Own<kj::AsyncIoStream> stream;
 };
 
@@ -10555,7 +10574,9 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
     unsigned accepted = 0;
     unsigned ends = 0;
     unsigned transfers = 0;
+    unsigned tlsEnds = 0;
     kj::PromiseFulfillerPair<void> allTransfers = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> allTlsEnds = kj::newPromiseAndFulfiller<void>();
   } relay;
   struct Relay final: kj::HttpService {
     Relay(ThreadState& state, Observations& observed, RelayConnection& connection)
@@ -10605,12 +10626,16 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
       connection.startTunnel();
       response.accept(200, "OK", kj::HttpHeaders(*state.headers));
       if (host.endsWith(":7443")) {
-        auto serve = threaded::test::serveTls(state.io.provider->getNetwork(), pipe);
+        RelayConnection transport(pipe);
+        auto serve = threaded::test::serveTls(state.io.provider->getNetwork(), transport);
         if (host.startsWith("wrong.")) {
           // Verification failure cuts the Unix side during the handshake.
           co_await kj::mv(serve).catch_([](kj::Exception&&) {});
         } else {
           co_await serve;
+          // Count only after the target has seen close_notify and the relay
+          // has read the client's normal end record.
+          if (++observed.tlsEnds == 4) observed.allTlsEnds.fulfiller->fulfill();
         }
         co_return;
       }
@@ -10680,14 +10705,18 @@ void runSocketWorker(kj::StringPtr source, bool trusted) {
   Invocation invocation(worker.server, state, worker.background, worker.descriptor(), Frankenvalue(),
       {}, kj::none);
   auto client = kj::newHttpClient(invocation);
-  auto response = timer.timeoutAfter(10 * kj::SECONDS,
-      client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response)
-      .wait(wait);
-  auto reply = response.body->readAllText().wait(wait);
-  KJ_ASSERT(response.statusCode == 200 && reply == "verified", response.statusCode, reply);
+  auto verify = [&]() -> kj::Promise<void> {
+    auto response = co_await client->request(
+        kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response;
+    auto reply = co_await response.body->readAllText();
+    KJ_ASSERT(response.statusCode == 200 && reply == "verified", response.statusCode, reply);
+    if (trusted) co_await kj::mv(relay.allTlsEnds.promise);
+  };
+  timer.timeoutAfter(10 * kj::SECONDS, verify()).wait(wait);
   if (!trusted) timer.timeoutAfter(2 * kj::SECONDS, kj::mv(relay.allTransfers.promise)).wait(wait);
   KJ_EXPECT(relay.ends == (trusted ? 0u : 33u));
   KJ_EXPECT(relay.transfers == (trusted ? 0u : 3u));
+  KJ_EXPECT(relay.tlsEnds == (trusted ? 4u : 0u));
 }
 
 KJ_TEST("threaded global sockets use the fetch source, free 32 slots and distinguish cuts in JS") {
@@ -10777,7 +10806,8 @@ KJ_TEST("threaded JS verifies a TLS server on a loopback socket directly and at 
     import { connect } from 'cloudflare:sockets';
     export default { async fetch() {
       for (const secureTransport of ['on', 'starttls']) {
-        for (const correct of [false, true]) {
+        for (const read of ['mismatch', 'iterate', 'text']) {
+          const correct = read !== 'mismatch';
           const name = correct ? 'localhost.' : 'wrong.test';
           const host = secureTransport === 'starttls' && correct ? 'upgrade.test' : name;
           let socket = connect(host + ':7443', {secureTransport});
@@ -10792,8 +10822,15 @@ KJ_TEST("threaded JS verifies a TLS server on a loopback socket directly and at 
           }
           await socket.opened;
           await socket.writable.getWriter().write(new TextEncoder().encode('ping'));
-          const result = await new Response(socket.readable).text();
-          if (result !== 'pong') throw Error(secureTransport + ' ' + result);
+          let result = '';
+          if (read === 'iterate') {
+            const decoder = new TextDecoder();
+            for await (const chunk of socket.readable) result += decoder.decode(chunk);
+          } else {
+            result = await new Response(socket.readable).text();
+            await socket.close();
+          }
+          if (result !== 'pong') throw Error(secureTransport + ' ' + read + ' ' + result);
           await socket.closed;
         }
       }
