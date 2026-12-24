@@ -10988,9 +10988,13 @@ kj::Promise<void> LocalFacet::ensureStarted(kj::StringPtr descriptor) {
   }
   KJ_REQUIRE(!stopped, "durable test facet is closed");
   // Like the root, wait for the node's word at each call. A wait that ran out fails its own
-  // call only: the kept start ends when the actor exists.
-  if (tree->state.wal) co_await tree->state.wal->waitForOpen(
-      tree->shippers.at(facet)->getOpenId(), tree->state.io.provider->getTimer());
+  // call only: the kept start ends when the actor exists. The wait answers for a missing open.
+  if (tree->state.wal) {
+    const auto shipper = tree->shippers.find(facet);
+    co_await tree->state.wal->waitForOpen(
+        shipper == tree->shippers.end() ? 0 : shipper->second->getOpenId(),
+        tree->state.io.provider->getTimer());
+  }
   KJ_REQUIRE(!stopped, "durable facet closed during startup");
   if (std::exchange(confirmed, true)) co_return;
   if (startToSave.get() != nullptr) tree->facetStarts.emplace(facet, kj::mv(startToSave));
