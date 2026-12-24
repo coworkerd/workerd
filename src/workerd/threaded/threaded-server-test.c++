@@ -5,6 +5,7 @@
 #include "threaded-server.c++"
 #undef main
 
+#include "egress-test-server.h"
 #include "isolate-thread-metadata-for-test.h"
 
 #include <workerd/api/streams/queue.h>
@@ -10489,46 +10490,9 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
 }
 
 
-KJ_TEST("threaded global sockets use the fetch source, free 32 slots and distinguish cuts in JS") {
-  constexpr auto source = R"JS(
-    import { connect } from 'cloudflare:sockets';
-    export default { async fetch() {
-      const assert = (ok, what) => { if (!ok) throw Error(what); };
-      const rejected = p => p.then(() => false, () => true);
-      const denied = connect('mail.test:25');
-      const refusal = await denied.opened.then(() => '', e => e.message);
-      assert(refusal === 'proxy request failed, cannot connect to the specified address (EGRESS_DENIED: port)', refusal);
-      const sockets = Array.from({length: 33}, () => connect('hold.test:1234'));
-      await Promise.all(sockets.map(s => s.opened));
-      assert(await (await fetch('http://example.test/')).text() === 'unchanged', 'fetch');
-      await Promise.all(sockets.map(s => s.close()));
-      for (const late of [false, true]) {
-        for (const end of ['normal', 'cut', 'sent-normal', 'sent-cut', 'immediate']) {
-          const socket = connect(end + '.test:1234');
-          await socket.opened;
-          const w = socket.writable.getWriter();
-          await w.write(new Uint8Array());
-          if (end.startsWith('sent-')) await w.close();
-          w.releaseLock();
-          const lost = end.endsWith('cut');
-          const closed = rejected(socket.closed);
-          if (late && (lost || end === 'immediate')) assert(await closed === lost, end + ' closed first');
-          const r = socket.readable.getReader();
-          const bytes = [];
-          while (bytes.length < 3) {
-            const {value, done} = await r.read();
-            assert(!done, end + ' short read');
-            bytes.push(...value);
-          }
-          assert(bytes.join(',') === '97,98,99', end + ' bytes');
-          if (lost) assert(await rejected(r.read()), end + ' read resolved');
-          else assert((await r.read()).done, end + ' EOF');
-          assert(await closed === lost, end + ' closed');
-        }
-      }
-      return new Response('verified');
-    }};
-  )JS"_kj;
+void runSocketWorker(kj::StringPtr source, bool trusted) {
+  if (trusted) threaded::test::setTrust();
+  KJ_DEFER(threaded::loadEgressRoots(kj::AutoCloseFd()));
   PackageModule modules[] = {packageModule("index.js", "esm", source)};
   auto dir = kj::str("/tmp/workerd-egress-XXXXXX");
   KJ_REQUIRE(mkdtemp(dir.begin()) != nullptr);
@@ -10540,7 +10504,8 @@ KJ_TEST("threaded global sockets use the fetch source, free 32 slots and disting
   if (auto* value = getenv(ENV)) previous = value;
   KJ_SYSCALL(setenv(ENV, address.cStr(), 1));
   KJ_DEFER(if (previous) setenv(ENV, previous->c_str(), 1); else unsetenv(ENV));
-  PackageServer worker(modules, compatibilityFields(REGISTRY_SELECTIONS[1]));
+  const kj::StringPtr flags[] = {"nodejs_compat"_kj};
+  PackageServer worker(modules, compatibilityFields(REGISTRY_SELECTIONS[1], flags));
   auto& state = worker.state;
   auto& wait = state.io.waitScope;
   struct Relay final: kj::HttpService {
@@ -10549,6 +10514,8 @@ KJ_TEST("threaded global sockets use the fetch source, free 32 slots and disting
     kj::String source;
     unsigned accepted = 0;
     unsigned ends = 0;
+    unsigned transfers = 0;
+    kj::PromiseFulfillerPair<void> allTransfers = kj::newPromiseAndFulfiller<void>();
     kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr,
         const kj::HttpHeaders& headers, kj::AsyncInputStream&, Response& response) override {
       KJ_REQUIRE(method == kj::HttpMethod::GET && accepted == 33 && ends == 0);
@@ -10560,8 +10527,8 @@ KJ_TEST("threaded global sockets use the fetch source, free 32 slots and disting
         kj::AsyncIoStream& pipe, ConnectResponse& response, kj::HttpConnectSettings) override {
       auto host = kj::str(authority);
       auto identity = KJ_REQUIRE_NONNULL(headers.get(state.egressSource));
+      if (source.size() == 0) source = kj::str(identity);
       if (host == "mail.test:25") {
-        source = kj::str(identity);
         kj::HttpHeaders error(*state.headers);
         error.setPtr(state.egressError, "EGRESS_DENIED: port");
         error.addPtrPtr("proxy-status", "coworkerd; error=http_request_denied");
@@ -10569,7 +10536,72 @@ KJ_TEST("threaded global sockets use the fetch source, free 32 slots and disting
         co_return;
       }
       KJ_REQUIRE(identity == source);
+      struct Refusal {
+        kj::StringPtr host;
+        kj::StringPtr reason;
+        kj::StringPtr proxy;
+      };
+      static const Refusal refusals[] = {
+        {"dns.test:1234", "EGRESS_FAILED: dns", "coworkerd; error=dns_error"},
+        {"refused.test:1234", "EGRESS_FAILED: connect", "coworkerd; error=connection_refused"},
+        {"route.test:1234", "EGRESS_FAILED: connect", "coworkerd; error=destination_ip_unroutable"},
+        {"timeout.test:1234", "EGRESS_FAILED: timeout", "coworkerd; error=connection_timeout"},
+      };
+      for (auto& row: refusals) {
+        if (host != row.host) continue;
+        kj::HttpHeaders error(*state.headers);
+        error.setPtr(state.egressError, row.reason);
+        error.addPtrPtr("proxy-status", row.proxy);
+        response.reject(502, "Failed", error, uint64_t(0));
+        co_return;
+      }
       response.accept(200, "OK", kj::HttpHeaders(*state.headers));
+      if (host.endsWith(":7443")) {
+        auto serve = threaded::test::serveTls(state.io.provider->getNetwork(), pipe);
+        if (host.startsWith("wrong.")) {
+          // Verification failure cuts the Unix side during the handshake.
+          co_await kj::mv(serve).catch_([](kj::Exception&&) {});
+        } else {
+          co_await serve;
+        }
+        co_return;
+      }
+      if (host == "missing-roots.test:1234") {
+        kj::byte data[1];
+        KJ_REQUIRE(co_await pipe.tryRead(data, 1, 1) == 0);
+        co_return;
+      }
+      if (host == "half.test:1234") {
+        co_await pipe.write("\0\0\0\0"_kj.asBytes());
+        kj::byte reply[9];
+        co_await pipe.read(reply);
+        KJ_REQUIRE(memcmp(reply, "\0\0\0\1*\0\0\0\0", 9) == 0);
+        co_return;
+      }
+      if (host.startsWith("transfer-")) {
+        // Read one record at a time with a slow first read. No reply is
+        // required for an explicit socket close or an abort.
+        co_await state.io.provider->getTimer().afterDelay(25 * kj::MILLISECONDS);
+        auto framed = threaded::newEgressStream(kj::attachRef(pipe), true);
+        auto bytes = kj::heapArray<kj::byte>(200 * 1024);
+        co_await framed->read(bytes.asPtr());
+        for (auto b: bytes) KJ_REQUIRE(b == 90);
+        kj::byte extra;
+        if (host == "transfer-abort.test:1234") {
+          KJ_TRY {
+            co_await framed->tryRead(&extra, 1, 1);
+            KJ_FAIL_REQUIRE("abort sent an end record");
+          }
+          KJ_CATCH(e) {
+            KJ_REQUIRE(e.getType() == kj::Exception::Type::DISCONNECTED);
+          }
+        } else {
+          KJ_REQUIRE(co_await framed->tryRead(&extra, 1, 1) == 0);
+          if (host == "transfer-writer.test:1234") co_await framed->finishWrite();
+        }
+        if (++transfers == 3) allTransfers.fulfiller->fulfill();
+        co_return;
+      }
       bool hold = host.startsWith("hold.");
       bool sent = host.startsWith("sent-");
       if (hold) ++accepted;
@@ -10599,8 +10631,123 @@ KJ_TEST("threaded global sockets use the fetch source, free 32 slots and disting
   auto response = timer.timeoutAfter(10 * kj::SECONDS,
       client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response)
       .wait(wait);
-  KJ_EXPECT(response.body->readAllText().wait(wait) == "verified");
-  KJ_EXPECT(relay.ends == 33);
+  auto reply = response.body->readAllText().wait(wait);
+  KJ_ASSERT(response.statusCode == 200 && reply == "verified", response.statusCode, reply);
+  if (!trusted) timer.timeoutAfter(2 * kj::SECONDS, kj::mv(relay.allTransfers.promise)).wait(wait);
+  KJ_EXPECT(relay.ends == (trusted ? 0u : 33u));
+  KJ_EXPECT(relay.transfers == (trusted ? 0u : 3u));
+}
+
+KJ_TEST("threaded global sockets use the fetch source, free 32 slots and distinguish cuts in JS") {
+  constexpr auto source = R"JS(
+    import { connect } from 'cloudflare:sockets';
+    import net from 'node:net';
+    export default { async fetch() {
+      const assert = (ok, what) => { if (!ok) throw Error(what); };
+      const rejected = p => p.then(() => false, () => true);
+      const denied = connect('mail.test:25');
+      const refusal = await denied.opened.then(() => '', e => e.message);
+      assert(refusal === 'proxy request failed, cannot connect to the specified address (EGRESS_DENIED: port)', refusal);
+      assert(await rejected(denied.closed), 'port 25 closed');
+      for (const [host, code] of [['dns', 'ENOTFOUND'], ['refused', 'ECONNREFUSED'],
+          ['route', 'EHOSTUNREACH'], ['timeout', 'ETIMEDOUT']]) {
+        const error = await new Promise((resolve, reject) => {
+          net.connect(1234, host + '.test').once('error', resolve).once('connect', () => reject(Error(host)));
+        });
+        assert(error.code === code, host + ' ' + error.code + ' ' + error.message);
+      }
+      for (const secureTransport of ['on', 'starttls']) {
+        let socket = connect('missing-roots.test:1234', {secureTransport});
+        if (secureTransport === 'starttls') {
+          await socket.opened;
+          socket = socket.startTls({expectedServerHostname: 'localhost'});
+        }
+        const message = await socket.opened.then(() => '', e => e.message);
+        assert(message.endsWith('(TLS: no trust roots)'), secureTransport + ' ' + message);
+      }
+      const sockets = Array.from({length: 33}, () => connect('hold.test:1234'));
+      await Promise.all(sockets.map(s => s.opened));
+      assert(await (await fetch('http://example.test/')).text() === 'unchanged', 'fetch');
+      await Promise.all(sockets.map(s => s.close()));
+      const half = connect('half.test:1234', {allowHalfOpen: true});
+      await half.opened;
+      assert((await half.readable.getReader().read()).done, 'half-open EOF');
+      const writer = half.writable.getWriter();
+      await writer.write(new Uint8Array([42]));
+      await writer.close();
+      await half.closed;
+      for (const finish of ['writer', 'socket', 'abort']) {
+        const socket = connect('transfer-' + finish + '.test:1234');
+        await socket.opened;
+        const w = socket.writable.getWriter();
+        const sending = w.write(new Uint8Array(200 * 1024).fill(90));
+        if (finish === 'abort') {
+          await sending;
+          await w.abort();
+          assert(await rejected(socket.closed), 'abort resolved closed');
+        } else {
+          await Promise.all([sending, finish === 'socket' ? socket.close() : w.close()]);
+          await socket.closed;
+        }
+      }
+      for (const late of [false, true]) {
+        for (const end of ['normal', 'cut', 'sent-normal', 'sent-cut', 'immediate']) {
+          const socket = connect(end + '.test:1234');
+          await socket.opened;
+          const w = socket.writable.getWriter();
+          await w.write(new Uint8Array());
+          if (end.startsWith('sent-')) await w.close();
+          w.releaseLock();
+          const lost = end.endsWith('cut');
+          const closed = rejected(socket.closed);
+          if (late && (lost || end === 'immediate')) assert(await closed === lost, end + ' closed first');
+          const r = socket.readable.getReader();
+          const bytes = [];
+          while (bytes.length < 3) {
+            const {value, done} = await r.read();
+            assert(!done, end + ' short read');
+            bytes.push(...value);
+          }
+          assert(bytes.join(',') === '97,98,99', end + ' bytes');
+          if (lost) assert(await rejected(r.read()), end + ' read resolved');
+          else assert((await r.read()).done, end + ' EOF');
+          assert(await closed === lost, end + ' closed');
+        }
+      }
+      return new Response('verified');
+    }};
+  )JS"_kj;
+  runSocketWorker(source, false);
+}
+
+KJ_TEST("threaded JS verifies a TLS server on a loopback socket directly and at upgrade") {
+  runSocketWorker(R"JS(
+    import { connect } from 'cloudflare:sockets';
+    export default { async fetch() {
+      for (const secureTransport of ['on', 'starttls']) {
+        for (const correct of [false, true]) {
+          const name = correct ? 'localhost.' : 'wrong.test';
+          const host = secureTransport === 'starttls' && correct ? 'upgrade.test' : name;
+          let socket = connect(host + ':7443', {secureTransport});
+          if (secureTransport === 'starttls') {
+            await socket.opened;
+            socket = socket.startTls({ expectedServerHostname: name });
+          }
+          if (!correct) {
+            const why = await socket.opened.then(() => '', e => e.message);
+            if (!why.endsWith('(TLS: name mismatch)')) throw Error(secureTransport + ' ' + why);
+            continue;
+          }
+          await socket.opened;
+          await socket.writable.getWriter().write(new TextEncoder().encode('ping'));
+          const result = await new Response(socket.readable).text();
+          if (result !== 'pong') throw Error(secureTransport + ' ' + result);
+          await socket.closed;
+        }
+      }
+      return new Response('verified');
+    }};
+  )JS"_kj, true);
 }
 
 KJ_TEST("outbound egress WebSocket client supplies entropy and relays frames and close") {

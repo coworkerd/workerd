@@ -62,6 +62,16 @@ wd_cc_library(
     ],
 )
 
+wd_cc_library(
+    name = "egress-test-server",
+    testonly = True,
+    hdrs = ["egress-test-server.h"],
+    deps = [
+        ":egress-connect",
+        "@capnp-cpp//src/kj/compat:kj-tls",
+    ],
+)
+
 kj_test(
     size = "small",
     src = "egress-connect-test.c++",
@@ -69,6 +79,7 @@ kj_test(
     event_port = "native",
     deps = [
         ":egress-connect",
+        ":egress-test-server",
         "@ssl",
     ],
 )
@@ -365,12 +376,14 @@ wd_cc_library(
 kj_test(
     size = "large",
     src = "threaded-server-test.c++",
+    data = ["//src/workerd/api/tests:connect-handler-tls-fixture"],
     malloc = "//src/workerd/server:malloc",
     # Keep the complete suite within the per-shard timeout under sanitizers.
     shard_count = 4,
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":backing-store-sites-check",
+        ":egress-test-server",
         ":isolate-thread-metadata-for-test",
         ":page-allocator-virtuals",
         ":server-source",
@@ -383,12 +396,14 @@ kj_test(
     name = "threaded-server-native-test",
     size = "large",
     src = "threaded-server-test.c++",
+    data = ["//src/workerd/api/tests:connect-handler-tls-fixture"],
     event_port = "native",
     malloc = "//src/workerd/server:malloc",
     shard_count = 4,
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":backing-store-sites-check",
+        ":egress-test-server",
         ":isolate-thread-metadata-for-test",
         ":page-allocator-virtuals",
         ":server-source-native",

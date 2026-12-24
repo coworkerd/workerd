@@ -3,22 +3,18 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 #include "egress-connect.h"
+#include "egress-test-server.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <openssl/ssl.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <kj/io.h>
 #include <kj/test.h>
-
-#include <fstream>
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <vector>
 
@@ -255,35 +251,9 @@ KJ_TEST("egress hang-up drains queued data and settles closed before anyone read
   }
 }
 
-constexpr auto CERT = "src/workerd/api/tests/connect-handler-server.pem";
-constexpr auto KEY = "src/workerd/api/tests/connect-handler-server.key";
-
-void setTrust(const char* file = CERT) {
-  std::ifstream input(file);
-  std::string pem((std::istreambuf_iterator<char>(input)), {});
-  KJ_ASSERT(!pem.empty());
-#if defined(__linux__)
-  kj::AutoCloseFd writer(memfd_create("roots", MFD_ALLOW_SEALING));
-  auto path = kj::str("/proc/self/fd/", writer.get());
-#else
-  auto path = kj::str(getenv("TEST_TMPDIR"), "/roots-XXXXXX");
-  kj::AutoCloseFd writer(mkstemp(path.begin()));
-#endif
-  KJ_ASSERT(write(writer, pem.data(), pem.size()) == ssize_t(pem.size()));
-#if defined(__linux__)
-  KJ_SYSCALL(fcntl(writer, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW));
-#endif
-  kj::AutoCloseFd fd(open(path.cStr(), O_RDONLY));
-#if !defined(__linux__)
-  KJ_SYSCALL(unlink(path.cStr()));
-#endif
-  kj::AutoCloseFd other(dup(fd));
-  KJ_SYSCALL(lseek(fd, 12, SEEK_SET));
-  int raw = fd;
-  loadEgressRoots(kj::mv(fd));
-  KJ_EXPECT(fcntl(raw, F_GETFD) == -1 && errno == EBADF);
-  KJ_EXPECT(lseek(other, 0, SEEK_CUR) == 12);
-}
+using test::CERT;
+using test::KEY;
+using test::setTrust;
 
 struct StandIn final: kj::NetworkAddress {
   explicit StandIn(
@@ -771,6 +741,35 @@ KJ_TEST("egress drains beyond one full record on hang-up before the first read")
   KJ_EXPECT(memcmp(data.begin(), bytes.begin() + 4, 16384) == 0);
   KJ_EXPECT(memcmp(data.begin() + 16384, bytes.begin() + 16392, 16384) == 0);
   KJ_EXPECT_THROW(DISCONNECTED, client->tryRead(data.begin(), 1, 1).wait(io.waitScope));
+}
+
+KJ_TEST("egress verified TLS reaches a loopback server and replies before TCP ends") {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  setTrust();
+  for (bool upgrade: {false, true}) {
+    StandIn peer(io);
+    kj::TlsStarterCallback starter;
+    kj::HttpConnectSettings settings{.useTls = !upgrade};
+    if (upgrade) settings.tlsStarter = starter;
+    auto host = upgrade ? "upgrade.test:1234"_kj : "localhost:1234"_kj;
+    auto request = peer.open(host, settings);
+    peer.answer(wait, host);
+    auto exchange = [&]() -> kj::Promise<void> {
+      KJ_REQUIRE((co_await request.status).statusCode == 200);
+      if (upgrade) co_await KJ_REQUIRE_NONNULL(starter)("localhost");
+      co_await request.connection->write("ping"_kj.asBytes());
+      byte data[4];
+      co_await request.connection->read(data);
+      KJ_EXPECT(memcmp(data, "pong", 4) == 0);
+      KJ_EXPECT(co_await request.connection->tryRead(data, 1, 4) == 0);
+      co_await KJ_ASSERT_NONNULL(peer.response->stream)->finishWrite();
+    };
+    auto serve = test::serveTls(io.provider->getNetwork(), *peer.node);
+    io.provider->getTimer()
+        .timeoutAfter(3 * kj::SECONDS, kj::joinPromisesFailFast(kj::arr(kj::mv(serve), exchange())))
+        .wait(wait);
+  }
 }
 
 KJ_TEST("egress TLS close_notify ends reads even if the node then closes without a marker") {
