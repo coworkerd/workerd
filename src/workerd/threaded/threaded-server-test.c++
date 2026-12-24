@@ -9872,6 +9872,186 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
   KJ_EXPECT(events.asPtr() == expected.asPtr());
 }
 
+// The node for the two tests below. It answers every exchange of two opens and gives its word
+// that each database is open. It holds each of the three exchanges of the second open for
+// `stall`, and gives its word for that open `answer` after the last of them.
+void serveStalledFacetOpen(int fd, kj::Duration stall, kj::Duration answer) {
+  using namespace server::wal;
+  auto io = kj::setupAsyncIo();
+  auto stream = io.lowLevelProvider->wrapSocketFd(fd);
+  auto& timer = io.provider->getTimer();
+  auto receive = [&]() {
+    auto read = [&](kj::ArrayPtr<kj::byte> bytes) {
+      timer.timeoutAfter(20 * kj::SECONDS, stream->read(bytes)).wait(io.waitScope);
+    };
+    kj::byte size[4];
+    read(kj::arrayPtr(size, 4));
+    KJ_REQUIRE(getLe32(size) <= 65536);
+    auto body = kj::heapArray<kj::byte>(getLe32(size));
+    read(body);
+    return body;
+  };
+  auto send = [&](kj::Array<kj::byte> bytes) {
+    stream->write(bytes.asPtr()).wait(io.waitScope);
+  };
+  auto hello = receive();
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO &&
+      getLe32(hello.begin() + 13) == THREADED_WAL_REVISION);
+  server::wal::Writer ready;
+  ready.u8(MSG_READY);
+  ready.u32(THREADED_WAL_REVISION);
+  ready.u64(getLe64(hello.begin() + 17));
+  send(ready.finish());
+  auto opened = [&](uint64_t openId) {
+    server::wal::Writer word;
+    word.u8(MSG_OPENED);
+    word.u8(ACK_OK);
+    send(word.finish(openId));
+  };
+  uint selections = 0;
+  uint64_t stalledOpen = 0;
+  bool attached = false;
+  for (;;) {
+    if (attached && stalledOpen != 0) {
+      timer.afterDelay(answer).wait(io.waitScope);
+      opened(stalledOpen);
+      return;
+    }
+    auto message = receive();
+    KJ_REQUIRE(message.size() >= 9);
+    if (message[0] == MSG_OPEN) {
+      const auto openId = getLe64(message.begin() + 1);
+      if (selections < 2) {
+        opened(openId);
+      } else {
+        stalledOpen = openId;
+      }
+      continue;
+    }
+    if (message[0] != MSG_BINDING) continue;
+    KJ_REQUIRE(message.size() >= 18);
+    const auto action = BindingAction(message[17]);
+    if (action == BindingAction::SELECT) ++selections;
+    if (selections == 2 && stall > 0 * kj::MILLISECONDS) timer.afterDelay(stall).wait(io.waitScope);
+    server::wal::Writer reply;
+    reply.u8(MSG_BINDING_REPLY);
+    reply.u64(getLe64(message.begin() + 9));
+    reply.u8(message[17]);
+    reply.u8(ACK_OK);
+    if (action == BindingAction::SELECT) {
+      constexpr auto id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_kj;
+      reply.bytes(id.asBytes());
+      reply.bytes(id.asBytes());
+      reply.u32(selections - 1);
+      reply.u64(0);
+      reply.u64(0);
+      reply.u32(4096);
+      reply.u32(0);
+      reply.u32(0);
+      reply.u64(0);
+      reply.u64(0);
+    }
+    send(reply.finish(getLe64(message.begin() + 1)));
+    if (selections == 2 && action == BindingAction::ATTACH) attached = true;
+  }
+}
+
+// The first call to a facet fails because its wait for the node's word ran out. The node gives
+// its word after that, and each later call must get past the facet's start and its wait.
+void expectFacetWaitsAfresh(kj::Duration stall, kj::Duration answer) {
+  const auto confirmation = 1 * kj::SECONDS;
+  int sockets[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
+  kj::AutoCloseFd peer(sockets[0]);
+  ThreadedServer server{1, "", "stalled:1", -1, kj::newInMemoryDirectory(kj::nullClock()),
+    kj::heap<server::ThreadedWalLog>(sockets[1], 1, confirmation), &initializeV8()};
+  Slot slot;
+  {
+    ThreadState state;
+    state.durableSlot = std::shared_ptr<Slot>(&slot, [](Slot*) {});
+    state.wal = server.durableLog->attachHome([](uint64_t, server::ThreadedWalLog::CloseReason) {});
+
+    constexpr auto source = R"(
+      import { DurableObject } from 'cloudflare:workers';
+      export class Store extends DurableObject {}
+      export default { fetch() { return new Response('ok'); } };
+    )"_kj;
+    JsonDoc descriptor(kj::str(R"({"workerId":"test/stalled","versionId":"v1",
+        "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
+        digest(source.asBytes()).c_str(), "\"}"));
+    slot.worker = server.compile(slot, descriptor.get(), source);
+    auto storageId = digest("stalled"_kj.asBytes());
+    auto tree = std::make_shared<DurableTreeContext>(DurableTreeContext{
+      .state = state,
+      .server = server,
+      .slot = state.durableSlot,
+      .tree = 1,
+      .uniqueKey = kj::str("coworkerd-do-root-v1-", storageId.c_str()),
+      .storageId = kj::str(storageId.c_str()),
+      .objectName = kj::str("test/stalled/1"),
+      .idle = std::make_shared<server::DurableIdleLifecycle>(
+          server::DurableIdleLifecycle::Time{}, std::chrono::seconds(70)),
+    });
+    auto& worker = *KJ_ASSERT_NONNULL(slot.worker);
+    auto node = std::async(std::launch::async, serveStalledFacetOpen, peer.get(), stall, answer);
+    auto& log = *server.durableLog;
+    auto& timer = state.io.provider->getTimer();
+    auto& ws = state.io.waitScope;
+    auto ready = [&]() -> kj::Promise<void> {
+      while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
+    };
+    timer.timeoutAfter(5 * kj::SECONDS, ready()).wait(ws);
+    auto prepare = [&](uint facet) {
+      auto image = tree->storage().walImage(tree->uniqueKey, tree->storageId, facet);
+      return prepareDurableWal(log, kj::mv(image), tree->tree, facet).wait(ws);
+    };
+    auto root = makeDurableActor(tree, worker, kj::str("stalled"), "Store"_kj, Frankenvalue(),
+        0, 0, nullptr, 0, ""_kj, prepare(0));
+    // A request to the root waits like this each time.
+    const auto rootOpen = tree->shippers.at(0)->getOpenId();
+    state.wal->waitForOpen(rootOpen, timer).wait(ws);
+
+    auto child = root.hooks->getLocalFacet(
+        "child", [&state]() -> kj::Promise<LocalFacet::StartInfo> {
+      co_return LocalFacet::StartInfo{
+        .actorClass = kj::rc<LocalActorClass>(state.durableSlot, "Store"_kj, Frankenvalue()),
+        .id = kj::str("child"),
+      };
+    });
+    auto first = child->openSocketFacet(0, "{}"_kj);
+    KJ_EXPECT_THROW_MESSAGE("STORAGE_UNAVAILABLE", first.wait(ws));
+
+    // The node's word is in time for a wait that starts now, and the root still answers.
+    const auto childOpen = tree->shippers.at(child->getFacetId())->getOpenId();
+    state.wal->waitForOpen(childOpen, timer).wait(ws);
+    node.get();
+    state.wal->waitForOpen(rootOpen, timer).wait(ws);
+
+    for (uint call = 0; call < 3; ++call) {
+      auto next = child->openSocketFacet(0, "{}"_kj);
+      KJ_EXPECT(next.poll(ws), "a later call must not wait: the node's word is there", call);
+      // The fixture saves no socket start. A call that is past the facet's start and its wait
+      // for the node ends in this refusal. A kept failure of the start ends in the first one.
+      KJ_EXPECT_THROW_MESSAGE("the WebSocket's facet is no longer available", next.wait(ws));
+    }
+  }
+}
+
+KJ_TEST("a facet waits afresh for the node after a start that blocked past the wait") {
+  // Opening a database blocks its thread in three exchanges with the node. Each stays within
+  // the confirmation time and together they exceed it. The wait for the node's word that
+  // follows starts its timer from the thread's last look at the clock, so it has run out
+  // before it begins, although the node gives its word well within the confirmation time.
+  // The first call fails only for as long as the timer starts from that old look.
+  expectFacetWaitsAfresh(400 * kj::MILLISECONDS, 200 * kj::MILLISECONDS);
+}
+
+KJ_TEST("a facet waits afresh for the node after the node's word came too late") {
+  // Nothing blocks the thread. The node gives its word half a confirmation time too late, so
+  // the first wait runs out whatever clock its timer starts from.
+  expectFacetWaitsAfresh(0 * kj::MILLISECONDS, 1500 * kj::MILLISECONDS);
+}
+
 KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations") {
   ThreadedServer server{
     1, "", "retirement:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};
