@@ -9871,9 +9871,9 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
   KJ_EXPECT(events.asPtr() == expected.asPtr());
 }
 
-// The node for the test below. It answers every exchange of two opens and gives its word that
-// each database is open. It holds each of the three exchanges of the second open for `stall`,
-// and gives its word for that open `answer` after the last of them.
+// The node for the two tests below. It answers every exchange of two opens and gives its word
+// that each database is open. It holds each of the three exchanges of the second open for
+// `stall`, and gives its word for that open `answer` after the last of them.
 void serveStalledFacetOpen(int fd, kj::Duration stall, kj::Duration answer) {
   using namespace server::wal;
   auto io = kj::setupAsyncIo();
@@ -9931,7 +9931,7 @@ void serveStalledFacetOpen(int fd, kj::Duration stall, kj::Duration answer) {
     KJ_REQUIRE(message.size() >= 18);
     const auto action = BindingAction(message[17]);
     if (action == BindingAction::SELECT) ++selections;
-    if (selections == 2) timer.afterDelay(stall).wait(io.waitScope);
+    if (selections == 2 && stall > 0 * kj::MILLISECONDS) timer.afterDelay(stall).wait(io.waitScope);
     server::wal::Writer reply;
     reply.u8(MSG_BINDING_REPLY);
     reply.u64(getLe64(message.begin() + 9));
@@ -9955,14 +9955,10 @@ void serveStalledFacetOpen(int fd, kj::Duration stall, kj::Duration answer) {
   }
 }
 
-KJ_TEST("a facet waits afresh for the node after a start that blocked past the wait") {
-  // Opening a database blocks its thread in three exchanges with the node. Each stays within
-  // the confirmation time and together they exceed it. The wait for the node's word that
-  // follows starts its timer from the thread's last look at the clock, so it has run out
-  // before it begins, although the node gives its word well within the confirmation time.
+// The first call to a facet fails because its wait for the node's word ran out. The node gives
+// its word after that, and each later call must get past the facet's start and its wait.
+void expectFacetWaitsAfresh(kj::Duration stall, kj::Duration answer) {
   const auto confirmation = 1 * kj::SECONDS;
-  const auto stall = 400 * kj::MILLISECONDS;
-  const auto answer = 200 * kj::MILLISECONDS;
   int sockets[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
   kj::AutoCloseFd peer(sockets[0]);
@@ -10038,6 +10034,21 @@ KJ_TEST("a facet waits afresh for the node after a start that blocked past the w
       KJ_EXPECT_THROW_MESSAGE("the WebSocket's facet is no longer available", next.wait(ws));
     }
   }
+}
+
+KJ_TEST("a facet waits afresh for the node after a start that blocked past the wait") {
+  // Opening a database blocks its thread in three exchanges with the node. Each stays within
+  // the confirmation time and together they exceed it. The wait for the node's word that
+  // follows starts its timer from the thread's last look at the clock, so it has run out
+  // before it begins, although the node gives its word well within the confirmation time.
+  // The first call fails only for as long as the timer starts from that old look.
+  expectFacetWaitsAfresh(400 * kj::MILLISECONDS, 200 * kj::MILLISECONDS);
+}
+
+KJ_TEST("a facet waits afresh for the node after the node's word came too late") {
+  // Nothing blocks the thread. The node gives its word half a confirmation time too late, so
+  // the first wait runs out whatever clock its timer starts from.
+  expectFacetWaitsAfresh(0 * kj::MILLISECONDS, 1500 * kj::MILLISECONDS);
 }
 
 KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations") {
