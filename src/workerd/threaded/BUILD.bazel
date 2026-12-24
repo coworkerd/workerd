@@ -5,6 +5,7 @@ load("//:build/wd_cc_library.bzl", "wd_cc_library")
 load(":backing-store-sites.bzl", "backing_store_sites")
 
 THREADED_DEPS = [
+    ":egress-connect",
     ":session-read-boundary",
     ":execution-deadline",
     ":native-web-socket",
@@ -49,6 +50,23 @@ THREADED_TEST_DEPS = [dep for dep in THREADED_DEPS if dep != "@capnp-cpp//src/kj
     "@capnp-cpp//src/kj:kj-async-core",
     "@capnp-cpp//src/kj:kj-async-io",
 ]
+
+wd_cc_library(
+    name = "egress-connect",
+    srcs = ["egress-connect.c++"],
+    hdrs = ["egress-connect.h"],
+    deps = [
+        "@capnp-cpp//src/kj/compat:kj-http",
+        "@ssl",
+    ],
+)
+
+kj_test(
+    size = "small",
+    src = "egress-connect-test.c++",
+    event_port = "native",
+    deps = [":egress-connect"],
+)
 
 wd_cc_library(
     name = "native-web-socket",
