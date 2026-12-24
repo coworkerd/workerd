@@ -24,6 +24,17 @@ wasm_tools_parse(
 
 exports_files(["starttls-server.pem"])
 
+filegroup(
+    name = "connect-handler-tls-fixture",
+    testonly = True,
+    srcs = [
+        "connect-handler-server.key",
+        "connect-handler-server.pem",
+        "starttls-server.pem",
+    ],
+    visibility = ["//src/workerd/threaded:__pkg__"],
+)
+
 wd_test(
     src = "weakref-test.wd-test",
     data = [

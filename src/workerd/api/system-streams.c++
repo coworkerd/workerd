@@ -6,6 +6,8 @@
 
 #include "util.h"
 
+#include <workerd/io/socket-tunnel.h>
+
 #include <kj/compat/brotli.h>
 #include <kj/compat/gzip.h>
 #include <kj/one-of.h>
@@ -482,6 +484,8 @@ kj::Promise<void> EncodedAsyncOutputStream::endInner() {
     KJ_CASE_ONEOF(stream, kj::Own<kj::AsyncOutputStream>) {
       KJ_IF_SOME(ee, kj::dynamicDowncastIfAvailable<capnp::ExplicitEndOutputStream>(*stream)) {
         promise = ee.end().attach(kj::mv(stream));
+      } else KJ_IF_SOME(socket, kj::dynamicDowncastIfAvailable<SocketTunnel>(*stream)) {
+        promise = socket.finishWrite(true).attach(kj::mv(stream));
       } else KJ_IF_SOME(aio, kj::dynamicDowncastIfAvailable<kj::AsyncIoStream>(*stream)) {
         aio.shutdownWrite();
         promise = promise.attach(kj::mv(stream));

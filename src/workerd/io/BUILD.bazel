@@ -170,6 +170,7 @@ wd_cc_library(
         ":maximum-compatibility-date",
         ":observer",
         ":release-version",
+        ":socket-tunnel",
         ":trace",
         ":tracked-wasm-instance",
         ":wasm-instantiate-shim",
@@ -561,6 +562,13 @@ wd_cc_library(
         "//src/workerd/util:strong-bool",
         "@capnp-cpp//src/kj/compat:kj-http",
     ],
+)
+
+wd_cc_library(
+    name = "socket-tunnel",
+    hdrs = ["socket-tunnel.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@capnp-cpp//src/kj/compat:kj-http"],
 )
 
 # The WorkerInterface declarations alone. Header-only: the Rust worker crate depends on it, and

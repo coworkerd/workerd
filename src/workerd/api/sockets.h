@@ -7,6 +7,7 @@
 #include <workerd/api/js-readable-stream.h>
 #include <workerd/api/js-writable-stream.h>
 #include <workerd/io/features.h>
+#include <workerd/io/socket-tunnel.h>
 #include <workerd/io/worker-interface.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
@@ -143,6 +144,7 @@ class Datagram: public jsg::Object {
 struct SocketStreamErrnos final: public kj::Refcounted {
   kj::Maybe<kj::StringPtr> read;
   kj::Maybe<kj::StringPtr> write;
+  kj::Maybe<kj::WeakRc<SocketTunnelResponse>> tunnel;
 };
 
 // The answer to a CONNECT delivered to a connect() handler, when the peer asked for TLS from the
@@ -267,6 +269,10 @@ class Socket: public jsg::Object {
   }
   void setStreamErrnos(kj::Rc<SocketStreamErrnos> errnos) {
     streamErrnos = kj::mv(errnos);
+  }
+  void setTunnel(kj::Rc<SocketTunnelResponse> tunnel) {
+    KJ_ASSERT_NONNULL(streamErrnos)->tunnel = tunnel.downgrade();
+    KJ_ASSERT_NONNULL(connectionData)->tunnel = kj::mv(tunnel);
   }
 
   bool getUpgraded() const {
@@ -419,6 +425,7 @@ class Socket: public jsg::Object {
     // tlsStarter must be declared after connectionStream so that it is destroyed first, since it
     // holds a reference that keeps the connection alive.
     kj::Rc<kj::TlsStarterCallback> tlsStarter;
+    kj::Maybe<kj::Rc<SocketTunnelResponse>> tunnel;
     ConnectionData(kj::Rc<kj::TlsStarterCallback> tlsStarter,
         kj::OneOf<kj::Rc<kj::AsyncIoStream>, kj::Rc<DatagramChannel>> connectionStream,
         kj::Promise<void> disconnectTask)
