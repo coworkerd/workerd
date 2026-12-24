@@ -10627,6 +10627,9 @@ class LocalFacet final: public IoChannelFactory::ActorChannel {
   kj::Maybe<kj::ForkedPromise<void>> starting;
   kj::Maybe<DurableActorHandle> actor;
   kj::String className;
+  // What the first call that gets the node's word that the database is open still has to do.
+  PropsMessage startToSave;
+  bool confirmed = false;
   uint running = 0;
   bool stopped = false;
 };
@@ -10973,11 +10976,7 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
   tree->requireFacetStart(parentFacet);
   actor = makeDurableActor(tree, *KJ_REQUIRE_NONNULL(slot->worker), kj::mv(id), className,
       kj::mv(props), facet, depth, reservation, parentFacet, name, kj::mv(prepared));
-  if (tree->state.wal) co_await tree->state.wal->waitForOpen(
-      tree->shippers.at(facet)->getOpenId(), tree->state.io.provider->getTimer());
-  KJ_REQUIRE(!stopped, "durable facet closed during startup");
-  if (saveStart.get() != nullptr) tree->facetStarts.emplace(facet, kj::mv(saveStart));
-  tree->installSocketManager(*KJ_ASSERT_NONNULL(actor).value, facet);
+  startToSave = kj::mv(saveStart);
 }
 
 kj::Promise<void> LocalFacet::ensureStarted(kj::StringPtr descriptor) {
@@ -10988,6 +10987,14 @@ kj::Promise<void> LocalFacet::ensureStarted(kj::StringPtr descriptor) {
     co_await load.addBranch();
   }
   KJ_REQUIRE(!stopped, "durable test facet is closed");
+  // Like the root, wait for the node's word at each call. A wait that ran out fails its own
+  // call only: the kept start ends when the actor exists.
+  if (tree->state.wal) co_await tree->state.wal->waitForOpen(
+      tree->shippers.at(facet)->getOpenId(), tree->state.io.provider->getTimer());
+  KJ_REQUIRE(!stopped, "durable facet closed during startup");
+  if (std::exchange(confirmed, true)) co_return;
+  if (startToSave.get() != nullptr) tree->facetStarts.emplace(facet, kj::mv(startToSave));
+  tree->installSocketManager(*KJ_ASSERT_NONNULL(actor).value, facet);
 }
 
 kj::Promise<kj::Rc<LocalFacet>> LocalFacet::openSocketFacet(uint id, kj::StringPtr descriptor) {
