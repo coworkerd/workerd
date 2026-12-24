@@ -477,7 +477,7 @@ kj::Promise<void> connectEgress(kj::HttpClient& client,
     response.reject(code, status.statusText, *status.headers, uint64_t(0));
     co_return;
   }
-  auto socket = kj::heap<EgressStream>(kj::mv(request.connection), local.halfOpen);
+  auto socket = kj::rc<EgressStream>(kj::mv(request.connection), local.halfOpen);
   if (settings.useTls) {
     KJ_TRY {
       co_await socket->startTls(timer, kj::mv(name));
@@ -490,17 +490,20 @@ kj::Promise<void> connectEgress(kj::HttpClient& client,
       co_return;
     }
   } else KJ_IF_SOME(starter, settings.tlsStarter) {
-    starter = [stream = socket.get(), &timer](kj::StringPtr host) {
-      return stream->startTls(timer, kj::str(host)).catch_([stream](kj::Exception&&) {
+    starter = [stream = socket.addRef(), &timer](kj::StringPtr host) mutable {
+      // Socket.startTls() forks this promise for opened and the new stream.
+      // The opened branch may outlive both the old socket and the starter.
+      return stream->startTls(timer, kj::str(host))
+          .catch_([stream = stream.get()](kj::Exception&&) {
         stream->abortWrite(KJ_EXCEPTION(DISCONNECTED, "TLS upgrade failed"));
         kj::throwRecoverableException(KJ_EXCEPTION(FAILED,
             kj::str(
                 "jsg.Error: proxy request failed, cannot connect to the specified address (TLS: ",
                 stream->failure, ")")));
-      });
+      }).attach(stream.addRef());
     };
   }
-  local.stream.emplace(kj::Own<SocketTunnel>(kj::mv(socket)));
+  local.stream.emplace(kj::mv(socket));
   response.accept(200, "OK", *status.headers);
 }
 }  // namespace workerd::threaded

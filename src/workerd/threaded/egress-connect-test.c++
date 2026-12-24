@@ -571,11 +571,19 @@ KJ_TEST("egress handshake deadline starts at the answer for on and at the upgrad
     }
     auto hello = peer.read(wait);
     KJ_ASSERT(hello.size() > 0);
+    if (upgrade) {
+      // Only the handshake (the opened branch in JS) is still awaited.
+      request.connection = nullptr;
+      peer.response = nullptr;
+      starter = kj::none;
+    }
     clock.advanceTo(clock.now() + 14999 * kj::MILLISECONDS);
     KJ_ASSERT(!(upgrade ? handshake.poll(wait) : request.status.poll(wait)));
     clock.advanceTo(clock.now() + kj::MILLISECONDS);
     if (upgrade) {
       KJ_EXPECT_THROW_MESSAGE("TLS: timeout", handshake.wait(wait));
+      byte b;
+      KJ_EXPECT(peer.node->tryRead(&b, 1, 1).wait(wait) == 0);
     } else {
       auto status = request.status.wait(wait);
       KJ_EXPECT(status.statusCode == 502);
