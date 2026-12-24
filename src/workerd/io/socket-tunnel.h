@@ -14,7 +14,7 @@ namespace workerd {
 // to the socket so reads, disconnection and a flushable close keep their semantics.
 class SocketTunnel: public kj::AsyncIoStream {
  public:
-  virtual kj::Promise<void> finishWrite() = 0;
+  virtual kj::Promise<void> finishWrite(bool fromWriter = false) = 0;
 };
 
 class SocketTunnelResponse final: public kj::HttpService::ConnectResponse, public kj::Refcounted {
@@ -29,15 +29,21 @@ class SocketTunnelResponse final: public kj::HttpService::ConnectResponse, publi
     answer.emplace(status, kj::str(text), kj::heap(headers.clone()));
   }
 
-  kj::Own<kj::AsyncOutputStream> reject(kj::uint status, kj::StringPtr text,
-      const kj::HttpHeaders& headers, kj::Maybe<uint64_t>) override {
+  kj::Own<kj::AsyncOutputStream> reject(kj::uint status,
+      kj::StringPtr text,
+      const kj::HttpHeaders& headers,
+      kj::Maybe<uint64_t>) override {
     answer.emplace(status, kj::str(text), kj::heap(headers.clone()));
     return kj::heap<kj::NullStream>();
   }
 
-  Request connect(kj::Own<kj::HttpService> service, kj::String host,
-      kj::Own<kj::HttpHeaders> headers, kj::HttpConnectSettings settings) {
-    auto result = open(kj::mv(service), kj::mv(host), kj::mv(headers), settings).attach(kj::addRef(*this)).split();
+  Request connect(kj::Own<kj::HttpService> service,
+      kj::String host,
+      kj::Own<kj::HttpHeaders> headers,
+      kj::HttpConnectSettings settings) {
+    auto result = open(kj::mv(service), kj::mv(host), kj::mv(headers), settings)
+                      .attach(kj::addRef(*this))
+                      .split();
     return {kj::mv(kj::get<0>(result)), kj::newPromisedStream(kj::mv(kj::get<1>(result)))};
   }
 
@@ -45,7 +51,9 @@ class SocketTunnelResponse final: public kj::HttpService::ConnectResponse, publi
   kj::Maybe<Request::Status> answer;
 
   kj::Promise<kj::Tuple<Request::Status, kj::Promise<kj::Own<kj::AsyncIoStream>>>> open(
-      kj::Own<kj::HttpService> service, kj::String host, kj::Own<kj::HttpHeaders> headers,
+      kj::Own<kj::HttpService> service,
+      kj::String host,
+      kj::Own<kj::HttpHeaders> headers,
       kj::HttpConnectSettings settings) {
     kj::NullStream unused;
     co_await service->connect(host, *headers, unused, *this, settings);

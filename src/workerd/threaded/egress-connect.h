@@ -4,6 +4,7 @@
 #pragma once
 
 #include <workerd/io/socket-tunnel.h>
+
 #include <kj/io.h>
 
 namespace workerd::threaded {
@@ -12,11 +13,17 @@ namespace workerd::threaded {
 void loadEgressRoots(kj::AutoCloseFd fd);
 
 // One CONNECT per stream. The node sees only records, including for TLS handshakes.
-kj::Own<SocketTunnel> newEgressStream(kj::Own<kj::AsyncIoStream> tunnel, kj::Timer& timer, bool halfOpen = false);
+kj::Own<SocketTunnel> newEgressStream(kj::Own<kj::AsyncIoStream> tunnel, bool halfOpen = false);
 
-kj::Promise<void> connectEgress(kj::HttpClient& client, kj::Timer& timer,
-    const kj::HttpHeaderTable& table, kj::HttpHeaderId sourceId, kj::HttpHeaderId errorId,
-    kj::StringPtr identity, kj::StringPtr authority, kj::HttpService::ConnectResponse& response,
-    kj::HttpConnectSettings settings, kj::Function<void()> answered);
+kj::Promise<void> connectEgress(kj::HttpClient& client,
+    kj::Timer& timer,
+    const kj::HttpHeaderTable& table,
+    kj::HttpHeaderId sourceId,
+    kj::HttpHeaderId errorId,
+    kj::StringPtr identity,
+    kj::StringPtr authority,
+    kj::HttpService::ConnectResponse& response,
+    kj::HttpConnectSettings settings,
+    kj::Function<void()> answered);
 
 }  // namespace workerd::threaded

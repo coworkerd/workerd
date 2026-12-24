@@ -144,6 +144,7 @@ class Datagram: public jsg::Object {
 struct SocketStreamErrnos final: public kj::Refcounted {
   kj::Maybe<kj::StringPtr> read;
   kj::Maybe<kj::StringPtr> write;
+  kj::Maybe<kj::WeakRc<SocketTunnelResponse>> tunnel;
 };
 
 // The answer to a CONNECT delivered to a connect() handler, when the peer asked for TLS from the
@@ -270,6 +271,7 @@ class Socket: public jsg::Object {
     streamErrnos = kj::mv(errnos);
   }
   void setTunnel(kj::Rc<SocketTunnelResponse> tunnel) {
+    KJ_ASSERT_NONNULL(streamErrnos)->tunnel = tunnel.downgrade();
     KJ_ASSERT_NONNULL(connectionData)->tunnel = kj::mv(tunnel);
   }
 

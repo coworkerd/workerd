@@ -113,7 +113,7 @@ class TransferredSocketStream final: public kj::AsyncIoStream {
 
 // Forwards to the connection, recording the errno name of the first recognized read and write
 // failure so that node:net can report it the way Node.js does.
-class ErrnoRecordingStream final: public kj::AsyncIoStream {
+class ErrnoRecordingStream final: public SocketTunnel {
  public:
   ErrnoRecordingStream(kj::Rc<kj::AsyncIoStream> inner, kj::Rc<SocketStreamErrnos> errnos)
       : inner(kj::mv(inner)),
@@ -173,7 +173,28 @@ class ErrnoRecordingStream final: public kj::AsyncIoStream {
   kj::Promise<void> whenWriteDisconnected() override {
     return inner->whenWriteDisconnected();
   }
+  kj::Promise<void> finishWrite(bool fromWriter) override {
+    KJ_IF_SOME(weak, errnos->tunnel) {
+      KJ_IF_SOME(tunnel, weak.upgrade()) {
+        KJ_IF_SOME(stream, tunnel->stream) {
+          return stream->finishWrite(fromWriter).attach(stream.addRef());
+        }
+      }
+    }
+    inner->shutdownWrite();
+    return kj::READY_NOW;
+  }
   void abortWrite(kj::Exception&& exception) override {
+    // The promised stream has no abortWrite() forwarding. Abort the direct
+    // connection instead, leaving a partial transfer visibly incomplete.
+    KJ_IF_SOME(weak, errnos->tunnel) {
+      KJ_IF_SOME(tunnel, weak.upgrade()) {
+        KJ_IF_SOME(stream, tunnel->stream) {
+          stream->abortWrite(kj::mv(exception));
+          return;
+        }
+      }
+    }
     inner->abortWrite(kj::mv(exception));
   }
 
@@ -1093,23 +1114,18 @@ jsg::Promise<void> Socket::close(jsg::Lock& js) {
   return openedPromiseCopy.whenResolved(js)
       .then(js,
           [self = JSG_THIS](jsg::Lock& js) mutable {
-    if (!self->writable.isClosedOrClosing(js)) {
-      return self->writable.forceFlush(js);
-    } else {
-      return js.resolvedPromise();
-    }
-  })
-      .then(js,
-          [self = JSG_THIS](jsg::Lock& js) mutable {
-    // An explicit close drains the script's writes before releasing the tunnel.
+    auto flushed = self->writable.isClosedOrClosing(js) ? js.resolvedPromise()
+                                                        : self->writable.forceFlush(js);
     KJ_IF_SOME(data, self->connectionData) {
-      KJ_IF_SOME(tunnel, data->tunnel) {
-        KJ_IF_SOME(stream, tunnel->stream) {
+      if (data->tunnel != kj::none) {
+        return flushed.then(js, [self = kj::mv(self)](jsg::Lock& js) mutable {
+          auto& tunnel = KJ_ASSERT_NONNULL(KJ_ASSERT_NONNULL(self->connectionData)->tunnel);
+          auto& stream = KJ_ASSERT_NONNULL(tunnel->stream);
           return IoContext::current().awaitIo(js, stream->finishWrite().attach(stream.addRef()));
-        }
+        });
       }
     }
-    return js.resolvedPromise();
+    return flushed;
   })
       .then(js,
           [self = JSG_THIS](jsg::Lock& js) mutable {

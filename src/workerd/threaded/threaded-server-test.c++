@@ -10489,6 +10489,120 @@ KJ_TEST("registered node owners keep callback routes across interleaved Worker a
 }
 
 
+KJ_TEST("threaded global sockets use the fetch source, free 32 slots and distinguish cuts in JS") {
+  constexpr auto source = R"JS(
+    import { connect } from 'cloudflare:sockets';
+    export default { async fetch() {
+      const assert = (ok, what) => { if (!ok) throw Error(what); };
+      const rejected = p => p.then(() => false, () => true);
+      const denied = connect('mail.test:25');
+      const refusal = await denied.opened.then(() => '', e => e.message);
+      assert(refusal === 'proxy request failed, cannot connect to the specified address (EGRESS_DENIED: port)', refusal);
+      const sockets = Array.from({length: 33}, () => connect('hold.test:1234'));
+      await Promise.all(sockets.map(s => s.opened));
+      assert(await (await fetch('http://example.test/')).text() === 'unchanged', 'fetch');
+      await Promise.all(sockets.map(s => s.close()));
+      for (const late of [false, true]) {
+        for (const end of ['normal', 'cut', 'sent-normal', 'sent-cut', 'immediate']) {
+          const socket = connect(end + '.test:1234');
+          await socket.opened;
+          const w = socket.writable.getWriter();
+          await w.write(new Uint8Array());
+          if (end.startsWith('sent-')) await w.close();
+          w.releaseLock();
+          const lost = end.endsWith('cut');
+          const closed = rejected(socket.closed);
+          if (late && (lost || end === 'immediate')) assert(await closed === lost, end + ' closed first');
+          const r = socket.readable.getReader();
+          const bytes = [];
+          while (bytes.length < 3) {
+            const {value, done} = await r.read();
+            assert(!done, end + ' short read');
+            bytes.push(...value);
+          }
+          assert(bytes.join(',') === '97,98,99', end + ' bytes');
+          if (lost) assert(await rejected(r.read()), end + ' read resolved');
+          else assert((await r.read()).done, end + ' EOF');
+          assert(await closed === lost, end + ' closed');
+        }
+      }
+      return new Response('verified');
+    }};
+  )JS"_kj;
+  PackageModule modules[] = {packageModule("index.js", "esm", source)};
+  auto dir = kj::str("/tmp/workerd-egress-XXXXXX");
+  KJ_REQUIRE(mkdtemp(dir.begin()) != nullptr);
+  auto path = kj::str(dir, "/relay");
+  auto address = kj::str("unix:", path);
+  KJ_DEFER(unlink(path.cStr()); rmdir(dir.cStr()));
+  constexpr auto ENV = "COWORKERD_THREADED_EGRESS_ADDRESS";
+  std::optional<std::string> previous;
+  if (auto* value = getenv(ENV)) previous = value;
+  KJ_SYSCALL(setenv(ENV, address.cStr(), 1));
+  KJ_DEFER(if (previous) setenv(ENV, previous->c_str(), 1); else unsetenv(ENV));
+  PackageServer worker(modules, compatibilityFields(REGISTRY_SELECTIONS[1]));
+  auto& state = worker.state;
+  auto& wait = state.io.waitScope;
+  struct Relay final: kj::HttpService {
+    explicit Relay(ThreadState& state): state(state) {}
+    ThreadState& state;
+    kj::String source;
+    unsigned accepted = 0;
+    unsigned ends = 0;
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr,
+        const kj::HttpHeaders& headers, kj::AsyncInputStream&, Response& response) override {
+      KJ_REQUIRE(method == kj::HttpMethod::GET && accepted == 33 && ends == 0);
+      KJ_REQUIRE(KJ_REQUIRE_NONNULL(headers.get(state.egressSource)) == source);
+      auto output = response.send(200, "OK", kj::HttpHeaders(*state.headers), 9);
+      co_await output->write("unchanged"_kj.asBytes());
+    }
+    kj::Promise<void> connect(kj::StringPtr authority, const kj::HttpHeaders& headers,
+        kj::AsyncIoStream& pipe, ConnectResponse& response, kj::HttpConnectSettings) override {
+      auto host = kj::str(authority);
+      auto identity = KJ_REQUIRE_NONNULL(headers.get(state.egressSource));
+      if (host == "mail.test:25") {
+        source = kj::str(identity);
+        kj::HttpHeaders error(*state.headers);
+        error.setPtr(state.egressError, "EGRESS_DENIED: port");
+        error.addPtrPtr("proxy-status", "coworkerd; error=http_request_denied");
+        response.reject(403, "Denied", error, uint64_t(0));
+        co_return;
+      }
+      KJ_REQUIRE(identity == source);
+      response.accept(200, "OK", kj::HttpHeaders(*state.headers));
+      bool hold = host.startsWith("hold.");
+      bool sent = host.startsWith("sent-");
+      if (hold) ++accepted;
+      auto end = [&]() -> kj::Promise<void> {
+        kj::byte marker[4];
+        co_await pipe.read(marker);
+        KJ_REQUIRE(memcmp(marker, "\0\0\0\0", 4) == 0);
+      };
+      if (sent || hold) co_await end();
+      if (hold) {
+        ++ends;
+        co_return;
+      }
+      co_await pipe.write("\0\0\0\3abc"_kj.asBytes());
+      if (host.contains("cut.")) co_return;
+      co_await pipe.write("\0\0\0\0"_kj.asBytes());
+      if (!sent && !host.startsWith("immediate.")) co_await end();
+    }
+  } relay(state);
+  auto listener = state.io.provider->getNetwork().parseAddress(address).wait(wait)->listen();
+  auto& timer = state.io.provider->getTimer();
+  kj::HttpServer http(timer, *state.headers, relay);
+  auto listening = http.listenHttp(*listener).eagerlyEvaluate(nullptr);
+  Invocation invocation(worker.server, state, worker.background, worker.descriptor(), Frankenvalue(),
+      {}, kj::none);
+  auto client = kj::newHttpClient(invocation);
+  auto response = timer.timeoutAfter(10 * kj::SECONDS,
+      client->request(kj::HttpMethod::GET, "http://test/", kj::HttpHeaders(*state.headers)).response)
+      .wait(wait);
+  KJ_EXPECT(response.body->readAllText().wait(wait) == "verified");
+  KJ_EXPECT(relay.ends == 33);
+}
+
 KJ_TEST("outbound egress WebSocket client supplies entropy and relays frames and close") {
   initializeV8();
   ThreadState state;

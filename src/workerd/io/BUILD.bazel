@@ -170,6 +170,7 @@ wd_cc_library(
         ":maximum-compatibility-date",
         ":observer",
         ":release-version",
+        ":socket-tunnel",
         ":trace",
         ":tracked-wasm-instance",
         ":wasm-instantiate-shim",
@@ -563,8 +564,6 @@ wd_cc_library(
     ],
 )
 
-# The WorkerInterface declarations alone. Header-only: the Rust worker crate depends on it, and
-# :worker-interface depends on the crate, so the two cannot be one target.
 wd_cc_library(
     name = "socket-tunnel",
     hdrs = ["socket-tunnel.h"],
@@ -572,6 +571,8 @@ wd_cc_library(
     deps = ["@capnp-cpp//src/kj/compat:kj-http"],
 )
 
+# The WorkerInterface declarations alone. Header-only: the Rust worker crate depends on it, and
+# :worker-interface depends on the crate, so the two cannot be one target.
 wd_cc_library(
     name = "worker-interface-hdrs",
     hdrs = ["worker-interface.h"],
@@ -580,7 +581,6 @@ wd_cc_library(
         ":bench_capnp",
         ":frankenvalue_capnp",
         ":trace",
-        ":socket-tunnel",
         ":worker-interface_capnp",
         "@capnp-cpp//src/capnp:capnp-rpc",
         "@capnp-cpp//src/capnp:capnpc",

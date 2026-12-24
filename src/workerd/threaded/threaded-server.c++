@@ -9166,6 +9166,11 @@ class SubrequestWorker final: public WorkerInterface {
       kj::AsyncIoStream &connection,
       ConnectResponse &response,
       kj::HttpConnectSettings settings) override {
+    // A direct tunnel retains this interface (and its memory admission) until
+    // the socket drops it. EgressWorker returns only the invocation slot at 200.
+    if (dynamic_cast<SocketTunnelResponse*>(&response) != nullptr) {
+      return target->connect(host, headers, connection, response, kj::mv(settings));
+    }
     auto active = std::move(permit);
     return target->connect(host, headers, connection, response, kj::mv(settings))
         .attach(std::move(active));
