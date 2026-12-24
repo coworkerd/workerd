@@ -998,6 +998,7 @@ jsg::Ref<Socket> connectImpl(jsg::Lock& js,
       "Specified address is empty string, contains unsupported characters or is too long.");
 
   jsg::Ref<Fetcher> actualFetcher = nullptr;
+  bool localTunnel = fetcher == kj::none && ioContext.getIoChannelFactory().usesSocketTunnel();
   KJ_IF_SOME(f, fetcher) {
     actualFetcher = kj::mv(f);
   } else {
@@ -1048,15 +1049,28 @@ jsg::Ref<Socket> connectImpl(jsg::Lock& js,
         kj::mv(promise).then([client = kj::mv(client)]() mutable { return kj::mv(client); }));
   }
 
-  auto httpClient = asHttpClient(kj::mv(client));
-  auto request = httpClient->connect(addressStr, *headers, httpConnectSettings);
-  request.connection = request.connection.attach(kj::mv(httpClient), tlsStarter.addRef());
+  kj::Maybe<kj::Rc<SocketTunnelResponse>> tunnel;
+  auto request = [&]() {
+    if (localTunnel) {
+      auto& response = tunnel.emplace(kj::rc<SocketTunnelResponse>());
+      response->halfOpen = getAllowHalfOpen(options);
+      return response->connect(kj::mv(client), kj::str(addressStr), kj::mv(headers), httpConnectSettings);
+    }
+    auto httpClient = asHttpClient(kj::mv(client));
+    auto result = httpClient->connect(addressStr, *headers, httpConnectSettings);
+    result.connection = result.connection.attach(kj::mv(httpClient));
+    return result;
+  }();
+  request.connection = request.connection.attach(tlsStarter.addRef());
   auto result = setupSocket(js, kj::mv(request.connection), kj::mv(addressStr),
       kj::none /* localAddress */, kj::mv(options), tlsStarter.toOwn(), secureTransport,
       SocketProtocol::TCP, kj::mv(domain), isDefaultFetchPort, kj::none /* maybeOpenedPrPair */);
   // `handleProxyStatus` needs an initialized refcount to use `JSG_THIS`, hence it cannot be
   // called in Socket's constructor. Also it's only necessary when creating a Socket as a result of
   // a `connect`.
+  KJ_IF_SOME(control, tunnel) {
+    result->setTunnel(kj::mv(control));
+  }
   result->handleProxyStatus(js, kj::mv(request.status));
   return result;
 }
@@ -1084,6 +1098,18 @@ jsg::Promise<void> Socket::close(jsg::Lock& js) {
     } else {
       return js.resolvedPromise();
     }
+  })
+      .then(js,
+          [self = JSG_THIS](jsg::Lock& js) mutable {
+    // An explicit close drains the script's writes before releasing the tunnel.
+    KJ_IF_SOME(data, self->connectionData) {
+      KJ_IF_SOME(tunnel, data->tunnel) {
+        KJ_IF_SOME(stream, tunnel->stream) {
+          return IoContext::current().awaitIo(js, stream->finishWrite().attach(stream.addRef()));
+        }
+      }
+    }
+    return js.resolvedPromise();
   })
       .then(js,
           [self = JSG_THIS](jsg::Lock& js) mutable {
@@ -1192,7 +1218,7 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
       "startTls has already been called on this socket, or the socket was transferred over RPC.");
 
   KJ_IF_SOME(opts, tlsOptions) {
-    if (opts.expectedServerHostname != kj::none) {
+    if (opts.expectedServerHostname != kj::none && KJ_ASSERT_NONNULL(connectionData)->tunnel == kj::none) {
       if (util::Autogate::isEnabled(util::AutogateKey::STARTTLS_REJECT_EXPECTED_SERVER_HOSTNAME)) {
         JSG_FAIL_REQUIRE(
             TypeError, "The expectedServerHostname option is not currently supported in startTls.");
@@ -1304,9 +1330,13 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
   // The existing tlsStarter gets consumed and we won't need it again. Pass in an empty tlsStarter
   // to `setupSocket`.
   auto newTlsStarter = kj::heap<kj::TlsStarterCallback>();
-  return setupSocket(js, kj::newPromisedStream(kj::mv(secureStreamPromise)), remoteAddress.clone(),
+  auto upgradedSocket = setupSocket(js, kj::newPromisedStream(kj::mv(secureStreamPromise)), remoteAddress.clone(),
       localAddress.clone(), kj::mv(options), kj::mv(newTlsStarter), SecureTransportKind::ON,
       protocol, kj::mv(domain), isDefaultFetchPort, kj::mv(openedPrPair));
+  KJ_IF_SOME(tunnel, KJ_ASSERT_NONNULL(connectionData)->tunnel) {
+    upgradedSocket->setTunnel(tunnel.addRef());
+  }
+  return upgradedSocket;
 }
 
 namespace {
@@ -1508,6 +1538,15 @@ void Socket::handleProxyStatus(
       self->connectErrno = outcome.errnoName;
       if (self->connectErrno == kj::none && status.headers.get() != nullptr) {
         self->connectErrno = connectErrnoName(*status.headers);
+      }
+      KJ_IF_SOME(data, self->connectionData) {
+        if (data->tunnel != kj::none && status.headers.get() != nullptr) {
+          status.headers->forEach([&](kj::StringPtr name, kj::StringPtr reason) {
+            if (strcaseeq(name, "x-coworkerd-egress-error"_kj)) {
+              msg = kj::str(msg, " (", reason, ")");
+            }
+          });
+        }
       }
       self->handleProxyError(js, JSG_KJ_EXCEPTION(FAILED, Error, msg));
     } else {

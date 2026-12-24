@@ -4,6 +4,7 @@
 
 #include "fatal-attribution.h"
 #include "execution-deadline.h"
+#include "egress-connect.h"
 #include "durable-reply.h"
 #include "durable-object-id.h"
 #include "protocol.h"
@@ -9017,7 +9018,8 @@ class DurableNodeWebSocket final: public LegacyHibernationManagerImpl::NodeSocke
 
 class EgressWorker final: public WorkerInterface {
  public:
-  EgressWorker(ThreadState &state, kj::Own<kj::NetworkAddress> address, kj::String identity)
+  EgressWorker(ThreadState &state, kj::Own<kj::NetworkAddress> address, kj::String identity,
+      kj::Own<ExecutionTransportCredit>* slot = nullptr)
       : state(state),
         address(kj::mv(address)),
         client(kj::newHttpClient(state.io.provider->getTimer(),
@@ -9025,7 +9027,7 @@ class EgressWorker final: public WorkerInterface {
             *this->address,
             {.entropySource = state.entropy})),
         service(kj::newHttpService(*client)),
-        identity(kj::mv(identity)) {}
+        identity(kj::mv(identity)), slot(slot) {}
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders &headers,
@@ -9052,12 +9054,15 @@ class EgressWorker final: public WorkerInterface {
     } checked(response, state.egressError);
     co_await service->request(method, url, outgoing, body, checked);
   }
-  kj::Promise<void> connect(kj::StringPtr,
+  kj::Promise<void> connect(kj::StringPtr host,
       const kj::HttpHeaders &,
       kj::AsyncIoStream &,
-      ConnectResponse &,
-      kj::HttpConnectSettings) override {
-    unsupported("outbound CONNECT");
+      ConnectResponse &response,
+      kj::HttpConnectSettings settings) override {
+    return threaded::connectEgress(*client, state.io.provider->getTimer(), *state.headers,
+        state.egressSource, state.egressError, identity, host, response, settings, [this] {
+      if (slot != nullptr) *slot = nullptr;
+    });
   }
   kj::Promise<void> prewarm(kj::StringPtr) override {
     return kj::READY_NOW;
@@ -9078,17 +9083,19 @@ class EgressWorker final: public WorkerInterface {
   kj::Own<kj::HttpClient> client;
   kj::Own<kj::HttpService> service;
   kj::String identity;
+  kj::Own<ExecutionTransportCredit>* slot;
 };
 
 kj::Promise<kj::Own<WorkerInterface>> openEgress(
-    ThreadState &state, kj::String addressText, kj::String identity, ThreadedServer* subrequestServer = nullptr) {
+    ThreadState &state, kj::String addressText, kj::String identity, ThreadedServer* subrequestServer = nullptr,
+    kj::Own<ExecutionTransportCredit>* slot = nullptr) {
   if (addressText.size() == 0) {
     kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "jsg.Error: EGRESS_DENIED: egress-off"));
   }
   auto address = co_await state.io.provider->getNetwork().parseAddress(addressText);
   if (subrequestServer)
     address = kj::heap<SubrequestAddress>(*subrequestServer, kj::mv(address));
-  co_return kj::heap<EgressWorker>(state, kj::mv(address), kj::mv(identity));
+  co_return kj::heap<EgressWorker>(state, kj::mv(address), kj::mv(identity), slot);
 }
 
 // The invocation's I/O loop owns this limit. The process-wide admission still
@@ -9237,6 +9244,7 @@ kj::String withoutOutboundPolicy(kj::StringPtr input) {
 }
 
 struct Channels final: IoChannelFactory, InvocationLogBuffer {
+  bool usesSocketTunnel() const override { return true; }
   Channels(
       ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input,
       uint64_t nodeOwner = 0)
@@ -9391,7 +9399,8 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto invocationPermit = co_await InvocationSubrequestSlots::acquire(subrequests, server.subrequestBudget);
     auto permit = std::make_shared<SubrequestPermit>(server, bytes, kj::mv(invocationPermit));
     auto target = egress
-        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server)
+        ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server,
+              &permit->invocation)
         : co_await openBinding(
               state, kj::mv(bindingAddress), kj::mv(descriptor), kj::mv(props), &server);
     co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target));
@@ -13252,6 +13261,10 @@ int main(int argc, char **argv) {
   if (disposable && getenv("COWORKERD_DO_WAL_FD") != nullptr) {
     fprintf(stderr, "durable test storage refuses a persistent durable log channel\n");
     return 78;
+  }
+  auto roots = getenv("COWORKERD_THREADED_EGRESS_ROOTS_FD");
+  if (roots != nullptr && strcmp(roots, "12") == 0 && fcntl(12, F_GETFD) >= 0) {
+    threaded::loadEgressRoots(kj::AutoCloseFd(12));
   }
   // Raise the durable soft limit only for startup and one home. Further homes
   // take descriptor credits from the inherited soft limit as they are created.

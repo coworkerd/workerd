@@ -7,6 +7,7 @@
 #include <workerd/api/js-readable-stream.h>
 #include <workerd/api/js-writable-stream.h>
 #include <workerd/io/features.h>
+#include <workerd/io/socket-tunnel.h>
 #include <workerd/io/worker-interface.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
@@ -268,6 +269,9 @@ class Socket: public jsg::Object {
   void setStreamErrnos(kj::Rc<SocketStreamErrnos> errnos) {
     streamErrnos = kj::mv(errnos);
   }
+  void setTunnel(kj::Rc<SocketTunnelResponse> tunnel) {
+    KJ_ASSERT_NONNULL(connectionData)->tunnel = kj::mv(tunnel);
+  }
 
   bool getUpgraded() const {
     return upgraded;
@@ -419,6 +423,7 @@ class Socket: public jsg::Object {
     // tlsStarter must be declared after connectionStream so that it is destroyed first, since it
     // holds a reference that keeps the connection alive.
     kj::Rc<kj::TlsStarterCallback> tlsStarter;
+    kj::Maybe<kj::Rc<SocketTunnelResponse>> tunnel;
     ConnectionData(kj::Rc<kj::TlsStarterCallback> tlsStarter,
         kj::OneOf<kj::Rc<kj::AsyncIoStream>, kj::Rc<DatagramChannel>> connectionStream,
         kj::Promise<void> disconnectTask)

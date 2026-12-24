@@ -238,6 +238,9 @@ class IoChannelFactory: public virtual kj::Refcounted {
 
   virtual kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) = 0;
 
+  // The global socket channel can return its own stream through SocketTunnelResponse.
+  virtual bool usesSocketTunnel() const { return false; }
+
   // Get a Cap'n Proto RPC capability. Various binding types are backed by capabilities.
   //
   // Note that some other channel types, like actor channels, may actually be wrappers around

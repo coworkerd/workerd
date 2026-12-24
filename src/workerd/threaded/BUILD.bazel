@@ -56,6 +56,7 @@ wd_cc_library(
     srcs = ["egress-connect.c++"],
     hdrs = ["egress-connect.h"],
     deps = [
+        "//src/workerd/io:socket-tunnel",
         "@capnp-cpp//src/kj/compat:kj-http",
         "@ssl",
     ],
@@ -64,8 +65,12 @@ wd_cc_library(
 kj_test(
     size = "small",
     src = "egress-connect-test.c++",
+    data = ["//src/workerd/api/tests:connect-handler-tls-fixture"],
     event_port = "native",
-    deps = [":egress-connect"],
+    deps = [
+        ":egress-connect",
+        "@ssl",
+    ],
 )
 
 wd_cc_library(
