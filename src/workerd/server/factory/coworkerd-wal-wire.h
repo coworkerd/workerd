@@ -59,6 +59,9 @@ constexpr uint8_t MSG_HELLO = 1, MSG_FRAMES = 2, MSG_OPEN = 3, MSG_CHECKPOINT = 
 // From the replicator.
 constexpr uint8_t MSG_ACK = 1, MSG_SEALED = 2, MSG_BREAK = 3, MSG_CHECKPOINT_ASKED = 4;
 constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_FOR_CODE_UPDATE = 8;
+// One database of the object is of no more use, for example after a write
+// without its confirmation. The object closes at once, with all its facets.
+constexpr uint8_t MSG_CLOSE_BROKEN = 11;
 // Revision 5 replaces the one-way local slot notification (6). DELETE_FACET
 // carries the exact child name on the parent binding. BEGIN_CLEAR carries a
 // uint64 ticket on the selected binding. One PROPOSE_CLEAR appends that ticket
@@ -69,7 +72,8 @@ constexpr uint8_t MSG_READY = 5, MSG_CLOSE_ASKED = 6, MSG_OPENED = 7, MSG_CLOSE_
 // sends (pin, first, length): (0,0) for the page range opens a pin and
 // (1,0) releases it. A reply echoes the range, followed by a status and
 // either (through, pageSize, count) or packed pages without the lock page.
-constexpr uint32_t THREADED_WAL_REVISION = 6;
+// Revision 7 adds MSG_CLOSE_BROKEN.
+constexpr uint32_t THREADED_WAL_REVISION = 7;
 constexpr uint8_t MSG_SNAPSHOT = 10, MSG_SNAPSHOT_REPLY = 14;
 constexpr size_t SNAPSHOT_BATCH_BYTES = 128u << 10;
 constexpr uint8_t MSG_BINDING = 12, MSG_ABANDON = 13, MSG_BINDING_REPLY = 9;

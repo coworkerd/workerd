@@ -22,7 +22,7 @@ class ThreadedWalLog {
   uint64_t unconfirmedCloseIdentities() const;
   static constexpr kj::Exception::DetailTypeId CLOSE_UNCONFIRMED_DETAIL = 0x997a5d73b0e11893ull;
   static constexpr kj::Exception::DetailTypeId HOME_CAPACITY_DETAIL = 0xb81762c5823219dfull;
-  enum class CloseReason { DRAIN, CODE_UPDATED };
+  enum class CloseReason { DRAIN, CODE_UPDATED, BROKEN };
   class HomeChannel: public DurableWalChannel {
    public:
     // The owner thread must keep pumping while a shipper holds this channel.

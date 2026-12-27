@@ -9872,6 +9872,132 @@ KJ_TEST("a thread home cancels actor tasks and closes SQLite before releasing th
   KJ_EXPECT(events.asPtr() == expected.asPtr());
 }
 
+// The node for the test below. It opens the root, refuses the first selection of a facet and
+// takes the next one, as after a moment without the store.
+void serveRefusedFacet(int fd) {
+  using namespace server::wal;
+  auto io = kj::setupAsyncIo();
+  auto stream = io.lowLevelProvider->wrapSocketFd(fd);
+  auto& timer = io.provider->getTimer();
+  auto receive = [&]() {
+    auto read = [&](kj::ArrayPtr<kj::byte> bytes) {
+      timer.timeoutAfter(20 * kj::SECONDS, stream->read(bytes)).wait(io.waitScope);
+    };
+    kj::byte size[4];
+    read(kj::arrayPtr(size, 4));
+    KJ_REQUIRE(getLe32(size) <= 65536);
+    auto body = kj::heapArray<kj::byte>(getLe32(size));
+    read(body);
+    return body;
+  };
+  auto send = [&](kj::Array<kj::byte> bytes) {
+    stream->write(bytes.asPtr()).wait(io.waitScope);
+  };
+  auto hello = receive();
+  KJ_REQUIRE(hello.size() == 25 && hello[0] == MSG_HELLO);
+  server::wal::Writer ready;
+  ready.u8(MSG_READY);
+  ready.u32(THREADED_WAL_REVISION);
+  ready.u64(getLe64(hello.begin() + 17));
+  send(ready.finish());
+  for (uint selections = 0, opens = 0; opens < 2;) {
+    auto message = receive();
+    KJ_REQUIRE(message.size() >= 9);
+    if (message[0] == MSG_OPEN) {
+      server::wal::Writer word;
+      word.u8(MSG_OPENED);
+      word.u8(ACK_OK);
+      send(word.finish(getLe64(message.begin() + 1)));
+    }
+    if (message[0] != MSG_BINDING) continue;
+    KJ_REQUIRE(message.size() >= 18);
+    const auto action = BindingAction(message[17]);
+    const bool refused = action == BindingAction::SELECT && ++selections == 2;
+    server::wal::Writer reply;
+    reply.u8(MSG_BINDING_REPLY);
+    reply.u64(getLe64(message.begin() + 9));
+    reply.u8(message[17]);
+    reply.u8(refused ? 1 : ACK_OK);
+    if (action == BindingAction::SELECT && !refused) {
+      constexpr auto id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_kj;
+      reply.bytes(id.asBytes());
+      reply.bytes(id.asBytes());
+      reply.u32(selections == 1 ? 0 : 1);
+      reply.u64(0);
+      reply.u64(0);
+      reply.u32(4096);
+      reply.u32(0);
+      reply.u32(0);
+      reply.u64(0);
+      reply.u64(0);
+    }
+    send(reply.finish(getLe64(message.begin() + 1)));
+    if (action == BindingAction::ATTACH) ++opens;
+  }
+}
+
+KJ_TEST("a facet that the node refused once starts again at the next call") {
+  int sockets[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets));
+  kj::AutoCloseFd peer(sockets[0]);
+  ThreadedServer server{1, "", "refused:1", -1, kj::newInMemoryDirectory(kj::nullClock()),
+    kj::heap<server::ThreadedWalLog>(sockets[1], 1, 5 * kj::SECONDS), &initializeV8()};
+  Slot slot;
+  {
+    ThreadState state;
+    state.durableSlot = std::shared_ptr<Slot>(&slot, [](Slot*) {});
+    state.wal = server.durableLog->attachHome([](uint64_t, server::ThreadedWalLog::CloseReason) {});
+
+    constexpr auto source = R"(
+      import { DurableObject } from 'cloudflare:workers';
+      export class Store extends DurableObject {}
+      export default { fetch() { return new Response('ok'); } };
+    )"_kj;
+    JsonDoc descriptor(kj::str(R"({"workerId":"test/refused","versionId":"v1",
+        "mainModule":"index.js","compatibilityDate":"2026-11-01","contentHash":")",
+        digest(source.asBytes()).c_str(), "\"}"));
+    slot.worker = server.compile(slot, descriptor.get(), source);
+    auto storageId = digest("refused"_kj.asBytes());
+    auto tree = std::make_shared<DurableTreeContext>(DurableTreeContext{
+      .state = state,
+      .server = server,
+      .slot = state.durableSlot,
+      .tree = 1,
+      .uniqueKey = kj::str("coworkerd-do-root-v1-", storageId.c_str()),
+      .storageId = kj::str(storageId.c_str()),
+      .objectName = kj::str("test/refused/1"),
+      .idle = std::make_shared<server::DurableIdleLifecycle>(
+          server::DurableIdleLifecycle::Time{}, std::chrono::seconds(70)),
+    });
+    auto node = std::async(std::launch::async, serveRefusedFacet, peer.get());
+    auto& timer = state.io.provider->getTimer();
+    auto& ws = state.io.waitScope;
+    auto ready = [&]() -> kj::Promise<void> {
+      while (!server.durableLog->ready()) co_await timer.afterDelay(kj::MILLISECONDS);
+    };
+    timer.timeoutAfter(5 * kj::SECONDS, ready()).wait(ws);
+    auto image = tree->storage().walImage(tree->uniqueKey, tree->storageId, 0);
+    auto root = makeDurableActor(tree, *KJ_ASSERT_NONNULL(slot.worker), kj::str("refused"),
+        "Store"_kj, Frankenvalue(), 0, 0, nullptr, 0, ""_kj,
+        prepareDurableWal(*server.durableLog, kj::mv(image), tree->tree, 0).wait(ws));
+
+    auto call = [&] {
+      auto facet = root.hooks->getLocalFacet(
+          "child", [&state]() -> kj::Promise<LocalFacet::StartInfo> {
+        co_return LocalFacet::StartInfo{
+          .actorClass = kj::rc<LocalActorClass>(state.durableSlot, "Store"_kj, Frankenvalue()),
+          .id = kj::str("child"),
+        };
+      });
+      facet->openSocketFacet(0, "{}"_kj).wait(ws);
+    };
+    KJ_EXPECT_THROW_MESSAGE("STORAGE_UNAVAILABLE", call());
+    // The fixture has no such socket. This refusal comes after the facet has started.
+    KJ_EXPECT_THROW_MESSAGE("the WebSocket's facet is no longer available", call());
+    node.get();
+  }
+}
+
 KJ_TEST("durable copy recovery waits for attempts, actors and WAL registrations") {
   ThreadedServer server{
     1, "", "retirement:1", -1, kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()};

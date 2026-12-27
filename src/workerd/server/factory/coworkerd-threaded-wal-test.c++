@@ -1322,6 +1322,7 @@ KJ_TEST("a full threaded WAL home inbox leaves another home ready and drains in 
   test.link.requestClose(heldId, MSG_CLOSE_ASKED);
   tellSeal(2, 20);
   test.link.requestClose(heldId, MSG_CLOSE_FOR_CODE_UPDATE);
+  test.link.requestClose(heldId, MSG_CLOSE_BROKEN);
 
   // Every kind now has a pending slot. Repeated advisory traffic still fits,
   // and a fresh open cannot claim another slot on the paused home.
@@ -1366,6 +1367,7 @@ KJ_TEST("a full threaded WAL home inbox leaves another home ready and drains in 
   auto seal = take(MSG_SEALED);
   KJ_EXPECT(seal.salt1 == 2 && seal.upToFrame == 20);
   take(MSG_CLOSE_FOR_CODE_UPDATE);
+  take(MSG_CLOSE_BROKEN);
   auto read = take(MSG_SNAPSHOT);
   KJ_EXPECT(read.pin == 2 && read.first == 1 && read.length == 1);
   auto noMore = paused->next();
@@ -1652,7 +1654,7 @@ KJ_TEST("threaded WAL home distinguishes open denial from its confirmation deadl
   KJ_EXPECT_THROW_MESSAGE("STORAGE_UNAVAILABLE", test.link.wait(kj::mv(timeout)));
 }
 
-KJ_TEST("threaded WAL home delivers both close reasons to the intended root") {
+KJ_TEST("threaded WAL home delivers each close reason to the intended root") {
   HomeSession test;
   struct Notice {
     uint64_t id;
@@ -1662,7 +1664,7 @@ KJ_TEST("threaded WAL home delivers both close reasons to the intended root") {
   auto delivered = kj::newPromiseAndFulfiller<void>();
   auto home = test.attachHome([&](uint64_t id, CloseReason reason) {
     notices.add(Notice{id, reason});
-    if (notices.size() == 2) delivered.fulfiller->fulfill();
+    if (notices.size() == 3) delivered.fulfiller->fulfill();
   });
   auto otherHome = test.attachHome();
   TestRoot first(test, *home, "namespace/first/epoch"_kj);
@@ -1674,11 +1676,13 @@ KJ_TEST("threaded WAL home delivers both close reasons to the intended root") {
 
   test.link.requestClose(second.id(), MSG_CLOSE_ASKED);
   test.link.requestClose(first.id(), MSG_CLOSE_FOR_CODE_UPDATE);
+  test.link.requestClose(second.id(), MSG_CLOSE_BROKEN);
   test.link.wait(kj::mv(delivered.promise));
   test.link.io.waitScope.poll();
-  KJ_REQUIRE(notices.size() == 2);
+  KJ_REQUIRE(notices.size() == 3);
   KJ_EXPECT(notices[0].id == second.id() && notices[0].reason == CloseReason::DRAIN);
   KJ_EXPECT(notices[1].id == first.id() && notices[1].reason == CloseReason::CODE_UPDATED);
+  KJ_EXPECT(notices[2].id == second.id() && notices[2].reason == CloseReason::BROKEN);
 }
 
 }  // namespace

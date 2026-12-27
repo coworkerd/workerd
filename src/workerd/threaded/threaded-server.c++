@@ -7277,11 +7277,17 @@ struct ThreadedServer {
           [this, &state](uint64_t openId, server::ThreadedWalLog::CloseReason why) {
         for (auto& [id, root]: state.durableRoots) {
           if (!root.requestWalClose(openId)) continue;
-          if (why == server::ThreadedWalLog::CloseReason::CODE_UPDATED) {
-            auto reason = jsg::tagCoworkerdRpcError(
-                KJ_EXCEPTION(DISCONNECTED,
-                    "broken.codeUpdated; jsg.Error: Durable Object reset because its code was updated"),
-                "DO_CODE_UPDATED"_kj);
+          // A drain waits for the object's requests and background work. The others do not.
+          if (why != server::ThreadedWalLog::CloseReason::DRAIN) {
+            auto reason = why == server::ThreadedWalLog::CloseReason::BROKEN
+                ? KJ_EXCEPTION(DISCONNECTED,
+                      "broken.outputGateBroken; jsg.Error: Durable Object storage is unavailable: the "
+                      "object was reset because one of its writes was not confirmed "
+                      "(STORAGE_UNAVAILABLE)")
+                : jsg::tagCoworkerdRpcError(
+                      KJ_EXCEPTION(DISCONNECTED,
+                          "broken.codeUpdated; jsg.Error: Durable Object reset because its code was updated"),
+                      "DO_CODE_UPDATED"_kj);
             beginDurableReset(state, id, reason);
             root.stopFacets(&reason);
             root.actor->abort(kj::mv(reason));
@@ -10677,6 +10683,8 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
     if (at != children.end()) {
       if (!at->second->isStopped()) return at->second.addRef();
       if (at->second->busy()) kj::throwRecoverableException(capacityError());
+      // A handle in JavaScript can outlive the facet. Its database must not.
+      at->second->stop(KJ_EXCEPTION(DISCONNECTED, "The facet starts again."));
       children.erase(at);
     }
     auto reservation = std::make_shared<DurableFacetReservation>(tree);
@@ -10997,7 +11005,14 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
 kj::Promise<void> LocalFacet::ensureStarted(kj::StringPtr descriptor) {
   // A previously returned handle bypasses getLocalFacet().
   tree->requireFacetStart(parentFacet);
-  if (actor == kj::none && starting == kj::none) starting = initialize(kj::str(descriptor)).fork();
+  if (actor == kj::none && starting == kj::none) {
+    // Kept, one refusal would answer every later call for as long as the object stays loaded.
+    // Stopped, the next get() of this name starts the facet again.
+    starting = initialize(kj::str(descriptor)).catch_([this](kj::Exception&& error) {
+      stop(error);
+      kj::throwFatalException(kj::mv(error));
+    }).fork();
+  }
   KJ_IF_SOME(load, starting) {
     co_await load.addBranch();
   }
