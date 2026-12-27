@@ -207,7 +207,7 @@ class Inbox {
   using Notices = std::list<Notification>;
   // Each live registration reserves one slot per routed message kind. Only
   // BREAK owns variable-length data, bounded by MAX_BREAK_REASON_BYTES.
-  using Slots = std::array<kj::Maybe<Notices::iterator>, MSG_SNAPSHOT + 1>;
+  using Slots = std::array<kj::Maybe<Notices::iterator>, MSG_CLOSE_BROKEN + 1>;
   const size_t openLimit;
   std::mutex mutex;
   bool closed = false;
@@ -526,6 +526,7 @@ class Session {
         break;
       case MSG_CLOSE_ASKED:
       case MSG_CLOSE_FOR_CODE_UPDATE:
+      case MSG_CLOSE_BROKEN:
         KJ_REQUIRE(payload.size() == 0, "invalid threaded WAL close request");
         break;
       case MSG_SNAPSHOT:
@@ -841,6 +842,9 @@ class Home final: public ThreadedWalLog::HomeChannel, private kj::TaskSet::Error
           break;
         case MSG_CLOSE_FOR_CODE_UPDATE:
           requestClose(notice.openId, ThreadedWalLog::CloseReason::CODE_UPDATED);
+          break;
+        case MSG_CLOSE_BROKEN:
+          requestClose(notice.openId, ThreadedWalLog::CloseReason::BROKEN);
           break;
         case MSG_SNAPSHOT:
           snapshot(registration, notice);
