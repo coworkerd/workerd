@@ -10646,6 +10646,7 @@ class LocalFacet final: public IoChannelFactory::ActorChannel {
   kj::Function<kj::Promise<StartInfo>()> getStartInfo;
   kj::Maybe<kj::ForkedPromise<void>> starting;
   kj::Maybe<DurableActorHandle> actor;
+  kj::Maybe<kj::Promise<void>> broken;
   kj::String className;
   uint running = 0;
   bool stopped = false;
@@ -10995,6 +10996,10 @@ kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
   tree->requireFacetStart(parentFacet);
   actor = makeDurableActor(tree, *KJ_REQUIRE_NONNULL(slot->worker), kj::mv(id), className,
       kj::mv(props), facet, depth, reservation, parentFacet, name, kj::mv(prepared));
+  // As for the root. Whatever broke this actor, a call after that would only get its old failure.
+  broken = KJ_ASSERT_NONNULL(actor).value->onBroken().catch_([this](kj::Exception&& error) {
+    stop(error);
+  }).eagerlyEvaluate(nullptr);
   if (tree->state.wal) co_await tree->state.wal->waitForOpen(
       tree->shippers.at(facet)->getOpenId(), tree->state.io.provider->getTimer());
   KJ_REQUIRE(!stopped, "durable facet closed during startup");
