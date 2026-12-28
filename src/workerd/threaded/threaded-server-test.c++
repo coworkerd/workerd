@@ -12949,7 +12949,7 @@ struct LogFlushReviewFixture {
   kj::String packageHash;
   kj::String packageText;
   kj::String workerIdCopy;
-  kj::String extraDescriptorField;
+  kj::String extraSelectionField;
   // Destruction order (reverse of declaration):
   // session -> listening -> sourceServer -> listener -> sourceService -> stateStorage -> serverStorage
   std::unique_ptr<ThreadedServer> serverStorage;
@@ -12965,7 +12965,7 @@ struct LogFlushReviewFixture {
   explicit LogFlushReviewFixture(kj::StringPtr workerId, kj::String extraField = kj::str(""),
       kj::Own<const kj::Directory> durableDirectory = {}, kj::String src = workerSource())
       : workerIdCopy(kj::str(workerId)),
-        extraDescriptorField(kj::mv(extraField)) {
+        extraSelectionField(kj::mv(extraField)) {
     PackageModule modules[] = {packageModule("index.js", "esm", src)};
     auto package = makePackage(modules);
     packageHash = kj::mv(package.contentHash);
@@ -13020,9 +13020,10 @@ struct LogFlushReviewFixture {
         R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
         R"("definitionHash":")", packageHash, R"(","contentHash":")", packageHash,
         R"(","processId":"p0","processGeneration":1,"invocationId":")", invocationId,
-        R"(",)", extraDescriptorField,
+        R"(",)",
         R"("rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition"},)",
-        R"("rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
+        R"("rootSelection":{)", extraSelectionField,
+        R"("kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
         R"("nativeNamespaces":[]})");
   }
 
@@ -13123,6 +13124,82 @@ struct LogFlushReviewFixture {
     return owner->resident->reservation->logs;
   }
 };
+
+KJ_TEST("ordinary channels drop configuration and keep the exact invocation and selected target") {
+  auto raw = kj::str(R"({"workerId":"a/app","versionId":"v1","treeId":"tree","invocationId":"id",)"
+      R"("orderSequence":"18446744073709551614","lease":{"expiresAtMonotonicMs":123.450000},)"
+      R"("rootPlan":{"serviceBindings":[]},"rootSelection":{"serviceVersions":{"B":"v2"}},)"
+      R"("variables":[{"value":"load-value"}],"secrets":[{"value":"load-secret"}],)"
+      R"("outboundPolicy":{"paramsJson":"caller-private"}})");
+  JsonDoc full(raw);
+  auto kept = ordinaryChannelInput(full.get(), raw);
+  JsonDoc reduced(kept);
+  KJ_EXPECT(!kept.contains("load-value") && !kept.contains("load-secret") &&
+      !kept.contains("caller-private") && !kept.contains("rootPlan"));
+  KJ_EXPECT(kept.contains("123.450000") && kept.contains("18446744073709551614"));
+  KJ_EXPECT(text(reduced.get(), "invocationId") == "id");
+  KJ_EXPECT(text(field(field(reduced.get(), "rootSelection"), "serviceVersions"), "B") == "v2");
+}
+
+KJ_TEST("a confirmed ordinary copy accepts a reference and fences retired and different versions") {
+  LogFlushReviewFixture f("test/resident");
+  auto& state = *f.stateStorage;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  auto send = [&](uint64_t sequence, kj::StringPtr id, kj::StringPtr body, uint64_t instance) {
+    auto request = KJ_ASSERT_NONNULL(f.session).openRequest();
+    auto attempt = request.initAttempt();
+    f.endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId(id);
+    request.setCfBlobJson(body);
+    request.setResidentInstance(instance);
+    return timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+  };
+  auto compact = [&](kj::StringPtr id, kj::StringPtr revision) {
+    return kj::str(R"({"workerId":"test/resident","versionId":"v1","format":"v2",)"
+        R"("definitionHash":")", f.packageHash, R"(","contentHash":")", f.packageHash,
+        R"(","processId":"p0","processGeneration":1,"invocationId":")", id,
+        R"(","treeId":"new-tree","orderSequence":4,"lease":{"expiresAtMonotonicMs":)",
+        nowNs() / 1'000'000 + 30'000, R"(},"rootPlan":{"versionFingerprint":")", revision,
+        R"("},"rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)"
+        R"("nativeNamespaces":[]})");
+  };
+  auto fenced = [&](uint64_t sequence, uint64_t instance, kj::StringPtr revision) {
+    auto reply = send(sequence, "miss", compact("miss", revision), instance);
+    KJ_REQUIRE(reply.getResult().isRefused());
+    KJ_EXPECT(reply.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+  };
+  fenced(1, 1, "definition");
+  KJ_REQUIRE(f.owner->resident == nullptr);
+  f.runSync(2, "full", "load");
+  auto instance = f.owner->resident->instance;
+  KJ_REQUIRE(instance != 0);
+  {
+    auto reply = send(3, "confirm", f.describe("confirm"), 0);
+    KJ_EXPECT(reply.getResult().getPrepared().getResidentInstance() == instance);
+  }
+  fenced(4, instance + 1, "definition");
+  fenced(5, instance, "changed-environment");
+  {
+    auto reply = send(6, "warm", compact("warm", "definition"), instance);
+    auto prepared = reply.getResult().getPrepared();
+    KJ_REQUIRE(prepared.getResidentInstance() == instance);
+    auto dispatcher = prepared.getDispatcher();
+    auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(svc));
+    auto client = kj::newHttpClient(*http);
+    auto req = client->request(kj::HttpMethod::GET, "http://test/sync?msg=resident",
+        kj::HttpHeaders(*state.headers));
+    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+    KJ_REQUIRE(resp.statusCode == 200 && resp.body->readAllText().wait(wait) == "done");
+    KJ_EXPECT(f.owner->resident->instance == instance);
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+  KJ_EXPECT(f.sourceService->hasMessage("warm", "resident"));
+  f.owner->resident.reset();
+  fenced(7, instance, "definition");
+}
 
 // Point 1: A stalled first POST must not expire a healthy neighbor queued alongside it,
 // even when both invocations settle and the ordinary owner's idle linger + handoff window elapse.
@@ -13743,7 +13820,8 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
     auto& state = *f.stateStorage;
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
-    TrackedJsonDoc probeDoc(f.describe("probe"));
+    JsonDoc full(f.describe("probe"));
+    TrackedJsonDoc probeDoc(ordinaryChannelInput(full.get(), full.original));
     uint64_t usedWordsBytes = 0;
     for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
       usedWordsBytes += segment.asBytes().size();
@@ -13783,7 +13861,8 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
   // capacity exceeds occupied words and is charged against both reservation->logs and memoryReserved.
   {
     std::string pad(64 * 1024, 'x');
-    auto extra = kj::str("\"descriptorPad\":\"", pad.c_str(), "\",");
+    // Pad a retained invocation field. Load-only fields are no longer in the queue.
+    auto extra = kj::str(R"("logPadding":")", pad.c_str(), R"(",)");
     LogFlushReviewFixture f("test/descriptor-charge-large", kj::mv(extra));
     auto& state = *f.stateStorage;
     auto& wait = state.io.waitScope;
@@ -13798,7 +13877,8 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
         return segment;
       }
     } probe;
-    auto descriptor = f.describe("desc-1");
+    JsonDoc full(f.describe("desc-1"));
+    auto descriptor = ordinaryChannelInput(full.get(), full.original);
     decodeJson(descriptor, probe);
     uint64_t capacity = 0, usedWordsBytes = 0;
     for (auto bytes: probe.capacities) capacity += bytes;

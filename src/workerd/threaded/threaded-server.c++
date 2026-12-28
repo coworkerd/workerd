@@ -2222,6 +2222,13 @@ struct Reporter final: Worker::ValidationErrorReporter {
 
 struct Slot {
   CompilerArena configArena, flagsArena;
+  // Keep just the binding definitions used after compilation. These three
+  // orphans live in the same arena as the module definition. Environment
+  // values are already installed in the isolate.
+  struct Bindings {
+    capnp::Orphan<capnp::JsonValue> services, objects, namespaces;
+  };
+  kj::Maybe<Bindings> ordinaryBindings;
   api::MemoryCacheProvider cache;
   std::mutex mutex;
   std::atomic<bool> complete{false};
@@ -3547,6 +3554,7 @@ struct ExecutionStart {
   coworkerd::native::UpgradeWindow upgrade;
   OrdinaryEndpointOwner* ordinary = nullptr;
   std::shared_ptr<void> endpointPin;
+  uint64_t residentInstance = 0;
   uint64_t nodeOwner = 0;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
@@ -7943,9 +7951,25 @@ struct ThreadedServer {
   }
 
   kj::Promise<std::shared_ptr<Slot>> getWorker(
-      Json::Reader descriptor, ThreadState &state, bool &coldLoaded) {
+      Json::Reader descriptor, ThreadState &state, bool &coldLoaded, uint64_t residentInstance = 0) {
     auto plan = field(descriptor, "rootPlan");
     auto selection = field(descriptor, "rootSelection");
+    if (residentInstance != 0) {
+      // Open checked the route and the selected copy. The isolate can still
+      // hit a memory limit before the dispatcher runs. Never load from an
+      // abbreviated descriptor or silently switch to a different instance.
+      KJ_REQUIRE(state.ordinaryResident != nullptr && !flag(descriptor, "trial") &&
+          field(selection, "kind").isString() && text(selection, "kind") == "plain" &&
+          flag(selection, "dispatchChecked"), "missing ordinary invocation selection");
+      auto resident = *state.ordinaryResident;
+      if (!resident || resident->instance != residentInstance || !resident->reusableOrdinary() ||
+          resident->worker == kj::none || resident->ordinaryBindings == kj::none) {
+        kj::throwRecoverableException(capacityError());
+      }
+      resident->lastUseNs.store(nowNs());
+      coldLoaded = false;
+      co_return resident;
+    }
     if (!field(plan, "kind").isString() || text(plan, "kind") != "tenant" ||
         !field(plan, "namespaces").isArray() || field(plan, "namespaces").getArray().size() != 0 ||
         !field(selection, "kind").isString() || text(selection, "kind") != "plain" ||
@@ -8072,6 +8096,13 @@ struct ThreadedServer {
           allocation.testPoint = std::exchange(state.refuseCompilerArenaForTest, kj::none);
 #endif
           auto worker = compile(*slot, descriptor, source, allocation);
+          if (fingerprint.isString()) {
+            auto arena = slot->configArena.getOrphanage();
+            slot->ordinaryBindings.emplace(Slot::Bindings{
+              arena.newOrphanCopy(field(plan, "serviceBindings")),
+              arena.newOrphanCopy(field(plan, "durableObjects")),
+              arena.newOrphanCopy(field(descriptor, "nativeNamespaces"))});
+          }
           KJ_IF_SOME(refusal, allocation.refusal) {
             kj::throwRecoverableException(refusal.clone());
           }
@@ -9310,6 +9341,33 @@ kj::String withoutOutboundPolicy(kj::StringPtr input) {
   return kj::str(input.slice(0, begin), "null", input.slice(begin + policy.size()));
 }
 
+// Ordinary callbacks need a parent for nested calls and log attribution.
+// Keep the original bytes for ordering and deadlines. Never keep load-only
+// variables, secrets, policy parameters or the immutable binding plan here.
+kj::String ordinaryChannelInput(Json::Reader input, kj::StringPtr raw) {
+  const std::string_view source(raw.begin(), raw.size());
+  std::string data = "{";
+  for (auto member: input.getObject()) {
+    auto name = member.getName();
+    if (name != "processId" && name != "processGeneration" && name != "workerId" &&
+        name != "versionId" && name != "definitionHash" && name != "contentHash" &&
+        name != "invocationId" && name != "treeId" && name != "orderSequence" &&
+        name != "requiresChildSequence" && name != "lease" && name != "rootSelection") continue;
+    if (data.size() != 1) data += ',';
+    data += '"';
+    data.append(name.begin(), name.size());
+    data += "\":";
+    if (name == "lease" || name == "orderSequence") {
+      data += threaded::rawField(source, {name.begin(), name.size()});
+    } else {
+      auto value = encode(member.getValue());
+      data.append(value.begin(), value.size());
+    }
+  }
+  data += '}';
+  return kj::heapString(data.data(), data.size());
+}
+
 struct Channels final: IoChannelFactory, InvocationLogBuffer {
   bool usesSocketTunnel() const override { return true; }
   Channels(
@@ -9366,9 +9424,11 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     });
   }
   Json::Reader services() {
+    KJ_IF_SOME(plan, slot->ordinaryBindings) { return plan.services.getReader(); }
     return field(field(document.get(), "rootPlan"), "serviceBindings");
   }
   Json::Reader objects() {
+    KJ_IF_SOME(plan, slot->ordinaryBindings) { return plan.objects.getReader(); }
     return field(field(document.get(), "rootPlan"), "durableObjects");
   }
   uint count(Json::Reader value) {
@@ -9436,7 +9496,10 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     auto index = channel - count(all);
     KJ_REQUIRE(index < slot->loopbackActors.size(), "invalid durable namespace channel");
     auto &name = slot->loopbackActors[index];
-    auto spaces = field(document.get(), "nativeNamespaces");
+    auto spaces = [&] {
+      KJ_IF_SOME(plan, slot->ordinaryBindings) { return plan.namespaces.getReader(); }
+      return field(document.get(), "nativeNamespaces");
+    }();
     if (spaces.isArray())
       for (auto value: spaces.getArray()) {
         if (text(value, "className") == name.c_str())
@@ -10182,6 +10245,9 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     entrypoint.assign(name.begin(), name.size());
   }
   auto channels = [&]() {
+    if (slot->ordinaryBindings != kj::none) {
+      return kj::rc<Channels>(state, server, slot, ordinaryChannelInput(input, raw), nodeOwner);
+    }
     if (outboundEnvironment != kj::none) {
       return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw), nodeOwner);
     }
@@ -11869,6 +11935,11 @@ public:
       refuse(Refusal::FENCED);
       co_return;
     }
+    const auto residentInstance = params.getResidentInstance();
+    if (residentInstance != 0 && (owner == nullptr || params.getOrdinaryReselected())) {
+      refuse(Refusal::FENCED);
+      co_return;
+    }
     if (params.getCfBlobJson().size() == 0) {
       refuse(Refusal::UNAVAILABLE);
       co_return;
@@ -11910,8 +11981,25 @@ public:
     }
     rpc::EventDispatcher::Client dispatcher = nullptr;
     bool budgetAccepted = false;
+    uint64_t confirmedInstance = 0;
     if (owner != nullptr) {
       const auto route = ordinaryRouteKey(input);
+      // Confirm only a successfully loaded version on this owner. The route
+      // includes the Worker, definition, environment revision and namespaces.
+      // A reference miss is a proven refusal before publishing a dispatcher.
+      auto& resident = owner->resident;
+      auto revision = field(field(input, "rootPlan"), "versionFingerprint");
+      if (!flag(input, "trial") && revision.isString() && resident && resident->reusableOrdinary() &&
+          resident->worker != kj::none && resident->ordinaryBindings != kj::none &&
+          resident->workerId == str(input, "workerId") && resident->versionId == str(input, "versionId") &&
+          resident->planRevision == revision.getString().cStr()) {
+        confirmedInstance = resident->instance;
+      }
+      if (residentInstance != 0 && residentInstance != confirmedInstance) {
+        refuse(Refusal::FENCED);
+        co_return;
+      }
+      work->start->residentInstance = residentInstance;
       // CPU samples can reverse while the node reselects an owner. Keep that
       // bounded retry on its selected live owner instead of balancing it back
       // again. Identity, retirement and resource admission still fence below.
@@ -12326,6 +12414,7 @@ public:
     if (values.get() != nullptr) dispatcher = capnp::membrane(kj::mv(dispatcher), kj::mv(values));
     prepared.setDispatcher(kj::mv(dispatcher));
     prepared.setBudgetAccepted(budgetAccepted);
+    if (confirmedInstance != 0) prepared.setResidentInstance(confirmedInstance);
   }
 
   kj::Promise<void> observeDrain(ObserveDrainContext context) override {
@@ -12625,7 +12714,8 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
   kj::Maybe<kj::Exception> loadFailure;
   try {
     tenant = server.admitTenant(input);
-    slot = co_await server.getWorker(input, state, coldLoaded);
+    slot = co_await server.getWorker(input, state, coldLoaded,
+        execution ? execution->residentInstance : 0);
     preparation = server.prepareSlot(slot);
   } catch (const kj::Exception &error) {
     if (error.getDetail(CAPACITY_DETAIL) != kj::none) {
@@ -12781,7 +12871,8 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   std::shared_ptr<TenantPermit> tenant;
   try {
     tenant = server.admitTenant(input);
-    slot = co_await server.getWorker(input, state, coldLoaded);
+    slot = co_await server.getWorker(input, state, coldLoaded,
+        execution ? execution->residentInstance : 0);
     if (!trial) preparation = server.prepareSlot(slot);
   } catch (const kj::Exception &error) {
     KJ_IF_SOME(detail, error.getDetail(CAPACITY_DETAIL)) {
