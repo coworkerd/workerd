@@ -675,6 +675,44 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releases partial messages") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto start = [&](uint64_t sequence, uint32_t bytes) {
+    auto req = socket.startMessageRequest();
+    req.setSequence(sequence);
+    req.setBytes(bytes);
+    return req.send();
+  };
+  auto read = inbox->read(10);
+  auto first = start(1, 0).wait(ws);
+  first.getBody().endRequest().send().wait(ws);
+  read.wait(ws);
+  KJ_EXPECT(reserved == 0);
+  auto second = start(2, 8192).wait(ws);
+  auto charge = reserved;
+  KJ_EXPECT(charge >= 8192);
+  first.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved == charge);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", start(3, 1).wait(ws));
+  inbox->end();
+  KJ_EXPECT(reserved == 0);
+  KJ_EXPECT_THROW_MESSAGE("disconnected", start(3, 1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("incomplete", second.getBody().endRequest().send().wait(ws));
+  second.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved == 0);
+}
+
 KJ_TEST("native WebSocket rendezvous preserves ordering, backpressure and cancellation") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
@@ -859,6 +897,38 @@ KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket an
   }
 }
 
+KJ_TEST("passive accounting token is released once by its last reference or either cancellation") {
+  class Token final: public threaded::rpc::NativeLeaseControl::Server {
+  public:
+    explicit Token(uint& count): count(count) {}
+    ~Token() noexcept(false) { ++count; }
+  private:
+    uint& count;
+  };
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  enum Scenario { DROP, SESSION, ATTEMPT, BEFORE };
+  for (auto scenario: {DROP, SESSION, ATTEMPT, BEFORE}) {
+    uint count = 0;
+    auto session = std::make_shared<ExecutionAbort>();
+    auto attempt = std::make_shared<ExecutionAbort>();
+    if (scenario == BEFORE) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "already canceled"));
+    BudgetLifetime owner = std::make_shared<PassiveBudget>(
+        state, capnp::Capability::Client(kj::heap<Token>(count)), attempt, session);
+    auto background = owner;
+    owner.reset();
+    KJ_EXPECT(count == 0);
+    if (scenario == DROP) background.reset();
+    if (scenario == SESSION) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session dropped"));
+    attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "canceled"));
+    session->cancel(KJ_EXCEPTION(DISCONNECTED, "closed"));
+    if (!state.tasks.isEmpty()) state.tasks.onEmpty().wait(wait);
+    KJ_EXPECT(count == 1);
+    background.reset();
+    KJ_EXPECT(count == 1);
+  }
+}
+
 KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and session loss") {
   using Lease = threaded::rpc::NativeLeaseControl;
   using End = Lease::SocketEnd;
@@ -888,9 +958,11 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     }
     Record& record;
   };
-  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED, NORMAL };
+  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
+    CANCELED_BEFORE_REPLY, PEER_RELEASE, NORMAL };
   for (auto scenario:
-      {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED, NORMAL}) {
+      {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
+          CANCELED_BEFORE_REPLY, PEER_RELEASE, NORMAL}) {
     Record record;
     ThreadState state;
     auto& wait = state.io.waitScope;
@@ -926,17 +998,19 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       KJ_EXPECT(!endpoint.fulfiller->isWaiting());
     } else {
       if (scenario == CLOSED_BEFORE_REPLY) record.owner = kj::none;
+      if (scenario == CANCELED_BEFORE_REPLY) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "early cancel"));
       record.receipt.fulfiller->fulfill();
       timer.timeoutAfter(2 * kj::SECONDS, kj::mv(transfer)).wait(wait);
       KJ_EXPECT(resources.memoryReserved.load() == base + held - 32768);
       // Drop the original HTTP owner. Only the terminal job now keeps the
       // attempt alive, even if the remote end goes away before our receipt.
       retention = nullptr;
-      if (scenario != CLOSED_BEFORE_REPLY) {
+      if (scenario != CLOSED_BEFORE_REPLY && scenario != CANCELED_BEFORE_REPLY) {
         KJ_EXPECT(!record.notification.promise.poll(wait));
         KJ_EXPECT(record.ends == 0 && record.releases == 0 && endpoint.fulfiller->isWaiting());
       }
       if (scenario == NORMAL) endpoint.fulfiller->fulfill();
+      if (scenario == PEER_RELEASE) record.owner = kj::none;
       if (scenario == ENDPOINT_FAILED) endpoint.fulfiller->reject(KJ_EXCEPTION(FAILED, "listener failed"));
       if (scenario == ATTEMPT_LOST) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt lost"));
       if (scenario == SESSION_LOST) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session lost"));

@@ -18,6 +18,7 @@
 #include <workerd/io/io-timers.h>
 #include <workerd/io/limit-enforcer.h>
 #include <workerd/io/trace.h>
+#include <workerd/io/web-socket-events.h>
 #include <workerd/io/worker-fs.h>
 #include <workerd/jsg/async-context.h>
 #include <workerd/jsg/jsg.h>
@@ -539,9 +540,14 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // Returns a promise that will reject with an exception if and when the request should be
   // aborted, e.g. because its CPU time expired. This should be joined with any promises for
   // incoming tasks.
-  kj::Promise<void> onAbort() {
-    return abortFlag.whenSignaled();
-  }
+  kj::Promise<void> onAbort();
+
+  // An accepted stateless socket uses its subscription as the abort target. Its owner keeps
+  // this context alive until the subscription is dropped, including on cancellation.
+  kj::Promise<void> subscribeWebSocket(
+      WebSocketEvents& socket, size_t limit, WebSocketEvents::Listener listener);
+  // After the fetch has returned, release its abort fan-out if no other JS waits still use it.
+  void finishWebSocketHandshake();
 
   // If this IoContext has been aborted already, return the abort reason.
   kj::Maybe<kj::Exception> getAbortReason() {
@@ -1507,7 +1513,13 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   DeleteQueuePtr deleteQueue;
 
   kj::Maybe<kj::Exception> abortException;
-  kj::StickyFlag abortFlag;
+  struct AbortWaiters {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> branches = signal.promise.fork();
+    ~AbortWaiters() noexcept(false);
+  };
+  kj::Maybe<AbortWaiters> abortWaiters;
+  WebSocketEvents::Abort socketAbort;
 
   class PendingEvent;
 
@@ -1517,9 +1529,9 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // Objects pointed to by IoOwn<T>s.
   // NOTE: This must live below `deleteQueue`, as some of these OwnedObjects may own attachctx()'ed
   //   objects which reference `deleteQueue` in their destructors.
-  // NOTE: This must also live below `abortException` and `abortFlag`: the half of a Rust
+  // NOTE: This must also live below `abortException` and `abortWaiters`: the half of a Rust
   //   await_js() wait that settles it reads `abortException` when it is destroyed, and destroys a
-  //   branch of `abortFlag`.
+  //   branch of `abortWaiters`.
   OwnedObjectList ownedObjects;
 
   kj::Maybe<kj::Rc<ExternalPusherImpl>> externalPusher;

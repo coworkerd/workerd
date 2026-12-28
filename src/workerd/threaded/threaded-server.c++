@@ -11723,29 +11723,42 @@ kj::Promise<rpc::EventDispatcher::Client> DurableBootstrap::prepare(
 // Each live operation has one waiter linked to its sources. There is no
 // permanent promise on an empty session or attempt. All links are owner-local.
 struct ExecutionAbort {
+  // A source owns no work. A consumer unlinks itself synchronously when it
+  // goes away. Notification may only mark or enqueue a terminal transition.
+  struct Listener {
+    virtual void canceled(const kj::Exception& error) = 0;
+  };
   struct Link {
     kj::ListLink<Link> link;
     std::shared_ptr<ExecutionAbort> source;
-    kj::PromiseFulfiller<void>& waiter;
-    Link(std::shared_ptr<ExecutionAbort> source, kj::PromiseFulfiller<void>& waiter)
-        : source(std::move(source)), waiter(waiter) {
-      if (!this->source || !waiter.isWaiting()) return;
-      KJ_IF_SOME(error, this->source->reason) {
-        waiter.reject(error.clone());
+    Listener* listener = nullptr;
+    void observe(std::shared_ptr<ExecutionAbort> next, Listener& target) {
+      if (!next) return;
+      KJ_ASSERT(!source);
+      source = std::move(next);
+      listener = &target;
+      KJ_IF_SOME(error, source->reason) {
+        target.canceled(error);
       } else {
-        this->source->listeners.add(*this);
+        source->listeners.add(*this);
       }
     }
     ~Link() noexcept(false) {
       if (link.isLinked()) source->listeners.remove(*this);
     }
   };
-  struct Subscription {
+  struct Subscription final: Listener {
+    kj::PromiseFulfiller<void>& waiter;
     Link attempt, session, owner;
-    Subscription(kj::PromiseFulfiller<void>& waiter, std::shared_ptr<ExecutionAbort> attempt,
-        std::shared_ptr<ExecutionAbort> session, std::shared_ptr<ExecutionAbort> owner)
-        : attempt(std::move(attempt), waiter), session(std::move(session), waiter),
-          owner(std::move(owner), waiter) {}
+    Subscription(kj::PromiseFulfiller<void>& waiter, std::shared_ptr<ExecutionAbort> a,
+        std::shared_ptr<ExecutionAbort> s, std::shared_ptr<ExecutionAbort> o): waiter(waiter) {
+      attempt.observe(std::move(a), *this);
+      session.observe(std::move(s), *this);
+      owner.observe(std::move(o), *this);
+    }
+    void canceled(const kj::Exception& error) override {
+      if (waiter.isWaiting()) waiter.reject(error.clone());
+    }
   };
 
   static kj::Promise<void> watch(std::shared_ptr<ExecutionAbort> attempt,
@@ -11760,13 +11773,38 @@ struct ExecutionAbort {
     while (!listeners.empty()) {
       auto& subscriber = listeners.front();
       listeners.remove(subscriber);
-      if (subscriber.waiter.isWaiting()) subscriber.waiter.reject(error.clone());
+      subscriber.listener->canceled(error);
     }
   }
 
 private:
   kj::Maybe<kj::Exception> reason;
   kj::List<Link, &Link::link> listeners;
+};
+
+// The imported token is only ever held and dropped. Nothing can call it
+// through BudgetLifetime. Return it on the first cancellation, even if
+// background work still holds the local reference. Like a membrane, defer
+// destruction out of the notifier's stack (a local token can run user code).
+class PassiveBudget final: private ExecutionAbort::Listener {
+public:
+  PassiveBudget(ThreadState& state, capnp::Capability::Client token,
+      std::shared_ptr<ExecutionAbort> attempt, std::shared_ptr<ExecutionAbort> session)
+      : state(state), token(kj::mv(token)) {
+    onAttempt.observe(std::move(attempt), *this);
+    onSession.observe(std::move(session), *this);
+  }
+
+private:
+  void canceled(const kj::Exception&) override {
+    KJ_IF_SOME(t, token) {
+      if (!state.stopping) state.tasks.add(kj::evalLater([release = kj::mv(t)] {}));
+      token = kj::none;
+    }
+  }
+  ThreadState& state;
+  kj::Maybe<capnp::Capability::Client> token;
+  ExecutionAbort::Link onAttempt, onSession;
 };
 
 class ExecutionRevocation final: public capnp::MembranePolicy, public kj::Refcounted {
@@ -11782,6 +11820,11 @@ public:
   kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
   kj::Maybe<kj::Promise<void>> onRevoked() override {
     return whenRevoked();
+  }
+  void observe(ExecutionAbort::Link& onAttempt, ExecutionAbort::Link& onSession,
+      ExecutionAbort::Listener& endpoint) {
+    onAttempt.observe(attempt, endpoint);
+    onSession.observe(session, endpoint);
   }
   kj::Promise<void> whenRevoked(std::shared_ptr<ExecutionAbort> owner = {}) {
     return ExecutionAbort::watch(attempt, session, std::move(owner));
@@ -11859,9 +11902,9 @@ public:
   kj::Promise<void> transfer(kj::Promise<void> endpoint, ResourceBudget& resources,
       size_t releasedInputBytes) {
     KJ_IF_SOME(lease, work->ordinaryLease) {
-      auto owner = std::make_shared<ExecutionAbort>();
+      auto owner = kj::refcounted<AdoptedSocket>();
       auto offer = lease.adoptWebSocketRequest();
-      offer.setOwner(kj::heap<SocketOwner>(owner));
+      offer.setOwner(kj::heap<SocketOwner>(kj::addRef(*owner)));
       bool accepted = false;
       try {
         accepted = (co_await offer.send()).getAccepted();
@@ -11869,21 +11912,10 @@ public:
         if (error.getType() != kj::Exception::Type::UNIMPLEMENTED) throw;
       }
       if (accepted) {
-        // Neither the dispatcher nor the last exported socket is required to
-        // outlive the terminal handler. Keep the waitUntil set valid through
-        // cancellation, and revoke on either attempt or session loss.
-        auto task = kj::mv(endpoint).exclusiveJoin(
-            work->endpointRevocation->whenRevoked(std::move(owner)));
-        // The attachment keeps the lease and waitUntil set alive through the
-        // terminal reply. Start the RPC coroutine only once the endpoint ends.
-        auto terminal = kj::mv(task).then(
-            [this] { return finishSocket(Lease::SocketEnd::COMPLETED); },
-            [this](kj::Exception&& error) {
-          return finishSocket(error.getType() == kj::Exception::Type::DISCONNECTED
-                  ? Lease::SocketEnd::DISCONNECTED
-                  : Lease::SocketEnd::FAILED);
-        });
-        work->state.tasks.add(kj::mv(terminal).attach(kj::addRef(*this)));
+        // The remote owner now owns the single terminal task. Active
+        // cancellation, not another parked task, schedules its teardown.
+        owner->start(kj::addRef(*this), kj::mv(endpoint));
+        work->endpointRevocation = nullptr;
         // The record remains charged in full on a rejected or lost receipt.
         // This is a logical reservation, independent of physical RSS.
         if (releasedInputBytes != 0) {
@@ -11899,14 +11931,52 @@ public:
   }
 
 private:
+  class AdoptedSocket final: public kj::Refcounted, public ExecutionAbort::Listener {
+  public:
+    void start(kj::Own<ExecutionRetention> keep, kj::Promise<void> endpoint) {
+      retention = kj::mv(keep);
+      pending = kj::mv(endpoint).then(
+          [this] { complete(Lease::SocketEnd::COMPLETED); },
+          [this](kj::Exception&& error) {
+        complete(error.getType() == kj::Exception::Type::DISCONNECTED
+                ? Lease::SocketEnd::DISCONNECTED : Lease::SocketEnd::FAILED);
+      }).eagerlyEvaluate(nullptr);
+      retention->work->endpointRevocation->observe(onAttempt, onSession, *this);
+      if (released) complete(Lease::SocketEnd::DISCONNECTED);
+    }
+    void releasedByPeer() {
+      // The owner can be dropped before the adoption reply is received.
+      released = true;
+      if (retention.get() != nullptr) complete(Lease::SocketEnd::DISCONNECTED);
+    }
+    void canceled(const kj::Exception&) override { releasedByPeer(); }
+
+  private:
+    void complete(Lease::SocketEnd result) {
+      if (finished) return;
+      finished = true;
+      auto& state = retention->work->state;
+      if (state.stopping) return;
+      // Never cancel a callback on its own stack. The task set owns this
+      // transition through the receipt, even if the peer drops its owner.
+      state.tasks.add(kj::evalLater([self = kj::addRef(*this), result]() mutable {
+        self->pending = kj::none;
+        auto keep = kj::mv(self->retention);
+        return keep->finishSocket(result).attach(kj::mv(keep));
+      }));
+    }
+    bool released = false, finished = false;
+    kj::Own<ExecutionRetention> retention;
+    ExecutionAbort::Link onAttempt, onSession;
+    kj::Maybe<kj::Promise<void>> pending;
+  };
+
   class SocketOwner final: public Lease::SocketOwner::Server {
   public:
-    explicit SocketOwner(std::shared_ptr<ExecutionAbort> released): released(std::move(released)) {}
-    ~SocketOwner() noexcept(false) {
-      released->cancel(KJ_EXCEPTION(DISCONNECTED, "WebSocket owner released"));
-    }
+    explicit SocketOwner(kj::Own<AdoptedSocket> owner): owner(kj::mv(owner)) {}
+    ~SocketOwner() noexcept(false) { owner->releasedByPeer(); }
   private:
-    std::shared_ptr<ExecutionAbort> released;
+    kj::Own<AdoptedSocket> owner;
   };
   kj::Promise<void> finishSocket(Lease::SocketEnd outcome) {
     auto result = KJ_ASSERT_NONNULL(work->ordinaryLease).finishWebSocketRequest();
@@ -12084,6 +12154,11 @@ public:
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
       if (params.hasLease()) {
         work->ordinaryLease = params.getLease();
+        if (bulk && params.hasSocketUpgrade()) {
+          // Only the reply route is borrowed outside the dispatch membranes.
+          // Adoption and terminal receipts still use the lease.
+          record->start->upgrade.client = params.getSocketUpgrade();
+        }
         work->endpointRevocation = kj::addRef(*revocation);
         lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
       }
@@ -12097,8 +12172,10 @@ public:
         co_return;
       }
 #endif
-      auto budget = std::make_shared<capnp::Capability::Client>(
-          capnp::reverseMembrane(params.getBudgetLifetime(), revocation->addRef()));
+      BudgetLifetime budget;
+      if (params.hasBudgetLifetime()) {
+        budget = std::make_shared<PassiveBudget>(state, params.getBudgetLifetime(), record->abort, session);
+      }
       dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
           kj::mv(descriptor), kj::mv(props), std::move(budget), kj::mv(lease), record->start));
     } else {
@@ -13027,11 +13104,13 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       // starts the waitUntil drain only when its terminal event occurs.
       invocation->measurement.requestLeaseEnded = kj::none;
       invocation->measurement.responseEnded = kj::none;
-      auto terminal = kj::mv(task).attach(kj::mv(invocation));
+      // The transferred IncomingRequest owns the same IoContext reference
+      // that WorkerEntrypoint::init attached InvocationState to, through
+      // drain. Do not retain a second reference on the terminal promise.
       if (!checked.transferLocalPair(*execution, std::move(slot))) {
-        co_return co_await kj::mv(terminal);
+        co_return co_await kj::mv(task);
       }
-      co_await retention->transfer(kj::mv(terminal), *server.resources, releasedInputBytes);
+      co_await retention->transfer(kj::mv(task), *server.resources, releasedInputBytes);
     }
     co_return;
   }

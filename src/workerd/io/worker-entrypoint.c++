@@ -424,55 +424,63 @@ void signalClientDisconnect(IoContext& context, jsg::Ref<api::AbortController> c
   }));
 }
 
-// Own only the JS invocation and the local socket. The entrypoint, HTTP streams, response and
-// request headers may all be destroyed while the socket is open. In particular, do not start
-// the waitUntil drain timeout at the end of the HTTP handshake.
+// The socket owns its abort registration. The IncomingRequest remains the current JS
+// invocation for its I/O channels, tracing, metrics and waitUntil work, without retaining
+// either an HTTP dispatcher or a second task waiting for the invocation to abort.
 kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::IncomingRequest> request,
     kj::TaskSet& waitUntilTasks,
     kj::Maybe<jsg::Ref<api::AbortController>> abortController,
     kj::Promise<void> socket) {
-  auto& context = request->getContext();
-  KJ_DEFER({
-    // Drop the socket's references into the context before handing the request to drain().
-    socket = nullptr;
-    KJ_IF_SOME(ctrl, abortController) {
-      signalClientDisconnect(context, kj::mv(ctrl));
-    }
+  auto& incoming = *request;
+  auto& context = incoming.getContext();
+  context.finishWebSocketHandshake();
+  auto drain = kj::defer([request = kj::mv(request), &waitUntilTasks]() mutable {
     request->drain(waitUntilTasks, kj::mv(request));
   });
+  auto disconnect = kj::defer([&context, controller = kj::mv(abortController)]() mutable {
+    KJ_IF_SOME(ctrl, controller) {
+      signalClientDisconnect(context, kj::mv(ctrl));
+    }
+  });
 
-  KJ_TRY {
-    co_await socket.exclusiveJoin(context.onAbort());
-    abortController = kj::none;
-    KJ_IF_SOME(reason, context.getAbortReason()) {
-      kj::throwFatalException(kj::mv(reason));
-    }
-    KJ_IF_SOME(tracer, request->getWorkerTracer()) {
-      tracer.setReturn(context.now());
-    }
-  }
-  KJ_CATCH(error) {
-    // A failed invocation is distinct from the caller canceling the task. Only cancellation
-    // should fire request.signal. Non-actors have no output gate to wait for.
-    abortController = kj::none;
+  // On cancellation, KJ drops the transport before the continuation and the continuation
+  // before the outer attachment. This stops any writes before firing request.signal and
+  // starts drain only after that final JS work has been scheduled.
+  auto result = socket.then([]() -> kj::Maybe<kj::Exception> { return kj::none; },
+      [](kj::Exception&& error) -> kj::Maybe<kj::Exception> { return kj::mv(error); });
+  return result.then([&incoming, &context, disconnect = kj::mv(disconnect)](
+                         kj::Maybe<kj::Exception> error) mutable {
+    disconnect.cancel();
     auto reason = context.getAbortReason();
-    bool disconnected = reason == kj::none && error.getType() == kj::Exception::Type::DISCONNECTED;
-    auto exception = kj::mv(reason).orDefault([&] { return kj::mv(error); });
+    if (reason == kj::none && error == kj::none) {
+      KJ_TRY {
+        KJ_IF_SOME(tracer, incoming.getWorkerTracer()) {
+          tracer.setReturn(context.now());
+        }
+        return;
+      }
+      KJ_CATCH(e) {
+        error = kj::mv(e);
+      }
+    }
+    bool disconnected = reason == kj::none &&
+        KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::DISCONNECTED;
+    auto exception = kj::mv(reason).orDefault([&] { return kj::mv(KJ_ASSERT_NONNULL(error)); });
     if (disconnected) {
-      KJ_IF_SOME(tracer, request->getWorkerTracer()) {
+      KJ_IF_SOME(tracer, incoming.getWorkerTracer()) {
         tracer.setReturn(context.now());
       }
-      request->getMetrics().reportFailure(exception, RequestObserver::FailureSource::DEFERRED_PROXY);
+      incoming.getMetrics().reportFailure(exception, RequestObserver::FailureSource::DEFERRED_PROXY);
     } else {
       context.logUncaughtExceptionAsync(
-          UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), *request);
-      request->getMetrics().reportFailure(exception);
+          UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), incoming);
+      incoming.getMetrics().reportFailure(exception);
     }
     markExceptionAsDelivered(exception);
     auto internal = !jsg::isTunneledException(exception.getDescription()) &&
         !jsg::isDoNotLogException(exception.getDescription());
     kj::throwException(exceptionToPropagate(internal, kj::mv(exception)));
-  }
+  }).attach(kj::mv(drain)).eagerlyEvaluate(nullptr);
 }
 
 kj::Promise<void> WorkerEntrypoint::request(kj::HttpMethod method,

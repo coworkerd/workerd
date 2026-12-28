@@ -1281,7 +1281,7 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     jsg::Ref<WebSocket> owner) {
   // The entrypoint owns this task alongside the IncomingRequest, and the task pins the JS
   // WebSocket. Cancel the transport (including any outstanding sends) before request drain.
-  KJ_DEFER({
+  auto release = kj::defer([this, &native, &context, owner = kj::mv(owner)]() mutable {
     KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
       native.outgoingAborted = true;
       if (native.isPumping) active.cancelIo(KJ_EXCEPTION(DISCONNECTED, "WebSocket canceled"));
@@ -1297,32 +1297,43 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     }
   });
 
-  auto failure = co_await readLoop(kj::none, maxMessageSize);
-  KJ_IF_SOME(error, failure) {
-    co_await context.run([this, copy = error.clone()](Worker::Lock& lock) mutable {
-      reportReadFailure(lock, kj::mv(copy));
-    });
-    // A retryable JS exception is represented as DISCONNECTED. Do not let the entrypoint
-    // classify a failed listener as an ordinary client disconnect.
-    if (*native.dispatchFailed && error.getType() == kj::Exception::Type::DISCONNECTED) {
-      // Keep the JSG exception envelope intact so logging treats it as a script exception.
-      kj::throwFatalException(kj::Exception(
-          kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(error.getDescription())));
+  // Only the subscription and its owner are needed while the transport is open. Enter the
+  // closing coroutine once the subscription has ended, including on a context abort.
+  static const auto finish = [](LegacyWebSocketAdapter& self, IoContext& context, Native& native,
+                                 kj::Maybe<kj::Exception> failure) -> kj::Promise<void> {
+    KJ_IF_SOME(reason, context.getAbortReason()) {
+      kj::throwFatalException(kj::mv(reason));
     }
-    kj::throwFatalException(kj::mv(error));
-  }
+    KJ_IF_SOME(error, failure) {
+      co_await context.run([&self, copy = error.clone()](Worker::Lock& lock) mutable {
+        self.reportReadFailure(lock, kj::mv(copy));
+      }).exclusiveJoin(context.onAbort());
+      // A retryable JS exception is represented as DISCONNECTED. Do not let the entrypoint
+      // classify a failed listener as an ordinary client disconnect.
+      if (*native.dispatchFailed && error.getType() == kj::Exception::Type::DISCONNECTED) {
+        // Keep the JSG exception envelope intact so logging treats it as a script exception.
+        kj::throwFatalException(kj::Exception(
+            kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(error.getDescription())));
+      }
+      kj::throwFatalException(kj::mv(error));
+    }
 
-  // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
-  // Only then do we need a separate writer completion signal and abort watcher.
-  KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
-    auto closed = kj::newPromiseAndFulfiller<void>();
-    accepted.closeWritten = kj::mv(closed.fulfiller);
-    auto socket = accepted.ws.addRef();
-    co_await closed.promise.exclusiveJoin(socket->whenAborted());
-  }
-  if (!native.closeHandshake.sent || !native.closeHandshake.received) {
-    kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "WebSocket close handshake interrupted"));
-  }
+    // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
+    // Only then do we need a separate writer completion signal and abort watcher.
+    KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
+      auto closed = kj::newPromiseAndFulfiller<void>();
+      accepted.closeWritten = kj::mv(closed.fulfiller);
+      auto socket = accepted.ws.addRef();
+      co_await closed.promise.exclusiveJoin(socket->whenAborted()).exclusiveJoin(context.onAbort());
+    }
+    if (!native.closeHandshake.sent || !native.closeHandshake.received) {
+      kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "WebSocket close handshake interrupted"));
+    }
+  };
+  return readLoop(kj::none, maxMessageSize)
+      .then([this, &native, &context](kj::Maybe<kj::Exception> failure) {
+    return finish(*this, context, native, kj::mv(failure));
+  }).attach(kj::mv(release));
 }
 
 void LegacyWebSocketAdapter::requireHibernatableMutationAllowed() {
@@ -2048,7 +2059,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
     if (initial.direct) {
       auto socket = initial.ws.addRef();
       KJ_IF_SOME(events, kj::dynamicDowncastIfAvailable<WebSocketEvents>(*socket)) {
-        auto terminal = events.subscribe(maxMessageSize, kj::mv(dispatch));
+        auto terminal = context.subscribeWebSocket(events, maxMessageSize, kj::mv(dispatch));
         return terminal.attach(kj::mv(socket)).then([]() -> kj::Maybe<kj::Exception> {
           return kj::none;
         }, [](kj::Exception&& error) -> kj::Maybe<kj::Exception> {
@@ -2074,6 +2085,11 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
         co_return kj::getCaughtExceptionAsKj();
       }
     };
+    if (initial.direct) {
+      // A pull-only transport has no subscription to reject when the context aborts.
+      return pull(native, maxMessageSize, kj::mv(dispatch))
+          .exclusiveJoin(context.onAbort().then([]() -> kj::Maybe<kj::Exception> { KJ_UNREACHABLE; }));
+    }
     return pull(native, maxMessageSize, kj::mv(dispatch));
   } catch (...) {
     return kj::Maybe<kj::Exception>(kj::getCaughtExceptionAsKj());

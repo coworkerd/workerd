@@ -6,6 +6,7 @@
 
 #include <workerd/io/bench.capnp.h>
 #include <workerd/io/legacy-hibernation-manager.h>
+#include <workerd/io/web-socket-events.h>
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/util.h>
 #include <workerd/tests/test-fixture.h>
@@ -829,13 +830,18 @@ class DirectWebSocketRequest {
           .mainModuleSource = R"JS(
             globalThis.events = "";
             export default {
-              fetch(request) {
+              fetch(request, env, ctx) {
                 const scenario = request.headers.get("X-Test");
                 const [client, server] = Object.values(new WebSocketPair());
                 server.accept({allowHalfOpen: scenario === "async"});
                 request.signal.addEventListener("abort", () => { globalThis.events += "abort;"; });
                 server.addEventListener("error", () => { globalThis.events += "error;"; });
                 server.addEventListener("message", event => {
+                  if (event.data === "abort") {
+                    globalThis.events += "message;";
+                    ctx.abort(new Error("listener aborted its context"));
+                    globalThis.events += "continued;";
+                  }
                   if (event.data === "throw" || event.data === "retryable") {
                     const error = new Error("listener failed");
                     if (event.data === "retryable") error.retryable = true;
@@ -946,6 +952,59 @@ class ControlledWebSocket final: public kj::WebSocket {
  private:
   bool& destroyed;
   kj::Maybe<Close> peerClose;
+};
+
+// A push transport that never starts a receive(). Close is deliberately blocked to exercise
+// the handoff from a live subscription to the final writer.
+class SubscribedWebSocket final: public WebSocketEvents {
+ public:
+  explicit SubscribedWebSocket(bool& destroyed): destroyed(destroyed) {}
+  ~SubscribedWebSocket() noexcept(false) {
+    KJ_EXPECT(active == kj::none);
+    destroyed = true;
+  }
+
+  kj::Promise<void> subscribe(size_t, Listener listener, Abort& abort) override {
+    return kj::newAdaptedPromise<void, Subscription>(*this, kj::mv(listener), abort);
+  }
+  void deliver(Message message) {
+    auto& s = KJ_ASSERT_NONNULL(active);
+    s.turn = s.listener(kj::mv(message)).then([&s](bool more) {
+      if (!more && s.terminal.isWaiting()) s.terminal.fulfill();
+    }, [&s](kj::Exception&& error) {
+      if (s.terminal.isWaiting()) s.terminal.reject(kj::mv(error));
+    }).eagerlyEvaluate(nullptr);
+  }
+
+  kj::Promise<Message> receive(size_t) override { KJ_FAIL_ASSERT("unexpected receive()"); }
+  kj::Promise<void> send(kj::ArrayPtr<const kj::byte>) override { return kj::READY_NOW; }
+  kj::Promise<void> send(kj::ArrayPtr<const char>) override { return kj::READY_NOW; }
+  kj::Promise<void> close(uint16_t, kj::StringPtr) override { return kj::NEVER_DONE; }
+  void disconnect() override {}
+  void abort() override {}
+  kj::Promise<void> whenAborted() override { return kj::NEVER_DONE; }
+  uint64_t sentByteCount() override { return 0; }
+  uint64_t receivedByteCount() override { return 0; }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
+
+  bool listening() const { return active != kj::none; }
+
+ private:
+  struct Subscription {
+    Subscription(kj::PromiseFulfiller<void>& terminal,
+        SubscribedWebSocket& socket, Listener listener, Abort& abort)
+        : terminal(terminal), socket(socket), listener(kj::mv(listener)), registration(abort, terminal) {
+      socket.active = *this;
+    }
+    ~Subscription() noexcept(false) { socket.active = kj::none; }
+    kj::PromiseFulfiller<void>& terminal;
+    SubscribedWebSocket& socket;
+    Listener listener;
+    Abort::Registration registration;
+    kj::Promise<void> turn = nullptr;
+  };
+  kj::Maybe<Subscription&> active;
+  bool& destroyed;
 };
 
 // A Durable Object that accepts the server end of a WebSocketPair for hibernation, records close
@@ -1944,6 +2003,57 @@ kj::Exception cpuLimitException() {
   auto exception = KJ_EXCEPTION(OVERLOADED, "worker_do_not_log; script exceeded its CPU limit");
   exception.setDetail(CPU_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
   return exception;
+}
+
+KJ_TEST("ordinary WebSocket abort reaches both an idle subscription and a blocked close") {
+  for (bool closing: {false, true}) {
+    bool destroyed = false;
+    auto socket = kj::heap<SubscribedWebSocket>(destroyed);
+    auto& transport = *socket;
+    DirectWebSocketRequest test(kj::mv(socket), "listen");
+    KJ_ASSERT(transport.listening());
+    if (closing) {
+      transport.deliver(kj::WebSocket::Close{1000, kj::str("done")});
+      test.fixture.pollEventLoop();
+      KJ_ASSERT(!destroyed && !transport.listening());
+      KJ_EXPECT(!test.endpoint.poll(test.fixture.getWaitScope()));
+    }
+    auto& context = KJ_ASSERT_NONNULL(test.observer->coupledContext);
+    context.abort(cpuLimitException());
+    KJ_EXPECT(!destroyed);
+    auto failure = test.settle();
+    KJ_EXPECT(destroyed);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDetail(CPU_LIMIT_DETAIL_ID) != kj::none);
+    KJ_EXPECT(test.observer->failureCount == 1);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.observer->outcome) == EventOutcome::EXCEEDED_CPU);
+    KJ_EXPECT(getJsEvents(test.fixture) == (closing ? "close:1000;" : ""));
+  }
+}
+
+KJ_TEST("ctx.abort in an ordinary WebSocket listener cancels its own subscription asynchronously") {
+  bool destroyed = false;
+  auto socket = kj::heap<SubscribedWebSocket>(destroyed);
+  auto& transport = *socket;
+  DirectWebSocketRequest test(kj::mv(socket), "listen");
+  transport.deliver(kj::str("abort"));
+  auto failure = test.settle();
+  KJ_EXPECT(destroyed);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDescription().contains("listener aborted its context"));
+  KJ_EXPECT(test.observer->failureCount == 1);
+  KJ_EXPECT(getJsEvents(test.fixture) == "message;");
+}
+
+KJ_TEST("dropping a subscribed WebSocket unlinks the abort target before request drain") {
+  bool destroyed = false;
+  DirectWebSocketRequest test(kj::heap<SubscribedWebSocket>(destroyed), "listen");
+  auto context = kj::addRef(KJ_ASSERT_NONNULL(test.observer->coupledContext));
+  test.endpoint = nullptr;
+  KJ_EXPECT(destroyed);
+  test.fixture.pollEventLoop();
+  auto events = getJsEvents(test.fixture);
+  KJ_EXPECT(events.contains("abort;") && events.contains("close:1006;"), events);
+  context->abort(cpuLimitException());
+  KJ_EXPECT(test.observer->failureCount == 0);
 }
 
 KJ_TEST("an ordinary WebSocket close reply failure does not override a concurrent abort") {

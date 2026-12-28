@@ -767,6 +767,40 @@ void IoContext::requireCurrentIncomingRequestForRun(ReportRunWithoutRequest repo
   }
 }
 
+IoContext::AbortWaiters::~AbortWaiters() noexcept(false) {
+  if (branches.hasBranches() && signal.fulfiller->isWaiting()) {
+    // Preserve the rejection seen by observers that outlive a context which never aborted.
+    signal.fulfiller->reject(
+        KJ_EXCEPTION(FAILED, "StickyFlag destroyed before it was signaled or rejected"));
+  }
+}
+
+kj::Promise<void> IoContext::onAbort() {
+  KJ_IF_SOME(reason, abortException) {
+    return reason.clone();
+  }
+  if (abortWaiters == kj::none) abortWaiters.emplace();
+  return KJ_ASSERT_NONNULL(abortWaiters).branches.addBranch();
+}
+
+kj::Promise<void> IoContext::subscribeWebSocket(
+    WebSocketEvents& socket, size_t limit, WebSocketEvents::Listener listener) {
+  KJ_ASSERT(actor == kj::none);
+  KJ_IF_SOME(reason, abortException) {
+    return reason.clone();
+  }
+  return socket.subscribe(limit, kj::mv(listener), socketAbort);
+}
+
+void IoContext::finishWebSocketHandshake() {
+  KJ_ASSERT(actor == kj::none);
+  KJ_IF_SOME(waiters, abortWaiters) {
+    // awaitJs() has dropped the fetch handler's branch. Independent work (e.g. waitUntil)
+    // may still have a live branch. Never replace a fork with outstanding observers.
+    if (!waiters.branches.hasBranches()) abortWaiters = kj::none;
+  }
+}
+
 void IoContext::abort(kj::Exception&& e) {
   if (abortException != kj::none) {
     return;
@@ -777,7 +811,10 @@ void IoContext::abort(kj::Exception&& e) {
     // or unintentional async work
     a.shutdownActorCache(e.clone());
   }
-  abortFlag.reject(kj::mv(e));
+  socketAbort.reject(e);
+  KJ_IF_SOME(waiters, abortWaiters) {
+    waiters.signal.fulfiller->reject(kj::mv(e));
+  }
 }
 
 kj::Exception IoContext::abortWithoutReasonException() {

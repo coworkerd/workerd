@@ -73,5 +73,33 @@ KJ_TEST("abort notifies current and future observers") {
   fixture.drainAndDestroy(kj::mv(request));
 }
 
+KJ_TEST("a WebSocket handoff preserves independent abort observers and allows new ones") {
+  for (bool pending: {false, true}) {
+    TestFixture fixture;
+    auto request = fixture.newIncomingRequest();
+    auto& context = request->getContext();
+    auto& wait = fixture.getWaitScope();
+    auto first = context.onAbort();
+    if (!pending) first = nullptr;
+    context.finishWebSocketHandshake();
+    auto later = context.onAbort();
+    KJ_EXPECT(!later.poll(wait));
+    context.abort(KJ_EXCEPTION(FAILED, "after handoff"));
+    if (pending) KJ_EXPECT_THROW_MESSAGE("after handoff", first.wait(wait));
+    KJ_EXPECT_THROW_MESSAGE("after handoff", later.wait(wait));
+    KJ_EXPECT_THROW_MESSAGE("after handoff", context.onAbort().wait(wait));
+    fixture.drainAndDestroy(kj::mv(request));
+  }
+}
+
+KJ_TEST("an abort observer outside its context still rejects on teardown") {
+  TestFixture fixture;
+  auto context = fixture.newIoContext();
+  auto observer = context->onAbort();
+  context = nullptr;
+  KJ_EXPECT_THROW_MESSAGE("destroyed before it was signaled or rejected",
+      observer.wait(fixture.getWaitScope()));
+}
+
 }  // namespace
 }  // namespace workerd

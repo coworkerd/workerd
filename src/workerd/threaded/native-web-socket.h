@@ -164,6 +164,8 @@ private:
   kj::ArrayPtr<const kj::byte> remaining;
 };
 
+struct MessageAssembly;
+
 // The wire already serializes complete messages. Pair one delivery with
 // one read, applying backpressure until the Worker consumes that message.
 // The adapter destructors unlink canceled calls before their storage goes away.
@@ -186,6 +188,7 @@ class SocketInbox {
     ~Write() { if (inbox.writer == this) inbox.writer = nullptr; }
   };
   using Listener = workerd::WebSocketEvents::Listener;
+  using Abort = workerd::WebSocketEvents::Abort;
 
   // No pending receive on a subscribed socket. Only actual deliveries create
   // tasks. Cancellation unregisters the listener and cancels any active turn.
@@ -196,9 +199,12 @@ class SocketInbox {
     Listener listener;
     bool busy = false;
     kj::TaskSet tasks{*this};
+    Abort::Registration registration;
 
-    Subscription(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, size_t limit, Listener listener)
-        : done(done), inbox(inbox), limit(limit), listener(kj::mv(listener)) {
+    Subscription(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, size_t limit,
+        Listener listener, kj::Maybe<Abort&> abort)
+        : done(done), inbox(inbox), limit(limit), listener(kj::mv(listener)),
+          registration(abort, done) {
       inbox.subscription = this;
       KJ_ON_SCOPE_FAILURE(inbox.subscription = nullptr);
       resume();
@@ -258,10 +264,10 @@ class SocketInbox {
 
 public:
   uint64_t received = 0;
-  kj::Promise<void> subscribe(size_t limit, Listener listener) {
+  kj::Promise<void> subscribe(size_t limit, Listener listener, kj::Maybe<Abort&> abort = kj::none) {
     KJ_REQUIRE(!subscription && !reader, "overlapping WebSocket consumers");
     if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
-    return kj::newAdaptedPromise<void, Subscription>(*this, limit, kj::mv(listener));
+    return kj::newAdaptedPromise<void, Subscription>(*this, limit, kj::mv(listener), abort);
   }
   kj::Promise<Message> read(size_t limit) {
     KJ_REQUIRE(!subscription && !reader, "overlapping WebSocket reads");
@@ -296,38 +302,45 @@ public:
     }
     return kj::newAdaptedPromise<void, Write>(*this, kj::mv(value));
   }
-  void end() {
-    if (ended) return;
-    ended = true;
-    // Once accepted, a Close gets its JS turn even if the sender has
-    // already released the last capability.
-    if (subscription && !subscription->busy) subscription->resume();
-    if (auto* waiting = std::exchange(reader, nullptr)) {
-      waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
-    }
-    if (auto* waiting = std::exchange(writer, nullptr)) {
-      waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
-    }
-  }
+  void end();
+
+private:
+  friend class SocketReceiver;
+  friend struct MessageAssembly;
+  std::weak_ptr<MessageAssembly> assembling;
 };
 
 struct MessageAssembly {
   enum class State { READING, DELIVERING, DELIVERED, ABORTED };
 
-  MessageAssembly(capnp::WebSocket::Client target, bool text, size_t size, kj::Own<void> credit,
+  MessageAssembly(kj::Maybe<capnp::WebSocket::Client> target, bool text, size_t size, kj::Own<void> credit,
       std::shared_ptr<SocketInbox> inbox = {})
       : target(kj::mv(target)), inbox(std::move(inbox)), text(text), memory(kj::mv(credit)),
         bytes(kj::heapArray<kj::byte>(size)) {}
 
+  // Only a live receiver can have an in-flight message. Its destructor
+  // detaches this link before canceling a delivery. Old RPC receipts may
+  // outlive either party, but cannot affect the next message.
+  std::shared_ptr<MessageAssembly>* pending = nullptr;
+
+  void delivered() {
+    KJ_REQUIRE(state == State::DELIVERING && pending && pending->get() == this,
+        "native message canceled during delivery");
+    state = State::DELIVERED;
+    if (inbox) inbox->assembling.reset();
+    std::exchange(pending, nullptr)->reset();
+  }
+
   void abort() {
     if (state == State::ABORTED || state == State::DELIVERED) return;
+    pending = nullptr;
     state = State::ABORTED;
     delivery.cancel("native message canceled");
     bytes = nullptr;
     memory = nullptr;
   }
 
-  capnp::WebSocket::Client target;
+  kj::Maybe<capnp::WebSocket::Client> target;
   std::shared_ptr<SocketInbox> inbox;
   const bool text;
   kj::Own<void> memory;
@@ -336,6 +349,26 @@ struct MessageAssembly {
   State state = State::READING;
   kj::Canceler delivery;
 };
+
+inline void SocketInbox::end() {
+  if (ended) return;
+  ended = true;
+  // Revoke undelivered fragments even if the sender retains its RPC
+  // handles. A delivery already in progress is settled by the writer below.
+  if (auto frame = assembling.lock(); frame && frame->state == MessageAssembly::State::READING) {
+    frame->abort();
+  }
+  assembling.reset();
+  // Once accepted, a Close gets its JS turn even if the sender has
+  // already released the last capability.
+  if (subscription && !subscription->busy) subscription->resume();
+  if (auto* waiting = std::exchange(reader, nullptr)) {
+    waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
+  }
+  if (auto* waiting = std::exchange(writer, nullptr)) {
+    waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
+  }
+}
 
 class MessageBody final: public capnp::ByteStream::Server {
 public:
@@ -357,7 +390,8 @@ public:
   }
 
   kj::Promise<void> end(EndContext) override {
-    auto& frame = *assembly;
+    auto held = assembly;
+    auto& frame = *held;
     if (frame.state != MessageAssembly::State::READING || frame.received != frame.bytes.size()) {
       frame.abort();
       kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "incomplete native message"));
@@ -372,18 +406,18 @@ public:
         sent = frame.inbox->deliver(kj::mv(frame.bytes));
       }
     } else if (frame.text) {
-      auto request = frame.target.sendTextRequest();
+      auto request = KJ_ASSERT_NONNULL(frame.target).sendTextRequest();
       request.initText(frame.bytes.size()).asArray().asBytes().copyFrom(frame.bytes);
       sent = request.send();
     } else {
-      auto request = frame.target.sendDataRequest();
+      auto request = KJ_ASSERT_NONNULL(frame.target).sendDataRequest();
       request.setData(frame.bytes);
       sent = request.send();
     }
     frame.bytes = nullptr;
     KJ_DEFER(if (frame.state == MessageAssembly::State::DELIVERING) frame.abort());
     co_await frame.delivery.wrap(kj::mv(sent));
-    frame.state = MessageAssembly::State::DELIVERED;
+    frame.delivered();
   }
 
 private:
@@ -407,21 +441,26 @@ public:
   SocketReceiver(capnp::WebSocket::Client target, std::shared_ptr<BulkTransport> transport)
       : target(kj::mv(target)), transport(std::move(transport)) {}
   SocketReceiver(std::shared_ptr<SocketInbox> inbox, std::shared_ptr<BulkTransport> transport)
-      : target(nullptr), transport(std::move(transport)), inbox(std::move(inbox)) {}
+      : transport(std::move(transport)), inbox(std::move(inbox)) {}
   ~SocketReceiver() noexcept(false) {
     if (last) last->abort();
     if (inbox) inbox->end();
   }
 
   kj::Promise<void> startMessage(StartMessageContext context) override {
+    KJ_REQUIRE(!inbox || !inbox->ended, "native WebSocket disconnected");
     const auto params = context.getParams();
     KJ_REQUIRE(!closed && sequence != kj::maxValue && params.getSequence() == sequence + 1,
         "unexpected native WebSocket message sequence");
-    KJ_REQUIRE(!last || last->state == MessageAssembly::State::DELIVERED,
-        "previous native WebSocket message did not finish");
+    KJ_REQUIRE(!last, "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
     auto credit = transport->reserveIncomingMessage(size);
-    last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit), inbox);
+    kj::Maybe<capnp::WebSocket::Client> destination;
+    KJ_IF_SOME(t, target) { destination = capnp::WebSocket::Client(t); }
+    last = std::make_shared<MessageAssembly>(kj::mv(destination),
+        params.getText(), size, kj::mv(credit), inbox);
+    if (inbox) inbox->assembling = last;
+    last->pending = &last;
     ++sequence;
     auto results = context.getResults();
     results.setBody(kj::heap<MessageBody>(last));
@@ -430,22 +469,22 @@ public:
   }
 
   kj::Promise<void> close(CloseContext context) override {
-    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::DELIVERED ||
-        last->state == MessageAssembly::State::ABORTED), "native WebSocket close overtook a message");
+    KJ_REQUIRE(!closed && (!last || last->state == MessageAssembly::State::ABORTED),
+        "native WebSocket close overtook a message");
     closed = true;
     auto params = context.getParams();
     if (inbox) {
       return inbox->deliver(kj::WebSocket::Close{params.getCode(), kj::str(params.getReason())})
           .attach(std::shared_ptr<SocketInbox>(inbox));
     }
-    auto req = target.closeRequest();
+    auto req = KJ_ASSERT_NONNULL(target).closeRequest();
     req.setCode(params.getCode());
     req.setReason(params.getReason());
     return context.tailCall(kj::mv(req));
   }
 
 private:
-  capnp::WebSocket::Client target;
+  kj::Maybe<capnp::WebSocket::Client> target;
   std::shared_ptr<BulkTransport> transport;
   std::shared_ptr<SocketInbox> inbox;
   std::shared_ptr<MessageAssembly> last;
@@ -547,8 +586,8 @@ public:
   OrdinarySocket(std::shared_ptr<SocketInbox> input, std::shared_ptr<SocketSender> output)
       : input(std::move(input)), output(std::move(output)) {}
   ~OrdinarySocket() noexcept(false) { input->end(); }
-  kj::Promise<void> subscribe(size_t limit, Listener listener) override {
-    return input->subscribe(limit, kj::mv(listener)).attach(std::shared_ptr<SocketInbox>(input));
+  kj::Promise<void> subscribe(size_t limit, Listener listener, Abort& abort) override {
+    return input->subscribe(limit, kj::mv(listener), abort).attach(std::shared_ptr<SocketInbox>(input));
   }
   kj::Promise<Message> receive(size_t maxSize) override {
     return input->read(maxSize).attach(std::shared_ptr<SocketInbox>(input));
@@ -810,7 +849,9 @@ public:
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
     auto opening = std::move(window);
     if (opening && !hasBody && metadata.getMethod() == capnp::HttpMethod::GET) {
-      opening->client = params.getContext();
+      // Older nodes supply only the ordinary HTTP callback. Once a
+      // dedicated route is selected, failure never retries on the other.
+      if (opening->client == kj::none) opening->client = params.getContext();
     }
     KJ_DEFER(if (opening) *opening = UpgradeWindow{});
     context.releaseParams();

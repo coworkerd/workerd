@@ -1003,6 +1003,7 @@ kj_test(
     src = "worker-entrypoint-test.c++",
     deps = [
         ":bench_capnp",
+        ":web-socket-events",
         ":worker-entrypoint",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-io",
