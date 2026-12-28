@@ -12575,7 +12575,15 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       // A peer may submit Open on the existing RPC socket as soon as it
       // receives H. Install the claim and guard before writing either byte.
       capnp::MallocMessageBuilder reply;
-      confirmed.write(reply.initRoot<threaded::rpc::NativeExecutionEndpoint>());
+      auto receipt = reply.initRoot<threaded::rpc::NativeExecutionEndpoint>();
+      confirmed.write(receipt);
+      if (decision == 'A' && ordinary != nullptr) {
+        auto& resident = ordinary->resident;
+        if (resident && resident->reusableOrdinary() && resident->worker != kj::none &&
+            resident->ordinaryBindings != kj::none) {
+          receipt.setRegistrationResident(resident->instance);
+        }
+      }
       co_await stream->write(kj::arrayPtr(&decision, 1));
       co_await capnp::writeMessage(*stream, reply);
       sent = true;
