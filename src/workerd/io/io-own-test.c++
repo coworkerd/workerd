@@ -104,6 +104,110 @@ class ExpectNoTaskFailures final: public kj::TaskSet::ErrorHandler {
   }
 };
 
+KJ_TEST("one cross-thread wake delivers each context's batch in order, including nested work") {
+  TestFixture fixture;
+  auto first = fixture.newStatelessIoContext();
+  auto second = fixture.newStatelessIoContext();
+  auto firstRequest = fixture.newIncomingRequest(*first);
+  auto secondRequest = fixture.newIncomingRequest(*second);
+  // As with two live WebSockets, both requests have actual outstanding I/O. Without it,
+  // hang detection correctly aborts a stateless request after its first idle JS turn.
+  auto firstPending = first->registerPendingEvent();
+  auto secondPending = second->registerPendingEvent();
+  auto a = first->getCrossContextExecutor();
+  auto b = second->getCrossContextExecutor();
+  uint firstCount = 0;
+  uint secondCount = 0;
+
+  for (uint round = 0; round < 3; ++round) {
+    {
+      // No event loop on the producer. Join before polling so all writes share a wakeup.
+      kj::Thread producer([&]() {
+        for (uint i = 0; i < 8; ++i) {
+          KJ_ASSERT(a.tryExecute([&, i](jsg::Lock&) {
+            KJ_EXPECT(a.isCurrent() && !b.isCurrent());
+            KJ_EXPECT(firstCount == round * 9 + i);
+            ++firstCount;
+            if (i == 0) {
+              KJ_ASSERT(a.tryExecute([&](jsg::Lock&) {
+                KJ_EXPECT(firstCount == round * 9 + 8);
+                ++firstCount;
+              }));
+            }
+          }));
+          KJ_ASSERT(b.tryExecute([&, i](jsg::Lock&) {
+            KJ_EXPECT(b.isCurrent() && !a.isCurrent());
+            KJ_EXPECT(secondCount == round * 8 + i);
+            ++secondCount;
+          }));
+        }
+      });
+    }
+    fixture.pollEventLoop();
+    KJ_EXPECT(firstCount == (round + 1) * 9);
+    KJ_EXPECT(secondCount == (round + 1) * 8);
+    KJ_EXPECT(first->getAbortReason() == kj::none && second->getAbortReason() == kj::none);
+  }
+  fixture.drainAndDestroy(kj::mv(firstRequest));
+  fixture.drainAndDestroy(kj::mv(secondRequest));
+}
+
+KJ_TEST("destroying a ready context unlinks only its queue before the shared wakeup") {
+  TestFixture fixture;
+  auto dead = fixture.newStatelessIoContext();
+  auto live = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*live);
+  auto a = dead->getCrossContextExecutor();
+  auto b = live->getCrossContextExecutor();
+  uint ran = 0;
+  bool unlinked = false;
+  KJ_ASSERT(a.tryExecute([check = kj::defer([&]() { unlinked = a.isTargetDestroyed(); })](
+                             jsg::Lock&) { KJ_FAIL_ASSERT("destroyed context ran"); }));
+  KJ_ASSERT(b.tryExecute([&](jsg::Lock&) { ++ran; }));
+  dead = nullptr;
+  KJ_EXPECT(unlinked && a.isTargetDestroyed());
+  KJ_EXPECT(!a.tryExecute([](jsg::Lock&) { KJ_FAIL_ASSERT("late notification"); }));
+  fixture.pollEventLoop();
+  KJ_EXPECT(ran == 1);
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
+KJ_TEST("an actor can release its queued wake after its ThreadContext shuts down") {
+  // TestFixture destroys its ThreadContext before the actor. Leave the only owning
+  // reference to the IoContext on the actor and a notification outstanding at teardown.
+  auto executor = []() {
+    TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("retiring-actor"))});
+    auto context = fixture.newIoContext();
+    auto executor = context->getCrossContextExecutor();
+    fixture.getActor().setIoContext(kj::mv(context));
+    KJ_ASSERT(executor.tryExecute([](jsg::Lock&) { KJ_FAIL_ASSERT("late turn"); }));
+    return executor;
+  }();
+  KJ_EXPECT(executor.isTargetDestroyed());
+  KJ_EXPECT(!executor.tryExecute([](jsg::Lock&) { KJ_FAIL_ASSERT("late notification"); }));
+}
+
+KJ_TEST("a blocked actor does not hold up a stateless action sharing its wakeup") {
+  TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("shared-wakeup"))});
+  auto actor = fixture.newIoContext();
+  auto stateless = fixture.newStatelessIoContext();
+  auto actorRequest = fixture.newIncomingRequest(*actor);
+  auto otherRequest = fixture.newIncomingRequest(*stateless);
+  uint actorRuns = 0;
+  uint otherRuns = 0;
+  {
+    auto held = fixture.getActor().getInputGate().wait(nullptr).wait(fixture.getWaitScope());
+    KJ_ASSERT(actor->getCrossContextExecutor().tryExecute([&](jsg::Lock&) { ++actorRuns; }));
+    KJ_ASSERT(stateless->getCrossContextExecutor().tryExecute([&](jsg::Lock&) { ++otherRuns; }));
+    fixture.pollEventLoop();
+    KJ_EXPECT(actorRuns == 0 && otherRuns == 1);
+  }
+  fixture.pollEventLoop();
+  KJ_EXPECT(actorRuns == 1 && otherRuns == 1);
+  fixture.drainAndDestroy(kj::mv(actorRequest));
+  fixture.drainAndDestroy(kj::mv(otherRequest));
+}
+
 KJ_TEST("cross-context actions scheduled while actions run still wake the IoContext") {
   TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("rearm-test"))});
   auto context = fixture.newIoContext();

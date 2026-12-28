@@ -821,10 +821,11 @@ class DirectWebSocketRequest {
  public:
   explicit DirectWebSocketRequest(kj::Own<kj::WebSocket> transport, kj::StringPtr scenario)
       : fixture(TestFixture::SetupParams{
-          .featureFlags = [this]() {
+          .featureFlags = [this, scenario]() {
             auto flags = flagsMessage.initRoot<CompatibilityFlags>();
             flags.setEnableRequestSignal(true);
             flags.setWebSocketAutoReplyToClose(true);
+            flags.setHandleCrossRequestPromiseResolution(scenario == "wake");
             return flags.asReader();
           }(),
           .mainModuleSource = R"JS(
@@ -877,6 +878,10 @@ class DirectWebSocketRequest {
                 });
                 if (scenario === "welcome" || scenario === "early") server.send("welcome");
                 if (scenario === "early" || scenario === "close") server.close(1000, "done");
+                if (scenario === "wake") {
+                  ctx.waitUntil(new Promise(resolve => { globalThis.wake = resolve; })
+                      .then(value => server.send(value)));
+                }
                 if (scenario === "local") {
                   const [a, b] = Object.values(new WebSocketPair());
                   a.accept();
@@ -1529,6 +1534,33 @@ KJ_TEST("ordinary WebSocket survives the HTTP entrypoint and drains pending writ
     KJ_EXPECT(test.observer->failureCount == 0);
     KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
   }
+}
+
+KJ_TEST("a promise settled by another request can wake an idle ordinary WebSocket") {
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "wake");
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto& wait = test.fixture.getWaitScope();
+  auto reply = peer->receive();
+  KJ_ASSERT(!reply.poll(wait));
+
+  // The HTTP entrypoint is gone and the peer never sends data. The only way to deliver
+  // this frame is to wake the socket's original IoContext and run its promise reactions.
+  auto other = test.fixture.newIncomingRequest();
+  test.fixture.enterContext(*other, [](TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto wake = KJ_ASSERT_NONNULL(js.global().get(js, "wake"_kj).tryCast<jsg::JsFunction>());
+    wake.call(js, js.undefined(), js.str("outside"_kj));
+  });
+  test.fixture.drainAndDestroy(kj::mv(other));
+  KJ_ASSERT(reply.poll(wait));
+  auto message = reply.wait(wait);
+  KJ_EXPECT(message.get<kj::String>() == "outside");
+  peer->close(1000, "done").wait(wait);
+  auto close = peer->receive().wait(wait);
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(test.settle() == kj::none);
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
 }
 
 KJ_TEST("an ordinary WebSocket drains and restarts its backlog with work spanning two messages") {

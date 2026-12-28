@@ -3,6 +3,7 @@
 #include <kj/async.h>
 #include <kj/common.h>
 #include <kj/function.h>
+#include <kj/list.h>
 #include <kj/mutex.h>
 #include <kj/refcount.h>
 #include <kj/vector.h>
@@ -15,6 +16,8 @@ class Lock;
 }
 
 class IoContext;
+class ThreadContext;
+class CrossContextDispatcher;
 
 // Tracks whether objects owned by an IoContext can still be accessed outside it, through
 // ReverseIoOwn or IoOwn::tryGetWithoutCurrentContext().
@@ -90,10 +93,7 @@ class OwnedObjectList {
 class DeleteQueue: public kj::AtomicRefcounted {
  public:
   // Must be constructed on the thread of the IoContext that owns it.
-  DeleteQueue()
-      : crossThreadDeleteQueue(State{kj::Vector<OwnedObject*>()}),
-        reverseIoOwnValidity(kj::arc<ReverseIoOwnValidity>()),
-        ownerExecutor(kj::getCurrentThreadExecutor().addRef()) {}
+  DeleteQueue(IoContext& owner, ThreadContext& thread);
 
   void scheduleDeletion(OwnedObject* object) const;
 
@@ -139,14 +139,23 @@ class DeleteQueue: public kj::AtomicRefcounted {
   bool canAccessWithoutCurrentContext() const;
 
   struct State {
+    State(IoContext& owner, kj::Rc<CrossContextDispatcher> dispatcher)
+        : owner(owner), dispatcher(kj::mv(dispatcher)) {}
+
+    // Only the owning thread may follow owner. A producer holds the queue lock until it
+    // finishes notifying the dispatcher. DeleteQueuePtr unlinks this state under the same
+    // lock before destroying it, even when the executor survives the entire thread.
+    IoContext& owner;
+    // Only the owner adds or drops references. Producers borrow it under the queue lock.
+    kj::Rc<CrossContextDispatcher> dispatcher;
+    kj::ListLink<State> readyLink;  // Protected by the dispatcher's lock.
+
     kj::Vector<OwnedObject*> queue;
-    // Actions that some other IoContext has requested be executed in this IoContext. When
-    // adding an action to this list, crossThreadFulfiller should be fulfilled, signaling the
-    // target IoContext to wake up and run actions. See scheduleAction() for when they run.
+    // Actions that some other IoContext has requested be executed in this IoContext.
+    // See scheduleAction() for when they run.
     //
     // In particular, these actions are used to implement cross-context promise resolution.
     kj::Vector<kj::Function<void(jsg::Lock&)>> actions;
-    kj::Maybe<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> crossThreadFulfiller;
     // Fulfilled when the owning IoContext is destroyed. See whenDefunct().
     kj::Vector<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> defunctFulfillers;
     static constexpr size_t MIN_PRUNE_DEFUNCT_FULFILLERS_AT = 16;
@@ -177,11 +186,6 @@ class DeleteQueue: public kj::AtomicRefcounted {
  private:
   template <typename T>
   SpecificOwnedObject<T>* addObjectImpl(kj::Own<T> obj, OwnedObjectList& ownedObjects) const;
-
-  // Installs a fresh cross-thread signal and returns a promise that resolves once an action is
-  // scheduled, or never once the queue is defunct. Scheduling requires an installed signal, so the
-  // owner arms one up front and re-arms after each wake; the previous one must have fired.
-  kj::Promise<void> resetCrossThreadSignal() const;
 
   // Moves the queued actions out of the queue, so they can run without its lock held.
   kj::Array<kj::Function<void(jsg::Lock&)>> takeActions() const;

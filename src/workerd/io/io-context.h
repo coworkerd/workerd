@@ -1740,8 +1740,9 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
       kj::Maybe<InputGate::Lock> inputLock,
       kj::Function<void(Worker::Lock&)> func);
 
-  kj::Promise<void> deleteQueueSignalTask;
-  static kj::Promise<void> startDeleteQueueSignalTask(IoContext* context);
+  // Called on our thread after the shared cross-context dispatcher drops its lock.
+  void wakeQueuedActions();
+  friend class CrossContextDispatcher;
 
   // Runs the actions queued on deleteQueue under the input lock and current IncomingRequest. If
   // the run loses its request while waiting for a lock, they stay queued; other failures abort.

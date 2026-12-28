@@ -3,8 +3,11 @@
 #include <capnp/compat/http-over-capnp.h>
 #include <kj/async.h>
 #include <kj/compat/http.h>
+#include <kj/refcount.h>
 
 namespace workerd {
+
+class CrossContextDispatcher;
 
 // Thread-level stuff needed to construct a IoContext. One of these is created for each
 // request-handling thread.
@@ -79,6 +82,11 @@ class ThreadContext final: private kj::TaskSet::ErrorHandler {
   HeaderIdBundle headerIds;
   capnp::HttpOverCapnpFactory& httpOverCapnpFactory;
   capnp::ByteStreamFactory& byteStreamFactory;
+  // One cross-thread wakeup per request-handling thread. Created with its first IoContext.
+  // A retiring actor may release its IoContext after this ThreadContext is torn down.
+  // Each registered queue keeps the dispatcher alive until its own unregistration.
+  kj::Rc<CrossContextDispatcher> actionDispatcher;
+  friend class DeleteQueue;
   kj::TaskSet tasks;
 
   void taskFailed(kj::Exception&& exception) override;

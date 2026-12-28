@@ -1,11 +1,90 @@
 #include "io-own.h"
 
 #include "io-context.h"
+#include "io-thread-context.h"
 
 #include <workerd/jsg/util.h>
 #include <workerd/util/sentry.h>
 
 namespace workerd {
+
+// A wakeup only means "one of this thread's queues has work". The queues themselves, the
+// incoming request and the task which runs each action still belong to their IoContext.
+// In particular, a context waiting for the isolate or an actor input lock cannot hold up
+// delivery to a different context.
+class CrossContextDispatcher final {
+ public:
+  // Called from any thread with the target queue locked, before releasing a newly queued
+  // batch to the consumer. Never acquire a queue lock while holding the dispatcher lock.
+  void notify(DeleteQueue::State& target) const {
+    auto lock = pending.lockExclusive();
+    if (!target.readyLink.isLinked()) {
+      lock->ready.add(target);
+      lock->signal->fulfill();
+    }
+  }
+
+  // Called on the owning thread under the target queue lock. No new notification for it
+  // can race with removal. The ready list never owns or extends the life of an IoContext.
+  void remove(DeleteQueue::State& target) {
+    auto lock = pending.lockExclusive();
+    if (target.readyLink.isLinked()) lock->ready.remove(target);
+  }
+
+ private:
+  struct Pending {
+    kj::List<DeleteQueue::State, &DeleteQueue::State::readyLink> ready;
+    kj::Own<kj::CrossThreadPromiseFulfiller<void>> signal;
+  };
+  kj::MutexGuarded<Pending> pending;
+
+  kj::Promise<void> arm() {
+    auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
+    pending.lockExclusive()->signal = kj::mv(paf.fulfiller);
+    return kj::mv(paf.promise);
+  }
+
+ public:
+  // ThreadContext's task set cancels this before the thread's services go away. Retiring
+  // queues may then only unlink themselves; the ready list cannot start another JS turn.
+  kj::Promise<void> listen() {
+    auto signal = arm();
+    for (;;) {
+      co_await signal;
+      // Re-arm before taking the batch size. A later notification will wake the next turn.
+      signal = arm();
+      size_t count = pending.lockShared()->ready.size();
+      for (size_t i = 0; i < count; ++i) {
+        IoContext* owner;
+        {
+          auto lock = pending.lockExclusive();
+          if (lock->ready.empty()) break;
+          auto& target = lock->ready.front();
+          owner = &target.owner;
+          lock->ready.remove(target);
+        }
+        // Only this thread can destroy the owner. Do not await it or keep this pointer
+        // across a turn. wakeQueuedActions() merely schedules a run on the target.
+        KJ_IF_SOME(error, kj::runCatchingExceptions([&]() { owner->wakeQueuedActions(); })) {
+          // The target aborts on scheduling failures. Even an exception in that cleanup
+          // must not disable future wakeups for the entire thread.
+          LOG_EXCEPTION("crossContextWake", error);
+        }
+      }
+    }
+  }
+};
+
+DeleteQueue::DeleteQueue(IoContext& owner, ThreadContext& thread)
+    : reverseIoOwnValidity(kj::arc<ReverseIoOwnValidity>()),
+      ownerExecutor(kj::getCurrentThreadExecutor().addRef()) {
+  if (thread.actionDispatcher.get() == nullptr) {
+    auto dispatcher = kj::rc<CrossContextDispatcher>();
+    thread.addTask(dispatcher->listen());
+    thread.actionDispatcher = kj::mv(dispatcher);
+  }
+  crossThreadDeleteQueue.lockExclusive()->emplace(owner, thread.actionDispatcher.addRef());
+}
 
 void DeleteQueue::scheduleDeletion(OwnedObject* object) const {
   if (IoContext::hasCurrent() && IoContext::current().deleteQueue.queue.get() == this) {
@@ -54,7 +133,9 @@ bool DeleteQueue::tryScheduleAction(kj::Function<void(jsg::Lock&)>&& action) con
   auto lock = crossThreadDeleteQueue.lockExclusive();
   KJ_IF_SOME(state, *lock) {
     state.actions.add(kj::mv(action));
-    KJ_REQUIRE_NONNULL(state.crossThreadFulfiller)->fulfill();
+    // takeActions() empties the queue before executing anything, so even a nested action
+    // schedules a new batch. Further producers share the pending wake or scheduled run.
+    if (state.actions.size() == 1) state.dispatcher->notify(state);
     return true;
   }
   // The queue was deleted, likely because the IoContext was destroyed and the DeleteQueuePtr
@@ -136,43 +217,30 @@ void ReverseIoOwnValidity::checkValid() const {
       isValid(), Error, "Couldn't complete operation because the execution context has ended.");
 }
 
-kj::Promise<void> DeleteQueue::resetCrossThreadSignal() const {
-  auto lock = crossThreadDeleteQueue.lockExclusive();
-  KJ_IF_SOME(state, *lock) {
-    KJ_IF_SOME(fulfiller, state.crossThreadFulfiller) {
-      // We should only reset the signal if it has been fulfilled.
-      KJ_ASSERT(!fulfiller->isWaiting());
-    }
-    auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
-    state.crossThreadFulfiller = kj::mv(paf.fulfiller);
-    return kj::mv(paf.promise);
-  } else {
-    return kj::NEVER_DONE;
-  }
-}
-
 DeleteQueuePtr::~DeleteQueuePtr() noexcept(false) {
   auto ptr = queue.get();
   if (ptr != nullptr) {
-    size_t droppedActions = 0;
+    kj::Rc<CrossContextDispatcher> dispatcher;
+    kj::Vector<kj::Function<void(jsg::Lock&)>> dropped;
     kj::Vector<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> defunctFulfillers;
     {
       auto lock = ptr->crossThreadDeleteQueue.lockExclusive();
       KJ_IF_SOME(state, *lock) {
-        droppedActions = state.actions.size();
+        dispatcher = kj::mv(state.dispatcher);
+        dispatcher->remove(state);
+        dropped = kj::mv(state.actions);
         defunctFulfillers = kj::mv(state.defunctFulfillers);
-        // The delete queue state may include a kj::CrossThreadPromiseFulfiller that
-        // needs to be destroyed. To do so, we need to allow async destructors here.
-        // We only want to destroy the crossThreadFulfiller in this scope tho, not
-        // everything that may be in the queue.
-        kj::AllowAsyncDestructorsScope scope;
-        state.crossThreadFulfiller = kj::none;
       }
       *lock = kj::none;
     }
+    // A dropped callback's captures may themselves use the executor. Release them only
+    // after unlinking the ready node, marking the queue defunct and dropping both locks.
+    auto droppedActions = dropped.size();
+    dropped.clear();
     {
-      // As above, destroying a fulfiller may destroy its canceled promise's node.
+      // Releasing the final dispatcher or a fulfiller may destroy a promise's node.
       kj::AllowAsyncDestructorsScope scope;
+      dispatcher = nullptr;
       for (auto& fulfiller: defunctFulfillers) {
         fulfiller->fulfill();
       }

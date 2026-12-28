@@ -242,10 +242,9 @@ IoContext::IoContext(ThreadContext& thread,
       asyncTracker(makeAsyncTracker(*worker, actor)),
       id(nextId()),
       threadId(getThreadId()),
-      deleteQueue(kj::arc<DeleteQueue>()),
+      deleteQueue(kj::arc<DeleteQueue>(*this, thread)),
       waitUntilTasks(*this),
-      tasks(*this),
-      deleteQueueSignalTask(startDeleteQueueSignalTask(this)) {
+      tasks(*this) {
   // Arrange to complain if execution resource limits (CPU/memory) are exceeded.
   auto makeLimitsPromise = [this]() {
     auto promise = limitEnforcer->onLimitsExceeded();
@@ -530,10 +529,8 @@ void IoContext::IncomingRequest::cancelPendingWorkForHibernation() {
   // This request must still be current: canceled work may have spans that read its timer.
   waitedForWaitUntil = true;
   context->reentryDisabled = true;
-  // Cross-context promise reactions queued for this context would run on its next turn. The
-  // context is about to be destroyed, which drops them anyway; drop them now. The task only runs
-  // on its own event-loop turns, never within this call, so it is safe to destroy here.
-  context->deleteQueueSignalTask = nullptr;
+  // Pending cross-context runs on an actor are waitUntil tasks, canceled below. A queued
+  // wakeup sees reentryDisabled and cannot schedule a replacement.
   KJ_IF_SOME(exception, context->cancelPendingWork([]() {
     return JSG_KJ_EXCEPTION(FAILED, Error, "The Durable Object is hibernating.");
   }, ClearTasks::NO)) {
@@ -2230,42 +2227,23 @@ jsg::JsObject IoContext::getPromiseContextTag(jsg::Lock& js) {
   return KJ_REQUIRE_NONNULL(promiseContextTag).getHandle(js);
 }
 
-kj::Promise<void> IoContext::startDeleteQueueSignalTask(IoContext* context) {
-  // The promise that is returned is held by the IoContext itself, so when the
-  // IoContext is destroyed, the promise will be canceled and the loop will
-  // end. On each iteration of the loop we wait for the delete queue's cross
-  // thread signal, then run the queued actions.
+void IoContext::wakeQueuedActions() {
+  // An actor between requests leaves its actions for delivered(). A stateless context
+  // gets no next request. A previous run may also have taken the actions already.
+  if (reentryDisabled || abortException != kj::none || incomingRequests.empty() ||
+      !deleteQueue.queue->hasQueuedActions()) return;
+
   try {
-    auto& queue = *context->deleteQueue.queue;
-    auto signal = queue.resetCrossThreadSignal();
-    for (;;) {
-      co_await signal;
-
-      // Re-arm first, so that an action scheduled during the run wakes us again.
-      signal = queue.resetCrossThreadSignal();
-
-      // Without a request, the actions wait for an actor's next one, whose delivered() runs them.
-      // A stateless context gets no other request, so they wait until it is destroyed. An earlier
-      // run may also have taken them already.
-      if (context->incomingRequests.empty() || !queue.hasQueuedActions()) {
-        continue;
-      }
-
-      kj::Promise<void> actionsRun = context->runQueuedActions();
-      if (context->actor != kj::none) {
-        // As in delivered(), keep the request draining until the run is done, so the actions
-        // aren't stranded until the actor's next request. Other contexts end with their request.
-        auto forked = actionsRun.fork();
-        context->addWaitUntil(forked.addBranch());
-        actionsRun = forked.addBranch();
-      }
-      co_await actionsRun;
-      if (context->abortException != kj::none) {
-        co_return;
-      }
+    if (actor != kj::none) {
+      // As in delivered(), keep the request draining until this run is done.
+      addWaitUntil(runQueuedActions());
+    } else {
+      // No extra pending event, metrics span or waitUntil. Cancel a blocked run together
+      // with the request's other work, before it can enter an ended request.
+      tasks.add(runQueuedActions());
     }
   } catch (...) {
-    context->abort(kj::getCaughtExceptionAsKj());
+    abort(kj::getCaughtExceptionAsKj());
   }
 }
 
