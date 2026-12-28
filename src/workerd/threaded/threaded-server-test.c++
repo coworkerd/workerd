@@ -675,6 +675,53 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("native WebSocket rendezvous preserves ordering, backpressure and cancellation") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  coworkerd::native::SocketInbox input;
+  {
+    auto cancelled = input.read(1);
+    KJ_EXPECT(!cancelled.poll(ws));
+  }
+  auto early = input.deliver(kj::str("first"));
+  KJ_EXPECT(!early.poll(ws));
+  KJ_EXPECT(input.read(5).wait(ws).get<kj::String>() == "first");
+  early.wait(ws);
+  {
+    auto cancelled = input.deliver(kj::str("dropped"));
+    KJ_EXPECT(!cancelled.poll(ws));
+  }
+  auto pending = input.read(3);
+  KJ_EXPECT(!pending.poll(ws));
+  auto bytes = kj::heapArray<kj::byte>(3);
+  bytes[0] = 4;
+  bytes[1] = 0;
+  bytes[2] = 255;
+  input.deliver(kj::mv(bytes)).wait(ws);
+  auto frame = pending.wait(ws);
+  auto& data = frame.get<kj::Array<kj::byte>>();
+  KJ_ASSERT(data.size() == 3);
+  KJ_EXPECT(data[0] == 4 && data[1] == 0 && data[2] == 255);
+  KJ_EXPECT(input.received == 8);
+  auto rejected = input.read(1);
+  KJ_EXPECT_THROW_MESSAGE("message too large", input.deliver(kj::str("no")).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("message too large", rejected.wait(ws));
+  auto close = input.deliver(kj::WebSocket::Close{1001, kj::str("bye")});
+  auto end = input.read(4).wait(ws);
+  KJ_EXPECT(end.get<kj::WebSocket::Close>().code == 1001);
+  close.wait(ws);
+  auto last = input.read(1);
+  input.end();
+  input.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", last.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("disconnected", input.read(1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("disconnected", input.deliver(kj::str("late")).wait(ws));
+  coworkerd::native::SocketInbox blocked;
+  auto write = blocked.deliver(kj::str("waiting"));
+  blocked.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", write.wait(ws));
+}
+
 KJ_TEST("execution cancellation follows the first owner, attempt or session to disconnect") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);

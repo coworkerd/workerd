@@ -3544,6 +3544,7 @@ struct ExecutionStart {
   // Only available while the attempt exports a live dispatcher or socket.
   // A transferred endpoint takes its own reference, never via this back edge.
   ExecutionRetention* retention = nullptr;
+  coworkerd::native::UpgradeWindow upgrade;
   OrdinaryEndpointOwner* ordinary = nullptr;
   std::shared_ptr<void> endpointPin;
   uint64_t nodeOwner = 0;
@@ -3608,11 +3609,13 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
     auto bulk = execution ? execution->bulk : nullptr;
+    std::shared_ptr<coworkerd::native::UpgradeWindow> window;
+    if (bulk && execution->ordinary) window = {execution, &execution->upgrade};
     auto service = state.http.kjToCapnp(
         kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
             kj::mv(budgetLifetime), kj::mv(lease), std::move(execution)));
     if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
-        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR, std::move(window));
     context.initResults().setHttp(kj::mv(service));
     return kj::READY_NOW;
   }
@@ -12660,7 +12663,7 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
 class LimitedResponse final: public kj::HttpService::Response {
  public:
   LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation,
-      bool candidate = false)
+      ExecutionStart* candidate = nullptr)
       : inner(inner), invocation(invocation), candidate(candidate) {}
   kj::Own<kj::AsyncOutputStream> send(uint status,
       kj::StringPtr text,
@@ -12671,7 +12674,7 @@ class LimitedResponse final: public kj::HttpService::Response {
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
     check();
-    auto socket = KJ_REQUIRE_NONNULL(inner).acceptWebSocket(headers);
+    auto& response = KJ_REQUIRE_NONNULL(inner);
     inner = kj::none;
     if (candidate) {
       bool managed = false;
@@ -12679,16 +12682,18 @@ class LimitedResponse final: public kj::HttpService::Response {
       headers.forEach([&](kj::StringPtr name, kj::StringPtr) {
         if (strcasecmp(name.cStr(), marker.cStr()) == 0) managed = true;
       });
-      if (!managed) {
+      if (!managed && candidate->upgrade.client != kj::none) {
+        auto socket = coworkerd::native::OrdinarySocket::open(
+            candidate->upgrade, headers, candidate->bulk);
         // A pass-through response also uses acceptWebSocket(). Only the
         // local pair signal can transfer the foreground claim. Retain
         // nothing here if the socket already went away before that signal.
         auto holder = std::make_shared<Endpoint>();
         accepted = holder;
-        socket = kj::mv(socket).attach(std::move(holder));
+        return kj::mv(socket).attach(std::move(holder));
       }
     }
-    return socket;
+    return response.acceptWebSocket(headers);
   }
   bool transferLocalPair(ExecutionStart& start, std::shared_ptr<Slot> original) {
     auto live = accepted.lock();
@@ -12713,7 +12718,7 @@ class LimitedResponse final: public kj::HttpService::Response {
   }
   kj::Maybe<kj::HttpService::Response&> inner;
   InvocationState &invocation;
-  bool candidate;
+  ExecutionStart* candidate;
   std::weak_ptr<Endpoint> accepted;
 };
 
@@ -12875,7 +12880,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       body.tryGetLength() == uint64_t(0)) {
     auto retention = kj::addRef(*execution->retention);
     auto invocation = kj::addRef(*prepared.invocation);
-    LimitedResponse checked(response, *invocation, true);
+    LimitedResponse checked(response, *invocation, execution.get());
     kj::Maybe<kj::Promise<void>> endpoint;
     {
       observer->destination = &endpoint;

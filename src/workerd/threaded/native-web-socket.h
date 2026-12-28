@@ -11,6 +11,8 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <utility>
+#include <kj/compat/http.h>
 #include <sys/socket.h>
 
 namespace coworkerd::native {
@@ -161,11 +163,85 @@ private:
   kj::ArrayPtr<const kj::byte> remaining;
 };
 
+// The wire already serializes complete messages. Pair one delivery with
+// one read, applying backpressure until the Worker consumes that message.
+// The adapter destructors unlink canceled calls before their storage goes away.
+class SocketInbox {
+  using Message = kj::WebSocket::Message;
+  struct Read {
+    kj::PromiseFulfiller<Message>& done;
+    SocketInbox& inbox;
+    size_t limit;
+    Read(kj::PromiseFulfiller<Message>& done, SocketInbox& inbox, size_t limit)
+        : done(done), inbox(inbox), limit(limit) { inbox.reader = this; }
+    ~Read() { if (inbox.reader == this) inbox.reader = nullptr; }
+  };
+  struct Write {
+    kj::PromiseFulfiller<void>& done;
+    SocketInbox& inbox;
+    Message value;
+    Write(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, Message value)
+        : done(done), inbox(inbox), value(kj::mv(value)) { inbox.writer = this; }
+    ~Write() { if (inbox.writer == this) inbox.writer = nullptr; }
+  };
+  Read* reader = nullptr;
+  Write* writer = nullptr;
+  bool ended = false;
+  static size_t size(const Message& value) {
+    KJ_IF_SOME(data, value.tryGet<kj::Array<kj::byte>>()) { return data.size(); }
+    KJ_IF_SOME(text, value.tryGet<kj::String>()) { return text.size(); }
+    return 0;
+  }
+
+public:
+  uint64_t received = 0;
+  kj::Promise<Message> read(size_t limit) {
+    KJ_REQUIRE(reader == nullptr, "overlapping WebSocket reads");
+    if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
+    if (auto* ready = std::exchange(writer, nullptr)) {
+      auto value = kj::mv(ready->value);
+      if (size(value) > limit) {
+        ready->done.reject(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
+        return KJ_EXCEPTION(FAILED, "WebSocket message too large");
+      }
+      received += size(value);
+      ready->done.fulfill();
+      return kj::mv(value);
+    }
+    return kj::newAdaptedPromise<Message, Read>(*this, limit);
+  }
+  kj::Promise<void> deliver(Message value) {
+    KJ_REQUIRE(writer == nullptr, "overlapping WebSocket deliveries");
+    if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
+    if (auto* ready = std::exchange(reader, nullptr)) {
+      if (size(value) > ready->limit) {
+        ready->done.reject(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
+        return KJ_EXCEPTION(FAILED, "WebSocket message too large");
+      }
+      received += size(value);
+      ready->done.fulfill(kj::mv(value));
+      return kj::READY_NOW;
+    }
+    return kj::newAdaptedPromise<void, Write>(*this, kj::mv(value));
+  }
+  void end() {
+    ended = true;
+    if (auto* waiting = std::exchange(reader, nullptr)) {
+      waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
+    }
+    if (auto* waiting = std::exchange(writer, nullptr)) {
+      waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
+    }
+  }
+};
+
 struct MessageAssembly {
   enum class State { READING, DELIVERING, DELIVERED, ABORTED };
 
-  MessageAssembly(capnp::WebSocket::Client target, bool text, size_t size, kj::Own<void> credit)
-      : target(kj::mv(target)), text(text), memory(kj::mv(credit)), bytes(kj::heapArray<kj::byte>(size)) {}
+  MessageAssembly(capnp::WebSocket::Client target, bool text, size_t size, kj::Own<void> credit,
+      std::shared_ptr<SocketInbox> inbox = {})
+      : target(kj::mv(target)), inbox(std::move(inbox)), text(text), memory(kj::mv(credit)),
+        bytes(kj::heapArray<kj::byte>(size)) {}
 
   void abort() {
     if (state == State::ABORTED || state == State::DELIVERED) return;
@@ -176,6 +252,7 @@ struct MessageAssembly {
   }
 
   capnp::WebSocket::Client target;
+  std::shared_ptr<SocketInbox> inbox;
   const bool text;
   kj::Own<void> memory;
   kj::Array<kj::byte> bytes;
@@ -212,7 +289,13 @@ public:
     frame.state = MessageAssembly::State::DELIVERING;
     auto memory = kj::mv(frame.memory);
     kj::Promise<void> sent = nullptr;
-    if (frame.text) {
+    if (frame.inbox) {
+      if (frame.text) {
+        sent = frame.inbox->deliver(kj::heapString(frame.bytes.asChars()));
+      } else {
+        sent = frame.inbox->deliver(kj::mv(frame.bytes));
+      }
+    } else if (frame.text) {
       auto request = frame.target.sendTextRequest();
       request.initText(frame.bytes.size()).asArray().asBytes().copyFrom(frame.bytes);
       sent = request.send();
@@ -247,8 +330,11 @@ class SocketReceiver final: public WireSocket::Server {
 public:
   SocketReceiver(capnp::WebSocket::Client target, std::shared_ptr<BulkTransport> transport)
       : target(kj::mv(target)), transport(std::move(transport)) {}
+  SocketReceiver(std::shared_ptr<SocketInbox> inbox, std::shared_ptr<BulkTransport> transport)
+      : target(nullptr), transport(std::move(transport)), inbox(std::move(inbox)) {}
   ~SocketReceiver() noexcept(false) {
     if (last) last->abort();
+    if (inbox) inbox->end();
   }
 
   kj::Promise<void> startMessage(StartMessageContext context) override {
@@ -259,7 +345,7 @@ public:
         "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
     auto credit = transport->reserveIncomingMessage(size);
-    last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit));
+    last = std::make_shared<MessageAssembly>(kj::cp(target), params.getText(), size, kj::mv(credit), inbox);
     ++sequence;
     auto results = context.getResults();
     results.setBody(kj::heap<MessageBody>(last));
@@ -272,6 +358,10 @@ public:
         last->state == MessageAssembly::State::ABORTED), "native WebSocket close overtook a message");
     closed = true;
     auto params = context.getParams();
+    if (inbox) {
+      return inbox->deliver(kj::WebSocket::Close{params.getCode(), kj::str(params.getReason())})
+          .attach(std::shared_ptr<SocketInbox>(inbox));
+    }
     auto req = target.closeRequest();
     req.setCode(params.getCode());
     req.setReason(params.getReason());
@@ -281,12 +371,14 @@ public:
 private:
   capnp::WebSocket::Client target;
   std::shared_ptr<BulkTransport> transport;
+  std::shared_ptr<SocketInbox> inbox;
   std::shared_ptr<MessageAssembly> last;
   uint64_t sequence = 0;
   bool closed = false;
 };
 
 class SocketSender final: public capnp::WebSocket::Server {
+  friend class OrdinarySocket;
 public:
   SocketSender(WireSocket::Client target, std::shared_ptr<BulkTransport> transport)
       : target(kj::mv(target)), transport(std::move(transport)) {}
@@ -341,6 +433,77 @@ private:
   uint64_t sequence = 0;
   bool sending = false;
   bool closed = false;
+};
+
+// The HTTP callback is only borrowed during dispatch. The adopted socket
+// owns the wire sender, its bounded inbox and no request/dispatcher.
+struct UpgradeWindow {
+  kj::Maybe<capnp::HttpService::ClientRequestContext::Client> client;
+  kj::Maybe<kj::Promise<void>> accepted;
+};
+
+class OrdinarySocket final: public kj::WebSocket {
+public:
+  static kj::Own<kj::WebSocket> open(UpgradeWindow& window,
+      const kj::HttpHeaders& headers, std::shared_ptr<BulkTransport> transport) {
+    auto request = KJ_REQUIRE_NONNULL(window.client).startWebSocketRequest();
+    window.client = kj::none;
+    auto fields = request.initHeaders(headers.size());
+    kj::uint index = 0;
+    headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+      auto field = fields[index++].initUncommon();
+      field.setName(name);
+      field.setValue(value);
+    });
+    auto input = std::make_shared<SocketInbox>();
+    request.setUpSocket(kj::heap<SocketReceiver>(input, transport));
+    auto upgrade = request.send();
+    auto output = std::make_shared<SocketSender>(
+        upgrade.getDownSocket().castAs<WireSocket>(), std::move(transport));
+    // Early sends may use the pipeline. Once acknowledged, keep the actual
+    // destination. We never have more than one send in flight.
+    window.accepted = upgrade.then([output](auto response) {
+      if (!output->closed) output->target = response.getDownSocket().template castAs<WireSocket>();
+    }).eagerlyEvaluate(nullptr);
+    return kj::heap<OrdinarySocket>(std::move(input), std::move(output));
+  }
+
+  OrdinarySocket(std::shared_ptr<SocketInbox> input, std::shared_ptr<SocketSender> output)
+      : input(std::move(input)), output(std::move(output)) {}
+  ~OrdinarySocket() noexcept(false) { input->end(); }
+  kj::Promise<Message> receive(size_t maxSize) override {
+    return input->read(maxSize).attach(std::shared_ptr<SocketInbox>(input));
+  }
+  kj::Promise<void> send(kj::ArrayPtr<const kj::byte> data) override {
+    sent += data.size();
+    return output->send(data, false).attach(std::shared_ptr<SocketSender>(output));
+  }
+  kj::Promise<void> send(kj::ArrayPtr<const char> text) override {
+    sent += text.size();
+    return output->send(text.asBytes(), true).attach(std::shared_ptr<SocketSender>(output));
+  }
+  kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
+    KJ_REQUIRE(!output->closed && !output->sending, "native WebSocket close overtook a message");
+    output->closed = true;
+    auto request = output->target.closeRequest();
+    request.setCode(code);
+    request.setReason(reason);
+    sent += reason.size() + 2;
+    return request.send().ignoreResult();
+  }
+  void disconnect() override { output->closed = true; output->target = nullptr; }
+  void abort() override { input->end(); disconnect(); }
+  // The native message sink has no path-shortening protocol. Owner loss
+  // cancels the endpoint independently of any read or write.
+  kj::Promise<void> whenAborted() override { return kj::NEVER_DONE; }
+  uint64_t sentByteCount() override { return sent; }
+  uint64_t receivedByteCount() override { return input->received; }
+  kj::Maybe<kj::String> getPreferredExtensions(ExtensionsContext) override { return kj::none; }
+
+private:
+  uint64_t sent = 0;
+  std::shared_ptr<SocketInbox> input;
+  std::shared_ptr<SocketSender> output;
 };
 
 enum class HttpSide { DIALER, EXECUTOR };
@@ -552,8 +715,9 @@ private:
 
 class HttpBridge final: public capnp::HttpService::Server {
 public:
-  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side)
-      : target(kj::mv(target)), transport(std::move(transport)), side(side) {}
+  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side,
+      std::shared_ptr<UpgradeWindow> window = {})
+      : target(kj::mv(target)), transport(std::move(transport)), side(side), window(std::move(window)) {}
 
   kj::Promise<void> request(RequestContext context) override {
     auto params = context.getParams();
@@ -565,8 +729,11 @@ public:
         metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
     auto size = metadata.getBodySize();
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
-    // The outgoing request owns the metadata and the independent callback
-    // capability. A long-lived socket only needs the original call's result.
+    auto opening = std::move(window);
+    if (opening && !hasBody && metadata.getMethod() == capnp::HttpMethod::GET) {
+      opening->client = params.getContext();
+    }
+    KJ_DEFER(if (opening) *opening = UpgradeWindow{});
     context.releaseParams();
     auto opened = req.send();
     if (hasBody) {
@@ -577,6 +744,12 @@ public:
       context.getResults().setRequestBody(kj::mv(body));
     }
     co_await opened.ignoreResult();
+    if (opening) {
+      KJ_IF_SOME(accepted, opening->accepted) {
+        co_await kj::mv(accepted);
+        co_return;
+      }
+    }
     // Cap'n Proto schedules a local callback on the next event-loop turn.
     if (!reply->started) co_await kj::yield();
     KJ_IF_SOME(bodyless, reply->bodyless) {
@@ -599,6 +772,7 @@ private:
   capnp::HttpService::Client target;
   std::shared_ptr<BulkTransport> transport;
   const HttpSide side;
+  std::shared_ptr<UpgradeWindow> window;
 };
 
 } // namespace coworkerd::native
