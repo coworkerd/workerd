@@ -9539,9 +9539,9 @@ KJ_TEST("waitUntil drain outlives child-call authority and ends 30 seconds after
   auto lagging = kj::systemPreciseMonotonicClock().now() - 5 * kj::SECONDS;
   kj::TimerImpl clock(lagging);
   Timer timer(clock);
-  IsolateLimits isolateLimits(100, 32, kj::str("\"workerId\":\"a/background\","), nullptr, newGroup());
+  auto isolateLimits = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/background\","), nullptr, newGroup());
   Slot slot;
-  slot.limits = &isolateLimits;
+  slot.limits = isolateLimits.get();
   Measurement measurement;
   RequestLimits limits(slot, measurement, timer, kj::str("\"workerId\":\"a/background\","));
   KJ_EXPECT(WAIT_UNTIL_LIMIT == 30 * kj::SECONDS);
@@ -9573,9 +9573,9 @@ KJ_TEST("waitUntil's 30 seconds start when the response ends, not when the handl
   const auto start = kj::systemPreciseMonotonicClock().now();
   kj::TimerImpl clock(start);
   Timer timer(clock);
-  IsolateLimits isolateLimits(100, 32, kj::str("\"workerId\":\"a/stream\","), nullptr, newGroup());
+  auto isolateLimits = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/stream\","), nullptr, newGroup());
   Slot slot;
-  slot.limits = &isolateLimits;
+  slot.limits = isolateLimits.get();
   Measurement measurement;
   auto responseEnd = kj::newPromiseAndFulfiller<void>();
   measurement.responseEnded = responseEnd.promise.fork();
@@ -9601,9 +9601,9 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   const auto start = kj::systemPreciseMonotonicClock().now();
   kj::TimerImpl clock(start);
   Timer timer(clock);
-  IsolateLimits isolateLimits(100, 32, kj::str("\"workerId\":\"a/nested\","), nullptr, newGroup());
+  auto isolateLimits = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/nested\","), nullptr, newGroup());
   Slot slot;
-  slot.limits = &isolateLimits;
+  slot.limits = isolateLimits.get();
   Measurement measurement;
   auto caller = kj::newPromiseAndFulfiller<void>();
   measurement.requestLeaseEnded = caller.promise.fork();
