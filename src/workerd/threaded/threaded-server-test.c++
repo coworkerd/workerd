@@ -675,6 +675,38 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("execution cancellation follows the first owner, attempt or session to disconnect") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto session = std::make_shared<ExecutionAbort>();
+  auto first = std::make_shared<ExecutionAbort>();
+  auto next = std::make_shared<ExecutionAbort>();
+  auto owner = std::make_shared<ExecutionAbort>();
+  auto a = kj::refcounted<ExecutionRevocation>(session, first);
+  auto b = kj::refcounted<ExecutionRevocation>(session, next);
+  { auto abandoned = a->whenRevoked(owner); }
+  auto socket = a->whenRevoked(owner);
+  auto request = a->whenRevoked();
+  auto neighbor = b->whenRevoked();
+  auto second = b->whenRevoked();
+  KJ_EXPECT(!socket.poll(ws) && !request.poll(ws) && !neighbor.poll(ws));
+  owner->cancel(KJ_EXCEPTION(DISCONNECTED, "endpoint gone"));
+  KJ_EXPECT(!request.poll(ws) && !neighbor.poll(ws));
+  first->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt gone"));
+  first->cancel(KJ_EXCEPTION(FAILED, "too late"));
+  KJ_EXPECT_THROW_MESSAGE("endpoint gone", socket.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("attempt gone", request.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("attempt gone", a->whenRevoked().wait(ws));
+  KJ_EXPECT(!neighbor.poll(ws));
+  b = nullptr;
+  next.reset();
+  session->cancel(KJ_EXCEPTION(DISCONNECTED, "session gone"));
+  KJ_EXPECT_THROW_MESSAGE("session gone", neighbor.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("session gone", second.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("session gone",
+      ExecutionAbort::watch(std::make_shared<ExecutionAbort>(), session).wait(ws));
+}
+
 KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket and execution") {
   for (bool socketFirst: {true, false}) {
     ThreadedServer::OrdinaryOwner owner("endpoint");
@@ -4410,9 +4442,10 @@ KJ_TEST("an entry outside any scope or live call takes the Worker's load identit
   // Startup, logging and dynamic import entries ask scopedExecutionIdentity() whom a fatal error
   // belongs to. With no enclosing scope of the isolate and no I/O context (a legacy dynamic import
   // continues outside its call's), the isolate still runs only its own Worker's code.
-  IsolateLimits limits(100, 32,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32,
       kj::str("\"workerId\":\"tenant/w\",\"versionId\":\"v1\",\"invocationId\":\"load\","), nullptr,
       newGroup());
+  auto& limits = *limitsOwner;
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator_shared.reset(v8::ArrayBuffer::Allocator::NewDefaultAllocator());
   auto* isolate = v8::Isolate::New(newGroup(), params);
@@ -4434,8 +4467,10 @@ KJ_TEST("an entry outside any scope or live call takes the Worker's load identit
 }
 
 KJ_TEST("another Worker's call never lends its identity to this Worker's entry") {
-  IsolateLimits limits(100, 32, kj::str("\"invocationId\":\"load\","), nullptr, newGroup());
-  IsolateLimits other(100, 32, kj::str("\"invocationId\":\"other-load\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"invocationId\":\"load\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
+  auto otherOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"invocationId\":\"other-load\","), nullptr, newGroup());
+  auto& other = *otherOwner;
   auto* isolate = reinterpret_cast<v8::Isolate*>(&limits);  // only compared, never entered
   limits.isolate = isolate;
   const kj::StringPtr call = "\"invocationId\":\"call\",";
@@ -4461,9 +4496,10 @@ JSG_DECLARE_ISOLATE_TYPE(StartupEntryIsolate, StartupEntryGlobal);
 
 KJ_TEST("a startup entry opens the fatal scope of its Worker and closes it") {
   auto& system = initializeV8();
-  IsolateLimits limits(100, 32,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32,
       kj::str("\"workerId\":\"tenant/w\",\"versionId\":\"v1\",\"invocationId\":\"load\","), nullptr,
       newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate jsgIsolate(system, newGroup(), nullptr, kj::heap<jsg::IsolateObserver>());
   jsgIsolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
     limits.customizeIsolate(lock.v8Isolate);
@@ -4745,7 +4781,8 @@ KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
 // it again at every entry; the watchdog entry points at the owner's identity.
 KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
   initializeV8();
-  IsolateLimits limits(100, 32, kj::str("\"workerId\":\"a/oom-report\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/oom-report\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4769,7 +4806,8 @@ KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
 
 KJ_TEST("CPU remaining budget, previous CPU, nested attribution and late termination") {
   initializeV8();
-  IsolateLimits limits(100, 32, kj::str("\"workerId\":\"a/cpu\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/cpu\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -4837,7 +4875,9 @@ KJ_TEST("CPU remaining budget, previous CPU, nested attribution and late termina
 // An isolate of another Worker, in a group of its own, which runs a script before and after a call
 // of the Worker under test ends at a limit.
 struct NeighborIsolate {
-  IsolateLimits limits{1000, 32, kj::str("\"workerId\":\"a/neighbor\","), nullptr, newGroup()};
+  kj::Own<IsolateLimits> limitsOwner =
+      kj::refcounted<IsolateLimits>(1000, 32, kj::str("\"workerId\":\"a/neighbor\","), nullptr, newGroup());
+  IsolateLimits& limits = *limitsOwner;
   v8::Isolate* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   NeighborIsolate() {
     customizeEntered(limits, isolate);
@@ -4902,7 +4942,8 @@ void allocationComponent(kj::StringPtr code,
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(1000, 32, kj::str("\"workerId\":\"a/heap\","), reservation, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(1000, 32, kj::str("\"workerId\":\"a/heap\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto params = limits.getCreateParams();
   KJ_EXPECT(params.constraints.max_old_generation_size_in_bytes() > (1ull << 30));
   auto* isolate = v8::Isolate::New(limits.group, params);
@@ -4980,7 +5021,8 @@ KJ_TEST("a Worker's ArrayBuffers lie in its own isolate group's sandbox") {
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
   auto other = newGroup();
-  IsolateLimits limits(1000, 32, kj::str("\"workerId\":\"a/buffers\","), reservation, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(1000, 32, kj::str("\"workerId\":\"a/buffers\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5011,7 +5053,8 @@ KJ_TEST("one ArrayBuffer above the memory limit ends the execution as MEMORY_LIM
 // Exercise real V8 retry/exception behavior, including JS catch and continuation.
 void collectibleBufferComponent(kj::StringPtr code, bool requireRefusal = false) {
   initializeV8();
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 32, kj::str("\"workerId\":\"a/buffer-retry\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5092,8 +5135,9 @@ KJ_TEST("V8 last-resort collection preserves an ArrayBuffer process refusal") {
   ResourceReservation neighbor(resources, 128);
   KJ_ASSERT(reservation->registerPreparation());
   KJ_ASSERT(neighbor.registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/process-refusal\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5185,8 +5229,9 @@ void nearLimitComponent(NearLimitFigure figure, Body&& body) {
       std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(resources, 64);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 64, kj::str("\"workerId\":\"a/near-limit\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   const size_t ceiling = limits.getCreateParams().constraints.max_old_generation_size_in_bytes();
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
@@ -5298,8 +5343,9 @@ KJ_TEST("a store the process refuses after CPU ended the call keeps the CPU caus
   ResourceReservation neighbor(resources, 128);
   KJ_ASSERT(reservation->registerPreparation());
   KJ_ASSERT(neighbor.registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/cpu-refusal\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5507,7 +5553,8 @@ KJ_TEST("an oversized store is refused without allocating backing memory") {
 
 KJ_TEST("post-collection limit includes the refused store and clears a successful retry") {
   initializeV8();
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/refused-size\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 32, kj::str("\"workerId\":\"a/refused-size\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5539,8 +5586,9 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 32);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 32, kj::str("\"workerId\":\"a/external-adjustment\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, newGroup(), nullptr, kj::heap<jsg::IsolateObserver>());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
     limits.customizeIsolate(lock.v8Isolate);
@@ -5554,8 +5602,9 @@ KJ_TEST("embedder external adjustments count toward tenant and process memory") 
 
 KJ_TEST("ordinary and resizable buffers count in the budget's own memory, not in other external memory") {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/buffer-counters\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5588,8 +5637,9 @@ KJ_TEST("ordinary and resizable buffers count in the budget's own memory, not in
 
 KJ_TEST("a direct refused allocation does not survive a host boundary") {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 32, kj::str("\"workerId\":\"a/stale-refusal\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5620,8 +5670,9 @@ template <typename Body>
 void onHeapViewComponent(
     uint32_t limitMiB, std::shared_ptr<ResourceReservation> reservation, Body&& body) {
   initializeV8();
-  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/on-heap-view\","),
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, limitMiB, kj::str("\"workerId\":\"a/on-heap-view\","),
       kj::mv(reservation), newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -5862,8 +5913,9 @@ KJ_TEST("a new isolate, its context and a script that makes no buffer ask the al
   // Charge only the ledger: the process has nothing left.
   KJ_ASSERT(
       neighbor.allocateExternal(resources->memoryMaximum - resources->memoryReserved.load()));
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/no-store\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto& memory = *limits.memory;
   const auto refusals = memory.allocationRefusals;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
@@ -5925,7 +5977,8 @@ KJ_TEST("the young generation is the size the growth bound assumes") {
   for (uint32_t limitMiB: {32u, 128u}) {
     auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
     auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
-    IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/young\","), reservation, newGroup());
+    auto limitsOwner = kj::refcounted<IsolateLimits>(10000, limitMiB, kj::str("\"workerId\":\"a/young\","), reservation, newGroup());
+    auto& limits = *limitsOwner;
     // Two semi-spaces and a new large object space of the same size.
     KJ_EXPECT(limits.getCreateParams().constraints.max_young_generation_size_in_bytes() ==
             3 * SEMI_SPACE_BYTES,
@@ -5949,8 +6002,9 @@ void synchronousGrowthComponent(kj::StringPtr code,
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, mode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, limitMiB, kj::str("\"workerId\":\"a/synchronous-growth\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -6068,8 +6122,9 @@ KJ_TEST("a retaining loop of pretenured objects ends as MEMORY (old-generation o
 // Runs `code` under a CPU limit of `cpuMs` and expects the limit's termination to end it.
 void expectCpuLimitEnds(kj::StringPtr label, kj::StringPtr code, uint32_t cpuMs) {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       cpuMs, 128, kj::str("\"workerId\":\"a/optimized-loop\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -6423,8 +6478,9 @@ KJ_TEST("a resizable buffer kept past its isolate returns its charge when freed 
   std::shared_ptr<v8::BackingStore> kept;
   std::weak_ptr<MemoryBudget> memory;
   {
-    IsolateLimits limits(
+    auto limitsOwner = kj::refcounted<IsolateLimits>(
         10000, 32, kj::str("\"workerId\":\"a/kept-buffer\","), reservation, newGroup());
+    auto& limits = *limitsOwner;
     memory = limits.memory;
     auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
     customizeEntered(limits, isolate);
@@ -6534,8 +6590,9 @@ KJ_TEST("a 16 MiB resizable buffer under a 128 MiB limit is charged exactly at t
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/resizable-exact\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -6567,8 +6624,9 @@ KJ_TEST("an external string is not charged to the process twice") {
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/external-string\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -6700,8 +6758,9 @@ KJ_TEST("a copied string is charged as it is made and given back once dropped an
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/copied-strings\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       limits.newExternalStringAllocator(), limits.getCreateParams());
   auto oneByte = kj::heapArray<char>(16ull << 20);
@@ -6744,8 +6803,9 @@ KJ_TEST("a copied string the budget refuses makes no string and is not charged")
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 64);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 64, kj::str("\"workerId\":\"a/refused-string\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       limits.newExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -6792,8 +6852,9 @@ KJ_TEST("a copied string the budget refuses leaves nothing pending") {
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 64);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 64, kj::str("\"workerId\":\"a/refused-string-pending\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       limits.newExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -6844,8 +6905,9 @@ KJ_TEST("a copied string larger than the whole limit makes no string and decides
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, 16);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 16, kj::str("\"workerId\":\"a/oversized-string\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       limits.newExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -6909,8 +6971,9 @@ void wasmMemoryComponent(uint32_t limitMiB, kj::StringPtr setup, Body&& body) {
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, limitMiB, kj::str("\"workerId\":\"a/wasm-memory\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -7133,8 +7196,9 @@ KJ_TEST("a WebAssembly memory kept past its isolate returns its charge when free
   std::shared_ptr<v8::BackingStore> kept;
   std::weak_ptr<MemoryBudget> memory;
   {
-    IsolateLimits limits(
+    auto limitsOwner = kj::refcounted<IsolateLimits>(
         10000, 32, kj::str("\"workerId\":\"a/kept-wasm-memory\","), reservation, newGroup());
+    auto& limits = *limitsOwner;
     memory = limits.memory;
     auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
     customizeEntered(limits, isolate);
@@ -7173,7 +7237,8 @@ struct Collections {
 template <typename Body>
 void settleComponent(uint32_t limitMiB, Body&& body) {
   initializeV8();
-  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/settle\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, limitMiB, kj::str("\"workerId\":\"a/settle\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -7655,8 +7720,9 @@ KJ_TEST("bytes the runtime wraps as an ArrayBuffer count in the budget's own mem
   // Without the V8 sandbox they are copied into a store from the isolate's allocator; with it,
   // only bytes that already lie in the isolate's sandbox are taken over, and these do not.
   auto& system = initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/wrapped-bytes\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -7685,8 +7751,9 @@ KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are
   // refuses the copy's store. V8's collections on the refusal free nothing, and the budget
   // decides MEMORY; the store is not made, and the count is what it was.
   auto& system = initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 64, kj::str("\"workerId\":\"a/wrapped-bytes-refused\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -7735,8 +7802,9 @@ KJ_TEST("bytes the runtime wraps past the limit end the call with MEMORY and are
 void expectRustBindingStoreRefused(kj::StringPtr name,
     kj::FunctionParam<::workerd::rust::jsg::MaybeLocal(v8::Isolate*, size_t)> make) {
   auto& system = initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 64, kj::str("\"workerId\":\"a/rust-binding-refused\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -7806,7 +7874,8 @@ KJ_TEST("a store the budget refuses fails a Rust binding's call with a RangeErro
 // holds the termination; without a request the exception is handed back.
 KJ_TEST("the Rust bindings' catch hands back no exception while a termination is requested") {
   initializeV8();
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/rust-catch\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 32, kj::str("\"workerId\":\"a/rust-catch\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -7920,7 +7989,8 @@ KJ_TEST("a refused store runs no prototype trap after the decision") {
 // catch_all handler, which does not run) and allocations within the limit. JavaScript catches them and goes on, and the call completes with no cause.
 KJ_TEST("failures that decide nothing are still caught inside a call") {
   initializeV8();
-  IsolateLimits limits(10000, 32, kj::str("\"workerId\":\"a/undecided\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 32, kj::str("\"workerId\":\"a/undecided\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -7964,8 +8034,9 @@ KJ_TEST("a store the runtime makes past the limit ends the call with MEMORY") {
   auto& system = initializeV8();
   NeighborIsolate neighbor;
   neighbor.check();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 32, kj::str("\"workerId\":\"a/runtime-store-refused\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -8023,8 +8094,9 @@ KJ_TEST("a stream read whose buffer is refused ends the call with the process ca
   ResourceReservation neighbor(resources, 128);
   KJ_ASSERT(reservation->registerPreparation());
   KJ_ASSERT(neighbor.registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/stream-read-refused\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -8101,7 +8173,8 @@ KJ_TEST("a throw inside try/catch while a CPU termination is pending ends the ca
   initializeV8();
   NeighborIsolate neighbor;
   neighbor.check();
-  IsolateLimits limits(1000, 32, kj::str("\"workerId\":\"a/cpu-throw\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(1000, 32, kj::str("\"workerId\":\"a/cpu-throw\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -8165,8 +8238,9 @@ KJ_TEST("a nested scope leaves a call's pending termination in place") {
   enum class Case { MEMORY_STATE, CALL_CAUSE, OWN_CAUSE_ONLY };
   for (auto which: {Case::MEMORY_STATE, Case::CALL_CAUSE, Case::OWN_CAUSE_ONLY}) {
     KJ_CONTEXT(unsigned(which));
-    IsolateLimits limits(
+    auto limitsOwner = kj::refcounted<IsolateLimits>(
         10000, 32, kj::str("\"workerId\":\"a/nested-scope\","), nullptr, newGroup());
+    auto& limits = *limitsOwner;
     StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
         jsg::defaultExternalStringAllocator(), limits.getCreateParams());
     isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -8220,8 +8294,9 @@ KJ_TEST("a nested scope leaves a call's pending termination in place") {
 // still ends by termination.
 KJ_TEST("a cause decided for the call while a nested scope ends still ends the call") {
   auto& system = initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 32, kj::str("\"workerId\":\"a/nested-scope-race\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
       jsg::defaultExternalStringAllocator(), limits.getCreateParams());
   isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
@@ -8274,8 +8349,9 @@ KJ_TEST("each collection refreshes process heap during a turn") {
       std::make_shared<ResourceBudget>(1ull << 30, 4, 1, ResourceBudget::ReclaimMode::NONE);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/heap-refresh\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -8346,8 +8422,9 @@ KJ_TEST(
 enum class RefusalBoundaryForTest { COLLECTIONS_AND_SETTLE, FINISH_COLLECTION };
 void refusalBoundaryComponent(RefusalBoundaryForTest boundary) {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 32, kj::str("\"workerId\":\"a/clear-boundary\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -8399,8 +8476,9 @@ KJ_TEST("a direct refusal leaves no request before the finish process-pressure c
 
 KJ_TEST("young heap limit remains active after a direct allocator refusal") {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/pending-heap\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -8478,8 +8556,9 @@ KJ_TEST("a refused isolate group is retried, not kept as the Worker's failure") 
 // MEMORY, the process-pressure error when only the startup cause is PROCESS_MEMORY, none otherwise.
 KJ_TEST("a startup that put the Worker over its own limit stays the Worker's failure under process pressure; one that ended for the process is retried as a capacity error") {
   initializeV8();
-  IsolateLimits limits(
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/startup-cause\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   struct Row {
     LimitCause state;
     LimitCause startup;
@@ -8757,8 +8836,9 @@ void simultaneousAllocations(size_t count, kj::StringPtr code, int raised = -1,
   // budget and the default 128 MiB limit.
   auto neighborReservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(neighborReservation->registerPreparation());
-  IsolateLimits neighborLimits(
+  auto neighborLimitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/neighbor\","), neighborReservation, newGroup());
+  auto& neighborLimits = *neighborLimitsOwner;
   auto* neighbor = v8::Isolate::New(neighborLimits.group, neighborLimits.getCreateParams());
   KJ_DEFER(neighbor->Dispose());
   customizeEntered(neighborLimits, neighbor);
@@ -9058,9 +9138,10 @@ KJ_TEST("child body: V8 fatal callbacks, selected by a parent test") {
   auto selected = getenv("COWORKERD_THREADED_FATAL_CHILD");
   if (selected == nullptr) return;
   const kj::StringPtr kind = selected;
-  IsolateLimits limits(100, 32,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32,
       kj::str("\"workerId\":\"a/fatal-fixture\",\"versionId\":\"v1\",\"invocationId\":\"native-check\","),
       nullptr, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   v8::Locker locker(isolate);
@@ -9163,7 +9244,8 @@ KJ_TEST("the raised heap ceiling counts from the heap in use and later stays wit
   auto budget = std::make_shared<ResourceBudget>(2ull << 30, 4, 2);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/raise\","), reservation, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 128, kj::str("\"workerId\":\"a/raise\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -9195,8 +9277,9 @@ KJ_TEST("the raised heap ceiling counts from the heap in use and later stays wit
   // was lent is not left for its later one, until that call's execution ends.
   auto otherReservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(otherReservation->registerPreparation());
-  IsolateLimits otherLimits(
+  auto otherLimitsOwner = kj::refcounted<IsolateLimits>(
       10000, 128, kj::str("\"workerId\":\"a/raise-other\","), otherReservation, newGroup());
+  auto& otherLimits = *otherLimitsOwner;
   auto* other = v8::Isolate::New(otherLimits.group, otherLimits.getCreateParams());
   KJ_DEFER(other->Dispose());
   customizeEntered(otherLimits, other);
@@ -9229,7 +9312,8 @@ KJ_TEST("with a sandbox per isolate, a raised ceiling stays within the isolate's
   auto budget = std::make_shared<ResourceBudget>(64ull << 30, 4, 2);
   auto reservation = std::make_shared<ResourceReservation>(budget, 128);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, 128, kj::str("\"workerId\":\"a/raise-own-cage\","), reservation, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, 128, kj::str("\"workerId\":\"a/raise-own-cage\","), reservation, newGroup());
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   customizeEntered(limits, isolate);
@@ -9501,14 +9585,16 @@ KJ_TEST("validation reports retain the original JavaScript exception") {
 
 KJ_TEST("source JSON failures preserve the actual Worker decoder exception") {
   initializeV8();
-  IsolateLimits limits(100, 32, kj::str("\"workerId\":\"a/source\","), nullptr, newGroup());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/source\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
   bool failed = false;
   KJ_IF_SOME(error, sourceJsonFailure("not JSON", limits)) {
     failed = true;
     KJ_EXPECT(error == "SyntaxError: Unexpected token 'o', \"not JSON\" is not valid JSON");
   }
   KJ_EXPECT(failed);
-  IsolateLimits valid(100, 32, kj::str("\"workerId\":\"a/source\","), nullptr, newGroup());
+  auto validOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/source\","), nullptr, newGroup());
+  auto& valid = *validOwner;
   KJ_EXPECT(sourceJsonFailure("{}", valid) == kj::none);
 }
 
@@ -12167,7 +12253,7 @@ KJ_TEST("a console line written as an ordinary invocation's lease ends still flu
     char chunk[64];
     auto got = timer.timeoutAfter(5 * kj::SECONDS,
         response.body->tryRead(chunk, 1, sizeof(chunk))).wait(wait);
-    KJ_REQUIRE(kj::StringPtr(chunk, got) == "binding-started");
+    KJ_REQUIRE(std::string_view(chunk, got) == "binding-started");
     timer.timeoutAfter(5 * kj::SECONDS, kj::mv(startedLogged.promise)).wait(wait);
     KJ_REQUIRE(sourceService.hasMessage("lease-stream-1", "binding-stream-started"));
 

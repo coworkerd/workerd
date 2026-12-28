@@ -446,6 +446,7 @@ class WebSocket: public EventTarget {
   // gate disabled, swapping it after a trace leaves the old adapter's handles traced with nothing
   // visiting them, so don't swap it until the gate is removed.
   jsg::TracedOwn<WebSocketAdapter> impl;
+  friend class LegacyWebSocketAdapter;
   bool peerMustUpgrade = false;
   bool handoffSocketListened = false;
   kj::String stagedNodeUpgrade;
@@ -707,7 +708,10 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   };
   struct AwaitingAcceptanceOrCoupling {
     explicit AwaitingAcceptanceOrCoupling(kj::Own<kj::WebSocket> ws): ws(kj::mv(ws)) {}
+    // Ordinary pairs have no transport until the second end is used. If the other end has
+    // already called accept(), this signals its temporary keepalive when we bind the transport.
     kj::Own<kj::WebSocket> ws;
+    kj::Own<kj::PromiseFulfiller<void>> waitingPeer;
   };
   struct Accepted {
     // A `Hibernatable` WebSocket shares a sub-set of behavior that's already implemented for
@@ -736,6 +740,11 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
      public:
       explicit WrappedWebSocket(Hibernatable ws);
       explicit WrappedWebSocket(kj::Own<kj::WebSocket> ws);
+
+      bool pending() const {
+        return !inner.is<kj::Rc<kj::WebSocket>>() && !inner.is<Hibernatable>();
+      }
+      void bind(kj::Own<kj::WebSocket> socket);
 
       // For synchronous use only. Asynchronous operations must go through Accepted::wrapIo(),
       // which gives them their own reference to the socket.
@@ -781,6 +790,11 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     // Unlike other asynchronous operations, this uses `ws` directly rather than via wrapIo(). That
     // is safe only because it is declared after `ws`, and so is destroyed first.
     kj::Promise<void> whenAbortedTask = nullptr;
+
+    // Only allocated if the read loop reaches a Close before the reply has been written.
+    kj::Own<kj::PromiseFulfiller<void>> closeWritten;
+    bool direct = false;
+    void cancelIo(const kj::Exception& error) { canceler.cancel(error); }
 
     kj::Maybe<kj::Own<ActorObserver>> actorMetrics;
 
@@ -912,6 +926,14 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   void requireHibernatableMutationAllowed();
 
   void tryReleaseNative(jsg::Lock& js);
+
+  void materializePair(jsg::Lock& js);
+  void bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> socket);
+  kj::Promise<void> runDirect(IoContext& context,
+      Native& native,
+      size_t maxMessageSize,
+      jsg::Ref<WebSocket> owner);
+  void reportReadFailure(jsg::Lock& js, kj::Exception&& error);
 
   // Returns an adjustment that counts a message queued by send() with a payload of `payloadBytes`
   // as isolate external memory. The queue lives outside the V8 heap, so without this a peer that

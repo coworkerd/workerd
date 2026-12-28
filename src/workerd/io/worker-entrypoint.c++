@@ -417,6 +417,64 @@ bool isActorDispatchRejection(const kj::Exception& exception) {
       exception.getDetail(jsg::ACTOR_PREDECESSOR_REJECTED_DETAIL_ID) != kj::none;
 }
 
+void signalClientDisconnect(IoContext& context, jsg::Ref<api::AbortController> ctrl) {
+  context.addWaitUntil(context.run([ctrl = kj::mv(ctrl)](Worker::Lock& lock) mutable {
+    ctrl->getSignal()->triggerAbort(
+        lock, JSG_KJ_EXCEPTION(DISCONNECTED, DOMAbortError, "The client has disconnected"));
+  }));
+}
+
+// Own only the JS invocation and the local socket. The entrypoint, HTTP streams, response and
+// request headers may all be destroyed while the socket is open. In particular, do not start
+// the waitUntil drain timeout at the end of the HTTP handshake.
+kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::IncomingRequest> request,
+    kj::TaskSet& waitUntilTasks,
+    kj::Maybe<jsg::Ref<api::AbortController>> abortController,
+    kj::Promise<void> socket) {
+  auto& context = request->getContext();
+  KJ_DEFER({
+    // Drop the socket's references into the context before handing the request to drain().
+    socket = nullptr;
+    KJ_IF_SOME(ctrl, abortController) {
+      signalClientDisconnect(context, kj::mv(ctrl));
+    }
+    request->drain(waitUntilTasks, kj::mv(request));
+  });
+
+  KJ_TRY {
+    co_await socket.exclusiveJoin(context.onAbort());
+    abortController = kj::none;
+    KJ_IF_SOME(reason, context.getAbortReason()) {
+      kj::throwFatalException(kj::mv(reason));
+    }
+    KJ_IF_SOME(tracer, request->getWorkerTracer()) {
+      tracer.setReturn(context.now());
+    }
+  }
+  KJ_CATCH(error) {
+    // A failed invocation is distinct from the caller canceling the task. Only cancellation
+    // should fire request.signal. Non-actors have no output gate to wait for.
+    abortController = kj::none;
+    auto reason = context.getAbortReason();
+    bool disconnected = reason == kj::none && error.getType() == kj::Exception::Type::DISCONNECTED;
+    auto exception = kj::mv(reason).orDefault([&] { return kj::mv(error); });
+    if (disconnected) {
+      KJ_IF_SOME(tracer, request->getWorkerTracer()) {
+        tracer.setReturn(context.now());
+      }
+      request->getMetrics().reportFailure(exception, RequestObserver::FailureSource::DEFERRED_PROXY);
+    } else {
+      context.logUncaughtExceptionAsync(
+          UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), *request);
+      request->getMetrics().reportFailure(exception);
+    }
+    markExceptionAsDelivered(exception);
+    auto internal = !jsg::isTunneledException(exception.getDescription()) &&
+        !jsg::isDoNotLogException(exception.getDescription());
+    kj::throwException(exceptionToPropagate(internal, kj::mv(exception)));
+  }
+}
+
 kj::Promise<void> WorkerEntrypoint::request(kj::HttpMethod method,
     kj::StringPtr url,
     const kj::HttpHeaders& headers,
@@ -470,11 +528,9 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
     // ----- Stage 2: Run the JS request handler. -----
 
     {
-      // Drain the incoming request and trigger the client-disconnect abort signal on scope exit
-      // (success, failure, or cancellation). This must run regardless of outcome so that the
-      // incoming request is always drained and the AbortController is released; it must also run
-      // before final error handling so that `failOpenService` is populated when needed.
-      KJ_DEFER({
+      // Unless ownership moves to a local WebSocket, drain on every exit before final error
+      // handling so that `failOpenService` is populated when needed.
+      auto drain = kj::defer([&] {
         // The request has been canceled, but allow it to continue executing in the background.
         if (context.isFailOpen()) {
           // Fail-open behavior has been chosen, we'd better save an interface that we can use for
@@ -498,11 +554,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         // TODO(perf): Don't add a task to trigger the abort unless we know it has at least one
         // listener.
         if (proxyTask == kj::none && !loggedExceptionEarlier && abortController != kj::none) {
-          auto ctrl = KJ_ASSERT_NONNULL(abortController).addRef();
-          context.addWaitUntil(context.run([ctrl = kj::mv(ctrl)](Worker::Lock& lock) mutable {
-            ctrl->getSignal()->triggerAbort(
-                lock, JSG_KJ_EXCEPTION(DISCONNECTED, DOMAbortError, "The client has disconnected"));
-          }));
+          signalClientDisconnect(context, KJ_ASSERT_NONNULL(abortController).addRef());
         }
 
         // Release reference to the AbortController.
@@ -512,6 +564,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         incomingRequest->drain(waitUntilTasks, kj::mv(incomingRequest));
       });
 
+      kj::Maybe<kj::Promise<void>> ordinaryWebSocket;
       KJ_TRY {
         api::DeferredProxy<void> deferredProxy = co_await context.run(
             [this, method, url, &headers, &requestBody, &wrappedResponse = *wrappedResponse,
@@ -555,13 +608,21 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         // Record the proxy task and the tracer return time on the success path.
         TRACE_EVENT("workerd", "WorkerEntrypoint::request() deferred proxy step",
             PERFETTO_FLOW_FROM_POINTER(this));
-        proxyTask = kj::mv(deferredProxy.proxyTask);
-        KJ_IF_SOME(t, workerTracer) {
-          auto httpResponseStatus = wrappedResponse->getHttpResponseStatus();
-          if (httpResponseStatus != 0) {
-            t.setReturn(context.now(), tracing::FetchResponseInfo(httpResponseStatus));
-          } else {
-            t.setReturn(context.now());
+        KJ_IF_SOME(socket, deferredProxy.ordinaryWebSocket) {
+          KJ_ASSERT(!isActor && wrappedResponse->isSent());
+          // ServiceWorkerGlobalScope attaches request-body neutering to the HTTP proxy task.
+          // Finish it here so that no reference to requestBody crosses the handoff.
+          co_await deferredProxy.proxyTask;
+          ordinaryWebSocket = kj::mv(socket);
+        } else {
+          proxyTask = kj::mv(deferredProxy.proxyTask);
+          KJ_IF_SOME(t, workerTracer) {
+            auto httpResponseStatus = wrappedResponse->getHttpResponseStatus();
+            if (httpResponseStatus != 0) {
+              t.setReturn(context.now(), tracing::FetchResponseInfo(httpResponseStatus));
+            } else {
+              t.setReturn(context.now());
+            }
           }
         }
       }
@@ -616,7 +677,15 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         reportFailure.cancel();
         kj::throwException(kj::mv(exception));
       }
-    }  // Above KJ_DEFER fires here: abort signal + drain.
+      KJ_IF_SOME(socket, ordinaryWebSocket) {
+        TRACE_EVENT("workerd", "WorkerEntrypoint::request() local WebSocket",
+            PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
+        drain.cancel();
+        metricsForProxyTask->takeOrdinaryWebSocket(runOrdinaryWebSocket(
+            kj::mv(incomingRequest), waitUntilTasks, kj::mv(abortController), kj::mv(socket)));
+        co_return;
+      }
+    }  // Abort signal + drain, unless the local WebSocket owns the request.
 
     // ----- Stage 3: Wait for the deferred-proxy task (if any). -----
 

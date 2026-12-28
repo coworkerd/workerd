@@ -816,6 +816,13 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::couple(
   return coupleWithHandoff(js, kj::mv(other), request, {});
 }
 
+namespace {
+// kj-http defaults to 1 MiB. Match the Workers JS-RPC limit unless the larger limit is enabled.
+size_t incomingMessageLimit(jsg::Lock& js) {
+  return FeatureFlags::get(js).getIncreaseWebsocketMessageSize() ? 128u << 20 : 32u << 20;
+}
+}  // namespace
+
 kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::Lock& js,
     kj::Own<kj::WebSocket> other,
     RequestObserver& request,
@@ -839,6 +846,35 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
   kj::Maybe<workerd::jsg::Ref<workerd::api::WebSocket>> maybePeerRef;
   KJ_IF_SOME(p, peer) {
     maybePeerRef = p.tryAddRef(js);
+  }
+  auto& awaiting = KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>());
+  if (awaiting.ws.get() == nullptr) {
+    auto& context = IoContext::current();
+    if (awaiting.waitingPeer.get() != nullptr && handoffProof.size() == 0 &&
+        context.getActor() == kj::none && request.supportsOrdinaryWebSocket()) {
+      // The first accept() keeps its shell alive until the pair has a transport. Only that
+      // still-unbound peer can be wired directly to this response.
+      auto& peerRef = KJ_ASSERT_NONNULL(maybePeerRef);
+      auto& endpoint = kj::downcast<LegacyWebSocketAdapter>(*peerRef->impl);
+      auto& remote = *endpoint.farNative;
+      auto& accepted = KJ_ASSERT_NONNULL(remote.state.tryGet<Accepted>());
+      KJ_ASSERT(accepted.ws.pending());
+      KJ_IF_SOME(observer, request.tryCreateWebSocketObserver()) {
+        peerRef->setObserver(kj::mv(observer));
+      }
+      auto pending = context.registerPendingEvent(Worker::Actor::PendingIoSource::LOCAL_SOCKET_TRANSPORT);
+      accepted.ws.bind(kj::mv(other));
+      accepted.direct = true;
+      awaiting.waitingPeer->fulfill();
+      native.state.init<Released>();
+      auto terminal = endpoint.runDirect(context, remote, incomingMessageLimit(js), kj::mv(peerRef))
+                          .attach(kj::mv(pending));
+      if (endpoint.outgoingMessages->size() != 0) endpoint.ensurePumping(js);
+      return DeferredProxy<void>{kj::READY_NOW, kj::mv(terminal)};
+    }
+    // The peer wasn't accepted at the point of return, or the response requires a proxy.
+    // Give both ends the same pipe they would have had for an ordinary in-process pair.
+    materializePair(js);
   }
   kj::Maybe<kj::Ptr<bool>> peerDispatchFailed;
   kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake;
@@ -1027,7 +1063,37 @@ void LegacyWebSocketAdapter::internalAccept(
   auto& context = IoContext::current();
   // Check the limit before changing state, so that a rejected WebSocket is left as it was.
   auto acceptedCount = checkNonHibernatableWebSocketLimit(context);
-  auto nativeWs = kj::mv(KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>()).ws);
+  auto& awaiting = KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>());
+  if (awaiting.ws.get() == nullptr) {
+    if (awaiting.waitingPeer.get() == nullptr) {
+      KJ_IF_SOME(link, peer) {
+        KJ_IF_SOME(other, link.tryAddRef(js)) {
+          auto& adapter = kj::downcast<LegacyWebSocketAdapter>(*other->impl);
+          auto& unbound = KJ_ASSERT_NONNULL(
+              adapter.farNative->state.tryGet<AwaitingAcceptanceOrCoupling>());
+          KJ_ASSERT(unbound.ws.get() == nullptr && context.getActor() == kj::none);
+          native.state.init<Accepted>(kj::Own<kj::WebSocket>(), native, context);
+          // A local peer might be collected before it is ever used. Keep the accepted shell
+          // alive as the regular read loop does. Dropping the unbound peer breaks this promise
+          // and delivers the same disconnect as an abandoned pipe.
+          auto ready = kj::newPromiseAndFulfiller<void>();
+          unbound.waitingPeer = kj::mv(ready.fulfiller);
+          auto self = jsg::Ref<WebSocket>(kj::addRef(shell));
+          context.addWaitUntil(ready.promise.catch_(
+              [self = kj::mv(self), &context](kj::Exception&&) mutable {
+            return context.run([self = kj::mv(self)](Worker::Lock& lock) mutable {
+              auto pipe = kj::newWebSocketPipe();
+              auto& endpoint = kj::downcast<LegacyWebSocketAdapter>(*self->impl);
+              endpoint.bindLocalEnd(lock, kj::mv(pipe.ends[0]));
+            });
+          }), IoContext::ActorTask::LOCAL_SOCKET_TRANSPORT);
+          return;
+        }
+      }
+    }
+    materializePair(js);
+  }
+  auto nativeWs = kj::mv(awaiting.ws);
   auto& accepted = native.state.init<Accepted>(kj::mv(nativeWs), native, context);
   KJ_IF_SOME(count, acceptedCount) {
     ++count->count;
@@ -1036,10 +1102,40 @@ void LegacyWebSocketAdapter::internalAccept(
   return startReadLoop(js, kj::mv(cs));
 }
 
+void LegacyWebSocketAdapter::materializePair(jsg::Lock& js) {
+  auto& initial = KJ_ASSERT_NONNULL(farNative->state.tryGet<AwaitingAcceptanceOrCoupling>());
+  KJ_ASSERT(initial.ws.get() == nullptr);
+  auto pipe = kj::newWebSocketPipe();
+  initial.ws = kj::mv(pipe.ends[0]);
+  KJ_IF_SOME(link, peer) {
+    KJ_IF_SOME(other, link.tryAddRef(js)) {
+      auto& endpoint = kj::downcast<LegacyWebSocketAdapter>(*other->impl);
+      if (initial.waitingPeer.get() != nullptr) {
+        endpoint.bindLocalEnd(js, kj::mv(pipe.ends[1]));
+        initial.waitingPeer->fulfill();
+        initial.waitingPeer = nullptr;
+      } else {
+        auto& awaiting = KJ_ASSERT_NONNULL(
+            endpoint.farNative->state.tryGet<AwaitingAcceptanceOrCoupling>());
+        awaiting.ws = kj::mv(pipe.ends[1]);
+      }
+    }
+  }
+}
+
+void LegacyWebSocketAdapter::bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> socket) {
+  auto& native = *farNative;
+  auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+  accepted.ws.bind(kj::mv(socket));
+  accepted.whenAbortedTask = accepted.createAbortTask(native, IoContext::current());
+  startReadLoop(js, kj::none);
+  if (outgoingMessages->size() != 0) ensurePumping(js);
+}
+
 LegacyWebSocketAdapter::Accepted::Accepted(
     kj::Own<kj::WebSocket> wsParam, Native& native, IoContext& context)
-    : ws(kj::mv(wsParam)),
-      whenAbortedTask(createAbortTask(native, context)) {
+    : ws(kj::mv(wsParam)) {
+  if (!ws.pending()) whenAbortedTask = createAbortTask(native, context);
   KJ_IF_SOME(a, context.getActor()) {
     auto& metrics = a.getMetrics();
     metrics.webSocketAccepted();
@@ -1096,6 +1192,7 @@ kj::Promise<void> LegacyWebSocketAdapter::Accepted::createAbortTask(
 }
 
 LegacyWebSocketAdapter::Accepted::~Accepted() noexcept(false) {
+  if (closeWritten.get() != nullptr && closeWritten->isWaiting()) closeWritten->fulfill();
   KJ_IF_SOME(a, actorMetrics) {
     a.get()->webSocketClosed();
   }
@@ -1104,20 +1201,9 @@ LegacyWebSocketAdapter::Accepted::~Accepted() noexcept(false) {
   }
 }
 
-// Default max WebSocket message size limit. Note that kj-http's own default is 1MiB
-// (`kj::WebSocket::SUGGESTED_MAX_MESSAGE_SIZE`). We've found this to be too small for many commmon
-// use cases, such as proxying Chrome Devtools Protocol messages.
-//
-// JS-RPC messages are size-limited to 32MiB, and it seems to be working well, so we're setting the
-// WebSocket default max message size to match that.
-static constexpr size_t WEBSOCKET_MAX_MESSAGE_SIZE = 32u << 20;
-
 void LegacyWebSocketAdapter::startReadLoop(
     jsg::Lock& js, kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs) {
-  size_t maxMessageSize = WEBSOCKET_MAX_MESSAGE_SIZE;
-  if (FeatureFlags::get(js).getIncreaseWebsocketMessageSize()) {
-    maxMessageSize = 128u << 20;
-  }
+  size_t maxMessageSize = incomingMessageLimit(js);
 
   // If the kj::WebSocket happens to be an AbortableWebSocket (see util/abortable.h), then
   // calling readLoop here could throw synchronously if the canceler has already been tripped.
@@ -1168,22 +1254,74 @@ void LegacyWebSocketAdapter::startReadLoop(
       context.awaitIoLegacy(js, kj::mv(promise), taskKind)
           .then(js,
               [self = kj::mv(self)](jsg::Lock& js, kj::Maybe<kj::Exception>&& maybeError) mutable {
-    auto& native = *self->farNative;
     KJ_IF_SOME(e, maybeError) {
-      if (!native.closedIncoming && e.getType() == kj::Exception::Type::DISCONNECTED) {
-        // Report premature disconnect or cancel as a close event.
-        dispatchReportOnly(js, self->shell,
-            js.alloc<CloseEvent>(
-                1006, kj::str("WebSocket disconnected without sending Close frame."), false));
-        native.closedIncoming = true;
-        // If there are no further messages to send, so we can discard the underlying connection.
-        self->tryReleaseNative(js);
-      } else {
-        native.closedIncoming = true;
-        self->reportError(js, e.clone());
-      }
+      self->reportReadFailure(js, kj::mv(e));
     }
   })), taskKind);
+}
+
+void LegacyWebSocketAdapter::reportReadFailure(jsg::Lock& js, kj::Exception&& error) {
+  auto& native = *farNative;
+  if (!native.closedIncoming && error.getType() == kj::Exception::Type::DISCONNECTED) {
+    dispatchReportOnly(js, shell,
+        js.alloc<CloseEvent>(
+            1006, kj::str("WebSocket disconnected without sending Close frame."), false));
+    native.closedIncoming = true;
+    if (native.state.is<Accepted>()) tryReleaseNative(js);
+  } else {
+    native.closedIncoming = true;
+    reportError(js, kj::mv(error));
+  }
+}
+
+kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
+    Native& native,
+    size_t maxMessageSize,
+    jsg::Ref<WebSocket> owner) {
+  // The entrypoint owns this task alongside the IncomingRequest, and the task pins the JS
+  // WebSocket. Cancel the transport (including any outstanding sends) before request drain.
+  KJ_DEFER({
+    KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
+      native.outgoingAborted = true;
+      if (native.isPumping) active.cancelIo(KJ_EXCEPTION(DISCONNECTED, "WebSocket canceled"));
+      native.state.init<Released>();
+      if (!native.closedIncoming && context.getAbortReason() == kj::none) {
+        // A caller can cancel the task before receive() reports a peer disconnect. The old
+        // pipe's read loop ran in waitUntil and delivered the 1006 in that case. Only move
+        // the shell to drain, never the transport or a pending send.
+        context.addWaitUntil(context.run([this, owner = kj::mv(owner)](Worker::Lock& lock) {
+          reportReadFailure(lock, KJ_EXCEPTION(DISCONNECTED, "WebSocket request canceled"));
+        }), IoContext::ActorTask::LOCAL_SOCKET_TRANSPORT);
+      }
+    }
+  });
+
+  auto failure = co_await readLoop(kj::none, maxMessageSize);
+  KJ_IF_SOME(error, failure) {
+    co_await context.run([this, copy = error.clone()](Worker::Lock& lock) mutable {
+      reportReadFailure(lock, kj::mv(copy));
+    });
+    // A retryable JS exception is represented as DISCONNECTED. Do not let the entrypoint
+    // classify a failed listener as an ordinary client disconnect.
+    if (*native.dispatchFailed && error.getType() == kj::Exception::Type::DISCONNECTED) {
+      // Keep the JSG exception envelope intact so logging treats it as a script exception.
+      kj::throwFatalException(kj::Exception(
+          kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(error.getDescription())));
+    }
+    kj::throwFatalException(kj::mv(error));
+  }
+
+  // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
+  // Only then do we need a separate writer completion signal and abort watcher.
+  KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
+    auto closed = kj::newPromiseAndFulfiller<void>();
+    accepted.closeWritten = kj::mv(closed.fulfiller);
+    auto socket = accepted.ws.addRef();
+    co_await closed.promise.exclusiveJoin(socket->whenAborted());
+  }
+  if (!native.closeHandshake.sent || !native.closeHandshake.received) {
+    kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "WebSocket close handshake interrupted"));
+  }
 }
 
 void LegacyWebSocketAdapter::requireHibernatableMutationAllowed() {
@@ -1410,9 +1548,11 @@ kj::Maybe<kj::String> LegacyWebSocketAdapter::getPreferredExtensions(
       return kj::none;
     }
     KJ_CASE_ONEOF(container, AwaitingAcceptanceOrCoupling) {
+      if (container.ws.get() == nullptr) return kj::none;
       return container.ws->getPreferredExtensions(ctx);
     }
     KJ_CASE_ONEOF(container, Accepted) {
+      if (container.ws.pending()) return kj::none;
       return container.ws->getPreferredExtensions(ctx);
     }
     KJ_CASE_ONEOF(container, Released) {
@@ -1487,6 +1627,9 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
   if (!native.isPumping) {
     auto& context = IoContext::current();
     auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+    // Preserve the regular FIFO, its output gates and external-memory charges before the
+    // second end is bound. Binding the transport restarts the pump.
+    if (accepted.ws.pending()) return;
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion;
     if (accepted.isHibernatable()) {
       auto completion = kj::newPromiseAndFulfiller<void>();
@@ -1500,6 +1643,20 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
             observer, kj::mv(pumpCompletion));
       });
     });
+    if (accepted.direct) {
+      // The direct session must fail even if the read never completes. Run this *outside*
+      // wrapIo() so that canceling a pending read cannot cancel the write's own continuation.
+      promise = promise.catch_([&native](kj::Exception&& error) -> kj::Promise<void> {
+        KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
+          if (live.closeWritten.get() != nullptr) {
+            if (live.closeWritten->isWaiting()) live.closeWritten->reject(error.clone());
+          } else {
+            live.cancelIo(error);
+          }
+        }
+        return kj::mv(error);
+      });
+    }
 
     // TODO(cleanup): We use awaitIoLegacy() here because we don't want this to count as a pending
     //   event if this is a WebSocketPair with the other end being handled in the same isolate.
@@ -1537,9 +1694,14 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
           //
           // For a more detailed explanation, see https://github.com/cloudflare/workerd/pull/1535.
           tryReleaseNative(js);
-        } else if (native.state.is<Accepted>()) {
-          // Native WebSocket no longer needed; release.
-          native.state.init<Released>();
+        } else KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
+          // A prior send can resolve in JS just after a direct socket has started a new
+          // write for its close reply. The second pump must finish before releasing it.
+          if (active.direct) {
+            tryReleaseNative(js);
+          } else {
+            native.state.init<Released>();
+          }
         } else if (native.state.is<Released>()) {
           // While we were awaiting the jsg::Promise, someone else released our state. That's fine.
         } else {
@@ -1778,6 +1940,8 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
     //   continuation of this promise.
     // * awaitIoLegacy() makes this promise an IoContext task. On teardown the IoContext destroys
     //   `tasks` before the `ownedObjects` that back IoOwns.
+    // * In the direct case the caller instead pins the shell and keeps its IncomingRequest
+    //   alive until after cancellation of this promise.
     // Releasing the native socket only replaces `native.state`; the Native itself stays alive, so
     // its flags and state can still be read afterwards.
     auto& native = *farNative;
@@ -1790,8 +1954,13 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
       // until then.
       //
       // Note that we'll throw if the websocket has enabled hibernation.
-      auto message =
-          co_await KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>()).receive(maxMessageSize);
+      auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+      if (accepted.direct && native.outgoingAborted) {
+        // The write may have failed while we were dispatching the last message, with no
+        // pending receive for the write failure handler to cancel.
+        co_return KJ_EXCEPTION(DISCONNECTED, "WebSocket write failed");
+      }
+      auto message = co_await accepted.receive(maxMessageSize);
 
       auto size = countBytesFromMessage(message);
       KJ_IF_SOME(o, observer) {
@@ -1890,9 +2059,16 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
 }
 
 jsg::Ref<WebSocketPair> WebSocketPair::constructor(jsg::Lock& js) {
-  auto pipe = kj::newWebSocketPipe();
-  auto pair = js.alloc<WebSocketPair>(
-      js.alloc<WebSocket>(js, kj::mv(pipe.ends[0])), js.alloc<WebSocket>(js, kj::mv(pipe.ends[1])));
+  auto pair = [&]() {
+    auto& context = IoContext::current();
+    if (context.getActor() == kj::none && context.getMetrics().supportsOrdinaryWebSocket()) {
+      return js.alloc<WebSocketPair>(js.alloc<WebSocket>(js, kj::Own<kj::WebSocket>()),
+          js.alloc<WebSocket>(js, kj::Own<kj::WebSocket>()));
+    }
+    auto pipe = kj::newWebSocketPipe();
+    return js.alloc<WebSocketPair>(js.alloc<WebSocket>(js, kj::mv(pipe.ends[0])),
+        js.alloc<WebSocket>(js, kj::mv(pipe.ends[1])));
+  }();
   auto first = pair->getFirst();
   auto second = pair->getSecond();
 
@@ -1986,6 +2162,7 @@ kj::Rc<kj::WebSocket> LegacyWebSocketAdapter::acceptWithTransport(
     kj::Array<kj::String> tags, kj::Maybe<WebSocket::WrapTransport> wrapTransport) {
   KJ_IF_SOME(hibernatable, farNative->state.tryGet<AwaitingAcceptanceOrCoupling>()) {
     // We can only request hibernation if we have not called accept.
+    KJ_REQUIRE(hibernatable.ws.get() != nullptr, "Hibernation requires a Durable Object");
     auto transport = kj::mv(hibernatable.ws);
     KJ_IF_SOME(wrap, wrapTransport) {
       transport = wrap(kj::mv(transport));
@@ -2076,7 +2253,12 @@ LegacyWebSocketAdapter::Accepted::WrappedWebSocket::WrappedWebSocket(Hibernatabl
 }
 
 LegacyWebSocketAdapter::Accepted::WrappedWebSocket::WrappedWebSocket(kj::Own<kj::WebSocket> ws) {
-  inner.init<kj::Rc<kj::WebSocket>>(kj::mv(ws));
+  if (ws.get() != nullptr) bind(kj::mv(ws));
+}
+
+void LegacyWebSocketAdapter::Accepted::WrappedWebSocket::bind(kj::Own<kj::WebSocket> socket) {
+  KJ_ASSERT(pending() && socket.get() != nullptr);
+  inner.init<kj::Rc<kj::WebSocket>>(kj::mv(socket));
 }
 
 kj::WebSocket* LegacyWebSocketAdapter::Accepted::WrappedWebSocket::operator->() {

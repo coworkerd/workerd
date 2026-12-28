@@ -115,6 +115,17 @@ class OutgoingActorCallObserver {
 // Observing anything is optional. Default implementations of all methods observe nothing.
 class RequestObserver: public kj::Refcounted {
  public:
+  // Opt in only for a bodyless upgrade whose transport can outlive the HTTP handler.
+  // A locally terminated, non-actor WebSocket then transfers its lifetime exactly once.
+  // The caller must keep the task outside this observer (the task owns its IncomingRequest,
+  // including this observer), await it for the final result, and drop it on cancellation.
+  virtual bool supportsOrdinaryWebSocket() const {
+    return false;
+  }
+  virtual void takeOrdinaryWebSocket(kj::Promise<void> terminal) {
+    KJ_UNREACHABLE;
+  }
+
   // This is called when the request is converted to a WebSocket connection terminating in a worker.
   // An optional WebSocket observer may be returned to observe events on the worker's end of the
   // WebSocket connection.
