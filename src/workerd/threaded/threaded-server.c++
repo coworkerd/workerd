@@ -2307,8 +2307,7 @@ struct RequestLimits final: LimitEnforcer {
         measurement(measurement),
         timer(timer),
         identity(kj::mv(identity)),
-        oomReport(oomReportText(this->identity, slot.limits->memoryMiB)),
-        failure(failurePair.promise.fork()) {}
+        oomReport(oomReportText(this->identity, slot.limits->memoryMiB)) {}
   ~RequestLimits() noexcept(false) {
     writeLimitRow("completed", identity, measurement.totalCpu, slot.limits->cpuMs,
         slot.limits->memoryMiB, slot.limits->memory->peakUsedBytes.load());
@@ -2535,15 +2534,17 @@ struct RequestLimits final: LimitEnforcer {
   }
   void publish(IoContext &context) {
     auto value = cause();
-    if (value == LimitCause::NONE || published) return;
-    published = true;
+    if (value == LimitCause::NONE || published != LimitCause::NONE) return;
+    published = value;
     writeLimitRow(value == LimitCause::MEMORY     ? "memory-terminated"
             : value == LimitCause::PROCESS_MEMORY ? "process-memory-pressure"
                                                   : "terminated",
         failedEvent ? failedEvent->identity : identity,
         failedEvent ? failedEvent->account.consumed() : measurement.totalCpu, slot.limits->cpuMs,
         slot.limits->memoryMiB, slot.limits->memory->peakUsedBytes.load());
-    if (failurePair.fulfiller->isWaiting()) failurePair.fulfiller->reject(limitException(value));
+    KJ_IF_SOME(watch, limitWatch) {
+      if (watch.pair.fulfiller->isWaiting()) watch.pair.fulfiller->reject(limitException(value));
+    }
     if (value == LimitCause::CPU && slot.resetDurableRoot) {
       KJ_IF_SOME(actor, context.getActor()) {
         slot.resetDurableRoot(actor);
@@ -2557,8 +2558,17 @@ struct RequestLimits final: LimitEnforcer {
     if (value == LimitCause::PROCESS_MEMORY) return EventOutcome::EXCEPTION;
     return value == LimitCause::MEMORY ? EventOutcome::EXCEEDED_MEMORY : EventOutcome::EXCEEDED_CPU;
   }
+  bool abortsContextOnLimitsExceeded() const override {
+    return !slot.resetDurableRoot;
+  }
   kj::Promise<void> onLimitsExceeded() override {
-    return failure.addBranch();
+    // An explicit subscriber must see the first published failure even if it arrives
+    // after abort() and the current limit cause has changed in the meantime.
+    if (limitWatch == kj::none) {
+      if (published != LimitCause::NONE) return limitException(published);
+      limitWatch.emplace();
+    }
+    return KJ_ASSERT_NONNULL(limitWatch).branches.addBranch();
   }
   void setCpuLimitNearlyExceededCallback(kj::Function<void()>) override {}
   void requireLimitsNotExceeded() override {
@@ -2577,9 +2587,12 @@ struct RequestLimits final: LimitEnforcer {
   Timer &timer;
   kj::String identity;
   kj::String oomReport;  // formatted once for the call's every JavaScript entry
-  kj::PromiseFulfillerPair<void> failurePair = kj::newPromiseAndFulfiller<void>();
-  kj::ForkedPromise<void> failure;
-  bool published = false;
+  struct LimitWatch {
+    kj::PromiseFulfillerPair<void> pair = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> branches = pair.promise.fork();
+  };
+  kj::Maybe<LimitWatch> limitWatch;
+  LimitCause published = LimitCause::NONE;
   // The weak token distinguishes actor contexts even if an old frame is restored later.
   std::shared_ptr<int> eventOwner = slot.resetDurableRoot ? std::make_shared<int>() : nullptr;
   std::shared_ptr<DurableEventCpu> failedEvent;
@@ -11861,8 +11874,16 @@ public:
         // cancellation, and revoke on either attempt or session loss.
         auto task = kj::mv(endpoint).exclusiveJoin(
             work->endpointRevocation->whenRevoked(std::move(owner)));
-        work->state.tasks.add(finishSocket(kj::mv(task), kj::cp(lease))
-            .attach(kj::addRef(*this)));
+        // The attachment keeps the lease and waitUntil set alive through the
+        // terminal reply. Start the RPC coroutine only once the endpoint ends.
+        auto terminal = kj::mv(task).then(
+            [this] { return finishSocket(Lease::SocketEnd::COMPLETED); },
+            [this](kj::Exception&& error) {
+          return finishSocket(error.getType() == kj::Exception::Type::DISCONNECTED
+                  ? Lease::SocketEnd::DISCONNECTED
+                  : Lease::SocketEnd::FAILED);
+        });
+        work->state.tasks.add(kj::mv(terminal).attach(kj::addRef(*this)));
         // The record remains charged in full on a rejected or lost receipt.
         // This is a logical reservation, independent of physical RSS.
         if (releasedInputBytes != 0) {
@@ -11887,15 +11908,8 @@ private:
   private:
     std::shared_ptr<ExecutionAbort> released;
   };
-  static kj::Promise<void> finishSocket(kj::Promise<void> task, Lease::Client lease) {
-    auto outcome = Lease::SocketEnd::COMPLETED;
-    try {
-      co_await kj::mv(task);
-    } catch (const kj::Exception& error) {
-      outcome = error.getType() == kj::Exception::Type::DISCONNECTED
-          ? Lease::SocketEnd::DISCONNECTED : Lease::SocketEnd::FAILED;
-    }
-    auto result = lease.finishWebSocketRequest();
+  kj::Promise<void> finishSocket(Lease::SocketEnd outcome) {
+    auto result = KJ_ASSERT_NONNULL(work->ordinaryLease).finishWebSocketRequest();
     result.setEnd(outcome);
     try {
       co_await result.send();

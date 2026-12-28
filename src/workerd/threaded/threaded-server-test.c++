@@ -888,8 +888,9 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     }
     Record& record;
   };
-  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, NORMAL };
-  for (auto scenario: {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, NORMAL}) {
+  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED, NORMAL };
+  for (auto scenario:
+      {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED, NORMAL}) {
     Record record;
     ThreadState state;
     auto& wait = state.io.waitScope;
@@ -931,11 +932,20 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       // Drop the original HTTP owner. Only the terminal job now keeps the
       // attempt alive, even if the remote end goes away before our receipt.
       retention = nullptr;
+      if (scenario != CLOSED_BEFORE_REPLY) {
+        KJ_EXPECT(!record.notification.promise.poll(wait));
+        KJ_EXPECT(record.ends == 0 && record.releases == 0 && endpoint.fulfiller->isWaiting());
+      }
       if (scenario == NORMAL) endpoint.fulfiller->fulfill();
+      if (scenario == ENDPOINT_FAILED) endpoint.fulfiller->reject(KJ_EXCEPTION(FAILED, "listener failed"));
+      if (scenario == ATTEMPT_LOST) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt lost"));
       if (scenario == SESSION_LOST) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session lost"));
       timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.notification.promise)).wait(wait);
       KJ_EXPECT(record.ends == 1 && record.releases == 0);
-      KJ_EXPECT(record.result == (scenario == NORMAL ? End::COMPLETED : End::DISCONNECTED));
+      auto expected = scenario == NORMAL ? End::COMPLETED
+          : scenario == ENDPOINT_FAILED ? End::FAILED
+                                        : End::DISCONNECTED;
+      KJ_EXPECT(record.result == expected);
       // Race every remaining cancellation source against the terminal receipt.
       record.owner = kj::none;
       attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt ended"));
@@ -6927,6 +6937,49 @@ kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::Stri
   KJ_REQUIRE(slot.reservation->registerPreparation());
   return kj::runCatchingExceptions(
       [&] { slot.worker = server.compile(slot, descriptor.get(), source); });
+}
+
+KJ_TEST("stateless limits abort directly and explicit subscribers observe the first failure") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  Slot slot;
+  KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj) == kj::none);
+  auto& wait = state.io.waitScope;
+  for (auto cause: {LimitCause::CPU, LimitCause::MEMORY, LimitCause::PROCESS_MEMORY}) {
+    Measurement measurement;
+    auto enforcer = kj::heap<RequestLimits>(slot, measurement, state.timer,
+        kj::str("\"workerId\":\"test/source\","));
+    auto& limits = *enforcer;
+    auto context = kj::refcounted<IoContext>(state.context,
+        kj::atomicAddRef(*KJ_REQUIRE_NONNULL(slot.worker)), kj::none, kj::mv(enforcer));
+    KJ_EXPECT(limits.limitWatch == kj::none);
+    auto aborted = context->onAbort();
+    KJ_EXPECT(!aborted.poll(wait));
+    kj::Maybe<kj::Promise<void>> early;
+    if (cause == LimitCause::MEMORY) {
+      early = limits.onLimitsExceeded();
+      KJ_EXPECT(!KJ_ASSERT_NONNULL(early).poll(wait));
+    }
+    measurement.limitCause.store(cause);
+    limits.publish(*context);
+    KJ_EXPECT(context->getAbortReason() != kj::none);
+    measurement.limitCause.store(cause == LimitCause::CPU ? LimitCause::MEMORY : LimitCause::CPU);
+    limits.publish(*context);
+    auto checkFailure = [&](kj::Promise<void> signal) {
+      KJ_REQUIRE(signal.poll(wait));
+      auto error = kj::runCatchingExceptions([&] { signal.wait(wait); });
+      auto& reason = KJ_REQUIRE_NONNULL(error);
+      KJ_EXPECT(reason.getType() == kj::Exception::Type::OVERLOADED);
+      KJ_EXPECT(reason.getDescription() == limitException(cause).getDescription());
+    };
+    checkFailure(kj::mv(aborted));
+    KJ_IF_SOME(signal, early) {
+      checkFailure(kj::mv(signal));
+    } else {
+      KJ_EXPECT(limits.limitWatch == kj::none);
+    }
+    checkFailure(limits.onLimitsExceeded());
+  }
 }
 
 // A Worker's isolate copies strings into its own memory through the budget's string allocator

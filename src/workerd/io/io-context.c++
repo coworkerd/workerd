@@ -280,8 +280,11 @@ IoContext::IoContext(ThreadContext& thread,
     limitEnforcer->setCpuLimitNearlyExceededCallback(kj::mv(cb));
   }
 
-  // Arrange to abort when limits expire.
-  abortWhen(makeLimitsPromise());
+  // Actors and the inspector retain their own limit notifications. For a plain request,
+  // an enforcer that already calls abort() needs no additional task to do the same work.
+  if (actor != kj::none || !limitEnforcer->abortsContextOnLimitsExceeded() || isInspectorEnabled()) {
+    abortWhen(makeLimitsPromise());
+  }
 
   KJ_IF_SOME(a, actor) {
     // Arrange to complain if the input gate is broken, which indicates a critical section failed
