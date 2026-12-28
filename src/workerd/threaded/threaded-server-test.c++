@@ -13285,6 +13285,39 @@ KJ_TEST("ordinary channels drop configuration and keep the exact invocation and 
   KJ_EXPECT(text(field(field(reduced.get(), "rootSelection"), "serviceVersions"), "B") == "v2");
 }
 
+KJ_TEST("an ordinary target belongs to its copy and service pins remain per invocation") {
+  auto describe = [](kj::StringPtr hash, kj::StringPtr version, kj::StringPtr space) {
+    return kj::str(R"({"workerId":"a/w","versionId":"v1","contentHash":")", hash,
+        R"(","definitionHash":"definition","processId":"p","processGeneration":"251",)"
+        R"("treeId":"t","invocationId":"request","requiresChildSequence":true,)"
+        R"("orderSequence":"18446744073709551614","lease":{"expiresAtMonotonicMs":90.450000,)"
+        R"("remainingSubrequests":50},"rootSelection":{"serviceVersions":{"svc":{"versionId":")",
+        version, R"("}},"durableObjectBindings":{"obj":{"namespaceId":")",
+        space, R"("}}},"rootPlan":{"versionFingerprint":"base"}})");
+  };
+  JsonDoc first(describe("abc", "one", "same-space"));
+  JsonDoc second(describe("abc", "two", "same-space"));
+  JsonDoc other(describe("abc", "one", "other-space"));
+  JsonDoc partial(describe("different", "one", "same-space"));
+  capnp::MallocMessageBuilder storage;
+  auto target = ordinaryTarget(storage.getOrphanage(), first.get());
+  KJ_EXPECT(matchesTarget(second.get(), target.getReader()));
+  KJ_EXPECT(!matchesTarget(partial.get(), target.getReader()));
+  KJ_EXPECT(ordinaryRouteKey(first.get()) == ordinaryRouteKey(second.get()));
+  KJ_EXPECT(ordinaryRouteKey(first.get()) != ordinaryRouteKey(other.get()));
+  auto dynamic = ordinaryChannelInput(second.get(), second.original);
+  KJ_EXPECT(!dynamic.contains("same-space") && !dynamic.contains("definition") &&
+      !dynamic.contains("abc") && !dynamic.contains("a/w") && !dynamic.contains("remainingSubrequests"));
+  JsonDoc projected(dynamic);
+  KJ_EXPECT(text(field(field(field(projected.get(), "rootSelection"), "serviceVersions"), "svc"),
+      "versionId") == "two");
+  KJ_EXPECT(text(projected.get(), "processGeneration") == "251");
+  KJ_EXPECT(flag(projected.get(), "requiresChildSequence"));
+  KJ_EXPECT(dynamic.contains("90.450000") && dynamic.contains("18446744073709551614"));
+  JsonDoc fallback(ordinaryChannelInput(partial.get(), partial.original, false));
+  KJ_EXPECT(text(fallback.get(), "contentHash") == "different");
+}
+
 KJ_TEST("a confirmed ordinary copy accepts a reference and fences retired and different versions") {
   LogFlushReviewFixture f("test/resident");
   auto& state = *f.stateStorage;
@@ -14006,7 +14039,7 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
   {
     std::string pad(64 * 1024, 'x');
     // Pad a retained invocation field. Load-only fields are no longer in the queue.
-    auto extra = kj::str(R"("logPadding":")", pad.c_str(), R"(",)");
+    auto extra = kj::str(R"("serviceVersions":{"binding":{"versionId":")", pad.c_str(), R"("}},)");
     LogFlushReviewFixture f("test/descriptor-charge-large", kj::mv(extra));
     auto& state = *f.stateStorage;
     auto& wait = state.io.waitScope;

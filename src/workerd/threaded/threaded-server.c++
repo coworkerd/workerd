@@ -2222,11 +2222,11 @@ struct Reporter final: Worker::ValidationErrorReporter {
 
 struct Slot {
   CompilerArena configArena, flagsArena;
-  // Keep just the binding definitions used after compilation. These three
-  // orphans live in the same arena as the module definition. Environment
-  // values are already installed in the isolate.
+  // These fields belong to the exact copy selected by ordinaryRouteKey().
+  // Like the module definition, charge them once to the compiler arena.
+  // Service version pins, call order and policy inputs never live here.
   struct Bindings {
-    capnp::Orphan<capnp::JsonValue> services, objects, namespaces;
+    capnp::Orphan<capnp::JsonValue> services, objects, namespaces, self, selectedObjects;
   };
   kj::Maybe<Bindings> ordinaryBindings;
   api::MemoryCacheProvider cache;
@@ -3430,6 +3430,31 @@ std::string digest(kj::ArrayPtr<const kj::byte> value) {
   kj::byte result[SHA256_DIGEST_LENGTH];
   SHA256(value.begin(), value.size(), result);
   return kj::encodeHex(result).cStr();
+}
+
+constexpr const char* CHANNEL_TARGET_FIELDS[] = {"workerId", "versionId", "contentHash", "definitionHash"};
+
+capnp::Orphan<Json> ordinaryTarget(capnp::Orphanage arena, Json::Reader descriptor) {
+  auto target = arena.newOrphan<Json>();
+  auto entries = target.get().initObject(std::size(CHANNEL_TARGET_FIELDS));
+  uint index = 0;
+  for (auto name: CHANNEL_TARGET_FIELDS) {
+    auto entry = entries[index++];
+    entry.setName(name);
+    entry.setValue(field(descriptor, name));
+  }
+  return target;
+}
+
+// A caller with a partial or different target must not inherit the loaded
+// copy's fields. In particular contentHash is not itself a key component.
+bool matchesTarget(Json::Reader input, Json::Reader target) {
+  for (auto name: CHANNEL_TARGET_FIELDS) {
+    auto value = field(input, name);
+    auto loaded = field(target, name);
+    if (!value.isString() || !loaded.isString() || value.getString() != loaded.getString()) return false;
+  }
+  return true;
 }
 
 std::string ordinaryRouteKey(Json::Reader descriptor) {
@@ -8118,7 +8143,9 @@ struct ThreadedServer {
             slot->ordinaryBindings.emplace(Slot::Bindings{
               arena.newOrphanCopy(field(plan, "serviceBindings")),
               arena.newOrphanCopy(field(plan, "durableObjects")),
-              arena.newOrphanCopy(field(descriptor, "nativeNamespaces"))});
+              arena.newOrphanCopy(field(descriptor, "nativeNamespaces")),
+              ordinaryTarget(arena, descriptor),
+              arena.newOrphanCopy(field(selection, "durableObjectBindings"))});
           }
           KJ_IF_SOME(refusal, allocation.refusal) {
             kj::throwRecoverableException(refusal.clone());
@@ -9359,26 +9386,42 @@ kj::String withoutOutboundPolicy(kj::StringPtr input) {
 }
 
 // Ordinary callbacks need a parent for nested calls and log attribution.
-// Keep the original bytes for ordering and deadlines. Never keep load-only
-// variables, secrets, policy parameters or the immutable binding plan here.
-kj::String ordinaryChannelInput(Json::Reader input, kj::StringPtr raw) {
+// A socket can issue calls long after fetch() has returned. Retain only the
+// invocation-specific inputs used by those calls. The JS-visible request.cf
+// is built separately from the original descriptor, including the full lease.
+kj::String ordinaryChannelInput(Json::Reader input, kj::StringPtr raw, bool sharedTarget = true) {
   const std::string_view source(raw.begin(), raw.size());
   std::string data = "{";
-  for (auto member: input.getObject()) {
-    auto name = member.getName();
-    if (name != "processId" && name != "processGeneration" && name != "workerId" &&
-        name != "versionId" && name != "definitionHash" && name != "contentHash" &&
-        name != "invocationId" && name != "treeId" && name != "orderSequence" &&
-        name != "requiresChildSequence" && name != "lease" && name != "rootSelection") continue;
+  auto append = [&](kj::StringPtr name, std::string_view value) {
     if (data.size() != 1) data += ',';
     data += '"';
     data.append(name.begin(), name.size());
     data += "\":";
-    if (name == "lease" || name == "orderSequence") {
-      data += threaded::rawField(source, {name.begin(), name.size()});
-    } else {
-      auto value = encode(member.getValue());
-      data.append(value.begin(), value.size());
+    data += value;
+  };
+  for (auto member: input.getObject()) {
+    auto name = member.getName();
+    auto value = member.getValue();
+    if (name == "rootSelection") {
+      auto pins = field(value, "serviceVersions");
+      if (pins.isObject() && pins.getObject().size() != 0) {
+        auto selected = kj::str("{\"serviceVersions\":", encode(pins), "}");
+        append(name, {selected.begin(), selected.size()});
+      }
+    } else if (name == "lease" && !field(value, "expiresAtMonotonicMs").isNull()) {
+      auto deadline = threaded::rawPath(source, {"lease", "expiresAtMonotonicMs"});
+      std::string selected = "{\"expiresAtMonotonicMs\":";
+      selected += deadline;
+      selected += '}';
+      append(name, selected);
+    } else if (name == "orderSequence" || name == "lease") {
+      append(name, threaded::rawField(source, {name.begin(), name.size()}));
+    } else if (name == "processId" || name == "processGeneration" || name == "invocationId" ||
+        name == "treeId" || (name == "requiresChildSequence" && flag(input, name)) ||
+        (!sharedTarget && (name == "workerId" || name == "versionId" ||
+            name == "contentHash" || name == "definitionHash"))) {
+      auto encoded = encode(value);
+      append(name, {encoded.begin(), encoded.size()});
     }
   }
   data += '}';
@@ -9402,6 +9445,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     kj::Own<TrackedMessageBuilder> arena{};
     uint readers = 0;
     bool borrowed = false;
+    bool sharedTarget = false;
 
     Json::Reader get() {
       if (arena.get() == nullptr) {
@@ -9439,6 +9483,14 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       --document.readers;
       releaseIdleInput();
     });
+  }
+  Json::Reader selfTarget() {
+    if (document.sharedTarget) return KJ_ASSERT_NONNULL(slot->ordinaryBindings).self.getReader();
+    return document.get();
+  }
+  Json::Reader selectedObjects() {
+    KJ_IF_SOME(plan, slot->ordinaryBindings) { return plan.selectedObjects.getReader(); }
+    return field(field(document.get(), "rootSelection"), "durableObjectBindings");
   }
   Json::Reader services() {
     KJ_IF_SOME(plan, slot->ordinaryBindings) { return plan.services.getReader(); }
@@ -9506,7 +9558,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       auto name = text(metadata, "binding");
       auto selected = state.durableHome
           ? metadata
-          : field(field(field(document.get(), "rootSelection"), "durableObjectBindings"), name);
+          : field(selectedObjects(), name);
       return {
         text(selected, "namespaceId"), text(metadata, "className"), text(metadata, "database")};
     }
@@ -9552,7 +9604,7 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
         ",\"callerObjectId\":", quoted(callerObject),
         ",\"database\":", quoted(route.database),
         "}");
-    return envelope(parent, "", false, kj::mv(object));
+    return envelope(selfTarget(), "", false, kj::mv(object));
   }
   uint64_t bindingNodeOwner() const {
     if (state.durableHome == 0) return nodeOwner;
@@ -9615,9 +9667,10 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       auto identity = [&] {
         auto scope = source->scopedInput();
         auto parent = source->document.get();
+        auto target = source->selfTarget();
         return kj::str(server.egressToken.c_str(),
-            " {\"workerId\":", encode(field(parent, "workerId")),
-            ",\"versionId\":", encode(field(parent, "versionId")), ",\"invocationId\":",
+            " {\"workerId\":", encode(field(target, "workerId")),
+            ",\"versionId\":", encode(field(target, "versionId")), ",\"invocationId\":",
             hasEvent ? encode(field(parent, "invocationId")) : kj::str("\"\""),
             ",\"actorOwned\":", actorOwned ? "true" : "false", "}");
       }();
@@ -9644,20 +9697,19 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
       auto props = field(field(route, "target"), "props");
       bool assets = flag(props, "assets");
       auto target =
-          assets ? parent : field(field(field(parent, "rootSelection"), "serviceVersions"), name);
+          assets ? selfTarget() : field(field(field(parent, "rootSelection"), "serviceVersions"), name);
       return envelope(target, text(props, "entrypoint"), assets);
     } else if (index < serviceCount + objectCount) {
       auto route = index - serviceCount;
       auto metadata = field(objects().getArray()[route], "metadata");
       auto selected = state.durableHome
           ? metadata
-          : field(field(field(parent, "rootSelection"), "durableObjectBindings"),
-                text(metadata, "binding"));
+          : field(selectedObjects(), text(metadata, "binding"));
       return objectEnvelope(route, text(selected, "objectId"));
     } else {
       auto route = index - serviceCount - objectCount;
       KJ_REQUIRE(route < slot->loopbacks.size(), "invalid loopback channel");
-      return envelope(parent, slot->loopbacks[route].c_str(), false);
+      return envelope(selfTarget(), slot->loopbacks[route].c_str(), false);
     }
   }
   struct Bound final: SubrequestChannel {
@@ -9948,8 +10000,8 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     inFlightLogCharge = queuedLogCharge;
     queuedLogCharge = 0;
     KJ_REQUIRE(now < deadline, "tenant log flush timed out while queued");
-    auto body = kj::str("{\"workerId\":", encode(field(document.get(), "workerId")),
-        ",\"versionId\":", encode(field(document.get(), "versionId")),
+    auto body = kj::str("{\"workerId\":", encode(field(selfTarget(), "workerId")),
+        ",\"versionId\":", encode(field(selfTarget(), "versionId")),
         ",\"invocationId\":", encode(field(document.get(), "invocationId")), ",\"lines\":[",
         kj::strArray(batch, ","), "]}");
     co_await state.io.provider->getTimer().timeoutAt(deadline, postLogBatch(kj::mv(body)));
@@ -10263,8 +10315,11 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     entrypoint.assign(name.begin(), name.size());
   }
   auto channels = [&]() {
-    if (slot->ordinaryBindings != kj::none) {
-      return kj::rc<Channels>(state, server, slot, ordinaryChannelInput(input, raw), nodeOwner);
+    KJ_IF_SOME(plan, slot->ordinaryBindings) {
+      bool shared = matchesTarget(input, plan.self.getReader());
+      auto channels = kj::rc<Channels>(state, server, slot, ordinaryChannelInput(input, raw, shared), nodeOwner);
+      channels->document.sharedTarget = shared;
+      return channels;
     }
     if (outboundEnvironment != kj::none) {
       return kj::rc<Channels>(state, server, slot, withoutOutboundPolicy(raw), nodeOwner);
