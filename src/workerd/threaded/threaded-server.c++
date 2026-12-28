@@ -3555,6 +3555,10 @@ struct ExecutionStart {
   OrdinaryEndpointOwner* ordinary = nullptr;
   std::shared_ptr<void> endpointPin;
   uint64_t residentInstance = 0;
+  // On adoption the original request is gone. Keep the execution floor,
+  // native props, and the portion of the descriptor needed for callbacks.
+  static constexpr uint64_t ORDINARY_EXECUTION_BYTES = 16ull << 10;
+  uint64_t ordinaryBytes = 0;
   uint64_t nodeOwner = 0;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
@@ -10031,6 +10035,7 @@ class TenantTracer final: public BaseTracer {
 struct PreparedInvocation {
   kj::Own<WorkerInterface> entry;
   kj::Own<InvocationState> invocation;
+  size_t releasedInputBytes = 0;
 };
 
 // The node's binding handshake returns a reference to the entrypoint before it
@@ -10254,6 +10259,8 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     return kj::rc<Channels>(state, server, slot, raw, nodeOwner);
   }();
   channels->budgetLifetime = budgetLifetime;
+  const auto retained = channels->document.original.size();
+  const auto released = raw.size() > retained ? raw.size() - retained : 0;
   auto tracer = kj::rc<TenantTracer>(channels.addRef());
   auto identity = kj::str("\"workerId\":", encode(field(input, "workerId")),
       ",\"versionId\":", encode(field(input, "versionId")),
@@ -10281,7 +10288,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
       kj::mv(observer), background, true, kj::mv(tracer), kj::mv(cf), kj::none, kj::none,
       IsDynamicDispatch::NO, kj::none, kj::none, Persistent::NO, kj::none,
       kj::mv(outboundEnvironment));
-  return {kj::mv(entry), kj::mv(invocation)};
+  return {kj::mv(entry), kj::mv(invocation), released};
 }
 
 struct DurableTreeContext {
@@ -11836,7 +11843,8 @@ public:
   using Lease = threaded::rpc::NativeLeaseControl;
   // Positive adoption moves ownership to the event loop. A legacy caller
   // receives the same terminal result on the original call, without a replay.
-  kj::Promise<void> transfer(kj::Promise<void> endpoint) {
+  kj::Promise<void> transfer(kj::Promise<void> endpoint, ResourceBudget& resources,
+      size_t releasedInputBytes) {
     KJ_IF_SOME(lease, work->ordinaryLease) {
       auto owner = std::make_shared<ExecutionAbort>();
       auto offer = lease.adoptWebSocketRequest();
@@ -11855,6 +11863,14 @@ public:
             work->endpointRevocation->whenRevoked(std::move(owner)));
         work->state.tasks.add(finishSocket(kj::mv(task), kj::cp(lease))
             .attach(kj::addRef(*this)));
+        // The record remains charged in full on a rejected or lost receipt.
+        // This is a logical reservation, independent of physical RSS.
+        if (releasedInputBytes != 0) {
+          auto& held = work->start->ordinaryBytes;
+          KJ_ASSERT(held >= releasedInputBytes + ExecutionStart::ORDINARY_EXECUTION_BYTES);
+          held -= releasedInputBytes;
+          resources.change(releasedInputBytes, 0, 0, 0);
+        }
         co_return;
       }
     }
@@ -12009,7 +12025,7 @@ public:
         refuse(Refusal::FENCED);
         co_return;
       }
-      const auto memory = bytes + (16ull << 10);
+      const auto memory = bytes + ExecutionStart::ORDINARY_EXECUTION_BYTES;
       if (server.ordinaryRssRefusal() != nullptr) {
         refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
         co_return;
@@ -12034,11 +12050,11 @@ public:
           refuse(Refusal::FENCED);
           co_return;
         }
-        kj::Function<void()> settle = [owner = owner, &server = server, memory, start = work->start.get()] {
+        kj::Function<void()> settle = [owner = owner, &server = server, start = work->start.get()] {
           auto pin = std::move(start->endpointPin);  // drop outside the mailbox lock
           start->ordinary = nullptr;
           std::lock_guard lock(owner->mailboxMutex);
-          server.resources->change(memory, 0, 0, 0);
+          server.resources->change(std::exchange(start->ordinaryBytes, 0), 0, 0, 0);
           if (pin) ++owner->served;
           else server.settleOrdinaryAttemptLocked(*owner, nowNs());
         };
@@ -12047,6 +12063,7 @@ public:
           co_return;
         }
         server.claimOrdinaryAttemptLocked(*owner);
+        work->start->ordinaryBytes = memory;
         work->start->ordinary = owner;
         work->settle = kj::mv(settle);
       }
@@ -12972,6 +12989,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       headers.get(kj::HttpHeaderId::CONTENT_LENGTH) == kj::none &&
       headers.get(kj::HttpHeaderId::TRANSFER_ENCODING) == kj::none &&
       body.tryGetLength() == uint64_t(0)) {
+    const auto releasedInputBytes = prepared.releasedInputBytes;
     auto retention = kj::addRef(*execution->retention);
     auto invocation = kj::addRef(*prepared.invocation);
     LimitedResponse checked(response, *invocation, execution.get());
@@ -12991,7 +13009,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       if (!checked.transferLocalPair(*execution, std::move(slot))) {
         co_return co_await kj::mv(terminal);
       }
-      co_await retention->transfer(kj::mv(terminal));
+      co_await retention->transfer(kj::mv(terminal), *server.resources, releasedInputBytes);
     }
     co_return;
   }

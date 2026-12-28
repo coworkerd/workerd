@@ -898,26 +898,36 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     auto attempt = std::make_shared<ExecutionAbort>();
     auto work = kj::heap<ExecutionAttemptResources>(state);
     work->start = std::make_shared<ExecutionStart>();
+    auto start = work->start;
+    ResourceBudget resources(128 * ResourceBudget::MiB, 1, 1);
+    const auto base = resources.memoryReserved.load();
+    const auto held = ExecutionStart::ORDINARY_EXECUTION_BYTES + 34000;
+    start->ordinaryBytes = held;
+    KJ_REQUIRE(resources.change(0, held, 0, 0));
     work->ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
     work->endpointRevocation = kj::refcounted<ExecutionRevocation>(session, attempt);
     work->settle = [&] {
+      resources.change(std::exchange(start->ordinaryBytes, 0), 0, 0, 0);
       ++record.releases;
       record.settled.fulfiller->fulfill();
     };
     auto retention = kj::refcounted<ExecutionRetention>(kj::mv(work));
     auto endpoint = kj::newPromiseAndFulfiller<void>();
-    auto transfer = retention->transfer(kj::mv(endpoint.promise));
+    auto transfer = retention->transfer(kj::mv(endpoint.promise), resources, 32768);
     KJ_ASSERT(!transfer.poll(wait) && record.offers == 1 && record.owner != kj::none);
     KJ_EXPECT(record.releases == 0 && record.ends == 0);
+    KJ_EXPECT(resources.memoryReserved.load() == base + held);
     if (scenario == REPLY_LOST) {
       record.receipt.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "receipt lost"));
       KJ_EXPECT_THROW_MESSAGE("receipt lost", transfer.wait(wait));
+      KJ_EXPECT(resources.memoryReserved.load() == base + held);
       retention = nullptr;
       KJ_EXPECT(!endpoint.fulfiller->isWaiting());
     } else {
       if (scenario == CLOSED_BEFORE_REPLY) record.owner = kj::none;
       record.receipt.fulfiller->fulfill();
       timer.timeoutAfter(2 * kj::SECONDS, kj::mv(transfer)).wait(wait);
+      KJ_EXPECT(resources.memoryReserved.load() == base + held - 32768);
       // Drop the original HTTP owner. Only the terminal job now keeps the
       // attempt alive, even if the remote end goes away before our receipt.
       retention = nullptr;
@@ -939,6 +949,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     }
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.settled.promise)).wait(wait);
     KJ_EXPECT(record.releases == 1 && record.offers == 1);
+    KJ_EXPECT(resources.memoryReserved.load() == base);
     KJ_EXPECT(record.ends == (scenario == REPLY_LOST ? 0 : 1));
     KJ_EXPECT(!endpoint.fulfiller->isWaiting());
   }
