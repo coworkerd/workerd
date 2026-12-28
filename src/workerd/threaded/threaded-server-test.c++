@@ -859,6 +859,91 @@ KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket an
   }
 }
 
+KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and session loss") {
+  using Lease = threaded::rpc::NativeLeaseControl;
+  using End = Lease::SocketEnd;
+  struct Record {
+    kj::Maybe<Lease::SocketOwner::Client> owner;
+    kj::PromiseFulfillerPair<void> receipt = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> notification = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> ack = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> settled = kj::newPromiseAndFulfiller<void>();
+    uint offers = 0, ends = 0, releases = 0;
+    End result = End::FAILED;
+  };
+  struct Receiver final: Lease::Server {
+    explicit Receiver(Record& record): record(record) {}
+    kj::Promise<void> adoptWebSocket(AdoptWebSocketContext context) override {
+      ++record.offers;
+      record.owner = context.getParams().getOwner();
+      context.releaseParams();
+      context.getResults().setAccepted(true);
+      co_await kj::mv(record.receipt.promise);
+    }
+    kj::Promise<void> finishWebSocket(FinishWebSocketContext context) override {
+      ++record.ends;
+      record.result = context.getParams().getEnd();
+      record.notification.fulfiller->fulfill();
+      co_await kj::mv(record.ack.promise);
+    }
+    Record& record;
+  };
+  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, NORMAL };
+  for (auto scenario: {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, NORMAL}) {
+    Record record;
+    ThreadState state;
+    auto& wait = state.io.waitScope;
+    auto& timer = state.io.provider->getTimer();
+    auto session = std::make_shared<ExecutionAbort>();
+    auto attempt = std::make_shared<ExecutionAbort>();
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->start = std::make_shared<ExecutionStart>();
+    work->ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
+    work->endpointRevocation = kj::refcounted<ExecutionRevocation>(session, attempt);
+    work->settle = [&] {
+      ++record.releases;
+      record.settled.fulfiller->fulfill();
+    };
+    auto retention = kj::refcounted<ExecutionRetention>(kj::mv(work));
+    auto endpoint = kj::newPromiseAndFulfiller<void>();
+    auto transfer = retention->transfer(kj::mv(endpoint.promise));
+    KJ_ASSERT(!transfer.poll(wait) && record.offers == 1 && record.owner != kj::none);
+    KJ_EXPECT(record.releases == 0 && record.ends == 0);
+    if (scenario == REPLY_LOST) {
+      record.receipt.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "receipt lost"));
+      KJ_EXPECT_THROW_MESSAGE("receipt lost", transfer.wait(wait));
+      retention = nullptr;
+      KJ_EXPECT(!endpoint.fulfiller->isWaiting());
+    } else {
+      if (scenario == CLOSED_BEFORE_REPLY) record.owner = kj::none;
+      record.receipt.fulfiller->fulfill();
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(transfer)).wait(wait);
+      // Drop the original HTTP owner. Only the terminal job now keeps the
+      // attempt alive, even if the remote end goes away before our receipt.
+      retention = nullptr;
+      if (scenario == NORMAL) endpoint.fulfiller->fulfill();
+      if (scenario == SESSION_LOST) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session lost"));
+      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.notification.promise)).wait(wait);
+      KJ_EXPECT(record.ends == 1 && record.releases == 0);
+      KJ_EXPECT(record.result == (scenario == NORMAL ? End::COMPLETED : End::DISCONNECTED));
+      // Race every remaining cancellation source against the terminal receipt.
+      record.owner = kj::none;
+      attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt ended"));
+      session->cancel(KJ_EXCEPTION(DISCONNECTED, "session ended"));
+      KJ_EXPECT(!record.settled.promise.poll(wait));
+      if (scenario == SESSION_LOST) {
+        record.ack.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "terminal reply lost"));
+      } else {
+        record.ack.fulfiller->fulfill();
+      }
+    }
+    timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.settled.promise)).wait(wait);
+    KJ_EXPECT(record.releases == 1 && record.offers == 1);
+    KJ_EXPECT(record.ends == (scenario == REPLY_LOST ? 0 : 1));
+    KJ_EXPECT(!endpoint.fulfiller->isWaiting());
+  }
+}
+
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   class Lease final: public threaded::rpc::NativeLeaseControl::Server {
   public:
