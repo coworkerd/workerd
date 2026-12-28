@@ -1002,8 +1002,10 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       record.receipt.fulfiller->fulfill();
       timer.timeoutAfter(2 * kj::SECONDS, kj::mv(transfer)).wait(wait);
       KJ_EXPECT(resources.memoryReserved.load() == base + held - 32768);
-      // Drop the original HTTP owner. Only the terminal job now keeps the
-      // attempt alive, even if the remote end goes away before our receipt.
+      // An actual RPC export can outlive both the HTTP owner and the terminal
+      // receipt. Other cases must settle without a surviving membrane.
+      kj::Own<DispatchExports> exported;
+      if (scenario == NORMAL) exported = kj::refcounted<DispatchExports>(kj::addRef(*retention));
       retention = nullptr;
       if (scenario != CLOSED_BEFORE_REPLY && scenario != CANCELED_BEFORE_REPLY) {
         KJ_EXPECT(!record.notification.promise.poll(wait));
@@ -1029,6 +1031,10 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
         record.ack.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "terminal reply lost"));
       } else {
         record.ack.fulfiller->fulfill();
+      }
+      if (scenario == NORMAL) {
+        KJ_EXPECT(!record.settled.promise.poll(wait) && record.releases == 0);
+        exported = nullptr;
       }
     }
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.settled.promise)).wait(wait);

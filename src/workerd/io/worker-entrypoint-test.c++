@@ -834,9 +834,29 @@ class DirectWebSocketRequest {
                 const scenario = request.headers.get("X-Test");
                 const [client, server] = Object.values(new WebSocketPair());
                 server.accept({allowHalfOpen: scenario === "async"});
+                let resume;
                 request.signal.addEventListener("abort", () => { globalThis.events += "abort;"; });
                 server.addEventListener("error", () => { globalThis.events += "error;"; });
                 server.addEventListener("message", event => {
+                  if (scenario === "burst") {
+                    globalThis.events += "start:" + server.bufferedAmount + ";";
+                    if (event.data === "first") {
+                      ctx.waitUntil(new Promise(done => { resume = done; })
+                          .then(() => server.send("resumed")));
+                      server.send("first");
+                      const bytes = new Uint8Array([2, 3, 4]);
+                      server.send(bytes.buffer);
+                      bytes.fill(9);
+                      Promise.resolve().then(() => {
+                        server.send("last");
+                        globalThis.events += "queued:" + server.bufferedAmount + ";";
+                      });
+                    } else {
+                      server.send(event.data);
+                      resume();
+                    }
+                    return;
+                  }
                   if (event.data === "abort") {
                     globalThis.events += "message;";
                     ctx.abort(new Error("listener aborted its context"));
@@ -1509,6 +1529,36 @@ KJ_TEST("ordinary WebSocket survives the HTTP entrypoint and drains pending writ
     KJ_EXPECT(test.observer->failureCount == 0);
     KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
   }
+}
+
+KJ_TEST("an ordinary WebSocket drains and restarts its backlog with work spanning two messages") {
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "burst");
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto& wait = test.fixture.getWaitScope();
+  peer->send("first"_kj).wait(wait);
+  test.fixture.pollEventLoop();
+  // The unbuffered pipe blocks the first send. Both later writes must queue in order.
+  KJ_EXPECT(getJsEvents(test.fixture) == "start:0;queued:12;");
+  auto first = peer->receive().wait(wait);
+  KJ_EXPECT(first.get<kj::String>() == "first");
+  auto second = peer->receive().wait(wait);
+  auto& bytes = second.get<kj::Array<kj::byte>>();
+  KJ_EXPECT(bytes.size() == 3 && bytes[0] == 2 && bytes[1] == 3 && bytes[2] == 4);
+  auto last = peer->receive().wait(wait);
+  KJ_EXPECT(last.get<kj::String>() == "last");
+  test.fixture.pollEventLoop();
+
+  peer->send("again"_kj).wait(wait);
+  auto again = peer->receive().wait(wait);
+  KJ_EXPECT(again.get<kj::String>() == "again");
+  auto resumed = peer->receive().wait(wait);
+  KJ_EXPECT(resumed.get<kj::String>() == "resumed");
+  peer->close(1000, "done").wait(wait);
+  auto close = peer->receive().wait(wait);
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(test.settle() == kj::none);
+  KJ_EXPECT(getJsEvents(test.fixture) == "start:0;queued:12;start:0;close:1000;");
 }
 
 KJ_TEST("ordinary WebSocket queues a welcome message and a Close before the 101") {

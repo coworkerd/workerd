@@ -11866,9 +11866,9 @@ struct ExecutionAttemptResources {
   uint64_t sequence = 0;
 };
 
-// Retain the attempt behind the revocable membrane, through all its exports.
-// Imported capabilities do not retain the attempt's own background task set.
-class ExecutionRetention final: public capnp::MembranePolicy, public kj::Refcounted {
+// The last execution user starts the background drain. An accepted socket
+// and any outstanding RPC exports can finish in either order.
+class ExecutionRetention final: public kj::Refcounted {
 public:
   explicit ExecutionRetention(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
     this->work->start->retention = this;
@@ -11887,15 +11887,6 @@ public:
       return kj::mv(settled).attach(kj::mv(work));
     }));
   }
-  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
-    return kj::none;
-  }
-  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
-    return kj::none;
-  }
-  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
-  capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
-
   using Lease = threaded::rpc::NativeLeaseControl;
   // Positive adoption moves ownership to the event loop. A legacy caller
   // receives the same terminal result on the original call, without a replay.
@@ -11931,16 +11922,14 @@ public:
   }
 
 private:
-  class AdoptedSocket final: public kj::Refcounted, public ExecutionAbort::Listener {
+  class AdoptedSocket final: public kj::Refcounted, public ExecutionAbort::Listener,
+                             private kj::TaskSet::ErrorHandler {
   public:
     void start(kj::Own<ExecutionRetention> keep, kj::Promise<void> endpoint) {
       retention = kj::mv(keep);
-      pending = kj::mv(endpoint).then(
-          [this] { complete(Lease::SocketEnd::COMPLETED); },
-          [this](kj::Exception&& error) {
-        complete(error.getType() == kj::Exception::Type::DISCONNECTED
-                ? Lease::SocketEnd::DISCONNECTED : Lease::SocketEnd::FAILED);
-      }).eagerlyEvaluate(nullptr);
+      // Consume the subscription directly. There is no result for a
+      // second observer to keep alive until the connection closes.
+      pending.add(kj::mv(endpoint).then([this] { complete(Lease::SocketEnd::COMPLETED); }));
       retention->work->endpointRevocation->observe(onAttempt, onSession, *this);
       if (released) complete(Lease::SocketEnd::DISCONNECTED);
     }
@@ -11952,6 +11941,10 @@ private:
     void canceled(const kj::Exception&) override { releasedByPeer(); }
 
   private:
+    void taskFailed(kj::Exception&& error) override {
+      complete(error.getType() == kj::Exception::Type::DISCONNECTED
+              ? Lease::SocketEnd::DISCONNECTED : Lease::SocketEnd::FAILED);
+    }
     void complete(Lease::SocketEnd result) {
       if (finished) return;
       finished = true;
@@ -11960,7 +11953,7 @@ private:
       // Never cancel a callback on its own stack. The task set owns this
       // transition through the receipt, even if the peer drops its owner.
       state.tasks.add(kj::evalLater([self = kj::addRef(*this), result]() mutable {
-        self->pending = kj::none;
+        self->pending.clear();
         auto keep = kj::mv(self->retention);
         return keep->finishSocket(result).attach(kj::mv(keep));
       }));
@@ -11968,7 +11961,7 @@ private:
     bool released = false, finished = false;
     kj::Own<ExecutionRetention> retention;
     ExecutionAbort::Link onAttempt, onSession;
-    kj::Maybe<kj::Promise<void>> pending;
+    kj::TaskSet pending{*this};
   };
 
   class SocketOwner final: public Lease::SocketOwner::Server {
@@ -11989,6 +11982,24 @@ private:
   }
 
   kj::Own<ExecutionAttemptResources> work;
+};
+
+// Only live RPC exports need a membrane. A socket that outlives the last
+// export holds the execution directly, without any dispatcher bookkeeping.
+class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted {
+public:
+  explicit DispatchExports(kj::Own<ExecutionRetention> retention): retention(kj::mv(retention)) {}
+  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
+  capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
+
+private:
+  kj::Own<ExecutionRetention> retention;
 };
 
 class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
@@ -12517,7 +12528,8 @@ public:
       budgetAccepted = budgetTicket != 0;
     }
     auto prepared = result.initPrepared();
-    auto retained = capnp::membrane(kj::mv(dispatcher), kj::refcounted<ExecutionRetention>(kj::mv(work)));
+    auto retained = capnp::membrane(kj::mv(dispatcher),
+        kj::refcounted<DispatchExports>(kj::refcounted<ExecutionRetention>(kj::mv(work))));
     dispatcher = capnp::membrane(kj::mv(retained), kj::mv(revocation));
     if (values.get() != nullptr) dispatcher = capnp::membrane(kj::mv(dispatcher), kj::mv(values));
     prepared.setDispatcher(kj::mv(dispatcher));

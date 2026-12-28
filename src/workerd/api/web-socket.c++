@@ -484,6 +484,7 @@ IoOwn<LegacyWebSocketAdapter::Native> LegacyWebSocketAdapter::initNative(IoConte
     kj::Array<kj::String> tags,
     bool closedOutgoingConn) {
   auto nativeObj = kj::heap<Native>();
+  nativeObj->autoResponse = kj::heap<AutoResponse>();
   nativeObj->state.init<Accepted>(
       Accepted::Hibernatable{.ws = kj::mv(ws), .tags = kj::mv(tags)}, *nativeObj, ioContext);
   // We might have called `close()` when this WebSocket was previously active.
@@ -510,11 +511,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(jsg::Lock& js,
           kj::mv(ws),
           kj::mv(KJ_REQUIRE_NONNULL(package.maybeTags)),
           package.closedOutgoingConnection)),
-      outgoingMemory(getOutgoingMemoryTarget(js)),
-      outgoingMessages(ioContext.createObject<OutgoingMessagesMap>()),
-      autoResponseStatus(ioContext.createObject<AutoResponse>()) {
-  autoResponseStatus->isClosed = farNative->closedOutgoing;
-}
+      outgoingMemory(getOutgoingMemoryTarget(js)) {}
 
 // This constructor is used when reinstantiating a websocket that had been hibernating, which is
 // why we can go straight to the Accepted state. However, note that we are actually in the
@@ -528,9 +525,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(
                                                                         : BinaryType::ARRAYBUFFER),
       allowHalfOpen(!FeatureFlags::get(js).getWebSocketAutoReplyToClose()),
       farNative(nullptr),
-      outgoingMemory(getOutgoingMemoryTarget(js)),
-      outgoingMessages(IoContext::current().createObject<OutgoingMessagesMap>()),
-      autoResponseStatus(IoContext::current().createObject<AutoResponse>()) {
+      outgoingMemory(getOutgoingMemoryTarget(js)) {
   auto nativeObj = kj::heap<Native>();
   nativeObj->state.init<AwaitingAcceptanceOrCoupling>(kj::mv(native));
   farNative = IoContext::current().addObject(kj::mv(nativeObj));
@@ -543,9 +538,7 @@ LegacyWebSocketAdapter::LegacyWebSocketAdapter(jsg::Lock& js, WebSocket& shell, 
                                                                         : BinaryType::ARRAYBUFFER),
       allowHalfOpen(!FeatureFlags::get(js).getWebSocketAutoReplyToClose()),
       farNative(nullptr),
-      outgoingMemory(getOutgoingMemoryTarget(js)),
-      outgoingMessages(IoContext::current().createObject<OutgoingMessagesMap>()),
-      autoResponseStatus(IoContext::current().createObject<AutoResponse>()) {
+      outgoingMemory(getOutgoingMemoryTarget(js)) {
   auto nativeObj = kj::heap<Native>();
   nativeObj->state.init<AwaitingConnection>();
   farNative = IoContext::current().addObject(kj::mv(nativeObj));
@@ -870,7 +863,7 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
       native.state.init<Released>();
       auto terminal = endpoint.runDirect(context, remote, incomingMessageLimit(js), kj::mv(peerRef))
                           .attach(kj::mv(pending));
-      if (endpoint.outgoingMessages->size() != 0) endpoint.ensurePumping(js);
+      endpoint.startQueuedPump(js);
       return DeferredProxy<void>{kj::READY_NOW, kj::mv(terminal)};
     }
     // The peer wasn't accepted at the point of return, or the response requires a proxy.
@@ -1130,7 +1123,7 @@ void LegacyWebSocketAdapter::bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> 
   accepted.ws.bind(kj::mv(socket));
   accepted.whenAbortedTask = accepted.createAbortTask(native, IoContext::current());
   startReadLoop(js, kj::none);
-  if (outgoingMessages->size() != 0) ensurePumping(js);
+  startQueuedPump(js);
 }
 
 LegacyWebSocketAdapter::Accepted::Accepted(
@@ -1410,11 +1403,8 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
     KJ_UNREACHABLE;
   }();
 
-  outgoingMessages->insert(GatedMessage{
-    kj::mv(maybeOutputLock), kj::mv(msg), getPendingAutoResponseCount(), kj::mv(memory)});
-  native.bufferedAmount += payloadBytes;
-
-  ensurePumping(js);
+  sendOrQueue(js, GatedMessage{kj::mv(maybeOutputLock), kj::mv(msg), 0, kj::mv(memory)},
+      payloadBytes);
 }
 
 void LegacyWebSocketAdapter::close(
@@ -1485,18 +1475,12 @@ void LegacyWebSocketAdapter::close(
   assertNoError(js);
   requireHibernatableMutationAllowed();
 
-  outgoingMessages->insert(GatedMessage{IoContext::current().waitForOutputLocksIfNecessary(),
+  sendOrQueue(js, GatedMessage{IoContext::current().waitForOutputLocksIfNecessary(),
     kj::WebSocket::Close{
       // Code 1005 actually translates to sending a close message with no body on the wire.
       static_cast<uint16_t>(code.orDefault(1005)),
       kj::mv(reason).orDefault(jsg::USVString(kj::str())),
-    },
-    getPendingAutoResponseCount()});
-
-  native.closedOutgoing = true;
-  closedOutgoingForHib = true;
-  autoResponseStatus->isClosed = true;
-  ensurePumping(js);
+    }});
 }
 
 int LegacyWebSocketAdapter::getReadyState() {
@@ -1620,8 +1604,10 @@ void LegacyWebSocketAdapter::setAutoResponseStatus(
   autoResponseTimestamp = time;
   // If the IoContext that owned the auto-response state is gone, the pump that would have waited
   // for `autoResponsePromise` went with it.
-  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
-    status.ongoingAutoResponse = kj::mv(autoResponsePromise);
+  KJ_IF_SOME(native, farNative.tryGetWithoutCurrentContext()) {
+    if (native.autoResponse.get() != nullptr) {
+      native.autoResponse->ongoingAutoResponse = kj::mv(autoResponsePromise);
+    }
   }
 }
 
@@ -1634,121 +1620,175 @@ void LegacyWebSocketAdapter::dispatchOpen(jsg::Lock& js) {
   dispatchWithFailFast(js, shell, js.alloc<Event>(kOpenEvent, Event::Init{}, Trusted::YES));
 }
 
-void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
+kj::Maybe<LegacyWebSocketAdapter::GatedMessage> LegacyWebSocketAdapter::Native::takeNext() {
+  if (backlog.get() == nullptr || backlog->size() == 0) return kj::none;
+  return backlog->release(*backlog->ordered().begin());
+}
+
+void LegacyWebSocketAdapter::sendOrQueue(
+    jsg::Lock& js, GatedMessage message, size_t payloadBytes) {
   auto& native = *farNative;
-  if (!native.isPumping) {
-    auto& context = IoContext::current();
-    auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
-    // Preserve the regular FIFO, its output gates and external-memory charges before the
-    // second end is bound. Binding the transport restarts the pump.
-    if (accepted.ws.pending()) return;
-    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion;
-    if (accepted.isHibernatable()) {
-      auto completion = kj::newPromiseAndFulfiller<void>();
-      autoResponseStatus->maybePumpCompletion =
-          completion.promise.catch_([](kj::Exception&&) {}).fork();
-      pumpCompletion = kj::mv(completion.fulfiller);
-    }
-    auto promise = kj::evalNow([&, pumpCompletion = kj::mv(pumpCompletion)]() mutable {
-      return accepted.wrapIo([&](kj::Rc<kj::WebSocket> socket) {
-        return pump(context, *outgoingMessages, kj::mv(socket), native, *autoResponseStatus,
-            observer, kj::mv(pumpCompletion));
-      });
+  auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+  const bool close = message.message.is<kj::WebSocket::Close>();
+  const bool mustQueue = native.isPumping || accepted.ws.pending();
+
+  // Count auto-pongs at enqueue time so they cannot overtake a regular message.
+  if (auto* status = native.autoResponse.get()) {
+    message.pendingAutoResponses = status->pendingAutoResponseDeque.size() - status->queuedAutoResponses;
+    status->queuedAutoResponses = status->pendingAutoResponseDeque.size();
+  }
+  if (mustQueue) {
+    if (native.backlog.get() == nullptr) native.backlog = kj::heap<OutgoingMessagesMap>();
+    native.backlog->insert(kj::mv(message));
+  }
+  if (close) {
+    native.closedOutgoing = true;
+    closedOutgoingForHib = true;
+  } else {
+    native.bufferedAmount += payloadBytes;
+  }
+  if (!mustQueue) startPump(js, kj::mv(message));
+}
+
+void LegacyWebSocketAdapter::startQueuedPump(jsg::Lock& js) {
+  KJ_IF_SOME(first, farNative->takeNext()) {
+    startPump(js, kj::mv(first));
+  }
+}
+
+void LegacyWebSocketAdapter::startPump(jsg::Lock& js, GatedMessage first) {
+  auto& native = *farNative;
+  auto& context = IoContext::current();
+  auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+  KJ_ASSERT(!native.isPumping && !accepted.ws.pending());
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion;
+  if (accepted.isHibernatable()) {
+    auto completion = kj::newPromiseAndFulfiller<void>();
+    native.autoResponse->maybePumpCompletion =
+        completion.promise.catch_([](kj::Exception&&) {}).fork();
+    pumpCompletion = kj::mv(completion.fulfiller);
+  }
+  auto promise = kj::evalNow([&, pumpCompletion = kj::mv(pumpCompletion)]() mutable {
+    return accepted.wrapIo([&](kj::Rc<kj::WebSocket> socket) {
+      return pump(context, kj::mv(first), kj::mv(socket), native, observer, kj::mv(pumpCompletion));
     });
-    if (accepted.direct) {
-      // The direct session must fail even if the read never completes. Run this *outside*
-      // wrapIo() so that canceling a pending read cannot cancel the write's own continuation.
-      promise = promise.catch_([&native](kj::Exception&& error) -> kj::Promise<void> {
-        KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
-          if (live.closeWritten.get() != nullptr) {
-            if (live.closeWritten->isWaiting()) live.closeWritten->reject(error.clone());
-          } else {
-            auto socket = live.ws.addRef();
-            KJ_IF_SOME(events, kj::dynamicDowncastIfAvailable<WebSocketEvents>(*socket)) {
-              // No receive() to cancel on a subscribed transport.
-              events.abort();
-            } else {
-              live.cancelIo(error);
-            }
-          }
-        }
-        return kj::mv(error);
-      });
-    }
-
-    // TODO(cleanup): We use awaitIoLegacy() here because we don't want this to count as a pending
-    //   event if this is a WebSocketPair with the other end being handled in the same isolate.
-    //   In that case, the pump can hang if accept() is never called on the other end. Ideally,
-    //   this scenario would be handled in-isolate using jsg::Promise, but that would take some
-    //   refactoring.
-    //
-    // Note: `this` is transitively owned by `thisHandle`.
-    // TODO(soon): Use a direct strong or weak ref to `this` instead.
-    context.awaitIoLegacy(js, kj::mv(promise))
-        .then(js,
-            [this, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](jsg::Lock& js) {
-      auto& native = *farNative;
-      if (native.outgoingAborted) {
-        if (awaitingHibernatableRelease()) {
-          // We have a hibernatable websocket -- we don't want to dispatch a regular error event.
-          tryReleaseNative(js);
+  });
+  if (accepted.direct) {
+    // The direct session must fail even if the read never completes. Run this *outside*
+    // wrapIo() so that canceling a pending read cannot cancel the write's own continuation.
+    promise = promise.catch_([&native](kj::Exception&& error) -> kj::Promise<void> {
+      KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
+        if (live.closeWritten.get() != nullptr) {
+          if (live.closeWritten->isWaiting()) live.closeWritten->reject(error.clone());
         } else {
-          // Apparently, the peer stopped accepting messages (probably, disconnected entirely), but
-          // this didn't cause our writes to fail, maybe due to timing. Let's set the error now.
-          reportError(js, KJ_EXCEPTION(DISCONNECTED, "WebSocket peer disconnected"));
-        }
-      } else if (native.closedIncoming && native.closedOutgoing) {
-        if (awaitingHibernatableRelease()) {
-          // TODO(someday): These async races can be pretty complicated, and while it's good to have
-          // tests to make sure we're not broken, it would be nice to refactor this code eventually.
-
-          // Hibernatable WebSockets had a subtle race condition where one pump() promise would
-          // start right after a previous pump() completed, but before this continuation ran.
-          //
-          // This race prevented close messages from being sent from inside the webSocketClose()
-          // handler because prior to the CLOSE getting sent in the second pump(), the promise
-          // continuation following the first pump() would transition us from Accepted to Released,
-          // triggering the canceler and cancelling the outgoing CLOSE of the second pump() promise.
-          //
-          // For a more detailed explanation, see https://github.com/cloudflare/workerd/pull/1535.
-          tryReleaseNative(js);
-        } else KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
-          // A prior send can resolve in JS just after a direct socket has started a new
-          // write for its close reply. The second pump must finish before releasing it.
-          if (active.direct) {
-            tryReleaseNative(js);
+          auto socket = live.ws.addRef();
+          KJ_IF_SOME(events, kj::dynamicDowncastIfAvailable<WebSocketEvents>(*socket)) {
+            // No receive() to cancel on a subscribed transport.
+            events.abort();
           } else {
-            native.state.init<Released>();
+            live.cancelIo(error);
           }
-        } else if (native.state.is<Released>()) {
-          // While we were awaiting the jsg::Promise, someone else released our state. That's fine.
-        } else {
-          KJ_FAIL_ASSERT("Unexpected native web socket state", native.state);
         }
       }
-    },
-            // Note: `this` is transitively owned by `thisHandle`.
-            // TODO(soon): Use a direct strong or weak ref to `this` instead.
-            [this, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](
-                jsg::Lock& js, jsg::Value&& exception) mutable {
+      return kj::mv(error);
+    });
+
+    if (context.tryGetAsyncTracker() == kj::none && !context.isInspectorEnabled()) {
+      // send() returns void. A successful write on a live direct socket has no JS consumer.
+      // Keep the same metered turn and async context, but only create JS continuations when
+      // closing or reporting an error. Instrumented requests retain the full promise chain.
+      context.onWriteComplete(js, kj::mv(promise),
+          [this, owner = jsg::Ref<WebSocket>(kj::addRef(shell))](
+              Worker::Lock& lock, kj::Maybe<kj::Exception>&& error) {
+        auto& native = *farNative;
+        if (error == kj::none && !native.outgoingAborted &&
+            !(native.closedIncoming && native.closedOutgoing)) return;
+        jsg::Lock& js = lock;
+        // Convert failures in a microtask, then run the existing close/error continuation.
+        finishPump(js, js.resolvedPromise(kj::mv(error)).then(js,
+            [](jsg::Lock& js, kj::Maybe<kj::Exception>&& failure) {
+          KJ_IF_SOME(e, failure) {
+            js.throwException(kj::mv(e));
+          }
+        }));
+      });
+      return;
+    }
+  }
+
+  // TODO(cleanup): We use awaitIoLegacy() here because we don't want this to count as a pending
+  //   event if this is a WebSocketPair with the other end being handled in the same isolate.
+  //   In that case, the pump can hang if accept() is never called on the other end. Ideally,
+  //   this scenario would be handled in-isolate using jsg::Promise, but that would take some
+  //   refactoring.
+  finishPump(js, context.awaitIoLegacy(js, kj::mv(promise)));
+}
+
+void LegacyWebSocketAdapter::finishPump(jsg::Lock& js, jsg::Promise<void> result) {
+  // The JS shell owns this adapter through either continuation.
+  result.then(js,
+          [this, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](jsg::Lock& js) {
+    auto& native = *farNative;
+    if (native.outgoingAborted) {
       if (awaitingHibernatableRelease()) {
         // We have a hibernatable websocket -- we don't want to dispatch a regular error event.
         tryReleaseNative(js);
       } else {
-        reportError(js, jsg::JsValue(exception.getHandle(js)).addRef(js));
+        // Apparently, the peer stopped accepting messages (probably, disconnected entirely), but
+        // this didn't cause our writes to fail, maybe due to timing. Let's set the error now.
+        reportError(js, KJ_EXCEPTION(DISCONNECTED, "WebSocket peer disconnected"));
       }
-    });
-  }
+    } else if (native.closedIncoming && native.closedOutgoing) {
+      if (awaitingHibernatableRelease()) {
+        // TODO(someday): These async races can be pretty complicated, and while it's good to have
+        // tests to make sure we're not broken, it would be nice to refactor this code eventually.
+
+        // Hibernatable WebSockets had a subtle race condition where one pump() promise would
+        // start right after a previous pump() completed, but before this continuation ran.
+        //
+        // This race prevented close messages from being sent from inside the webSocketClose()
+        // handler because prior to the CLOSE getting sent in the second pump(), the promise
+        // continuation following the first pump() would transition us from Accepted to Released,
+        // triggering the canceler and cancelling the outgoing CLOSE of the second pump() promise.
+        //
+        // For a more detailed explanation, see https://github.com/cloudflare/workerd/pull/1535.
+        tryReleaseNative(js);
+      } else KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
+        // A prior send can resolve in JS just after a direct socket has started a new
+        // write for its close reply. The second pump must finish before releasing it.
+        if (active.direct) {
+          tryReleaseNative(js);
+        } else {
+          native.state.init<Released>();
+        }
+      } else if (native.state.is<Released>()) {
+        // While we were awaiting the jsg::Promise, someone else released our state. That's fine.
+      } else {
+        KJ_FAIL_ASSERT("Unexpected native web socket state", native.state);
+      }
+    }
+  },
+          // Note: `this` is transitively owned by `thisHandle`.
+          // TODO(soon): Use a direct strong or weak ref to `this` instead.
+          [this, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](
+              jsg::Lock& js, jsg::Value&& exception) mutable {
+    if (awaitingHibernatableRelease()) {
+      // We have a hibernatable websocket -- we don't want to dispatch a regular error event.
+      tryReleaseNative(js);
+    } else {
+      reportError(js, jsg::JsValue(exception.getHandle(js)).addRef(js));
+    }
+  });
 }
 
 kj::Promise<void> LegacyWebSocketAdapter::sendAutoResponse(
     kj::String message, kj::WeakRc<kj::WebSocket> ws, kj::Promise<void> writeBarrier) {
-  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
-    if (status.isClosed) {
+  KJ_IF_SOME(native, farNative.tryGetWithoutCurrentContext()) {
+    if (native.closedOutgoing) {
       return kj::READY_NOW;
-    } else if (status.isPumping) {
+    } else if (native.isPumping) {
       auto completion = kj::newPromiseAndFulfiller<void>();
-      status.pendingAutoResponseDeque.push(
+      native.autoResponse->pendingAutoResponseDeque.push(
           AutoResponse::Pending{kj::mv(message), kj::mv(completion.fulfiller)});
       return kj::mv(completion.promise);
     }
@@ -1793,34 +1833,25 @@ size_t countBytesFromMessage(const kj::WebSocket::Message& message) {
 }  // namespace
 
 kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
-    OutgoingMessagesMap& outgoingMessages,
+    GatedMessage first,
     kj::Rc<kj::WebSocket> ws,
     Native& native,
-    AutoResponse& autoResponse,
     kj::Maybe<kj::Own<WebSocketObserver>>& observer,
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion) {
   KJ_ASSERT(!native.isPumping);
   native.isPumping = true;
-  autoResponse.isPumping = true;
+  auto* autoResponse = native.autoResponse.get();
   bool completed = false;
   KJ_DEFER({
-    // We use a KJ_DEFER to set native.isPumping = false to ensure that it happens -- we had a bug
-    // in the past where this was handled by the caller of WebSocket::pump() and it allowed for
-    // messages to get stuck in `outgoingMessages` until the pump task was restarted.
+    // Clear both together, including on cancellation. A new send after this point starts its
+    // own pump and no drained table capacity stays attached to an idle socket.
     native.isPumping = false;
-
-    // Either we were already through all our outgoing messages or we experienced failure/
-    // cancellation and cannot send these anyway. Replace the table rather than clearing it, which
-    // would keep its storage: after a burst, that storage could be large, and it is no longer
-    // charged once its messages are gone (see chargeOutgoing()).
-    outgoingMessages = OutgoingMessagesMap();
-
-    autoResponse.isPumping = false;
+    native.backlog = nullptr;
 
     // Preserve the existing behavior of silently dropping queued auto-responses when the pump
     // exits before sending them.
-    while (!autoResponse.pendingAutoResponseDeque.empty()) {
-      auto pending = KJ_ASSERT_NONNULL(autoResponse.pendingAutoResponseDeque.pop());
+    while (autoResponse != nullptr && !autoResponse->pendingAutoResponseDeque.empty()) {
+      auto pending = KJ_ASSERT_NONNULL(autoResponse->pendingAutoResponseDeque.pop());
       pending.fulfiller->fulfill();
     }
 
@@ -1835,20 +1866,23 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
     if (pumpCompletion != kj::none) {
       auto completion = kj::mv(KJ_ASSERT_NONNULL(pumpCompletion));
       completion->fulfill();
-      autoResponse.maybePumpCompletion = kj::none;
+      autoResponse->maybePumpCompletion = kj::none;
     }
   });
 
   // If we have a ongoingAutoResponse, we must co_await it here because there's a ws.send()
   // in progress. Otherwise there can occur ws.send() race problems.
-  KJ_IF_SOME(promise, autoResponse.ongoingAutoResponse) {
-    co_await promise;
-    autoResponse.ongoingAutoResponse = kj::none;
+  if (autoResponse != nullptr) {
+    KJ_IF_SOME(promise, autoResponse->ongoingAutoResponse) {
+      co_await promise;
+      autoResponse->ongoingAutoResponse = kj::none;
+    }
   }
 
+  kj::Maybe<GatedMessage> next = kj::mv(first);
   do {
-    while (outgoingMessages.size() > 0) {
-      GatedMessage gatedMessage = outgoingMessages.release(*outgoingMessages.ordered().begin());
+    while (next != kj::none) {
+      auto gatedMessage = kj::mv(KJ_ASSERT_NONNULL(next));
       KJ_IF_SOME(promise, gatedMessage.outputLock) {
         co_await promise;
       }
@@ -1863,10 +1897,10 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
       auto size = countBytesFromMessage(gatedMessage.message);
 
       while (gatedMessage.pendingAutoResponses > 0) {
-        auto pending = KJ_ASSERT_NONNULL(autoResponse.pendingAutoResponseDeque.pop());
+        auto pending = KJ_ASSERT_NONNULL(autoResponse->pendingAutoResponseDeque.pop());
         KJ_DEFER(pending.fulfiller->fulfill());
         gatedMessage.pendingAutoResponses--;
-        autoResponse.queuedAutoResponses--;
+        autoResponse->queuedAutoResponses--;
         co_await ws->send(pending.message);
       }
 
@@ -1884,7 +1918,6 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
         KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
           co_await ws->close(close.code, close.reason);
           native.closeHandshake.sent = true;
-          autoResponse.isClosed = true;
           break;
         }
       }
@@ -1896,20 +1929,21 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(IoContext& context,
       KJ_IF_SOME(a, context.getActor()) {
         a.getMetrics().sentWebSocketMessage(size);
       }
+      next = native.takeNext();
     }
 
     // If there are any auto-responses left to process, we should do it now.
     // We should also check if the last sent message was a close. Shouldn't happen.
-    while (!autoResponse.pendingAutoResponseDeque.empty() && !autoResponse.isClosed) {
-      auto pending = KJ_ASSERT_NONNULL(autoResponse.pendingAutoResponseDeque.pop());
+    while (autoResponse != nullptr && !autoResponse->pendingAutoResponseDeque.empty() &&
+        !native.closedOutgoing) {
+      auto pending = KJ_ASSERT_NONNULL(autoResponse->pendingAutoResponseDeque.pop());
       KJ_DEFER(pending.fulfiller->fulfill());
       co_await ws->send(pending.message);
     }
 
-    // While we were `co_await`ing the auto-response send, more messages could have been queued
-    // into `outgoingMessages`. If so we'll need to start over, otherwise these messages would be
-    // discarded in our KJ_DEFER block!
-  } while (outgoingMessages.size() > 0);
+    // A regular message may have arrived while waiting for an auto-response write.
+    next = native.takeNext();
+  } while (next != kj::none);
 
   completed = true;
 }
@@ -1920,13 +1954,6 @@ kj::Maybe<jsg::ExternalMemoryAdjustment> LegacyWebSocketAdapter::chargeOutgoing(
     return target->getAdjustment(payloadBytes + sizeof(GatedMessage));
   }
   return kj::none;
-}
-
-size_t LegacyWebSocketAdapter::getPendingAutoResponseCount() {
-  auto& status = *autoResponseStatus;
-  auto count = status.pendingAutoResponseDeque.size() - status.queuedAutoResponses;
-  status.queuedAutoResponses = status.pendingAutoResponseDeque.size();
-  return count;
 }
 
 void LegacyWebSocketAdapter::tryReleaseNative(jsg::Lock& js) {
@@ -2031,15 +2058,8 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
               // when the close event fires. Skip if a close frame was already sent (e.g. the
               // application called close() before the server sent its Close), or if the outgoing
               // side is otherwise unusable.
-              outgoingMessages->insert(
-                  GatedMessage{IoContext::current().waitForOutputLocksIfNecessary(),
-                    kj::WebSocket::Close{close.code, kj::str(close.reason)},
-                    getPendingAutoResponseCount()});
-
-              native.closedOutgoing = true;
-              closedOutgoingForHib = true;
-              autoResponseStatus->isClosed = true;
-              ensurePumping(js);
+              sendOrQueue(js, GatedMessage{IoContext::current().waitForOutputLocksIfNecessary(),
+                  kj::WebSocket::Close{close.code, kj::str(close.reason)}});
             }
             dispatchReportOnly(
                 js, shell, js.alloc<CloseEvent>(close.code, kj::mv(close.reason), true));
@@ -2201,6 +2221,7 @@ kj::Rc<kj::WebSocket> LegacyWebSocketAdapter::acceptWithTransport(
   KJ_IF_SOME(hibernatable, farNative->state.tryGet<AwaitingAcceptanceOrCoupling>()) {
     // We can only request hibernation if we have not called accept.
     KJ_REQUIRE(hibernatable.ws.get() != nullptr, "Hibernation requires a Durable Object");
+    farNative->autoResponse = kj::heap<AutoResponse>();
     auto transport = kj::mv(hibernatable.ws);
     KJ_IF_SOME(wrap, wrapTransport) {
       transport = wrap(kj::mv(transport));
@@ -2271,8 +2292,10 @@ WebSocket::HibernationPackage LegacyWebSocketAdapter::buildPackageForHibernation
   // Called without a current IoContext. If the one that owned the auto-response state is gone,
   // its pump went with it, so there is nothing to wait for.
   kj::Maybe<kj::ForkedPromise<void>> maybePumpCompletion;
-  KJ_IF_SOME(status, autoResponseStatus.tryGetWithoutCurrentContext()) {
-    maybePumpCompletion = kj::mv(status.maybePumpCompletion);
+  KJ_IF_SOME(native, farNative.tryGetWithoutCurrentContext()) {
+    if (native.autoResponse.get() != nullptr) {
+      maybePumpCompletion = kj::mv(native.autoResponse->maybePumpCompletion);
+    }
   }
   return WebSocket::HibernationPackage{
     .url = kj::mv(url),
@@ -2403,8 +2426,6 @@ void LegacyWebSocketAdapter::visitForMemoryInfo(jsg::MemoryTracker& tracker) con
   }
   tracker.trackFieldWithSize("IoOwn<Native>", sizeof(IoOwn<Native>));
   tracker.trackField("error", error);
-  tracker.trackFieldWithSize("IoOwn<OutgoingMessagesMap>", sizeof(IoOwn<OutgoingMessagesMap>));
-  tracker.trackFieldWithSize("IoOwn<AutoResponse>", sizeof(IoOwn<AutoResponse>));
 }
 
 }  // namespace workerd::api

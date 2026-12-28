@@ -243,7 +243,6 @@ IoContext::IoContext(ThreadContext& thread,
       id(nextId()),
       threadId(getThreadId()),
       deleteQueue(kj::arc<DeleteQueue>()),
-      timeoutManager(kj::heap<TimeoutManagerImpl>()),
       waitUntilTasks(*this),
       tasks(*this),
       deleteQueueSignalTask(startDeleteQueueSignalTask(this)) {
@@ -519,7 +518,7 @@ kj::Maybe<kj::Exception> IoContext::cancelPendingWork(
   while (!canceler.isEmpty()) {
     runStep([&]() { canceler.cancel(makeReason()); });
   }
-  runStep([&]() { timeoutManager->cancelAll(); });
+  if (timeoutManager.get() != nullptr) runStep([&]() { timeoutManager->cancelAll(); });
   if (clearTasks) {
     runStep([&]() { tasks.clear(); });
   }
@@ -1365,7 +1364,9 @@ void IoContext::TimeoutManagerImpl::removeTimeout(
 
 InputGate::Lock IoContext::finishCriticalSection(InputGate::CriticalSection& section) {
   auto inputLock = section.succeeded();
-  timeoutManager->adoptTimersFromCompletedSection(*this, section);
+  if (timeoutManager.get() != nullptr) {
+    timeoutManager->adoptTimersFromCompletedSection(*this, section);
+  }
   return inputLock;
 }
 
@@ -1394,15 +1395,18 @@ TimeoutId IoContext::setTimeoutImpl(TimeoutId::Generator& generator,
                                                       : static_cast<int64_t>(msDelay);
   auto params = TimeoutManager::TimeoutParameters(repeat, delay, kj::mv(function));
   params.asyncTraceName = asyncTraceName.orDefault(repeat ? "setInterval"_kj : "setTimeout"_kj);
+  // Most fetch and socket invocations don't schedule timers. Create the manager on the
+  // first registration and keep its identity stable for callbacks and cancellation.
+  if (timeoutManager.get() == nullptr) timeoutManager = kj::heap<TimeoutManagerImpl>();
   return timeoutManager->setTimeout(*this, generator, kj::mv(params));
 }
 
 void IoContext::clearTimeoutImpl(TimeoutId id) {
-  timeoutManager->clearTimeout(*this, id);
+  if (timeoutManager.get() != nullptr) timeoutManager->clearTimeout(*this, id);
 }
 
 size_t IoContext::getTimeoutCount() {
-  return timeoutManager->getTimeoutCount();
+  return timeoutManager.get() == nullptr ? 0 : timeoutManager->getTimeoutCount();
 }
 
 kj::Date IoContext::now(IncomingRequest& incomingRequest) {
@@ -1416,6 +1420,7 @@ kj::Date IoContext::now(IncomingRequest& incomingRequest) {
 
   // Only timers on the active input-gate scope clamp observable time. Returning to a parent
   // scope must not rewind a clock that advanced inside a critical section.
+  if (timeoutManager.get() == nullptr) return observeTime(incomingRequest.now());
   return observeTime(incomingRequest.now(timeoutManager->getClockClamp(*this)));
 }
 
