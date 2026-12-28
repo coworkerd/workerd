@@ -171,6 +171,7 @@ wd_cc_library(
         ":observer",
         ":release-version",
         ":socket-tunnel",
+        ":web-socket-events",
         ":trace",
         ":tracked-wasm-instance",
         ":wasm-instantiate-shim",
@@ -562,6 +563,13 @@ wd_cc_library(
         "//src/workerd/util:strong-bool",
         "@capnp-cpp//src/kj/compat:kj-http",
     ],
+)
+
+wd_cc_library(
+    name = "web-socket-events",
+    hdrs = ["web-socket-events.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@capnp-cpp//src/kj/compat:kj-http"],
 )
 
 wd_cc_library(

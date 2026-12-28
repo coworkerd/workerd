@@ -12873,7 +12873,10 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   descriptor = nullptr;
   watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
   if (execution) execution->begin();
-  if (execution && execution->bulk && execution->ordinary && execution->retention &&
+  // Standalone callers without a lease drain all background work before
+  // returning the original HTTP call. Keep that ordering intact.
+  if (prepared.invocation->measurement.requestLeaseEnded != kj::none &&
+      execution && execution->bulk && execution->ordinary && execution->retention &&
       method == kj::HttpMethod::GET && headers.isWebSocket() &&
       headers.get(kj::HttpHeaderId::CONTENT_LENGTH) == kj::none &&
       headers.get(kj::HttpHeaderId::TRANSFER_ENCODING) == kj::none &&

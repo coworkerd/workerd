@@ -722,6 +722,85 @@ KJ_TEST("native WebSocket rendezvous preserves ordering, backpressure and cancel
   KJ_EXPECT_THROW_MESSAGE("disconnected", write.wait(ws));
 }
 
+KJ_TEST("an ordinary WebSocket subscribes once and schedules only complete messages") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  coworkerd::native::SocketInbox inbox;
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  uint calls = 0;
+  auto early = inbox.deliver(kj::str("first"));
+  KJ_EXPECT(!early.poll(ws));
+  auto terminal = inbox.subscribe(5, [&](Message message) -> kj::Promise<bool> {
+    if (++calls == 1) {
+      KJ_EXPECT(message.get<kj::String>() == "first");
+      return kj::mv(gate.promise);
+    }
+    KJ_EXPECT(calls == 2);
+    KJ_EXPECT(message.get<kj::WebSocket::Close>().code == 1000);
+    return false;
+  });
+  KJ_EXPECT(calls == 0);
+  early.wait(ws);
+  KJ_EXPECT(!terminal.poll(ws));
+  KJ_EXPECT(calls == 1);
+  auto close = inbox.deliver(kj::WebSocket::Close{1000, kj::str("ok")});
+  KJ_EXPECT(!close.poll(ws));
+  KJ_EXPECT(calls == 1);
+  gate.fulfiller->fulfill(true);
+  close.wait(ws);
+  inbox.end();
+  terminal.wait(ws);
+  KJ_EXPECT(calls == 2);
+  KJ_EXPECT_THROW_MESSAGE("disconnected", inbox.deliver(kj::str("late")).wait(ws));
+}
+
+KJ_TEST("canceling event delivery unlinks the listener and any blocked sender") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  coworkerd::native::SocketInbox inbox;
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  kj::Promise<void> queued = nullptr;
+  uint calls = 0;
+  {
+    auto subscription = inbox.subscribe(5, [&](Message message) {
+      ++calls;
+      return kj::mv(gate.promise);
+    });
+    KJ_EXPECT_THROW_MESSAGE("overlapping", inbox.read(1).wait(ws));
+    inbox.deliver(kj::str("A")).wait(ws);
+    queued = inbox.deliver(kj::str("B"));
+    KJ_EXPECT(!queued.poll(ws));
+    KJ_EXPECT(calls == 1);
+  }
+  KJ_EXPECT(!gate.fulfiller->isWaiting());
+  KJ_EXPECT_THROW_MESSAGE("disconnected", queued.wait(ws));
+  KJ_EXPECT(calls == 1);
+}
+
+KJ_TEST("event listener failure and message limits retire a native subscription once") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  auto fail = [](Message) -> kj::Promise<bool> {
+    return KJ_EXCEPTION(FAILED, "listener failed");
+  };
+  coworkerd::native::SocketInbox first;
+  auto terminal = first.subscribe(0, fail);
+  first.deliver(kj::str("")).wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("listener failed", terminal.wait(ws));
+  coworkerd::native::SocketInbox second;
+  auto limited = second.subscribe(1, fail);
+  KJ_EXPECT_THROW_MESSAGE("message too large", second.deliver(kj::str("no")).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("message too large", limited.wait(ws));
+  coworkerd::native::SocketInbox third;
+  auto idle = third.subscribe(1, fail);
+  third.end();
+  third.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", idle.wait(ws));
+}
+
 KJ_TEST("execution cancellation follows the first owner, attempt or session to disconnect") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);

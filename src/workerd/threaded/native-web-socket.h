@@ -2,6 +2,7 @@
 
 #include "native-wire-trace.h"
 
+#include <workerd/io/web-socket-events.h>
 #include <workerd/threaded/protocol.capnp.h>
 
 #include <capnp/compat/byte-stream.h>
@@ -184,6 +185,68 @@ class SocketInbox {
         : done(done), inbox(inbox), value(kj::mv(value)) { inbox.writer = this; }
     ~Write() { if (inbox.writer == this) inbox.writer = nullptr; }
   };
+  using Listener = workerd::WebSocketEvents::Listener;
+
+  // No pending receive on a subscribed socket. Only actual deliveries create
+  // tasks. Cancellation unregisters the listener and cancels any active turn.
+  struct Subscription: kj::TaskSet::ErrorHandler {
+    kj::PromiseFulfiller<void>& done;
+    SocketInbox& inbox;
+    const size_t limit;
+    Listener listener;
+    bool busy = false;
+    kj::TaskSet tasks{*this};
+
+    Subscription(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, size_t limit, Listener listener)
+        : done(done), inbox(inbox), limit(limit), listener(kj::mv(listener)) {
+      inbox.subscription = this;
+      KJ_ON_SCOPE_FAILURE(inbox.subscription = nullptr);
+      resume();
+    }
+    ~Subscription() noexcept(false) {
+      inbox.subscription = nullptr;
+      inbox.end();
+    }
+    void taskFailed(kj::Exception&& error) override {
+      if (done.isWaiting()) done.reject(kj::mv(error));
+      inbox.end();
+    }
+    void resume() {
+      busy = false;
+      if (inbox.ended) {
+        if (done.isWaiting()) done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
+      } else if (auto* next = std::exchange(inbox.writer, nullptr)) {
+        if (accept(kj::mv(next->value))) {
+          next->done.fulfill();
+        } else {
+          next->done.reject(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
+        }
+      }
+    }
+    bool accept(Message message) {
+      const auto bytes = size(message);
+      if (bytes > limit) {
+        taskFailed(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
+        return false;
+      }
+      busy = true;
+      inbox.received += bytes;
+      // Never enter the isolate from the RPC handler. Acknowledge this
+      // delivery now. At most one subsequent writer can wait for a turn.
+      tasks.add(kj::evalLater([this, message = kj::mv(message)]() mutable {
+        return listener(kj::mv(message));
+      }).then([this](bool more) {
+        if (more) {
+          resume();
+        } else {
+          if (done.isWaiting()) done.fulfill();
+          inbox.end();
+        }
+      }));
+      return true;
+    }
+  };
+  Subscription* subscription = nullptr;
   Read* reader = nullptr;
   Write* writer = nullptr;
   bool ended = false;
@@ -195,8 +258,13 @@ class SocketInbox {
 
 public:
   uint64_t received = 0;
+  kj::Promise<void> subscribe(size_t limit, Listener listener) {
+    KJ_REQUIRE(!subscription && !reader, "overlapping WebSocket consumers");
+    if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
+    return kj::newAdaptedPromise<void, Subscription>(*this, limit, kj::mv(listener));
+  }
   kj::Promise<Message> read(size_t limit) {
-    KJ_REQUIRE(reader == nullptr, "overlapping WebSocket reads");
+    KJ_REQUIRE(!subscription && !reader, "overlapping WebSocket reads");
     if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
     if (auto* ready = std::exchange(writer, nullptr)) {
       auto value = kj::mv(ready->value);
@@ -213,6 +281,10 @@ public:
   kj::Promise<void> deliver(Message value) {
     KJ_REQUIRE(writer == nullptr, "overlapping WebSocket deliveries");
     if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
+    if (subscription && !subscription->busy) {
+      if (!subscription->accept(kj::mv(value))) return KJ_EXCEPTION(FAILED, "WebSocket message too large");
+      return kj::READY_NOW;
+    }
     if (auto* ready = std::exchange(reader, nullptr)) {
       if (size(value) > ready->limit) {
         ready->done.reject(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
@@ -225,7 +297,11 @@ public:
     return kj::newAdaptedPromise<void, Write>(*this, kj::mv(value));
   }
   void end() {
+    if (ended) return;
     ended = true;
+    // Once accepted, a Close gets its JS turn even if the sender has
+    // already released the last capability.
+    if (subscription && !subscription->busy) subscription->resume();
     if (auto* waiting = std::exchange(reader, nullptr)) {
       waiting->done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
     }
@@ -442,7 +518,7 @@ struct UpgradeWindow {
   kj::Maybe<kj::Promise<void>> accepted;
 };
 
-class OrdinarySocket final: public kj::WebSocket {
+class OrdinarySocket final: public workerd::WebSocketEvents {
 public:
   static kj::Own<kj::WebSocket> open(UpgradeWindow& window,
       const kj::HttpHeaders& headers, std::shared_ptr<BulkTransport> transport) {
@@ -471,6 +547,9 @@ public:
   OrdinarySocket(std::shared_ptr<SocketInbox> input, std::shared_ptr<SocketSender> output)
       : input(std::move(input)), output(std::move(output)) {}
   ~OrdinarySocket() noexcept(false) { input->end(); }
+  kj::Promise<void> subscribe(size_t limit, Listener listener) override {
+    return input->subscribe(limit, kj::mv(listener)).attach(std::shared_ptr<SocketInbox>(input));
+  }
   kj::Promise<Message> receive(size_t maxSize) override {
     return input->read(maxSize).attach(std::shared_ptr<SocketInbox>(input));
   }

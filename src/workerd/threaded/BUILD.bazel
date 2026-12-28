@@ -89,6 +89,7 @@ wd_cc_library(
     hdrs = ["native-js-value.h", "native-web-socket.h", "native-wire-trace.h"],
     deps = [
         ":protocol_capnp",
+        "//src/workerd/io:web-socket-events",
         "//src/workerd/io:worker-interface_capnp",
         "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
