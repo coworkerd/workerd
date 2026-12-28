@@ -675,6 +675,32 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket and execution") {
+  for (bool socketFirst: {true, false}) {
+    ThreadedServer::OrdinaryOwner owner("endpoint");
+    int pair[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+    owner.notify = kj::AutoCloseFd(pair[0]);
+    owner.mailbox = kj::AutoCloseFd(pair[1]);
+    owner.inFlight = 1;
+    auto slot = std::make_shared<Slot>();
+    std::weak_ptr<Slot> alive = slot;
+    auto execution = owner.retainEndpoint(std::move(slot));
+    auto socket = execution;
+    KJ_EXPECT(owner.inFlight == 0 && owner.retainedEndpoints == 1 && !owner.quietLocked());
+    KJ_EXPECT_THROW_RECOVERABLE_MESSAGE("no active ordinary invocation",
+        owner.retainEndpoint(std::make_shared<Slot>()));
+    (socketFirst ? socket : execution).reset();
+    KJ_EXPECT(!alive.expired() && !owner.quietLocked());
+    char byte;
+    KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    (socketFirst ? execution : socket).reset();
+    KJ_EXPECT(alive.expired() && owner.retainedEndpoints == 0 && owner.quietLocked());
+    KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == 1);
+    KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  }
+}
+
 KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   class Lease final: public threaded::rpc::NativeLeaseControl::Server {
   public:

@@ -3530,7 +3530,19 @@ struct InvocationState: kj::Refcounted {
   Measurement measurement;
 };
 
+// Only the copy which accepted the invocation can retain it. The returned
+// pin is local to that copy's event loop. It contains neither an HTTP
+// request nor a capability back to the dispatcher.
+struct OrdinaryEndpointOwner {
+  virtual std::shared_ptr<void> retainEndpoint(std::shared_ptr<Slot> original) = 0;
+};
+
 struct ExecutionStart {
+  // One native call, one terminal outcome. The bridge aliases this slot
+  // instead of allocating a second owner on every ordinary HTTP request.
+  coworkerd::native::HttpBridge::SocketCall socketCall;
+  OrdinaryEndpointOwner* ordinary = nullptr;
+  std::shared_ptr<void> endpointPin;
   uint64_t nodeOwner = 0;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
@@ -3593,11 +3605,13 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
     auto bulk = execution ? execution->bulk : nullptr;
+    std::shared_ptr<coworkerd::native::HttpBridge::SocketCall> call;
+    if (bulk) call = {execution, &execution->socketCall};
     auto service = state.http.kjToCapnp(
         kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
             kj::mv(budgetLifetime), kj::mv(lease), std::move(execution)));
     if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
-        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR, std::move(call));
     context.initResults().setHttp(kj::mv(service));
     return kj::READY_NOW;
   }
@@ -3929,7 +3943,7 @@ struct ThreadedServer {
       KJ_REQUIRE(wake >= 0);
     }
   };
-  struct OrdinaryOwner {
+  struct OrdinaryOwner final: OrdinaryEndpointOwner {
     explicit OrdinaryOwner(std::string key): key(std::move(key)) {}
 
     const std::string key;
@@ -3962,6 +3976,38 @@ struct ThreadedServer {
     std::vector<IncomingExecutionSocket> executionSockets;
     std::atomic<uint32_t> pendingLogFlushes{0};
     uint64_t inFlight = 0;
+    uint64_t retainedEndpoints = 0;
+    bool quietLocked() const { return inFlight == 0 && retainedEndpoints == 0; }
+
+    // Registration transfers one existing foreground claim under the same
+    // lock retirement takes. The last of the asynchronous attempt and the
+    // actual endpoint releases the pin, in either destruction order.
+    std::shared_ptr<void> retainEndpoint(std::shared_ptr<Slot> original) override {
+      struct Pin {
+        OrdinaryOwner& owner;
+        std::shared_ptr<Slot> original;
+        Pin(OrdinaryOwner& owner, std::shared_ptr<Slot> original)
+            : owner(owner), original(std::move(original)) {
+          std::lock_guard lock(owner.mailboxMutex);
+          KJ_REQUIRE(owner.inFlight > 0 && this->original != nullptr,
+              "no active ordinary invocation to transfer");
+          --owner.inFlight;
+          ++owner.retainedEndpoints;
+        }
+        ~Pin() noexcept {
+          original.reset();
+          std::lock_guard lock(owner.mailboxMutex);
+          KJ_ASSERT(owner.retainedEndpoints > 0);
+          --owner.retainedEndpoints;
+          if (owner.quietLocked()) {
+            owner.idleSince = nowNs();
+            ThreadedServer::wakeOwner(owner);
+          }
+        }
+      };
+      return std::make_shared<Pin>(*this, std::move(original));
+    }
+
     uint64_t idleSince = nowNs();
     bool detaching = false;
     bool shrinking = false;
@@ -4255,6 +4301,7 @@ struct ThreadedServer {
             ",\"cpuPermille\":" + std::to_string(owner->busyPermille) +
             ",\"queued\":" + std::to_string(owner->incoming.size()) +
             ",\"inFlight\":" + std::to_string(owner->inFlight) +
+            ",\"retainedEndpoints\":" + std::to_string(owner->retainedEndpoints) +
             ",\"settled\":" + std::to_string(owner->served.load()) +
             ",\"ready\":" + (owner->loaded.load() ? "true" : "false") +
             ",\"draining\":" + (owner->detaching || owner->shrinking ? "true" : "false") + "}";
@@ -6199,7 +6246,7 @@ struct ThreadedServer {
     for (auto& [_, owner]: ordinaryOwners) {
       if (!owner->published) continue;
       std::lock_guard ownerLock(owner->mailboxMutex);
-      if (owner->inFlight != 0 || owner->unclaimedRegistrations != 0 ||
+      if (!owner->quietLocked() || owner->unclaimedRegistrations != 0 ||
           owner->pendingLogFlushes.load(std::memory_order_acquire) != 0) continue;
       if (!owner->detaching) {
         owner->detaching = true;
@@ -6330,7 +6377,8 @@ struct ThreadedServer {
         if (owner.shrinking) continue;
         busy += owner.busyPermille;
         ++loaded;
-        if (retire == nullptr || retire->startedAt < owner.startedAt) retire = &owner;
+        if (owner.retainedEndpoints == 0 && (retire == nullptr || retire->startedAt < owner.startedAt))
+          retire = &owner;
       }
       // Keep the oldest available copy and drain just one surplus owner per
       // dwell window. Falling load must fit below the growth threshold on
@@ -6343,8 +6391,10 @@ struct ThreadedServer {
         if (since == 0) since = now;
         if (now - since >= ORDINARY_SHRINK_NS) {
           std::lock_guard ownerLock(retire->mailboxMutex);
-          retire->shrinking = true;
-          wakeOwner(*retire);
+          if (retire->retainedEndpoints == 0) {
+            retire->shrinking = true;
+            wakeOwner(*retire);
+          }
           since = now;
         }
       }
@@ -7046,7 +7096,7 @@ struct ThreadedServer {
   bool retireOrdinaryIfQuiet(OrdinaryOwner& owner) {
     std::lock_guard directory(registryMutex);
     std::lock_guard lock(owner.mailboxMutex);
-    if (!owner.published || owner.inFlight != 0 || owner.unclaimedRegistrations != 0 ||
+    if (!owner.published || !owner.quietLocked() || owner.unclaimedRegistrations != 0 ||
         owner.pendingLogFlushes.load(std::memory_order_acquire) != 0) return false;
     if (owner.shrinking || !owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
     if (!owner.detaching) {
@@ -7077,7 +7127,9 @@ struct ThreadedServer {
 
   void settleOrdinaryAttemptLocked(OrdinaryOwner& owner, uint64_t now) {
     ++owner.served;
-    if (--owner.inFlight == 0) {
+    KJ_ASSERT(owner.inFlight > 0);
+    --owner.inFlight;
+    if (owner.quietLocked()) {
       owner.idleSince = now;
       // A cancelled or retryable bootstrap leaves no reusable slot.
       if (!owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
@@ -7153,7 +7205,7 @@ struct ThreadedServer {
         std::lock_guard lock(owner.mailboxMutex);
         incoming.swap(owner.incoming);
         executionSockets.swap(owner.executionSockets);
-        if (owner.inFlight == 0) {
+        if (owner.quietLocked()) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
           idleDeadline = kj::systemPreciseMonotonicClock().now() + (checkRetirement ? 250 * kj::MILLISECONDS
@@ -9949,8 +10001,19 @@ kj::Promise<void> ChannelDispatcher::jsRpcSession(JsRpcSessionContext context) {
 
 class HttpEntryObserver final: public RequestObserver {
  public:
-  HttpEntryObserver(kj::String fields, int output): fields(kj::mv(fields)), output(output) {}
+  HttpEntryObserver(kj::String fields = nullptr, int output = -1): fields(kj::mv(fields)), output(output) {}
+  // workerd invokes this only for a WebSocket which terminates in the
+  // worker. An accept alone could still describe a pass-through proxy.
+  kj::Maybe<kj::Own<WebSocketObserver>> tryCreateWebSocketObserver() override {
+    KJ_IF_SOME(local, pair) {
+      if (local.isWaiting()) local.fulfill();
+    }
+    return kj::none;
+  }
+  kj::Maybe<kj::PromiseFulfiller<void>&> pair;
+
   void delivered() override {
+    if (output < 0) return;
     auto row = kj::str("[tenant-entry] {", fields,
         ",\"observedAtUnixMs\":", nowNs(CLOCK_REALTIME) / 1000000, "}\n");
     (void)!write(output, row.begin(), row.size());
@@ -9961,7 +10024,7 @@ class HttpEntryObserver final: public RequestObserver {
   int output;
 };
 
-kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
+kj::Own<HttpEntryObserver> httpEntryObserver(Json::Reader input,
     kj::StringPtr entrypoint,
     const kj::HttpHeaders &headers,
     kj::HttpHeaderId callIdHeader,
@@ -9970,7 +10033,7 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
   // do not format or write this diagnostic. The node cleans child output with
   // the same known-secret dictionary as every other platform log stream.
   KJ_IF_SOME(callId, headers.get(callIdHeader)) {
-    if (callId.size() > 128) return kj::refcounted<RequestObserver>();
+    if (callId.size() > 128) return kj::refcounted<HttpEntryObserver>();
     auto fields = kj::str("\"serverId\":", encode(field(input, "serverId")));
     for (auto name: {"processId", "processGeneration", "invocationId", "treeId"}) {
       auto value = field(input, name);
@@ -9989,7 +10052,7 @@ kj::Own<RequestObserver> httpEntryObserver(Json::Reader input,
     fields = kj::str(fields, ",\"callId\":", encode(value));
     return kj::refcounted<HttpEntryObserver>(kj::mv(fields), output);
   }
-  return kj::refcounted<RequestObserver>();
+  return kj::refcounted<HttpEntryObserver>();
 }
 
 // The admitting node supplies this descriptor only for a policy invocation. The source object
@@ -11721,17 +11784,20 @@ public:
           refuse(Refusal::FENCED);
           co_return;
         }
-        kj::Function<void()> settle = [owner = owner, &server = server, memory] {
-          const auto now = nowNs();
+        kj::Function<void()> settle = [owner = owner, &server = server, memory, start = work->start.get()] {
+          auto pin = std::move(start->endpointPin);  // drop outside the mailbox lock
+          start->ordinary = nullptr;
           std::lock_guard lock(owner->mailboxMutex);
           server.resources->change(memory, 0, 0, 0);
-          server.settleOrdinaryAttemptLocked(*owner, now);
+          if (pin) ++owner->served;
+          else server.settleOrdinaryAttemptLocked(*owner, nowNs());
         };
         if (!server.reserveOrdinaryBytes(memory)) {
           refuse(Refusal::CAPACITY, Owner::COPY, Resource::MEMORY);
           co_return;
         }
         server.claimOrdinaryAttemptLocked(*owner);
+        work->start->ordinary = owner;
         work->settle = kj::mv(settle);
       }
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
@@ -12433,22 +12499,50 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
 // object, before the turn's final limit check. Check before committing headers.
 class LimitedResponse final: public kj::HttpService::Response {
  public:
-  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation)
-      : inner(inner),
-        invocation(invocation) {}
+  LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation,
+      bool candidate = false)
+      : inner(inner), invocation(invocation), candidate(candidate) {}
   kj::Own<kj::AsyncOutputStream> send(uint status,
       kj::StringPtr text,
       const kj::HttpHeaders &headers,
       kj::Maybe<uint64_t> length) override {
     check();
-    return inner.send(status, text, headers, length);
+    return KJ_REQUIRE_NONNULL(inner).send(status, text, headers, length);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
     check();
-    return inner.acceptWebSocket(headers);
+    auto socket = KJ_REQUIRE_NONNULL(inner).acceptWebSocket(headers);
+    inner = kj::none;
+    if (candidate) {
+      bool managed = false;
+      constexpr auto marker = LegacyHibernationManagerImpl::NODE_SOCKET_HEADER;
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr) {
+        if (strcasecmp(name.cStr(), marker.cStr()) == 0) managed = true;
+      });
+      if (!managed) {
+        // A pass-through response also uses acceptWebSocket(). Only the
+        // local pair signal can transfer the foreground claim. Retain
+        // nothing here if the socket already went away before that signal.
+        auto holder = std::make_shared<Endpoint>();
+        accepted = holder;
+        socket = kj::mv(socket).attach(std::move(holder));
+      }
+    }
+    return socket;
+  }
+  bool transferLocalPair(ExecutionStart& start, std::shared_ptr<Slot> original) {
+    auto live = accepted.lock();
+    if (!live || start.ordinary == nullptr) return false;
+    KJ_REQUIRE(!start.endpointPin && !live->pin, "duplicate ordinary endpoint registration");
+    start.endpointPin = start.ordinary->retainEndpoint(std::move(original));
+    live->pin = start.endpointPin;
+    return true;
   }
 
  private:
+  struct Endpoint {
+    std::shared_ptr<void> pin;
+  };
   void check() {
     auto &limits = *invocation.slot->limits;
     if (v8::Isolate::TryGetCurrent() == limits.memory->isolate) limits.memory->observe();
@@ -12457,8 +12551,60 @@ class LimitedResponse final: public kj::HttpService::Response {
         : invocation.measurement.limitCause.load();
     if (cause != LimitCause::NONE) kj::throwRecoverableException(limitException(cause));
   }
-  kj::HttpService::Response &inner;
+  kj::Maybe<kj::HttpService::Response&> inner;
   InvocationState &invocation;
+  bool candidate;
+  std::weak_ptr<Endpoint> accepted;
+};
+
+// The original request identity, waitUntil set, limit accounting and abort
+// signal last through the real Worker result, including on cancellation.
+static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& background,
+    PreparedInvocation prepared, kj::HttpMethod method, kj::StringPtr url,
+    const kj::HttpHeaders& headers, kj::AsyncInputStream& body, LimitedResponse& checkedResponse) {
+  auto &invocation = prepared.invocation;
+  auto &entry = prepared.entry;
+  kj::Maybe<kj::Exception> failure;
+  // workerd's request() returns once the response body is sent; a client that
+  // goes away cancels this coroutine. Either ends the response for the drain
+  // limit (RequestLimits::limitDrain).
+  auto responseEnd = kj::newPromiseAndFulfiller<void>();
+  invocation->measurement.responseEnded = responseEnd.promise.fork();
+  KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
+  try {
+    co_await entry->request(method, url, headers, body, checkedResponse);
+  } catch (const kj::Exception &error) {
+    failure = error.clone();
+  }
+  responseEnd.fulfiller->fulfill();
+  KJ_IF_SOME(error, failure) {
+    // The library converts native refusals to JS errors. Preserve the refusal
+    // recorded by our own channels, without interpreting application messages.
+    KJ_IF_SOME(feature, invocation->measurement.unsupportedFeature) {
+      unsupported(feature);
+    }
+    kj::throwRecoverableException(kj::mv(error));
+  }
+  // Return the HTTP result at body completion, so a chunked writer can send
+  // EOF and ingress can start the shared drain. The incoming request retains
+  // its budget capability while background work runs. The connection keeps
+  // pumping the call thread and its teardown still has a bounded backstop.
+  if (invocation->measurement.requestLeaseEnded == kj::none) {
+    co_await settleBackground(state.io.provider->getTimer(), background);
+  }
+}
+
+// WorkerInterface borrows the request arguments until its promise resolves.
+// A bodyless upgrade can instead own them independently of HTTP-over-Cap'n Proto.
+// Never retain an alias into the inbound message or the response after accept.
+struct SocketEntry final: kj::Refcounted {
+  SocketEntry(kj::StringPtr url, const kj::HttpHeaders& headers, kj::HttpService::Response& response,
+      InvocationState& invocation)
+      : url(kj::str(url)), headers(headers.clone()), response(response, invocation, true) {}
+  kj::String url;
+  kj::HttpHeaders headers;
+  kj::NullStream body;
+  LimitedResponse response;
 };
 
 kj::Promise<void> Invocation::request(kj::HttpMethod method,
@@ -12567,42 +12713,43 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     co_await output->write(report.asBytes());
     co_return;
   }
+  auto observer = httpEntryObserver(input, entrypoint.c_str(), headers, state.placementCallId);
   auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
       std::move(preparation), std::move(tenant), execution ? execution->nodeOwner : 0,
-      httpEntryObserver(input, entrypoint.c_str(), headers, state.placementCallId));
-  auto &invocation = prepared.invocation;
-  auto &entry = prepared.entry;
-  watchRequestLease(invocation->measurement, kj::mv(lease));
-  kj::Maybe<kj::Exception> failure;
-  LimitedResponse checkedResponse(response, *invocation);
-  // workerd's request() returns once the response body is sent; a client that
-  // goes away cancels this coroutine. Either ends the response for the drain
-  // limit (RequestLimits::limitDrain).
-  auto responseEnd = kj::newPromiseAndFulfiller<void>();
-  invocation->measurement.responseEnded = responseEnd.promise.fork();
-  KJ_DEFER(if (responseEnd.fulfiller->isWaiting()) responseEnd.fulfiller->fulfill());
-  try {
-    if (execution) execution->begin();
-    co_await entry->request(method, url, headers, body, checkedResponse);
-  } catch (const kj::Exception &error) {
-    failure = error.clone();
-  }
-  responseEnd.fulfiller->fulfill();
-  KJ_IF_SOME(error, failure) {
-    // The library converts native refusals to JS errors. Preserve the refusal
-    // recorded by our own channels, without interpreting application messages.
-    KJ_IF_SOME(feature, invocation->measurement.unsupportedFeature) {
-      unsupported(feature);
+      kj::addRef(*observer));
+  // Channels owns the execution descriptor it still needs for subrequests.
+  descriptor = nullptr;
+  watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
+  if (execution) execution->begin();
+  if (execution && execution->socketCall.waiting && execution->ordinary && method == kj::HttpMethod::GET &&
+      headers.isWebSocket() && body.tryGetLength() == uint64_t(0)) {
+    auto local = kj::newPromiseAndFulfiller<void>();
+    observer->pair = *local.fulfiller;
+    KJ_DEFER(observer->pair = kj::none);
+    auto owned = kj::refcounted<SocketEntry>(url, headers, response, *prepared.invocation);
+    auto work = runHttpEntry(state, background, kj::mv(prepared), method, owned->url,
+        owned->headers, owned->body, owned->response);
+    auto terminal = work.attach(kj::addRef(*owned)).fork();
+    bool paired = false;
+    co_await terminal.addBranch().exclusiveJoin(local.promise.then([&] { paired = true; }));
+    if (paired) {
+      // A cancelled bridge may no longer be there to consume the task.
+      if (!execution->socketCall.waiting) {
+        kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "WebSocket bridge closed"));
+      }
+      if (!owned->response.transferLocalPair(*execution, std::move(slot))) {
+        co_return co_await terminal.addBranch();
+      }
+      // The JS Request already owns its data. The local pair was coupled
+      // after response.send(), so fail-open no longer borrows these fields.
+      // Keep the header object stable but release its owned strings.
+      owned->headers = kj::HttpHeaders(*state.headers);
+      execution->socketCall.terminal = terminal.addBranch();
     }
-    kj::throwRecoverableException(kj::mv(error));
+    co_return;
   }
-  // Return the HTTP result at body completion, so a chunked writer can send
-  // EOF and ingress can start the shared drain. The incoming request retains
-  // its budget capability while background work runs. The connection keeps
-  // pumping the call thread and its teardown still has a bounded backstop.
-  if (invocation->measurement.requestLeaseEnded == kj::none) {
-    co_await settleBackground(state.io.provider->getTimer(), background);
-  }
+  LimitedResponse checkedResponse(response, *prepared.invocation);
+  co_await runHttpEntry(state, background, kj::mv(prepared), method, url, headers, body, checkedResponse);
 }
 
 // The child settles before the node's lease deadline so it can deliver a

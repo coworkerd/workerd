@@ -552,10 +552,26 @@ private:
 
 class HttpBridge final: public capnp::HttpService::Server {
 public:
-  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side)
-      : target(kj::mv(target)), transport(std::move(transport)), side(side) {}
+  // A one-shot, local handoff between the native server and Invocation.
+  // The wire call still owns cancellation and the terminal result. No client
+  // receives a successful execution result just because a socket was opened.
+  struct SocketCall {
+    bool waiting = false;
+    kj::Maybe<kj::Promise<void>> terminal;
+  };
+
+  HttpBridge(capnp::HttpService::Client target, std::shared_ptr<BulkTransport> transport, HttpSide side,
+      std::shared_ptr<SocketCall> socketCall = {})
+      : target(kj::mv(target)), transport(std::move(transport)), side(side),
+        socketCall(std::move(socketCall)) {}
 
   kj::Promise<void> request(RequestContext context) override {
+    auto call = std::move(socketCall);
+    if (call) call->waiting = true;
+    KJ_DEFER(if (call) {
+      call->waiting = false;
+      call->terminal = kj::none;
+    });
     auto params = context.getParams();
     auto metadata = params.getRequest();
     auto req = target.requestRequest();
@@ -565,6 +581,9 @@ public:
         metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
     auto size = metadata.getBodySize();
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
+    // The outgoing request owns the metadata and the independent callback
+    // capability. A long-lived socket only needs the original call's result.
+    context.releaseParams();
     auto opened = req.send();
     if (hasBody) {
       auto body = crossBody(opened.getRequestBody(), transport, side == HttpSide::DIALER);
@@ -578,6 +597,9 @@ public:
     if (!reply->started) co_await kj::yield();
     KJ_IF_SOME(bodyless, reply->bodyless) {
       co_await bodyless.addBranch();
+    }
+    if (call) {
+      KJ_IF_SOME(task, call->terminal) { co_await kj::mv(task); }
     }
   }
 
@@ -596,6 +618,7 @@ private:
   capnp::HttpService::Client target;
   std::shared_ptr<BulkTransport> transport;
   const HttpSide side;
+  std::shared_ptr<SocketCall> socketCall;
 };
 
 } // namespace coworkerd::native
