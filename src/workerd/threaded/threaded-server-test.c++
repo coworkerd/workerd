@@ -5490,10 +5490,7 @@ KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
   KJ_EXPECT(buffer.lines.size() == 1);
 }
 
-// A call's JavaScript entries point at the OOM report its RequestLimits
-// formatted once (the row, the pid and the identity), instead of formatting
-// it again at every entry; the watchdog entry points at the owner's identity.
-KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
+KJ_TEST("OOM attribution borrows only the active JavaScript turn") {
   initializeV8();
   auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/oom-report\","), nullptr, newGroup());
   auto& limits = *limitsOwner;
@@ -5504,14 +5501,37 @@ KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
   v8::Isolate::Scope entered(isolate);
   v8::HandleScope handles(isolate);
   auto identity = kj::str("\"workerId\":\"a/oom-report\",\"invocationId\":\"i1\",");
-  auto report = oomReportText(identity, 32);
-  KJ_EXPECT(report == kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(), ",", identity,
-      "\"memoryLimitMiB\":32}\n"));
+  char row[PIPE_BUF];
+  auto prefix = kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(), ",", identity,
+      "\"memoryLimitMiB\":32");
   for (int turn = 0; turn < 2; ++turn) {
     std::atomic<LimitCause> cause{LimitCause::NONE};
     CpuExecution execution(
-        isolate, cause, limits.memoryState, limits.memory, 0, 100, 32, identity, &report);
-    KJ_EXPECT(currentOomReport == report.cStr());
+        isolate, cause, limits.memoryState, limits.memory, 0, 100, 32, identity);
+    KJ_REQUIRE(currentOomReport == &execution.oom);
+    KJ_EXPECT(currentOomReport->identity.begin() == identity.begin());
+    {
+      OomReportScope nested(identity, 32);
+      auto n = currentOomReport->format(row, false);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str(prefix, "}\n"));
+      std::atomic<uint64_t> heap{199};
+      OomReportScope measured(identity, 32, &heap);
+      n = currentOomReport->format(row, true);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str(prefix,
+          ",\"oomIsolateHeapReported\":true,\"oomIsolateHeapBytes\":199,\"oomIsolateLocal\":true}\n"));
+      auto event = kj::str("\"invocationId\":\"other\",");
+      measured.identity = event;
+      n = currentOomReport->format(row, false);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(),
+          ",", event, "\"memoryLimitMiB\":32,\"oomIsolateHeapReported\":true,"
+          "\"oomIsolateHeapBytes\":199,\"oomIsolateLocal\":false}\n"));
+      auto oversize = kj::heapString(PIPE_BUF);
+      memset(oversize.begin(), 'x', oversize.size());
+      measured.identity = oversize;
+      KJ_EXPECT(measured.format(row, false) == 0);
+      measured.identity = identity;
+    }
+    KJ_EXPECT(currentOomReport == &execution.oom);
     KJ_EXPECT(execution.entry.identity.begin() == identity.begin());
     execution.finish();
   }

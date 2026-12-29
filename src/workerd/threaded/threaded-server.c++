@@ -280,41 +280,44 @@ constexpr uint64_t fragmentationReserve(uint64_t maximum) {
 int limitEventFd();
 using threaded::FatalInvocation;
 
-thread_local const char *currentOomReport = nullptr;
-// The executing isolate's heap at its last collection. V8 collects before a
-// fatal OOM, so this is the heap of the isolate whose allocation failed.
-thread_local const std::atomic<uint64_t> *currentOomHeap = nullptr;
-kj::String oomReportText(kj::StringPtr identity, uint32_t memoryMiB) {
-  static const auto pid = getpid();
-  return kj::str("{\"event\":\"memory-culprit\",\"pid\":", pid, ",", identity,
-      "\"memoryLimitMiB\":", memoryMiB, "}\n");
-}
+// V8 reports OOM on the thread executing the turn. Like the watchdog,
+// borrow the live identity. Idle calls need no prepared crash record.
+struct OomReportScope;
+thread_local OomReportScope* currentOomReport = nullptr;
 struct OomReportScope {
   explicit OomReportScope(
-      kj::StringPtr identity, uint32_t memoryMiB, const std::atomic<uint64_t> *heap = nullptr)
-      : previous(currentOomReport),
-        previousHeap(currentOomHeap),
-        owned(oomReportText(identity, memoryMiB)) {
+      kj::StringPtr identity, uint32_t memoryMiB, const std::atomic<uint64_t>* heap = nullptr)
+      : identity(identity), memoryMiB(memoryMiB), heap(heap), previous(currentOomReport) {
     (void)limitEventFd();
-    currentOomReport = owned.cStr();
-    currentOomHeap = heap;
+    currentOomReport = this;
   }
-  // A report formatted once for a whole call (RequestLimits), not at every
-  // JavaScript entry; it outlives this scope.
-  OomReportScope(const kj::String &report, const std::atomic<uint64_t> *heap)
-      : previous(currentOomReport),
-        previousHeap(currentOomHeap) {
-    (void)limitEventFd();
-    currentOomReport = report.cStr();
-    currentOomHeap = heap;
+  KJ_DISALLOW_COPY_AND_MOVE(OomReportScope);
+  ~OomReportScope() { currentOomReport = previous; }
+
+  // Use the existing fixed crash buffer. Fall back to the base record
+  // if the heap suffix overflows. Never emit a truncated record.
+  size_t format(char (&row)[PIPE_BUF], bool isolateLocal) const noexcept {
+    if (identity.size() >= sizeof(row)) return 0;
+    auto prefix = snprintf(row, sizeof(row),
+        "{\"event\":\"memory-culprit\",\"pid\":%d,%.*s\"memoryLimitMiB\":%u",
+        getpid(), int(identity.size()), identity.begin(), unsigned(memoryMiB));
+    if (prefix <= 0 || size_t(prefix) + 2 > sizeof(row)) return 0;
+    auto room = sizeof(row) - size_t(prefix);
+    if (heap != nullptr) {
+      auto suffix = snprintf(row + prefix, room,
+          ",\"oomIsolateHeapReported\":true,\"oomIsolateHeapBytes\":%llu,\"oomIsolateLocal\":%s}\n",
+          (unsigned long long)heap->load(), isolateLocal ? "true" : "false");
+      if (suffix > 0 && size_t(suffix) < room) return size_t(prefix + suffix);
+    }
+    row[prefix] = '}';
+    row[prefix + 1] = '\n';
+    return size_t(prefix) + 2;
   }
-  ~OomReportScope() {
-    currentOomReport = previous;
-    currentOomHeap = previousHeap;
-  }
-  const char *previous;
-  const std::atomic<uint64_t> *previousHeap;
-  kj::String owned;
+
+  kj::StringPtr identity;
+  const uint32_t memoryMiB;
+  const std::atomic<uint64_t>* const heap;
+  OomReportScope* const previous;
 };
 
 kj::Exception limitException(LimitCause cause);
@@ -1018,18 +1021,9 @@ void registerRoleFatalHandler(bool durable, Registrar registrar) {
     const bool isolateLocal = details.is_heap_oom &&
         (heapLimit || v8::IsolateGroup::CanCreateNewGroups()) &&
         FatalInvocation::forIsolate(v8::Isolate::TryGetCurrent()) != nullptr;
-    auto size = strlen(currentOomReport);
     char row[PIPE_BUF];
-    int written = currentOomHeap && size >= 2 && size < sizeof(row)
-        ? snprintf(row, sizeof(row),
-              "%.*s,\"oomIsolateHeapReported\":true,\"oomIsolateHeapBytes\":%llu,\"oomIsolateLocal\":%s}\n",
-              int(size - 2), currentOomReport, (unsigned long long)currentOomHeap->load(),
-              isolateLocal ? "true" : "false")
-        : -1;
-    if (written > 0 && size_t(written) < sizeof(row))
-      writeCrashRow(fd, row, written);
-    else
-      writeCrashRow(fd, currentOomReport, size);
+    auto size = currentOomReport->format(row, isolateLocal);
+    if (size != 0) writeCrashRow(fd, row, size);
   }
   _exit(74);
 }
@@ -1902,13 +1896,11 @@ struct CpuExecution {
       uint64_t used,
       uint32_t cpuMs,
       uint32_t memoryMiB,
-      kj::StringPtr identity,
-      const kj::String *oomReport = nullptr)
+      kj::StringPtr identity)
       : cause(cause),
         memory(std::move(memory)),
         previousCause(this->memory ? this->memory->currentCause : nullptr),
-        oom(oomReport ? OomReportScope(*oomReport, this->memory ? &this->memory->heap : nullptr)
-                      : OomReportScope(identity, memoryMiB, this->memory ? &this->memory->heap : nullptr)),
+        oom(identity, memoryMiB, this->memory ? &this->memory->heap : nullptr),
         entry{.isolate = isolate,
           .cause = cause,
           .memory = std::move(memoryState),
@@ -2299,11 +2291,8 @@ void watchRequestLease(Measurement &measurement, kj::Maybe<threaded::rpc::Native
 }
 
 struct DurableEventCpu {
-  DurableEventCpu(kj::String identity, uint32_t memoryMiB)
-      : identity(kj::mv(identity)),
-        oomReport(oomReportText(this->identity, memoryMiB)) {}
-
-  kj::String identity, oomReport;
+  explicit DurableEventCpu(kj::String identity): identity(kj::mv(identity)) {}
+  kj::String identity;
   kj::Maybe<kj::Weak<IoContext::IncomingRequest>> request;
   server::DurableCpuAccount account;
   std::shared_ptr<SqlExecutionBudget> sqlDeadline;
@@ -2320,8 +2309,7 @@ struct RequestLimits final: LimitEnforcer {
       : slot(slot),
         measurement(measurement),
         timer(timer),
-        identity(kj::mv(identity)),
-        oomReport(oomReportText(this->identity, slot.limits->memoryMiB)) {}
+        identity(kj::mv(identity)) {}
   ~RequestLimits() noexcept(false) {
     writeLimitRow("completed", identity, measurement.totalCpu, slot.limits->cpuMs,
         slot.limits->memoryMiB, slot.limits->memory->peakUsedBytes.load());
@@ -2343,8 +2331,7 @@ struct RequestLimits final: LimitEnforcer {
               slot.resetDurableRoot ? 0 : measurement.totalCpu,
               slot.limits->cpuMs,
               slot.limits->memoryMiB,
-              owner.identity,
-              &owner.oomReport) {
+              owner.identity) {
       uint expected = 0;
       KJ_REQUIRE(slot.active.compare_exchange_strong(expected, 1), "overlapping JS entries");
       slot.maxActive.store(1);
@@ -2432,7 +2419,7 @@ struct RequestLimits final: LimitEnforcer {
               next && next->sqlDeadline)) {
         return;
       }
-      currentOomReport = next ? next->oomReport.cStr() : owner.oomReport.cStr();
+      execution.oom.identity = next ? next->identity : owner.identity;
       event = std::move(next);
     }
     RequestLimits &owner;
@@ -2600,7 +2587,6 @@ struct RequestLimits final: LimitEnforcer {
   Measurement &measurement;
   Timer &timer;
   kj::String identity;
-  kj::String oomReport;  // formatted once for the call's every JavaScript entry
   struct LimitWatch {
     kj::PromiseFulfillerPair<void> pair = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> branches = pair.promise.fork();
@@ -10350,7 +10336,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
       ",\"invocationId\":", invocationId, ",\"isolate\":\"",
       slot->isolateLabel.c_str(), "\",");
   if (slot->resetDurableRoot) {
-    auto event = std::make_shared<DurableEventCpu>(kj::str(identity), slot->limits->memoryMiB);
+    auto event = std::make_shared<DurableEventCpu>(kj::str(identity));
     event->sqlDeadline = std::move(sqlDeadline);
     observer = kj::refcounted<DurableEventObserver>(std::move(event));
   }

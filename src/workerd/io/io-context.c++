@@ -305,23 +305,26 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     kj::Maybe<kj::String> clientAddress)
     : IoContext_EventScope(kj::mv(contextParam), kj::mv(ioChannelFactoryParam),
-          kj::mv(metricsParam), kj::mv(workerTracer), kj::mv(maybeTriggerInvocationSpan),
-          kj::mv(selfTokenFactory)),
+          kj::mv(metricsParam), kj::mv(workerTracer), kj::mv(selfTokenFactory)),
       clientAddress(kj::mv(clientAddress)),
-      accessInfo(kj::mv(accessInfo)) {}
+      accessInfo(kj::mv(accessInfo)) {
+  if (context->getActor() != kj::none || this->workerTracer != kj::none ||
+      maybeTriggerInvocationSpan != kj::none) {
+    traceState = construct();
+    traceState->trigger = kj::mv(maybeTriggerInvocationSpan);
+  }
+}
 
 IoContext_EventScope::IoContext_EventScope(kj::Own<IoContext> contextParam,
     kj::Rc<IoChannelFactory> ioChannelFactoryParam,
     kj::Own<RequestObserver> metricsParam,
     kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-    kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory)
     : context(kj::mv(contextParam)),
       metrics(kj::mv(metricsParam)),
       workerTracer(kj::mv(workerTracer)),
       ioChannelFactory(kj::mv(ioChannelFactoryParam)),
-      selfTokenFactory(kj::mv(selfTokenFactory)),
-      maybeTriggerInvocationSpan(kj::mv(maybeTriggerInvocationSpan)) {}
+      selfTokenFactory(kj::mv(selfTokenFactory)) {}
 
 IoContext_EventScope::IoContext_EventScope(
     kj::Badge<IoContext_IncomingRequest>, IoContext_EventScope& request)
@@ -330,10 +333,7 @@ IoContext_EventScope::IoContext_EventScope(
       workerTracer(kj::mv(request.workerTracer)),
       ioChannelFactory(kj::mv(request.ioChannelFactory)),
       selfTokenFactory(kj::mv(request.selfTokenFactory)),
-      rootUserTraceSpan(kj::mv(request.rootUserTraceSpan)),
-      rootUserTraceScope(kj::mv(request.rootUserTraceScope)),
-      maybeTriggerInvocationSpan(kj::mv(request.maybeTriggerInvocationSpan)),
-      invocationSpanContext(kj::mv(request.invocationSpanContext)),
+      traceState(kj::mv(request.traceState)),
       kind(Kind::WEB_SOCKET),
       asyncTraceResource(kj::mv(request.asyncTraceResource)),
       deliveredLocation(request.deliveredLocation) {
@@ -344,6 +344,9 @@ IoContext_EventScope::IoContext_EventScope(
 kj::Own<IoContext_EventScope> IoContext_IncomingRequest::detachWebSocket() {
   KJ_REQUIRE(kind == Kind::REQUEST && context->actor == kj::none && !waitedForWaitUntil &&
       context->incomingRequests.size() == 1 && &context->incomingRequests.front() == this);
+  // A trace may live in the request's inline storage. Move it out before transferring
+  // the context and its list registration, so the request can be destroyed immediately.
+  if (traceState.get() != nullptr) traceState = kj::heap<TraceState>(kj::mv(*traceState));
   auto session = kj::heap<IoContext_EventScope>(kj::Badge<IoContext_IncomingRequest>(), *this);
   // Finish the isolate's delivery count at the handoff. JS callbacks still
   // acquire its lock. Only a free lock and idle event loop permit idle GC.
@@ -354,17 +357,23 @@ kj::Own<IoContext_EventScope> IoContext_IncomingRequest::detachWebSocket() {
   return session;
 }
 
+IoContext_EventScope::TraceState& IoContext_EventScope::ensureTraceState() {
+  if (traceState.get() == nullptr) traceState = kj::heap<TraceState>();
+  return *traceState;
+}
+
 tracing::InvocationSpanContext& IoContext_EventScope::getInvocationSpanContext() {
   // Creating a new InvocationSpanContext can be a bit expensive since it needs to
   // generate random IDs, so we only create it lazily when requested, which should
   // only be when tracing is enabled and we need to record spans.
-  KJ_IF_SOME(ctx, invocationSpanContext) {
+  auto& state = ensureTraceState();
+  KJ_IF_SOME(ctx, state.invocation) {
     return ctx;
   }
 
-  invocationSpanContext = tracing::InvocationSpanContext::newForInvocation(
-      maybeTriggerInvocationSpan, context->getEntropySource());
-  return KJ_ASSERT_NONNULL(invocationSpanContext);
+  state.invocation = tracing::InvocationSpanContext::newForInvocation(
+      state.trigger, context->getEntropySource());
+  return KJ_ASSERT_NONNULL(state.invocation);
 }
 
 tracing::InvocationSpanContext IoContext_EventScope::getInvocationSpanContextForUserSpan(
@@ -426,7 +435,7 @@ void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
   // BaseTracer::WeakRef, so they cannot extend tracer lifetime.
   KJ_IF_SOME(workerTracer, workerTracer) {
     auto& invCtx = getInvocationSpanContext();
-    rootUserTraceSpan =
+    traceState->rootUserTraceSpan =
         workerTracer->makeUserRequestSpan(invCtx.getTraceId(), invCtx.getTraceFlags());
   }
 
@@ -1718,11 +1727,11 @@ IoContext::RequestTraceScope::RequestTraceScope(Worker::Lock& lock, IoContext& c
 
 kj::Maybe<jsg::Value&> IoContext::getRootUserTraceScope(Worker::Lock& lock) {
   if (incomingRequests.empty()) return kj::none;
-  auto& request = getCurrentEventScope();
-  KJ_IF_SOME(value, request.rootUserTraceScope) {
+  auto& state = getCurrentEventScope().ensureTraceState();
+  KJ_IF_SOME(value, state.rootUserTraceScope) {
     return value;
   }
-  return request.rootUserTraceScope.emplace(makeUserTraceScopeValue(lock, kj::none));
+  return state.rootUserTraceScope.emplace(makeUserTraceScopeValue(lock, kj::none));
 }
 
 jsg::Value IoContext::makeTraceScopeValue(

@@ -151,7 +151,8 @@ class IoContext_EventScope {
   // Returns a new reference to the root user trace span for this incoming request, or
   // SpanParent(nullptr) if the request has no user-tracing root span.
   SpanParent getRootUserTraceSpan() {
-    return rootUserTraceSpan.addRef();
+    if (traceState.get() == nullptr) return SpanParent(nullptr);
+    return traceState->rootUserTraceSpan.addRef();
   }
 
   // The invocation span context is a unique identifier for a specific
@@ -177,7 +178,6 @@ class IoContext_EventScope {
       kj::Rc<IoChannelFactory> ioChannelFactory,
       kj::Own<RequestObserver> metrics,
       kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-      kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory);
   void drainImpl(kj::TaskSet& tasks, kj::Own<void> self);
 
@@ -187,24 +187,18 @@ class IoContext_EventScope {
   kj::Rc<IoChannelFactory> ioChannelFactory;
   kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory;
 
-  // Root user trace span for this request. Populated during delivered() via
-  // BaseTracer::makeUserRequestSpan(); otherwise a null SpanParent. The tracer it references
-  // is owned by workerTracer above; because user-tracing SpanSubmitters hold only a
-  // BaseTracer::WeakRef, stale SpanParent references (e.g. in AsyncContextFrame storage via
-  // IoOwn, kept alive past ~IncomingRequest by the IoContext's delete queue) cannot extend
-  // tracer lifetime.
-  SpanParent rootUserTraceSpan = SpanParent(nullptr);
-
-  // The user trace scope value for rootUserTraceSpan, made the first time
-  // IoContext::getRootUserTraceScope() needs it. The request's trace frames hold it, and
-  // tracing.getActiveSpan() caches the request's root span on it.
-  kj::Maybe<jsg::Value> rootUserTraceScope;
-
-  // The invocation span context identifies the trace id, invocation id, and root
-  // span for the current request. Every invocation of a worker function always
-  // has a root span, even if it is not explicitly traced.
-  kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan;
-  kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
+  // Per-event, never shared by overlapping actor requests. Keep the trace's references
+  // below workerTracer so they are released before the tracer and the I/O context.
+  struct TraceState {
+    SpanParent rootUserTraceSpan = SpanParent(nullptr);
+    // Trace frames cache the root on first use. Their submitters hold only weak tracer
+    // references, so an old async frame cannot extend the tracer's lifetime.
+    kj::Maybe<jsg::Value> rootUserTraceScope;
+    kj::Maybe<tracing::InvocationSpanContext> trigger;
+    kj::Maybe<tracing::InvocationSpanContext> invocation;
+  };
+  kj::Own<TraceState> traceState;
+  TraceState& ensureTraceState();
 
   enum class Kind { NEW, REQUEST, WEB_SOCKET };
   Kind kind = Kind::NEW;
@@ -247,7 +241,12 @@ class IoContext_EventScope {
 // heuristic approximation, we attribute each subrequest (and all other forms of resource
 // usage) to the "current" incoming request, which is defined as the newest request that hasn't
 // already completed.
-class IoContext_IncomingRequest final: public kj::PtrTarget, public IoContext_EventScope {
+// Keep the storage for traced requests inline, including each actor event. This base must
+// precede EventScope so its storage outlives EventScope's owning reference through teardown.
+// A detached WebSocket has no such storage and only owns a trace if one is actually used.
+class IoContext_IncomingRequest final: public kj::PtrTarget,
+                                       private kj::SpaceFor<IoContext_EventScope::TraceState>,
+                                       public IoContext_EventScope {
  public:
   IoContext_IncomingRequest(kj::Own<IoContext> context,
       kj::Rc<IoChannelFactory> ioChannelFactory,
