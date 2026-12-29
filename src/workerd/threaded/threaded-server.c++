@@ -11459,6 +11459,21 @@ std::shared_ptr<ThreadState::WalPreparation> prepareRootWal(
   return preparation;
 }
 
+// A resident hint names the loaded Worker, never a particular actor or a
+// grant. Each event still checks the complete route, selection and admission.
+// Only ordinary tenant events may omit the compile-time environment.
+uint64_t residentTenantObject(const ThreadState& state, Json::Reader input, const DurableRoute& route) {
+  const auto& slot = state.durableSlot;
+  if (!slot || slot->worker == kj::none || slot->planRevision != route.open.definition ||
+      slot->workerId != str(input, "workerId") || slot->versionId != str(input, "versionId") ||
+      flag(input, "trial") || field(input, "durableAlarm").isObject() ||
+      field(input, "durableSocket").isObject() || field(input, "sqlDeadlineMonotonicNs").isString() ||
+      route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX)) return 0;
+  auto plan = field(input, "rootPlan");
+  return text(plan, "kind") == "tenant" && str(plan, "versionFingerprint") == slot->planRevision
+      ? slot->instance : 0;
+}
+
 kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     ThreadedServer& server, ThreadState& state, kj::TaskSet& background,
     DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
@@ -11538,7 +11553,19 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
   }
   co_await admission;
   checkSqlDeadline();
-  auto slot = co_await server.getDurableWorker(state, descriptor, route.open.definition);
+  std::shared_ptr<Slot> slot;
+  if (execution && execution->residentInstance != 0) {
+    // Admission can suspend for recovery. Recheck at the point of use and
+    // acquire the same copy without yielding. A reference is never an input
+    // to the cold loader. No actor, WAL or dispatcher has been opened here.
+    if (execution->residentInstance != residentTenantObject(state, input, route)) {
+      kj::throwRecoverableException(durableOpenRefusal(
+          KJ_EXCEPTION(FAILED, "durable environment no longer resident"), OpenRefusal::FENCED));
+    }
+    slot = state.durableSlot;
+  } else {
+    slot = co_await server.getDurableWorker(state, descriptor, route.open.definition);
+  }
   auto requireLiveCopy = [&] {
     // Actor teardown runs on the next maintenance turn. Fence a new open as
     // soon as this copy reaches its own memory limit.
@@ -11782,6 +11809,11 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
         [&server = server, &state = state, ticket = ticket, execution](auto completed) {
       return server.markDurableResponse(state, ticket, completed, execution.get());
     });
+  }
+  // Publish only the copy used by this successful preparation. An older
+  // node ignores this optional hint and continues sending full definitions.
+  if (execution) {
+    execution->residentInstance = state.durableSlot == slot ? residentTenantObject(state, input, route) : 0;
   }
   co_return rpc::EventDispatcher::Client(kj::heap<ChannelDispatcher>(state, kj::mv(entry),
       std::move(slot), kj::mv(identity), kj::mv(alarm), kj::mv(socket), kj::mv(socketEvent),
@@ -12169,7 +12201,7 @@ public:
       co_return;
     }
     const auto residentInstance = params.getResidentInstance();
-    if (residentInstance != 0 && (owner == nullptr || params.getOrdinaryReselected())) {
+    if (residentInstance != 0 && params.getOrdinaryReselected()) {
       refuse(Refusal::FENCED);
       co_return;
     }
@@ -12336,6 +12368,11 @@ public:
       auto route = readDurableRoute(durable);
       KJ_REQUIRE(route.invocation == attempt.getInvocationId().cStr(),
           "native durable route names a different attempt");
+      if (residentInstance != 0 && residentInstance != residentTenantObject(state, input, route)) {
+        refuse(Refusal::FENCED);
+        co_return;
+      }
+      work->start->residentInstance = residentInstance;
       const bool database = route.open.className == "SqlDatabase" &&
           route.open.definition.starts_with(PLATFORM_DATABASE_COPY_PREFIX);
       // Platform database sessions keep their existing background bound.
@@ -12668,6 +12705,7 @@ public:
         co_return;
       }
       budgetAccepted = budgetTicket != 0;
+      confirmedInstance = record->start->residentInstance;
     }
     auto prepared = result.initPrepared();
     // Either grant has the same lifetime, cancellation and value boundaries.

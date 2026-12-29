@@ -12712,7 +12712,10 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       "import { label } from './label.js';\n",
       "export class Store extends DurableObject {\n",
       "  deliveries = 0;\n",
-      "  fetch() { return new Response(registry + ':' + label + ':' + ++this.deliveries); }\n",
+      "  fetch(request) {\n",
+      "    return new Response([registry, label, this.env.LABEL, request.cf.invocationId,\n",
+      "        ++this.deliveries].join(':'));\n",
+      "  }\n",
       "}\n",
       "export default { fetch() { return new Response('unused'); } };\n");
   PackageModule modules[] = {packageModule("index.js", "esm", index),
@@ -12750,17 +12753,20 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
     threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
-    auto compatibility = compatibilityFields(selection);
-    auto open = [&](uint64_t sequence) {
+    auto loadFields = kj::str(R"("mainModule":"index.js",)", compatibilityFields(selection),
+        R"("variables":[{"name":"LABEL","type":"text","value":"loaded"}],)");
+    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
       auto invocation = kj::str("registry-", sequence);
       auto request = session.openRequest();
       auto attempt = request.initAttempt();
       endpoint.write(attempt.initEndpoint());
       attempt.setInvocationId(invocation);
       attempt.setSequence(sequence);
+      request.setResidentInstance(instance);
       request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
-          R"(","workerId":"test/registry-durable","versionId":"v1","format":"v2","mainModule":"index.js",)",
-          compatibility, R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
+          R"(","workerId":"test/registry-durable","versionId":)", jsonText(version), R"(,"format":"v2",)",
+          instance == 0 ? loadFields.asPtr() : ""_kj,
+          R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
           package.contentHash, R"(","processId":"d0","processGeneration":1,"contentHash":")",
           package.contentHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
           "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
@@ -12772,11 +12778,14 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
           R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
       return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
     };
-    for (uint64_t sequence: {1, 2}) {
+    auto deliver = [&](uint64_t sequence, uint64_t instance, uint64_t deliveries) {
+      uint64_t confirmed;
       {
-        auto reply = open(sequence);
+        auto reply = open(sequence, instance, "v1");
         const auto result = reply.getResult();
         KJ_REQUIRE(result.isPrepared());
+        confirmed = result.getPrepared().getResidentInstance();
+        KJ_REQUIRE(confirmed != 0 && state.durableSlot != nullptr && confirmed == state.durableSlot->instance);
         auto dispatcher = result.getPrepared().getDispatcher();
         auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
         auto http = state.http.capnpToKj(kj::mv(service));
@@ -12786,10 +12795,29 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
         KJ_EXPECT(response.statusCode == 200);
         KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) ==
-            kj::str(registryName(selection), ":store:", sequence));
+            kj::str(registryName(selection), ":store:loaded:registry-", sequence, ":", deliveries));
       }
       wait.poll();
-    }
+      return confirmed;
+    };
+
+    auto fenced = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+      auto reply = open(sequence, instance, version);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isRefused());
+      KJ_EXPECT(result.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+      KJ_EXPECT(result.getAttempt().getInvocationId() == kj::str("registry-", sequence));
+    };
+    const auto instance = deliver(1, 0, 1);
+    KJ_EXPECT(deliver(2, instance, 2) == instance);
+    fenced(3, instance + 1, "v1");
+    fenced(4, instance, "v2");
+    wait.poll();
+    const auto idle = server.durableAdmission->state();
+    KJ_EXPECT(idle.active == 0 && idle.waiting == 0);
+    // A legacy sender can still supply the complete environment. Neither rejected open ran
+    // the handler, replaced its actor, or changed which environment the copy sees.
+    KJ_EXPECT(deliver(5, 0, 3) == instance);
     KJ_EXPECT(sourceService.fetches == 1);
   }
 }
