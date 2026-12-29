@@ -719,6 +719,93 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("fixed HTTP replies deliver headers immediately and require an offered bounded response") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  struct Probe {
+    uint ordinary = 0;
+    uint direct = 0;
+    uint writes = 0;
+    uint aborted = 0;
+    size_t charged = 0;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
+  };
+  struct Receipt final: MessageReceipt::Server {
+    explicit Receipt(Probe& probe): probe(probe) {}
+    kj::Promise<void> abort(AbortContext) override {
+      ++probe.aborted;
+      KJ_IF_SOME(pending, probe.pending) { pending->reject(KJ_EXCEPTION(DISCONNECTED, "stopped")); }
+      return kj::READY_NOW;
+    }
+    Probe& probe;
+  };
+  struct Reply final: WireReply::Server {
+    explicit Reply(Probe& probe): probe(probe) {}
+    kj::Promise<void> startResponse(StartResponseContext context) override {
+      ++probe.ordinary;
+      context.getResults().setBody(kj::heap<WireBodyStream::Server>());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> startFixed(StartFixedContext context) override {
+      ++probe.direct;
+      context.getResults().setReceipt(kj::heap<Receipt>(probe));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> writeFixed(WriteFixedContext context) override {
+      ++probe.writes;
+      KJ_REQUIRE(context.getParams().getBytes().size() == 3);
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      probe.pending = kj::mv(pair.fulfiller);
+      return pair.promise.attach(kj::defer([&p = probe] { p.pending = kj::none; }));
+    }
+    Probe& probe;
+  };
+  auto test = [&](bool offered, uint status, bool head, int size, bool direct, bool cancel = false) {
+    Probe probe;
+    auto transport = std::make_shared<BulkTransport>(kj::none,
+        [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+      KJ_ASSERT(outgoing);
+      probe.charged += bytes;
+      return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { probe.charged -= bytes; }));
+    });
+    {
+      WireReply::Client target = kj::heap<Reply>(probe);
+      capnp::HttpService::ClientRequestContext::Client callback = kj::heap<SocketContext>(
+          kj::mv(target), transport, HttpSide::EXECUTOR, head, std::make_shared<HttpReplyStart>(), offered);
+      auto start = callback.startResponseRequest();
+      auto metadata = start.initResponse();
+      metadata.setStatusCode(status);
+      if (size >= 0) metadata.getBodySize().setFixed(size);
+      auto stream = start.send().wait(ws).getBody();
+      KJ_EXPECT(probe.direct == uint(direct) && probe.ordinary == uint(!direct) && probe.writes == 0);
+      if (!direct) return;
+      auto out = transport->bytes.capnpToKjExplicitEnd(kj::mv(stream));
+      auto writing = out->write("abc"_kj.asBytes());
+      KJ_EXPECT(!writing.poll(ws) && probe.pending != kj::none && probe.charged > 0);
+      if (!cancel) {
+        KJ_ASSERT_NONNULL(probe.pending)->fulfill();
+        writing.wait(ws);
+        KJ_EXPECT(probe.charged == 0);
+        if (size == 3) out->end().wait(ws);
+        else KJ_EXPECT_THROW_MESSAGE("incomplete native response", out->end().wait(ws));
+      }
+    }
+    kj::Promise<void> idle = kj::NEVER_DONE;
+    KJ_EXPECT(!idle.poll(ws));
+    KJ_EXPECT(probe.writes == 1 && probe.aborted == uint(cancel || size != 3) && probe.charged == 0);
+  };
+  test(true, 200, false, 3, true);
+  test(true, 200, false, 3, true, true);
+  test(true, 200, false, BulkTransport::BODY_WRITE_BYTES, true);
+  test(true, 200, false, BulkTransport::BODY_WRITE_BYTES + 1, false);
+  test(false, 200, false, 3, false);
+  test(true, 200, false, -1, false);
+  test(true, 200, false, 0, false);
+  test(true, 200, true, 3, false);
+  for (auto status: {204u, 205u, 304u}) test(true, status, false, 3, false);
+}
+
 KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releases partial messages") {
   using namespace coworkerd::native;
   kj::EventLoop loop;

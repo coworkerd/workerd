@@ -12254,6 +12254,7 @@ public:
         work->completion->settle = kj::mv(settle);
       }
       const bool ingressHttp = params.getIngressHttp() && params.hasLease();
+      record->start->upgrade.fixedResponse = ingressHttp && params.getFixedResponse();
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
       if (params.hasLease()) {
         work->completion->ordinaryLease = params.getLease();

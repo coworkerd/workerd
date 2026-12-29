@@ -21,6 +21,7 @@ namespace coworkerd::native {
 using WireSocket = workerd::threaded::rpc::NativeWebSocket;
 using MessageReceipt = workerd::threaded::rpc::NativeMessageReceipt;
 using WireBodyStream = workerd::threaded::rpc::NativeBodyStream;
+using WireReply = workerd::threaded::rpc::NativeHttpReply;
 
 // Only the native hop uses this bridge. The ordinary HTTP and peer WebSocket
 // adapters still exchange complete logical messages with each other locally.
@@ -588,6 +589,7 @@ private:
 // The HTTP callback is only borrowed during dispatch. The adopted socket
 // owns the wire sender, its bounded inbox and no request/dispatcher.
 struct UpgradeWindow {
+  bool fixedResponse = false;
   kj::Maybe<capnp::HttpService::ClientRequestContext::Client> client;
   kj::Maybe<kj::Promise<void>> accepted;
 };
@@ -743,8 +745,13 @@ public:
       : target(kj::mv(target)), transport(std::move(transport)),
         output(this->transport->bytes.capnpToKjExplicitEnd(kj::cp(this->target))) {}
 
+  BodyOutput(WireReply::Client reply, MessageReceipt::Client cancel, size_t size,
+      std::shared_ptr<BulkTransport> transport)
+      : target(nullptr), transport(std::move(transport)), receipt(kj::mv(cancel)),
+        fixed(kj::mv(reply)), remaining(size) {}
+
   ~BodyOutput() noexcept(false) {
-    if (ended) return;
+    if (ended || (fixed != kj::none && remaining == 0)) return;
     KJ_IF_SOME(signal, receipt) {
       transport->holdCanceledSend(signal.abortRequest().send().ignoreResult());
     }
@@ -765,24 +772,43 @@ public:
 
   kj::Promise<void> end() override {
     KJ_REQUIRE(!ended, "native body already closed");
-    co_await output->end();
+    if (fixed != kj::none) {
+      KJ_REQUIRE(remaining == 0, "incomplete native response");
+    } else {
+      co_await output->end();
+    }
     ended = true;
   }
 
-  kj::Promise<void> whenWriteDisconnected() override { return output->whenWriteDisconnected(); }
+  kj::Promise<void> whenWriteDisconnected() override {
+    if (fixed == kj::none) return output->whenWriteDisconnected();
+    return KJ_ASSERT_NONNULL(receipt).whenResolved().then(
+        []() -> kj::Promise<void> { return kj::NEVER_DONE; },
+        [](kj::Exception&&) -> kj::Promise<void> { return kj::READY_NOW; });
+  }
 
 private:
   kj::Promise<void> sendChunk(kj::ArrayPtr<const kj::byte> bytes) {
     auto credit = co_await transport->reserveBodyChunk(bytes.size());
-    if (receipt == kj::none) receipt = target.getReceiptRequest().send().getReceipt();
-    auto request = target.writeChunkRequest();
-    request.setBytes(bytes);
-    auto settled = request.send().ignoreResult().attach(kj::mv(credit)).fork();
+    auto send = [&]() -> kj::Promise<void> {
+      KJ_IF_SOME(reply, fixed) {
+        KJ_REQUIRE(bytes.size() <= remaining, "native response exceeded declared size");
+        auto request = reply.writeFixedRequest();
+        request.setBytes(bytes);
+        return request.send().ignoreResult();
+      }
+      if (receipt == kj::none) receipt = target.getReceiptRequest().send().getReceipt();
+      auto request = target.writeChunkRequest();
+      request.setBytes(bytes);
+      return request.send().ignoreResult();
+    };
+    auto settled = send().attach(kj::mv(credit)).fork();
     bool acknowledged = false;
     // A canceled local write still owns its serialized bytes until the
     // remote write finishes or acknowledges the separate body abort.
     KJ_DEFER(if (!acknowledged) transport->holdCanceledSend(settled.addBranch()));
     co_await settled.addBranch();
+    if (fixed != kj::none) remaining -= bytes.size();
     acknowledged = true;
   }
 
@@ -790,6 +816,8 @@ private:
   std::shared_ptr<BulkTransport> transport;
   kj::Own<capnp::ExplicitEndOutputStream> output;
   kj::Maybe<MessageReceipt::Client> receipt;
+  kj::Maybe<WireReply::Client> fixed;
+  size_t remaining = 0;
   bool ended = false;
 };
 
@@ -811,17 +839,34 @@ class SocketContext final: public capnp::HttpService::ClientRequestContext::Serv
 public:
   SocketContext(capnp::HttpService::ClientRequestContext::Client target,
       std::shared_ptr<BulkTransport> transport, HttpSide side, bool headRequest,
-      std::shared_ptr<HttpReplyStart> reply)
+      std::shared_ptr<HttpReplyStart> reply, bool fixedResponse = false)
       : target(kj::mv(target)), transport(std::move(transport)), side(side), headRequest(headRequest),
-        reply(std::move(reply)) {}
+        reply(std::move(reply)), fixedResponse(fixedResponse) {}
 
   kj::Promise<void> startResponse(StartResponseContext context) override {
     auto metadata = context.getParams().getResponse();
-    auto req = target.startResponseRequest();
-    req.setResponse(metadata);
     const auto size = metadata.getBodySize();
     const auto status = metadata.getStatusCode();
     reply->started = true;
+    if (fixedResponse && !headRequest && status >= 200 && status != 204 && status != 205 &&
+        status != 304 && size.isFixed() && size.getFixed() > 0 &&
+        size.getFixed() <= BulkTransport::BODY_WRITE_BYTES) {
+      // Start headers even if the first byte is pending. The caller can
+      // pipeline writes to its local stream while the receipt is in flight.
+      auto client = target.castAs<WireReply>();
+      auto request = client.startFixedRequest();
+      request.setResponse(metadata);
+      auto started = request.send();
+      auto body = transport->bytes.kjToCapnp(kj::heap<BodyOutput>(
+          kj::mv(client), started.getReceipt(), size.getFixed(), transport));
+      capnp::PipelineBuilder<capnp::HttpService::ClientRequestContext::StartResponseResults> pipeline;
+      pipeline.setBody(kj::cp(body));
+      context.setPipeline(pipeline.build());
+      context.getResults().setBody(kj::mv(body));
+      return started.ignoreResult();
+    }
+    auto req = target.startResponseRequest();
+    req.setResponse(metadata);
     if (headRequest || status == 204 || status == 205 || status == 304 ||
         (size.isFixed() && size.getFixed() == 0)) {
       // With no body writes to order the reply, the HTTP request can return before
@@ -864,6 +909,7 @@ private:
   const HttpSide side;
   const bool headRequest;
   std::shared_ptr<HttpReplyStart> reply;
+  const bool fixedResponse;
 };
 
 class HttpBridge final: public capnp::HttpService::Server {
@@ -879,7 +925,8 @@ public:
     req.setRequest(metadata);
     auto reply = std::make_shared<HttpReplyStart>();
     req.setContext(kj::heap<SocketContext>(params.getContext(), transport, side,
-        metadata.getMethod() == capnp::HttpMethod::HEAD, reply));
+        metadata.getMethod() == capnp::HttpMethod::HEAD, reply,
+        side == HttpSide::EXECUTOR && window && window->fixedResponse));
     auto size = metadata.getBodySize();
     const bool hasBody = !size.isFixed() || size.getFixed() != 0;
     auto opening = std::move(window);
