@@ -9355,47 +9355,51 @@ kj::String withoutOutboundPolicy(kj::StringPtr input) {
   return kj::str(input.slice(0, begin), "null", input.slice(begin + policy.size()));
 }
 
-// Ordinary callbacks need a parent for nested calls and log attribution.
-// A socket can issue calls long after fetch() has returned. Retain only the
-// invocation-specific inputs used by those calls. The JS-visible request.cf
-// is built separately from the original descriptor, including the full lease.
-kj::String ordinaryChannelInput(Json::Reader input, kj::StringPtr raw, bool sharedTarget = true) {
-  const std::string_view source(raw.begin(), raw.size());
-  std::string data = "{";
-  auto append = [&](kj::StringPtr name, std::string_view value) {
-    if (data.size() != 1) data += ',';
-    data += '"';
-    data.append(name.begin(), name.size());
-    data += "\":";
-    data += value;
-  };
-  for (auto member: input.getObject()) {
-    auto name = member.getName();
-    auto value = member.getValue();
-    if (name == "rootSelection") {
-      auto pins = field(value, "serviceVersions");
-      if (pins.isObject() && pins.getObject().size() != 0) {
-        auto selected = kj::str("{\"serviceVersions\":", encode(pins), "}");
-        append(name, {selected.begin(), selected.size()});
-      }
-    } else if (name == "lease" && !field(value, "expiresAtMonotonicMs").isNull()) {
-      auto deadline = threaded::rawPath(source, {"lease", "expiresAtMonotonicMs"});
-      std::string selected = "{\"expiresAtMonotonicMs\":";
-      selected += deadline;
-      selected += '}';
-      append(name, selected);
-    } else if (name == "orderSequence" || name == "lease") {
-      append(name, threaded::rawField(source, {name.begin(), name.size()}));
-    } else if (name == "processId" || name == "processGeneration" || name == "invocationId" ||
-        name == "treeId" || (name == "requiresChildSequence" && flag(input, name)) ||
-        (!sharedTarget && (name == "workerId" || name == "versionId" ||
-            name == "contentHash" || name == "definitionHash"))) {
-      auto encoded = encode(value);
-      append(name, {encoded.begin(), encoded.size()});
-    }
+// The caller belongs to an invocation, not the shared module. Move the two
+// JSON scalar tokens already emitted for request.cf here. Keep the numeric
+// wire spellings exact (sequence values can exceed the precision of double).
+// No JSON object needs to be constructed or parsed to inherit a caller.
+struct ChannelParent {
+  kj::String treeId, invocationId, order, deadline;
+  bool sequenced;
+
+  static ChannelParent project(Json::Reader input, kj::StringPtr raw,
+      std::string_view lease, kj::String treeId, kj::String invocationId) {
+    auto copy = [](std::string_view v) { return kj::heapString(v.data(), v.size()); };
+    kj::String order, deadline;
+    if (!field(input, "orderSequence").isNull())
+      order = copy(threaded::rawField({raw.begin(), raw.size()}, "orderSequence"));
+    if (!field(field(input, "lease"), "expiresAtMonotonicMs").isNull())
+      deadline = copy(threaded::rawField(lease, "expiresAtMonotonicMs"));
+    return {kj::mv(treeId), kj::mv(invocationId), kj::mv(order), kj::mv(deadline),
+      flag(input, "requiresChildSequence")};
   }
-  data += '}';
-  return kj::heapString(data.data(), data.size());
+
+  size_t bytes() const { return treeId.size() + invocationId.size() + order.size() + deadline.size(); }
+};
+
+struct OrdinaryOrigin {
+  ChannelParent parent;
+  kj::String process, generation;
+  size_t bytes() const { return parent.bytes() + process.size() + generation.size(); }
+};
+
+// Only version selections and an exceptional non-shared target can require
+// a dynamic route lookup. No descriptor at all on the common shared path.
+kj::String ordinaryRoutes(Json::Reader input, bool sharedTarget) {
+  auto pins = field(field(input, "rootSelection"), "serviceVersions");
+  bool selected = pins.isObject() && pins.getObject().size() != 0;
+  if (sharedTarget && !selected) return nullptr;
+  kj::String own;
+  if (!sharedTarget) {
+    own = kj::str("\"workerId\":", encode(field(input, "workerId")),
+        ",\"versionId\":", encode(field(input, "versionId")),
+        ",\"contentHash\":", encode(field(input, "contentHash")),
+        ",\"definitionHash\":", encode(field(input, "definitionHash")));
+  }
+  if (!selected) return kj::str("{", own, "}");
+  return kj::str("{", own, sharedTarget ? "" : ",",
+      "\"rootSelection\":{\"serviceVersions\":", encode(pins), "}}");
 }
 
 // A busy period has one queue entry, owned by the thread while pending or posting.
@@ -9599,8 +9603,13 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
     uint readers = 0;
     bool borrowed = false;
     bool sharedTarget = false;
+    kj::Own<OrdinaryOrigin> origin{};
 
+    size_t retainedBytes() const {
+      return original.size() + (origin.get() == nullptr ? 0 : origin->bytes());
+    }
     Json::Reader get() {
+      if (original.size() == 0 && origin.get() != nullptr) return {};
       if (arena.get() == nullptr) {
         auto decoded = kj::heap<capnp::MallocMessageBuilder>();
         decodeJson(original, *decoded);
@@ -9662,46 +9671,52 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
   void abortIsolate(kj::StringPtr) override {
     KJ_FAIL_REQUIRE("isolate abort");
   }
+  kj::StringPtr invocationToken(kj::String& temporary) {
+    if (document.origin.get() != nullptr) return document.origin->parent.invocationId;
+    temporary = encode(field(document.get(), "invocationId"));
+    return temporary;
+  }
   kj::String envelope(Json::Reader target,
       kj::StringPtr entrypoint,
       bool assets,
       kj::Maybe<kj::String> durable = kj::none) {
     auto scope = scopedInput();
-    auto value = kj::str("{");
-    bool first = true;
-    auto add = [&](kj::StringPtr name, kj::String encoded) {
-      value = kj::str(value, first ? "" : ",", "\"", name, "\":", encoded);
-      first = false;
-    };
-    for (auto name: {"workerId", "versionId", "contentHash", "definitionHash"}) {
+    auto required = [&](kj::StringPtr name) {
       auto item = field(target, name);
-      KJ_REQUIRE(
-          item.isString() && item.getString().size() != 0, "invalid binding version identity");
-      add(name, encode(item));
-    }
-    auto parent = document.get();
-    add("treeId", encode(field(parent, "treeId")));
-    add("parentInvocationId", encode(field(parent, "invocationId")));
-    auto next = flag(parent, "requiresChildSequence") && !assets ? ++sequence : 0;
-    add("callSequence", kj::str(next));
-    auto inherited = threaded::rawField(
-        std::string_view(document.original.begin(), document.original.size()), "orderSequence");
-    auto order = threaded::childOrderSequence(next != 0, inherited, next);
-    add("orderSequence", kj::str(order.c_str()));
-    add("sequenceMapSize", kj::str(next == 0 ? 0 : 1));
-    auto deadline =
-        threaded::rawPath(std::string_view(document.original.begin(), document.original.size()),
-            {"lease", "expiresAtMonotonicMs"});
-    add("expiresAtMonotonicMs", kj::heapString(deadline.data(), deadline.size()));
+      KJ_REQUIRE(item.isString() && item.getString().size() != 0, "invalid binding version identity");
+      return encode(item);
+    };
+    auto worker = required("workerId");
+    auto version = required("versionId");
+    auto content = required("contentHash");
+    auto definition = required("definitionHash");
+    // Durable events and legacy calls have a full descriptor for facet and
+    // recovery operations. Borrow it only within the current scoped read.
+    kj::Maybe<ChannelParent> dynamic;
+    const auto& parent = [&]() -> const ChannelParent& {
+      if (document.origin.get() != nullptr) return document.origin->parent;
+      auto input = document.get();
+      auto& raw = document.original;
+      auto lease = threaded::rawField({raw.begin(), raw.size()}, "lease");
+      return dynamic.emplace(ChannelParent::project(input, raw, lease,
+          encode(field(input, "treeId")), encode(field(input, "invocationId"))));
+    }();
+    KJ_REQUIRE(parent.order.size() && parent.deadline.size(), "missing binding sequence or deadline");
+    auto next = parent.sequenced && !assets ? ++sequence : 0;
+    auto order = threaded::childOrderSequence(next != 0,
+        {parent.order.begin(), parent.order.size()}, next);
     capnp::MallocMessageBuilder arena;
     auto entry = arena.initRoot<Json>();
     entry.setString(entrypoint);
-    add("entrypoint", encode(entry.asReader()));
-    if (assets) add("assets", kj::str("true"));
-    KJ_IF_SOME(object, durable) {
-      add("durableObject", kj::mv(object));
-    }
-    return kj::str(value, "}");
+    kj::StringPtr object;
+    KJ_IF_SOME(value, durable) { object = value; }
+    return kj::str("{\"workerId\":", worker, ",\"versionId\":", version,
+        ",\"contentHash\":", content, ",\"definitionHash\":", definition,
+        ",\"treeId\":", parent.treeId, ",\"parentInvocationId\":", parent.invocationId,
+        ",\"callSequence\":", next, ",\"orderSequence\":", order.c_str(),
+        ",\"sequenceMapSize\":", next == 0 ? 0 : 1, ",\"expiresAtMonotonicMs\":", parent.deadline,
+        ",\"entrypoint\":", encode(entry.asReader()), assets ? ",\"assets\":true" : "",
+        durable == kj::none ? "" : ",\"durableObject\":", object, "}");
   }
   struct ObjectRoute {
     kj::String space, className, database;
@@ -9736,7 +9751,6 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
   kj::String objectEnvelope(uint channel, kj::StringPtr objectId,
       kj::Maybe<kj::StringPtr> actorName = kj::none) {
     auto scope = scopedInput();
-    auto parent = document.get();
     auto route = objectRoute(channel);
     KJ_REQUIRE(route.space.size() != 0,
         "jsg.Error: DO_NAMESPACE_UNAVAILABLE: the Durable Object "
@@ -9747,7 +9761,7 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
       root.setString(value);
       return encode(root.asReader());
     };
-    auto target = field(parent, "durableObject");
+    auto target = document.origin.get() == nullptr ? field(document.get(), "durableObject") : Json::Reader{};
     const auto callerNamespace = target.isObject() ? text(target, "namespaceId") : kj::str("");
     const auto callerObject = target.isObject() ? text(target, "objectId") : kj::str("");
     kj::String nameField;
@@ -9826,12 +9840,12 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
       }
       auto identity = [&] {
         auto scope = source->scopedInput();
-        auto parent = source->document.get();
+        kj::String temporary;
         auto target = source->selfTarget();
         return kj::str(server.egressToken.c_str(),
             " {\"workerId\":", encode(field(target, "workerId")),
             ",\"versionId\":", encode(field(target, "versionId")), ",\"invocationId\":",
-            hasEvent ? encode(field(parent, "invocationId")) : kj::str("\"\""),
+            hasEvent ? source->invocationToken(temporary) : "\"\""_kj,
             ",\"actorOwned\":", actorOwned ? "true" : "false", "}");
       }();
       return newPromisedWorkerInterface(
@@ -9847,7 +9861,6 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
   }
   kj::String bindingEnvelope(uint channel) {
     auto scope = scopedInput();
-    auto parent = document.get();
     auto serviceCount = count(services());
     auto objectCount = count(objects());
     auto index = channel - IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT;
@@ -9857,7 +9870,7 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
       auto props = field(field(route, "target"), "props");
       bool assets = flag(props, "assets");
       auto target =
-          assets ? selfTarget() : field(field(field(parent, "rootSelection"), "serviceVersions"), name);
+          assets ? selfTarget() : field(field(field(document.get(), "rootSelection"), "serviceVersions"), name);
       return envelope(target, text(props, "entrypoint"), assets);
     } else if (index < serviceCount + objectCount) {
       auto route = index - serviceCount;
@@ -10025,13 +10038,21 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
     // Snapshot only the destination and the JSON envelope used by the log service.
     // The descriptor and any decoded binding data belong to this invocation.
     auto scope = scopedInput();
-    auto parent = document.get();
-    auto generation = field(parent, "processGeneration");
-    auto url = kj::str("/v1/log?processId=", text(parent, "processId"), "&processGeneration=",
-        generation.isString() ? kj::str(generation.getString()) : encode(generation));
+    auto url = [&] {
+      if (document.origin.get() != nullptr) {
+        const auto& origin = *document.origin;
+        KJ_REQUIRE(origin.process.size(), "missing log process id");
+        return kj::str("/v1/log?processId=", origin.process, "&processGeneration=", origin.generation);
+      }
+      auto parent = document.get();
+      auto generation = field(parent, "processGeneration");
+      return kj::str("/v1/log?processId=", text(parent, "processId"), "&processGeneration=",
+          generation.isString() ? kj::str(generation.getString()) : encode(generation));
+    }();
+    kj::String temporary;
     auto prefix = kj::str("{\"workerId\":", encode(field(selfTarget(), "workerId")),
         ",\"versionId\":", encode(field(selfTarget(), "versionId")),
-        ",\"invocationId\":", encode(field(parent, "invocationId")), ",\"lines\":[");
+        ",\"invocationId\":", invocationToken(temporary), ",\"lines\":[");
     auto pending = kj::refcounted<InvocationLogFlush>(
         state, server, slot, kj::mv(url), kj::mv(prefix));
     if (!pending->append(kj::mv(row))) return;
@@ -10294,26 +10315,35 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   const auto serverId = encode(field(input, "serverId"));
   const auto workerId = encode(field(input, "workerId"));
   const auto versionId = encode(field(input, "versionId"));
-  const auto invocationId = encode(field(input, "invocationId"));
+  auto invocationId = encode(field(input, "invocationId"));
+  auto treeId = encode(field(input, "treeId"));
   const auto lease = threaded::rawField({raw.begin(), raw.size()}, "lease");
   auto generation = field(input, "processGeneration");
+  auto generationText = generation.isString() ? kj::str(generation.getString()) : encode(generation);
   auto cf = kj::str("{\"nodeId\":", serverId, ",\"serverId\":", serverId,
       ",\"processId\":", encode(field(input, "processId")), ",\"workerId\":", workerId,
       ",\"versionId\":", versionId, ",\"contentHash\":", encode(field(input, "contentHash")),
-      ",\"invocationId\":", invocationId, ",\"treeId\":", encode(field(input, "treeId")),
+      ",\"invocationId\":", invocationId, ",\"treeId\":", treeId,
       ",\"ingressServerId\":", encode(field(input, "ingressServerId")),
       ",\"lease\":", kj::arrayPtr(lease.data(), lease.size()),
       ",\"orderSequence\":", encode(field(input, "orderSequence")), ",\"depth\":", encode(field(input, "depth")),
-      ",\"processGeneration\":", generation.isString() ? kj::str(generation.getString()) : encode(generation), "}");
+      ",\"processGeneration\":", generationText, "}");
   auto entrypoint = threaded::normalizeEntrypoint(
       str(input, "format"), field(input, "entrypoint").isString() ? str(input, "entrypoint") : "");
   KJ_IF_SOME(name, localActorClass) {
     entrypoint.assign(name.begin(), name.size());
   }
+  auto identity = kj::str("\"workerId\":", workerId, ",\"versionId\":", versionId,
+      ",\"invocationId\":", invocationId, ",\"isolate\":\"",
+      slot->isolateLabel.c_str(), "\",");
   auto channels = [&]() {
     KJ_IF_SOME(plan, slot->ordinaryBindings) {
       bool shared = matchesTarget(input, plan.self.getReader());
-      auto channels = kj::rc<Channels>(state, server, slot, ordinaryChannelInput(input, raw, shared), nodeOwner);
+      auto channels = kj::rc<Channels>(state, server, slot, ordinaryRoutes(input, shared), nodeOwner);
+      auto process = field(input, "processId");
+      channels->document.origin = kj::heap<OrdinaryOrigin>(OrdinaryOrigin{
+        ChannelParent::project(input, raw, lease, kj::mv(treeId), kj::mv(invocationId)),
+        process.isString() ? kj::str(process.getString()) : kj::String(), kj::mv(generationText)});
       channels->document.sharedTarget = shared;
       return channels;
     }
@@ -10323,7 +10353,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     return kj::rc<Channels>(state, server, slot, raw, nodeOwner);
   }();
   channels->budgetLifetime = budgetLifetime;
-  const auto retained = channels->document.original.size();
+  const auto retained = channels->document.retainedBytes();
   const auto released = raw.size() > retained ? raw.size() - retained : 0;
   // Native HTTP ingress only consumes console logs. Request tracking and metering use
   // the observer and limits below. Installing a tracer here would also copy the request
@@ -10332,9 +10362,6 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   if (!ingressHttp || actor != kj::none || slot->resetDurableRoot) {
     tracer = kj::rc<TenantTracer>(channels.addRef());
   }
-  auto identity = kj::str("\"workerId\":", workerId, ",\"versionId\":", versionId,
-      ",\"invocationId\":", invocationId, ",\"isolate\":\"",
-      slot->isolateLabel.c_str(), "\",");
   if (slot->resetDurableRoot) {
     auto event = std::make_shared<DurableEventCpu>(kj::str(identity));
     event->sqlDeadline = std::move(sqlDeadline);

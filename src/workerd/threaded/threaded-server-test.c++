@@ -13865,13 +13865,46 @@ KJ_TEST("ordinary channels drop configuration and keep the exact invocation and 
       R"("variables":[{"value":"load-value"}],"secrets":[{"value":"load-secret"}],)"
       R"("outboundPolicy":{"paramsJson":"caller-private"}})");
   JsonDoc full(raw);
-  auto kept = ordinaryChannelInput(full.get(), raw);
+  auto kept = ordinaryRoutes(full.get(), true);
   JsonDoc reduced(kept);
   KJ_EXPECT(!kept.contains("load-value") && !kept.contains("load-secret") &&
       !kept.contains("caller-private") && !kept.contains("rootPlan"));
-  KJ_EXPECT(kept.contains("123.450000") && kept.contains("18446744073709551614"));
-  KJ_EXPECT(text(reduced.get(), "invocationId") == "id");
+  auto origin = ChannelParent::project(full.get(), raw,
+      threaded::rawField({raw.begin(), raw.size()}, "lease"),
+      encode(field(full.get(), "treeId")), encode(field(full.get(), "invocationId")));
+  KJ_EXPECT(origin.deadline == "123.450000" && origin.order == "\"18446744073709551614\"");
+  KJ_EXPECT(origin.invocationId == "\"id\"" && origin.treeId == "\"tree\"");
+  KJ_EXPECT(field(reduced.get(), "invocationId").isNull() && field(reduced.get(), "lease").isNull());
   KJ_EXPECT(text(field(field(reduced.get(), "rootSelection"), "serviceVersions"), "B") == "v2");
+}
+
+KJ_TEST("a socket can build exact child calls without an HTTP descriptor or a JSON reader") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default {fetch() {return new Response('OK')}}")};
+  PackageServer worker(modules, kj::str(""));
+  auto slot = std::make_shared<Slot>();
+  auto channels = kj::refcounted<Channels>(worker.state, worker.server, slot, "");
+  {
+    JsonDoc input(R"({"treeId":"t","invocationId":"i\"d","requiresChildSequence":true,)"
+        R"("lease":{"expiresAtMonotonicMs":100.005000},"orderSequence":"18446744073709551614"})");
+    auto raw = input.original.asPtr();
+    KJ_EXPECT(ordinaryRoutes(input.get(), true).size() == 0);
+    channels->document.origin = kj::heap<OrdinaryOrigin>(OrdinaryOrigin{
+      ChannelParent::project(input.get(), raw, threaded::rawField({raw.begin(), raw.size()}, "lease"),
+          encode(field(input.get(), "treeId")), encode(field(input.get(), "invocationId"))),
+      kj::str("p"), kj::str("5")});
+  }
+  JsonDoc target(R"({"workerId":"a/w","versionId":"v1","contentHash":"h","definitionHash":"d"})");
+  auto first = channels->envelope(target.get(), "say", false);
+  KJ_EXPECT(first == R"({"workerId":"a/w","versionId":"v1","contentHash":"h","definitionHash":"d",)"
+      R"("treeId":"t","parentInvocationId":"i\"d","callSequence":1,"orderSequence":"18446744073709551614",)"
+      R"("sequenceMapSize":1,"expiresAtMonotonicMs":100.005000,"entrypoint":"say"})");
+  auto asset = channels->envelope(target.get(), "", true);
+  KJ_EXPECT(asset.contains("\"callSequence\":0,\"orderSequence\":0,\"sequenceMapSize\":0"));
+  KJ_EXPECT(asset.contains("\"assets\":true"));
+  auto second = channels->envelope(target.get(), "", false, kj::str("{\"objectId\":\"id\"}"));
+  KJ_EXPECT(second.contains("\"callSequence\":2") && second.contains("\"durableObject\":{\"objectId\":\"id\"}"));
+  KJ_EXPECT(channels->document.arena.get() == nullptr && channels->document.original.size() == 0);
 }
 
 KJ_TEST("an ordinary target belongs to its copy and service pins remain per invocation") {
@@ -13894,16 +13927,15 @@ KJ_TEST("an ordinary target belongs to its copy and service pins remain per invo
   KJ_EXPECT(!matchesTarget(partial.get(), target.getReader()));
   KJ_EXPECT(ordinaryRouteKey(first.get()) == ordinaryRouteKey(second.get()));
   KJ_EXPECT(ordinaryRouteKey(first.get()) != ordinaryRouteKey(other.get()));
-  auto dynamic = ordinaryChannelInput(second.get(), second.original);
+  auto dynamic = ordinaryRoutes(second.get(), true);
   KJ_EXPECT(!dynamic.contains("same-space") && !dynamic.contains("definition") &&
       !dynamic.contains("abc") && !dynamic.contains("a/w") && !dynamic.contains("remainingSubrequests"));
   JsonDoc projected(dynamic);
   KJ_EXPECT(text(field(field(field(projected.get(), "rootSelection"), "serviceVersions"), "svc"),
       "versionId") == "two");
-  KJ_EXPECT(text(projected.get(), "processGeneration") == "251");
-  KJ_EXPECT(flag(projected.get(), "requiresChildSequence"));
-  KJ_EXPECT(dynamic.contains("90.450000") && dynamic.contains("18446744073709551614"));
-  JsonDoc fallback(ordinaryChannelInput(partial.get(), partial.original, false));
+  KJ_EXPECT(!dynamic.contains("processGeneration") && !dynamic.contains("requiresChildSequence"));
+  KJ_EXPECT(!dynamic.contains("90.450000") && !dynamic.contains("18446744073709551614"));
+  JsonDoc fallback(ordinaryRoutes(partial.get(), false));
   KJ_EXPECT(text(fallback.get(), "contentHash") == "different");
 }
 
