@@ -390,7 +390,10 @@ public:
   }
 
   kj::Promise<void> end(EndContext) override {
-    auto held = assembly;
+    return deliver(assembly);
+  }
+
+  static kj::Promise<void> deliver(std::shared_ptr<MessageAssembly> held) {
     auto& frame = *held;
     if (frame.state != MessageAssembly::State::READING || frame.received != frame.bytes.size()) {
       frame.abort();
@@ -454,6 +457,9 @@ public:
         "unexpected native WebSocket message sequence");
     KJ_REQUIRE(!last, "previous native WebSocket message did not finish");
     const auto size = params.getBytes();
+    KJ_REQUIRE(!params.hasComplete() ||
+        (size <= BulkTransport::FRAGMENT_BYTES && size == params.getComplete().size()),
+        "invalid complete native WebSocket message");
     auto credit = transport->reserveIncomingMessage(size);
     kj::Maybe<capnp::WebSocket::Client> destination;
     KJ_IF_SOME(t, target) { destination = capnp::WebSocket::Client(t); }
@@ -463,8 +469,21 @@ public:
     last->pending = &last;
     ++sequence;
     auto results = context.getResults();
+    MessageReceipt::Client receipt = kj::heap<MessageAbort>(last);
+    results.setReceipt(kj::cp(receipt));
+    if (params.hasComplete()) {
+      last->bytes.asPtr().copyFrom(params.getComplete());
+      last->received = size;
+      context.releaseParams();
+      // A stalled local consumer must still be interruptible. Resolve the
+      // very same abort handle early, while withholding the delivery reply.
+      capnp::PipelineBuilder<WireSocket::StartMessageResults> pipeline;
+      pipeline.setReceipt(kj::mv(receipt));
+      context.setPipeline(pipeline.build());
+      results.setDelivered(true);
+      return MessageBody::deliver(last);
+    }
     results.setBody(kj::heap<MessageBody>(last));
-    results.setReceipt(kj::heap<MessageAbort>(last));
     return kj::READY_NOW;
   }
 
@@ -528,6 +547,8 @@ private:
     request.setSequence(++sequence);
     request.setText(text);
     request.setBytes(value.size());
+    const bool complete = value.size() <= BulkTransport::FRAGMENT_BYTES;
+    if (complete) request.setComplete(value);
     auto started = request.send();
     auto receipt = started.getReceipt();
     bool delivered = false;
@@ -535,7 +556,21 @@ private:
       closed = true;
       transport->holdCanceledSend(receipt.abortRequest().send().ignoreResult(), kj::mv(credit));
     });
-    auto output = transport->bytes.capnpToKjExplicitEnd(started.getBody());
+    capnp::ByteStream::Client body = nullptr;
+    if (complete) {
+      auto reply = co_await started;
+      KJ_REQUIRE(reply.hasReceipt() && (reply.getDelivered() != reply.hasBody()),
+          "invalid native WebSocket delivery receipt");
+      if (reply.getDelivered()) {
+        delivered = true;
+        co_return;
+      }
+      // Legacy receiver. It has reserved this sequence and is awaiting data.
+      body = reply.getBody();
+    } else {
+      body = started.getBody();
+    }
+    auto output = transport->bytes.capnpToKjExplicitEnd(kj::mv(body));
     PayloadInput input(value);
     const auto copied = co_await input.pumpTo(*output, value.size());
     KJ_REQUIRE(copied == value.size(), "native message pump truncated the payload");

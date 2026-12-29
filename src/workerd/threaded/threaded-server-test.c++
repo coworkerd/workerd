@@ -757,6 +757,53 @@ KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releas
   KJ_EXPECT(reserved == 0);
 }
 
+KJ_TEST("complete native WebSocket messages are ordered, bounded and abortable while blocked") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto send = [&](uint64_t seq, uint32_t count, uint32_t declared, bool text = false) {
+    auto req = socket.startMessageRequest();
+    req.setSequence(seq);
+    req.setBytes(declared);
+    req.setText(text);
+    auto data = req.initComplete(count);
+    if (count) data[count - 1] = 42;
+    return req.send();
+  };
+  KJ_EXPECT_THROW_MESSAGE("invalid complete", send(1, 1, 3).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("invalid complete", send(1, 8193, 8193).wait(ws));
+  KJ_EXPECT(reserved == 0);
+  auto slow = send(1, 8192, 8192);
+  KJ_EXPECT(!slow.poll(ws) && reserved >= 8192);
+  auto stale = slow.getReceipt();
+  KJ_EXPECT_THROW_MESSAGE("did not finish", send(2, 1, 1).wait(ws));
+  auto first = inbox->read(8192).wait(ws);
+  auto result = slow.wait(ws);
+  KJ_EXPECT(result.getDelivered() && !result.hasBody() && result.hasReceipt() &&
+      first.get<kj::Array<kj::byte>>()[8191] == 42 && reserved == 0);
+  KJ_EXPECT_THROW_MESSAGE("sequence", send(1, 1, 1).wait(ws));
+  auto empty = send(2, 0, 0, true);
+  KJ_EXPECT(!empty.poll(ws) && reserved > 0);
+  stale.abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved > 0);
+  KJ_EXPECT(inbox->read(1).wait(ws).get<kj::String>().size() == 0);
+  KJ_EXPECT(empty.wait(ws).getDelivered() && reserved == 0);
+  auto blocked = send(3, 1, 1);
+  KJ_EXPECT(!blocked.poll(ws) && reserved > 0);
+  blocked.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("canceled", blocked.wait(ws));
+  KJ_EXPECT(reserved == 0);
+}
+
 KJ_TEST("native WebSocket rendezvous preserves ordering, backpressure and cancellation") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
