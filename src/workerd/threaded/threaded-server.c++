@@ -2251,6 +2251,10 @@ struct Entry {
   uintptr_t isolate;
 };
 
+// An invocation can outlive its HTTP response. Observe the request end
+// only if workerd actually starts a background drain.
+using RequestEnd = kj::Function<kj::Promise<void>()>;
+
 struct Measurement {
   kj::Vector<Entry> entries;
   uint64_t totalCpu = 0;
@@ -2260,13 +2264,15 @@ struct Measurement {
   // An HTTP call's response end: its body sent to the end, or the client gone
   // (Invocation::request). Without it the drain limit runs from its call.
   kj::Maybe<kj::ForkedPromise<void>> responseEnded;
-  kj::Maybe<kj::ForkedPromise<void>> requestLeaseEnded;
+  kj::Maybe<RequestEnd> requestLeaseEnded;
 };
 
 void watchRequestLease(Measurement &measurement, kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease) {
   KJ_IF_SOME(control, lease) {
     auto ended = control.whenEndedRequest().send().ignoreResult().catch_([](kj::Exception &&) {});
-    measurement.requestLeaseEnded = ended.attach(kj::mv(control)).fork();
+    measurement.requestLeaseEnded = [pending = ended.attach(kj::mv(control)).fork()]() mutable {
+      return pending.addBranch();
+    };
   }
 }
 
@@ -2501,7 +2507,7 @@ struct RequestLimits final: LimitEnforcer {
       wait = deadline();
     }
     KJ_IF_SOME(ended, measurement.requestLeaseEnded) {
-      return kj::mv(wait).exclusiveJoin(ended.addBranch());
+      return kj::mv(wait).exclusiveJoin(ended());
     }
     return wait;
   }
@@ -3624,6 +3630,20 @@ struct ExecutionStart {
 
 class Invocation final: public kj::HttpService {
  public:
+  // Both registration forms use the same body, streaming, and upgrade bridge.
+  static capnp::HttpService::Client serve(kj::Own<Invocation> call) {
+    auto& state = call->state;
+    auto& execution = call->execution;
+    auto bulk = execution ? execution->bulk : nullptr;
+    std::shared_ptr<coworkerd::native::UpgradeWindow> window;
+    if (bulk && execution->ordinary) window = {execution, &execution->upgrade};
+    auto service = state.http.kjToCapnp(kj::mv(call));
+    if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
+        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR, std::move(window));
+    return service;
+  }
+  kj::Maybe<RequestEnd> attemptEnd;
+
   Invocation(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
       kj::String descriptor, Frankenvalue props,
       BudgetLifetime budgetLifetime,
@@ -3671,15 +3691,9 @@ class Dispatcher final: public rpc::EventDispatcher::Server {
   kj::Promise<void> getHttpService(GetHttpServiceContext context) override {
     KJ_REQUIRE(!used, "NOT_SUPPORTED: one HTTP event per invocation");
     used = true;
-    auto bulk = execution ? execution->bulk : nullptr;
-    std::shared_ptr<coworkerd::native::UpgradeWindow> window;
-    if (bulk && execution->ordinary) window = {execution, &execution->upgrade};
-    auto service = state.http.kjToCapnp(
-        kj::heap<Invocation>(server, state, background, kj::mv(descriptor), kj::mv(props),
-            kj::mv(budgetLifetime), kj::mv(lease), std::move(execution)));
-    if (bulk) service = kj::heap<coworkerd::native::HttpBridge>(
-        kj::mv(service), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR, std::move(window));
-    context.initResults().setHttp(kj::mv(service));
+    context.initResults().setHttp(Invocation::serve(kj::heap<Invocation>(
+        server, state, background, kj::mv(descriptor), kj::mv(props), kj::mv(budgetLifetime),
+        kj::mv(lease), std::move(execution))));
     return kj::READY_NOW;
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override;
@@ -12132,6 +12146,7 @@ public:
           remote, imported.getOrphanage(), revocation->addRef()).getReader());
     }
     rpc::EventDispatcher::Client dispatcher = nullptr;
+    kj::Maybe<capnp::HttpService::Client> directHttp;
     bool budgetAccepted = false;
     uint64_t confirmedInstance = 0;
     if (owner != nullptr) {
@@ -12204,6 +12219,7 @@ public:
         work->start->ordinary = owner;
         work->settle = kj::mv(settle);
       }
+      const bool ingressHttp = params.getIngressHttp() && params.hasLease();
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
       if (params.hasLease()) {
         work->ordinaryLease = params.getLease();
@@ -12213,7 +12229,7 @@ public:
           record->start->upgrade.client = params.getSocketUpgrade();
         }
         work->endpointRevocation = kj::addRef(*revocation);
-        lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
+        if (!ingressHttp) lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
       }
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
       if (server.ordinaryTestGate(".receipt") || server.ordinaryTestGate(".peer-receipt")) {
@@ -12229,8 +12245,20 @@ public:
       if (params.hasBudgetLifetime()) {
         budget = std::make_shared<PassiveBudget>(state, params.getBudgetLifetime(), record->abort, session);
       }
-      dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
-          kj::mv(descriptor), kj::mv(props), std::move(budget), kj::mv(lease), record->start));
+      if (ingressHttp) {
+        auto http = kj::heap<Invocation>(server, state, work->background,
+            kj::mv(descriptor), kj::mv(props), std::move(budget), kj::none, record->start);
+        // The node already sends a fenced cancel when the lease ends. A lost
+        // session wakes the same local subscriber. Keep the lease grant alive
+        // through settlement for adoption and release, not a second live RPC.
+        http->attemptEnd = [source = kj::addRef(*revocation)]() mutable {
+          return source->whenRevoked().catch_([](kj::Exception&&) {});
+        };
+        directHttp = Invocation::serve(kj::mv(http));
+      } else {
+        dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
+            kj::mv(descriptor), kj::mv(props), std::move(budget), kj::mv(lease), record->start));
+      }
     } else {
       auto durable = field(input, "durableTestRoute");
       auto route = readDurableRoute(durable);
@@ -12570,11 +12598,19 @@ public:
       budgetAccepted = budgetTicket != 0;
     }
     auto prepared = result.initPrepared();
-    auto retained = capnp::membrane(kj::mv(dispatcher),
-        kj::refcounted<DispatchExports>(kj::refcounted<ExecutionRetention>(kj::mv(work))));
-    dispatcher = capnp::membrane(kj::mv(retained), kj::mv(revocation));
-    if (values.get() != nullptr) dispatcher = capnp::membrane(kj::mv(dispatcher), kj::mv(values));
-    prepared.setDispatcher(kj::mv(dispatcher));
+    // Either grant has the same lifetime, cancellation and value boundaries.
+    auto publish = [&](auto client) {
+      auto retained = capnp::membrane(kj::mv(client),
+          kj::refcounted<DispatchExports>(kj::refcounted<ExecutionRetention>(kj::mv(work))));
+      client = capnp::membrane(kj::mv(retained), kj::mv(revocation));
+      if (values.get() != nullptr) client = capnp::membrane(kj::mv(client), kj::mv(values));
+      return client;
+    };
+    KJ_IF_SOME(http, directHttp) {
+      prepared.setHttp(publish(kj::mv(http)));
+    } else {
+      prepared.setDispatcher(publish(kj::mv(dispatcher)));
+    }
     prepared.setBudgetAccepted(budgetAccepted);
     if (confirmedInstance != 0) prepared.setResidentInstance(confirmedInstance);
   }
@@ -13132,7 +13168,11 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       kj::addRef(*observer));
   // Channels owns the execution descriptor it still needs for subrequests.
   descriptor = nullptr;
-  watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
+  if (attemptEnd != kj::none) {
+    prepared.invocation->measurement.requestLeaseEnded = kj::mv(attemptEnd);
+  } else {
+    watchRequestLease(prepared.invocation->measurement, kj::mv(lease));
+  }
   if (execution) execution->begin();
   // Standalone callers without a lease drain all background work before
   // returning the original HTTP call. Keep that ordering intact.

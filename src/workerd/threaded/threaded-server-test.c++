@@ -1162,16 +1162,46 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(released.promise)).wait(wait);
   KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
 
+  // A typed grant is subject to the same fence before the first HTTP byte.
+  // An earlier receipt on this session must not revoke the newer attempt.
+  {
+    auto dropped = kj::newPromiseAndFulfiller<void>();
+    auto direct = session.openRequest();
+    makeAttempt(direct.initAttempt(), "cancel-before");
+    direct.getAttempt().setSequence(2);
+    direct.setIngressHttp(true);
+    direct.setCfBlobJson(descriptor.original);
+    direct.setLease(kj::heap<Lease>(kj::mv(dropped.fulfiller)));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, direct.send()).wait(wait);
+    auto grant = response.getResult().getPrepared();
+    KJ_REQUIRE(grant.hasHttp() && !grant.hasDispatcher());
+    KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
+    KJ_EXPECT(owner.inFlight == 1 && !dropped.promise.poll(wait));
+    auto stop = session.cancelRequest();
+    makeAttempt(stop.initAttempt(), "cancel-before");
+    stop.getAttempt().setSequence(2);
+    KJ_EXPECT(stop.send().wait(wait).getDisposition() == Disposition::BEFORE_EXECUTION);
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS, grant.getHttp().requestRequest().send()).wait(wait);
+      KJ_FAIL_REQUIRE("a revoked HTTP grant still accepted a request");
+    } catch (const kj::Exception& error) {
+      KJ_EXPECT(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(dropped.promise)).wait(wait);
+    KJ_EXPECT(owner.inFlight == 0 && owner.served == 2);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+
   server.beginExecutionDrain();
   auto retiredOpen = session.openRequest();
   auto retiredAttempt = retiredOpen.initAttempt();
   makeAttempt(retiredAttempt, "cancel-before");
-  retiredAttempt.setSequence(2);
+  retiredAttempt.setSequence(3);
   retiredOpen.setCfBlobJson(descriptor.original);
   auto retiredReceipt = timer.timeoutAfter(5 * kj::SECONDS, retiredOpen.send()).wait(wait);
   auto refused = retiredReceipt.getResult();
   KJ_REQUIRE(refused.isRefused());
-  KJ_EXPECT(refused.getAttempt().getSequence() == 2);
+  KJ_EXPECT(refused.getAttempt().getSequence() == 3);
   KJ_EXPECT(refused.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::RETIRING);
   KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
 }
@@ -10116,7 +10146,9 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   slot.limits = isolateLimits.get();
   Measurement measurement;
   auto caller = kj::newPromiseAndFulfiller<void>();
-  measurement.requestLeaseEnded = caller.promise.fork();
+  measurement.requestLeaseEnded = [ended = caller.promise.fork()]() mutable {
+    return ended.addBranch();
+  };
   RequestLimits limits(slot, measurement, timer, kj::str("\"workerId\":\"a/nested\","));
   auto drain = limits.limitDrain();
   clock.advanceTo(start + 5 * kj::SECONDS);
@@ -12838,6 +12870,55 @@ KJ_TEST("a console line written as an ordinary invocation's lease ends still flu
       std::lock_guard lock(owner->resident->reservation->mutex);
       KJ_EXPECT(owner->resident->reservation->logs == 0);
     }
+  }
+
+  // The HTTP reply has gone away while JS background work is still running.
+  // The registered attempt alone must stop the drain. Never ask the caller
+  // to park a second whenEnded request, even for this long-running task.
+  {
+    class CountLease final: public threaded::rpc::NativeLeaseControl::Server {
+    public:
+      explicit CountLease(uint& calls): calls(calls) {}
+      kj::Promise<void> whenEnded(WhenEndedContext) override {
+        ++calls;
+        return kj::NEVER_DONE;
+      }
+    private:
+      uint& calls;
+    };
+    uint calls = 0;
+    auto identify = [&](auto builder) {
+      endpoint.write(builder.initEndpoint());
+      builder.setSequence(7);
+      builder.setInvocationId("direct-drain-7");
+    };
+    {
+      auto request = session.openRequest();
+      identify(request.initAttempt());
+      request.setIngressHttp(true);
+      request.setLease(kj::heap<CountLease>(calls));
+      request.setCfBlobJson(describe("direct-drain-7"));
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+      auto grant = reply.getResult().getPrepared();
+      KJ_REQUIRE(grant.hasHttp() && !grant.hasDispatcher());
+      auto http = state.http.capnpToKj(grant.getHttp());
+      auto client = kj::newHttpClient(*http);
+      auto call = client->request(kj::HttpMethod::GET, "http://test/wait-until-and-log",
+          kj::HttpHeaders(*state.headers));
+      auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+      KJ_REQUIRE(response.statusCode == 200);
+      KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait) == "ok");
+    }
+    wait.poll();
+    KJ_EXPECT(owner->inFlight == 1 && calls == 0);
+    auto cancel = session.cancelRequest();
+    identify(cancel.initAttempt());
+    using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+    KJ_EXPECT(cancel.send().wait(wait).getDisposition() == Disposition::EXECUTED);
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(owner->inFlight == 0 && calls == 0);
+    KJ_EXPECT(sourceService.hasMessage("direct-drain-7", "before-hanging-wait-until"));
+    KJ_EXPECT(sourceService.hasMessage("direct-drain-7", "waitUntil() tasks did not complete"));
   }
 }
 
