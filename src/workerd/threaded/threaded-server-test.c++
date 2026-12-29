@@ -806,6 +806,85 @@ KJ_TEST("fixed HTTP replies deliver headers immediately and require an offered b
   for (auto status: {204u, 205u, 304u}) test(true, status, false, 3, false);
 }
 
+KJ_TEST("whole HTTP reply only when both bytes and write window are immediately available") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  struct Reply final: WireReply::Server {
+    uint whole = 0, starts = 0, writes = 0, cancels = 0;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
+    kj::Promise<void> deliverFixed(DeliverFixedContext context) override {
+      ++whole;
+      auto params = context.getParams();
+      KJ_ASSERT(params.getResponse().getStatusCode() == 201);
+      KJ_ASSERT(params.getResponse().getBodySize().getFixed() == 3);
+      KJ_ASSERT(params.getBytes().asChars() == "abc"_kj.asArray());
+      auto writing = kj::newPromiseAndFulfiller<void>();
+      pending = kj::mv(writing.fulfiller);
+      return writing.promise.attach(kj::defer([this] { pending = kj::none; }));
+    }
+    kj::Promise<void> cancelFixed(CancelFixedContext) override {
+      ++cancels;
+      KJ_ASSERT_NONNULL(pending)->reject(KJ_EXCEPTION(DISCONNECTED, "canceled"));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> startFixed(StartFixedContext context) override {
+      ++starts;
+      context.getResults().setReceipt(kj::heap<MessageReceipt::Server>());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> writeFixed(WriteFixedContext) override {
+      ++writes;
+      return kj::READY_NOW;
+    }
+  };
+  for (auto mode: {"complete"_kj, "cancel"_kj, "late"_kj, "split"_kj, "blocked"_kj}) {
+    auto transport = std::make_shared<BulkTransport>(kj::none,
+        [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
+    auto target = kj::heap<Reply>();
+    auto& seen = *target;
+    WireReply::Client client = kj::mv(target);
+    kj::HttpHeaderTable table;
+    kj::HttpHeaders headers(table);
+    kj::Vector<kj::Own<void>> full;
+    if (mode == "blocked"_kj) {
+      for (;;) {
+        KJ_IF_SOME(c, transport->tryReserveBodyChunk(3)) { full.add(kj::mv(c)); }
+        else break;
+      }
+    }
+    {
+      BodyOutput body(kj::cp(client), 201, "Created", headers, 3, transport);
+      if (mode == "late"_kj) {
+        kj::Promise<void> idle = kj::NEVER_DONE;
+        KJ_EXPECT(!idle.poll(ws) && seen.starts == 1);
+      }
+      auto write = body.write(mode == "split"_kj ? "a"_kj.asBytes() : "abc"_kj.asBytes());
+      if (mode == "complete"_kj || mode == "cancel"_kj) {
+        KJ_EXPECT(!write.poll(ws) && seen.whole == 1 && seen.starts == 0);
+        KJ_EXPECT(transport->writeCredits().senders == 1);
+        if (mode == "complete"_kj) {
+          KJ_ASSERT_NONNULL(seen.pending)->fulfill();
+          write.wait(ws);
+          body.end().wait(ws);
+        }
+      } else {
+        if (mode == "blocked"_kj) {
+          KJ_EXPECT(!write.poll(ws) && seen.starts == 1 && seen.writes == 0);
+          full.clear();
+        }
+        write.wait(ws);
+        if (mode == "split"_kj) body.write("bc"_kj.asBytes()).wait(ws);
+        body.end().wait(ws);
+        KJ_EXPECT(seen.whole == 0 && seen.starts == 1 && seen.writes == (mode == "split"_kj ? 2 : 1));
+      }
+    }
+    kj::Promise<void> idle = kj::NEVER_DONE;
+    KJ_EXPECT(!idle.poll(ws) && seen.pending == kj::none && seen.cancels == uint(mode == "cancel"_kj));
+    KJ_EXPECT(transport->writeCredits().senders == 0);
+  }
+}
+
 KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releases partial messages") {
   using namespace coworkerd::native;
   kj::EventLoop loop;
@@ -842,6 +921,66 @@ KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releas
   KJ_EXPECT_THROW_MESSAGE("incomplete", second.getBody().endRequest().send().wait(ws));
   second.getReceipt().abortRequest().send().wait(ws);
   KJ_EXPECT(reserved == 0);
+}
+
+KJ_TEST("direct native WebSocket delivery shares ordering with fragmented messages") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto direct = [&](uint64_t seq, uint32_t size, bool text = false) {
+    auto req = socket.deliverRequest();
+    req.setSequence(seq);
+    req.setText(text);
+    auto data = req.initData(size);
+    if (size) data[size - 1] = 42;
+    return req.send();
+  };
+  auto cancel = [&](uint64_t seq) {
+    auto req = socket.cancelDeliveryRequest();
+    req.setSequence(seq);
+    req.send().wait(ws);
+  };
+  KJ_EXPECT_THROW_MESSAGE("oversized", direct(1, 8193).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("sequence", direct(2, 1).wait(ws));
+  auto pending = direct(1, 8192);
+  KJ_EXPECT(!pending.poll(ws) && reserved > 0);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", direct(2, 1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("overtook", socket.closeRequest().send().wait(ws));
+  auto value = inbox->read(8192).wait(ws);
+  KJ_EXPECT(value.get<kj::Array<kj::byte>>()[8191] == 42);
+  pending.wait(ws);
+  KJ_EXPECT(reserved == 0);
+  auto large = socket.startMessageRequest();
+  large.setSequence(2);
+  large.setBytes(0);
+  auto body = large.send().wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", direct(3, 0).wait(ws));
+  auto read = inbox->read(1);
+  body.getBody().endRequest().send().wait(ws);
+  read.wait(ws);
+  auto zero = direct(3, 0, true);
+  cancel(1);
+  KJ_EXPECT(!zero.poll(ws));
+  KJ_EXPECT(inbox->read(0).wait(ws).get<kj::String>().size() == 0);
+  zero.wait(ws);
+  auto blocked = direct(4, 7);
+  KJ_EXPECT(!blocked.poll(ws));
+  cancel(3);
+  KJ_EXPECT(!blocked.poll(ws) && reserved > 0);
+  cancel(4);
+  KJ_EXPECT_THROW_MESSAGE("canceled", blocked.wait(ws));
+  KJ_EXPECT(reserved == 0);
+  inbox->end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", direct(5, 0).wait(ws));
 }
 
 KJ_TEST("complete native WebSocket messages are ordered, bounded and abortable while blocked") {

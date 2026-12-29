@@ -632,7 +632,7 @@ bool IoContext::isInspectorEnabled() {
 
 bool IoContext::hasWarningHandler() {
   return isInspectorEnabled() || getWorkerTracer() != kj::none ||
-      ::kj::_::Debug::shouldLog(::kj::LogSeverity::INFO);
+      ConsoleLogSink::from(*this) != kj::none || ::kj::_::Debug::shouldLog(::kj::LogSeverity::INFO);
 }
 
 void IoContext::logWarning(kj::StringPtr description) {
@@ -695,7 +695,8 @@ void IoContext::logUncaughtExceptionAsync(UncaughtExceptionSource source,
   }
   bool inspectorEnabled = worker->getIsolate().isInspectorEnabled();
 
-  if (tracer == kj::none && !inspectorEnabled) {
+  // A console-only embedder still needs internal exceptions reported to both observers.
+  if (tracer == kj::none && !inspectorEnabled && ConsoleLogSink::from(*this) == kj::none) {
     // We don't need to take the isolate lock as neither inspecting nor tracing is enabled. We
     // do still want to syslog if relevant, but we can do that without a lock.
     if (!jsg::isTunneledException(exception.getDescription()) &&

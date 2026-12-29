@@ -9409,7 +9409,7 @@ kj::String ordinaryChannelInput(Json::Reader input, kj::StringPtr raw, bool shar
   return kj::heapString(data.data(), data.size());
 }
 
-struct Channels final: IoChannelFactory, InvocationLogBuffer {
+struct Channels final: IoChannelFactory, InvocationLogBuffer, ConsoleLogSink {
   bool usesSocketTunnel() const override { return true; }
   Channels(
       ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input,
@@ -9888,6 +9888,43 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     resetAfterFlushFailure();
     releaseLogCharge(remainingCharge);
   }
+  void addConsoleLog(LogLevel level, kj::String message) override {
+    if (message.size() > threaded::InvocationLogBudget::MAX_BYTES) {
+      dropLog(1, message.size());
+      return;
+    }
+    JsonDoc parsed(message);
+    auto parts = parsed.get();
+    auto joined = kj::str("");
+    if (parts.isArray()) {
+      bool first = true;
+      for (auto item: parts.getArray()) {
+        joined = kj::str(
+            joined, first ? "" : " ", item.isString() ? kj::str(item.getString()) : encode(item));
+        first = false;
+      }
+    } else
+      joined = kj::mv(message);
+    if (joined.startsWith("[tenant-entry] ")) return;
+    kj::StringPtr name = "log";
+    switch (level) {
+      case LogLevel::DEBUG_:
+        name = "debug";
+        break;
+      case LogLevel::INFO:
+        name = "info";
+        break;
+      case LogLevel::WARN:
+        name = "warn";
+        break;
+      case LogLevel::ERROR:
+        name = "error";
+        break;
+      default:
+        break;
+    }
+    log(name, joined);
+  }
   void log(kj::StringPtr level, kj::StringPtr message) {
     auto row = consoleLogRow(level, message);
     if (state.stopping) {
@@ -10015,41 +10052,7 @@ class TenantTracer final: public BaseTracer {
       LogLevel level,
       kj::String message,
       tracing::LogErrorInfo) override {
-    if (message.size() > threaded::InvocationLogBudget::MAX_BYTES) {
-      channels->dropLog(1, message.size());
-      return;
-    }
-    JsonDoc parsed(message);
-    auto parts = parsed.get();
-    auto joined = kj::str("");
-    if (parts.isArray()) {
-      bool first = true;
-      for (auto item: parts.getArray()) {
-        joined = kj::str(
-            joined, first ? "" : " ", item.isString() ? kj::str(item.getString()) : encode(item));
-        first = false;
-      }
-    } else
-      joined = kj::mv(message);
-    if (joined.startsWith("[tenant-entry] ")) return;
-    kj::StringPtr name = "log";
-    switch (level) {
-      case LogLevel::DEBUG_:
-        name = "debug";
-        break;
-      case LogLevel::INFO:
-        name = "info";
-        break;
-      case LogLevel::WARN:
-        name = "warn";
-        break;
-      case LogLevel::ERROR:
-        name = "error";
-        break;
-      default:
-        break;
-    }
-    channels->log(name, joined);
+    channels->addConsoleLog(level, kj::mv(message));
   }
   void addSpanOpen(tracing::SpanId, tracing::SpanId, kj::ConstString, kj::Date) override {}
   void addSpanClose(tracing::SpanEndData &&, kj::Maybe<kj::Date>) override {}
@@ -10278,7 +10281,8 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     kj::Own<RequestObserver> observer = kj::refcounted<RequestObserver>(),
     kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
     kj::Maybe<kj::StringPtr> localActorClass = kj::none,
-    std::shared_ptr<SqlExecutionBudget> sqlDeadline = {}) {
+    std::shared_ptr<SqlExecutionBudget> sqlDeadline = {},
+    bool ingressHttp = false) {
   auto outboundEnvironment = readOutboundPolicyEnvironment(input);
   if (!preparation) preparation = server.prepareSlot(slot);
   auto invocation = kj::refcounted<InvocationState>(slot, std::move(tenant));
@@ -10316,7 +10320,13 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   channels->budgetLifetime = budgetLifetime;
   const auto retained = channels->document.original.size();
   const auto released = raw.size() > retained ? raw.size() - retained : 0;
-  auto tracer = kj::rc<TenantTracer>(channels.addRef());
+  // Native HTTP ingress only consumes console logs. Request tracking and metering use
+  // the observer and limits below. Installing a tracer here would also copy the request
+  // headers, URL and cf into an unused fetch trace and retain the tracer after upgrade.
+  kj::Maybe<kj::Rc<BaseTracer>> tracer;
+  if (!ingressHttp || actor != kj::none || slot->resetDurableRoot) {
+    tracer = kj::rc<TenantTracer>(channels.addRef());
+  }
   auto identity = kj::str("\"workerId\":", encode(field(input, "workerId")),
       ",\"versionId\":", encode(field(input, "versionId")),
       ",\"invocationId\":", encode(field(input, "invocationId")), ",\"isolate\":\"",
@@ -12169,7 +12179,11 @@ public:
     KJ_ASSERT(attempts->emplace(work->sequence, record).second);
     capnp::MallocMessageBuilder imported;
     kj::Own<capnp::MembranePolicy> values;
-    if (bulk) values = kj::refcounted<coworkerd::native::ValueMembrane>(bulk);
+    // A typed HTTP service carries headers, bytes and sockets. No JS values
+    // can cross this interface. Only props and dispatchers need the JS codec.
+    const bool typedHttp = owner && params.getIngressHttp() && params.hasLease();
+    if (bulk && (!typedHttp || params.hasCoworkerdProps()))
+      values = kj::refcounted<coworkerd::native::ValueMembrane>(bulk);
     Frankenvalue props;
     if (params.hasCoworkerdProps()) {
       auto remote = params.getCoworkerdProps();
@@ -12253,8 +12267,10 @@ public:
         work->start->ordinary = owner;
         work->completion->settle = kj::mv(settle);
       }
-      const bool ingressHttp = params.getIngressHttp() && params.hasLease();
+      const bool ingressHttp = typedHttp;
       record->start->upgrade.fixedResponse = ingressHttp && params.getFixedResponse();
+      record->start->upgrade.directResponse =
+          record->start->upgrade.fixedResponse && params.getDirectResponse();
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
       if (params.hasLease()) {
         work->completion->ordinaryLease = params.getLease();
@@ -12262,6 +12278,7 @@ public:
           // Only the reply route is borrowed outside the dispatch membranes.
           // Adoption and terminal receipts still use the lease.
           record->start->upgrade.client = params.getSocketUpgrade();
+          record->start->upgrade.directMessages = ingressHttp && params.getDirectMessages();
         }
         work->endpointRevocation = kj::addRef(*revocation);
         if (!ingressHttp) lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
@@ -12642,6 +12659,10 @@ public:
       return client;
     };
     KJ_IF_SOME(http, directHttp) {
+      prepared.setDirectMessages(record->start->upgrade.directMessages);
+      // Any imported props own their own copy of the codec. Do not propagate
+      // it to every body, acknowledgement and upgrade callback.
+      values = nullptr;
       prepared.setHttp(publish(kj::mv(http)));
     } else {
       prepared.setDispatcher(publish(kj::mv(dispatcher)));
@@ -12994,14 +13015,26 @@ kj::Promise<void> Dispatcher::jsRpcSession(JsRpcSessionContext context) {
 class LimitedResponse final: public kj::HttpService::Response {
  public:
   LimitedResponse(kj::HttpService::Response &inner, InvocationState &invocation,
-      ExecutionStart* candidate = nullptr)
-      : inner(inner), invocation(invocation), candidate(candidate) {}
+      ExecutionStart* candidate = nullptr, ExecutionStart* fixed = nullptr)
+      : inner(inner), invocation(invocation), candidate(candidate), fixed(fixed) {}
   kj::Own<kj::AsyncOutputStream> send(uint status,
       kj::StringPtr text,
       const kj::HttpHeaders &headers,
       kj::Maybe<uint64_t> length) override {
     check();
-    return KJ_REQUIRE_NONNULL(inner).send(status, text, headers, length);
+    auto& response = KJ_REQUIRE_NONNULL(inner);
+    if (fixed && status >= 200 && status != 204 && status != 205 && status != 304) {
+      KJ_IF_SOME(size, length) {
+        if (size > 0 && size <= coworkerd::native::BulkTransport::BODY_WRITE_BYTES) {
+          KJ_IF_SOME(reply, fixed->upgrade.reply) {
+            inner = kj::none;
+            return kj::heap<coworkerd::native::BodyOutput>(
+                kj::mv(reply), status, text, headers, size, fixed->bulk);
+          }
+        }
+      }
+    }
+    return response.send(status, text, headers, length);
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders &headers) override {
     check();
@@ -13051,6 +13084,7 @@ class LimitedResponse final: public kj::HttpService::Response {
   kj::Maybe<kj::HttpService::Response&> inner;
   InvocationState &invocation;
   ExecutionStart* candidate;
+  ExecutionStart* fixed;
   std::weak_ptr<Endpoint> accepted;
 };
 
@@ -13201,7 +13235,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   auto observer = httpEntryObserver(input, entrypoint.c_str(), headers, state.placementCallId);
   auto prepared = prepareInvocation(state, background, server, slot, input, descriptor, kj::mv(budgetLifetime), kj::mv(props),
       std::move(preparation), std::move(tenant), execution ? execution->nodeOwner : 0,
-      kj::addRef(*observer));
+      kj::addRef(*observer), kj::none, kj::none, {}, /*ingressHttp=*/attemptEnd != kj::none);
   // Channels owns the execution descriptor it still needs for subrequests.
   descriptor = nullptr;
   if (attemptEnd != kj::none) {
@@ -13248,7 +13282,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     }
     co_return;
   }
-  LimitedResponse checkedResponse(response, *prepared.invocation);
+  LimitedResponse checkedResponse(response, *prepared.invocation, nullptr, execution.get());
   co_await runHttpEntry(state, background, kj::mv(prepared), method, url, headers, body, checkedResponse);
 }
 

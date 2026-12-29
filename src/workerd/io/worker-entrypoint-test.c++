@@ -819,7 +819,9 @@ class LocalWebSocketRequest {
 // its constructor. All further work must be owned by the endpoint or the fixture's drain tasks.
 class DirectWebSocketRequest {
  public:
-  explicit DirectWebSocketRequest(kj::Own<kj::WebSocket> transport, kj::StringPtr scenario)
+  explicit DirectWebSocketRequest(kj::Own<kj::WebSocket> transport,
+      kj::StringPtr scenario,
+      kj::Maybe<kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>> channels = kj::none)
       : fixture(TestFixture::SetupParams{
           .featureFlags = [this, scenario]() {
             auto flags = flagsMessage.initRoot<CompatibilityFlags>();
@@ -833,6 +835,7 @@ class DirectWebSocketRequest {
             export default {
               fetch(request, env, ctx) {
                 const scenario = request.headers.get("X-Test");
+                if (scenario === "console") console.log("fetch");
                 const [client, server] = Object.values(new WebSocketPair());
                 server.accept({allowHalfOpen: scenario === "async"});
                 let resume;
@@ -868,7 +871,10 @@ class DirectWebSocketRequest {
                     if (event.data === "retryable") error.retryable = true;
                     throw error;
                   }
-                  Promise.resolve().then(() => server.send(event.data));
+                  Promise.resolve().then(() => {
+                    if (scenario === "console") console.error(event.data);
+                    server.send(event.data);
+                  });
                 });
                 server.addEventListener("close", event => {
                   globalThis.events += "close:" + event.code + ";";
@@ -893,6 +899,7 @@ class DirectWebSocketRequest {
               }
             };
           )JS"_kj,
+          .ioChannelFactory = kj::mv(channels),
           .requestObserverFactory = kj::Function<kj::Own<RequestObserver>()>(
               [this]() -> kj::Own<RequestObserver> { return observer.addRef().toOwn(); }),
         }) {
@@ -1534,6 +1541,53 @@ KJ_TEST("ordinary WebSocket survives the HTTP entrypoint and drains pending writ
     KJ_EXPECT(test.observer->failureCount == 0);
     KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
   }
+}
+
+KJ_TEST("console output survives HTTP handoff without a worker tracer") {
+  struct Entry {
+    LogLevel level;
+    kj::String message;
+  };
+  struct Channels final: TestFixture::DummyIoChannelFactory, ConsoleLogSink {
+    Channels(TimerChannel& timer, kj::Vector<Entry>& entries)
+        : DummyIoChannelFactory(timer),
+          entries(entries) {}
+
+    void addConsoleLog(LogLevel level, kj::String message) override {
+      KJ_EXPECT(IoContext::current().getWorkerTracer() == kj::none);
+      entries.add(Entry{level, kj::mv(message)});
+    }
+
+    kj::Vector<Entry>& entries;
+  };
+  kj::Vector<Entry> entries;
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "console",
+      kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>(
+          [&](TimerChannel& timer) -> kj::Rc<IoChannelFactory> {
+    return kj::rc<Channels>(timer, entries);
+  }));
+  KJ_ASSERT(entries.size() == 1);
+  KJ_EXPECT(entries[0].level == LogLevel::LOG && entries[0].message == R"(["fetch"])");
+
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto& wait = test.fixture.getWaitScope();
+  peer->send("after"_kj).wait(wait);
+  auto echo = peer->receive().wait(wait);
+  KJ_EXPECT(echo.get<kj::String>() == "after");
+  peer->close(1000, "done").wait(wait);
+  auto close = peer->receive().wait(wait);
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(test.settle() == kj::none);
+  KJ_ASSERT(entries.size() == 2);
+  KJ_EXPECT(entries[1].level == LogLevel::ERROR && entries[1].message == R"(["after"])");
+
+  test.fixture.runInIoContext([](const TestFixture::Environment& env) {
+    KJ_EXPECT(env.context.hasWarningHandler());
+    env.context.logWarning(R"(a "warning")");
+  });
+  KJ_ASSERT(entries.size() == 3);
+  KJ_EXPECT(entries[2].level == LogLevel::WARN && entries[2].message == R"(["a \"warning\""])");
 }
 
 KJ_TEST("a promise settled by another request can wake an idle ordinary WebSocket") {
