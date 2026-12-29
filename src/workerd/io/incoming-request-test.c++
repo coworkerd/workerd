@@ -205,7 +205,9 @@ KJ_TEST("a local WebSocket releases its request before reentry and drains once a
   auto& context = request->getContext();
   auto& observer = request->getMetrics();
   auto work = kj::newPromiseAndFulfiller<void>();
-  context.addWaitUntil(kj::mv(work.promise));
+  // Like a real timer or subrequest this work has an I/O source. A
+  // bare promise with no pending event is subject to hang detection.
+  context.addWaitUntil(work.promise.attach(context.registerPendingEvent()));
   context.addTask(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&] {
     KJ_EXPECT(context.hasCurrentIncomingRequest());
     cleaned = true;
@@ -232,7 +234,7 @@ KJ_TEST("a local WebSocket releases its request before reentry and drains once a
   session->drainSocket(drain, kj::mv(session));
   KJ_EXPECT(session.get() == nullptr);
   auto complete = drain.onEmpty();
-  KJ_EXPECT(!complete.poll(wait));
+  KJ_REQUIRE(!complete.poll(wait));
   KJ_EXPECT(!cleaned);
   work.fulfiller->fulfill();
   complete.wait(wait);
