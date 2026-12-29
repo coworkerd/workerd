@@ -11938,8 +11938,11 @@ public:
   explicit SocketDrain(kj::Own<ExecutionCompletion> completion): completion(kj::mv(completion)) {}
   ~SocketDrain() noexcept(false) {
     auto& state = completion->state;
-    if (state.stopping || completion->background.isEmpty()) return;
-    state.tasks.add(kj::evalLater([keep = kj::mv(completion)]() mutable {
+    if (state.stopping) return;
+    // Drop the last capability and call the settlement hook off the
+    // export/endpoint destructor stack, even when no work needs draining.
+    state.tasks.add(kj::evalLater([keep = kj::mv(completion)]() mutable -> kj::Promise<void> {
+      if (keep->background.isEmpty()) return kj::READY_NOW;
       auto& timer = keep->state.io.provider->getTimer();
       return settleBackground(timer, keep->background).attach(kj::mv(keep));
     }));
@@ -13220,13 +13223,17 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       // starts the waitUntil drain only when its terminal event occurs.
       invocation->measurement.requestLeaseEnded = kj::none;
       invocation->measurement.responseEnded = kj::none;
-      // The transferred IncomingRequest owns the same IoContext reference
+      // The socket event scope owns the same IoContext reference
       // that WorkerEntrypoint::init attached InvocationState to, through
       // drain. Do not retain a second reference on the terminal promise.
       if (!checked.transferLocalPair(*execution, std::move(slot))) {
         co_return co_await kj::mv(task);
       }
       co_await exports->transfer(kj::mv(task), *server.resources, releasedInputBytes);
+      // No preparation remains once accepted. The endpoint pin and the
+      // invocation each independently protect the resident copy. A legacy
+      // peer returns here only when its original request has completed.
+      invocation->measurement.preparation.reset();
     }
     co_return;
   }

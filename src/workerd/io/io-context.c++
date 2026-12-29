@@ -304,16 +304,57 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     kj::Maybe<kj::String> clientAddress)
-    : clientAddress(kj::mv(clientAddress)),
-      context(kj::mv(contextParam)),
+    : IoContext_EventScope(kj::mv(contextParam), kj::mv(ioChannelFactoryParam),
+          kj::mv(metricsParam), kj::mv(workerTracer), kj::mv(maybeTriggerInvocationSpan),
+          kj::mv(selfTokenFactory)),
+      clientAddress(kj::mv(clientAddress)),
+      accessInfo(kj::mv(accessInfo)) {}
+
+IoContext_EventScope::IoContext_EventScope(kj::Own<IoContext> contextParam,
+    kj::Rc<IoChannelFactory> ioChannelFactoryParam,
+    kj::Own<RequestObserver> metricsParam,
+    kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
+    kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
+    kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory)
+    : context(kj::mv(contextParam)),
       metrics(kj::mv(metricsParam)),
       workerTracer(kj::mv(workerTracer)),
       ioChannelFactory(kj::mv(ioChannelFactoryParam)),
-      accessInfo(kj::mv(accessInfo)),
       selfTokenFactory(kj::mv(selfTokenFactory)),
       maybeTriggerInvocationSpan(kj::mv(maybeTriggerInvocationSpan)) {}
 
-tracing::InvocationSpanContext& IoContext::IncomingRequest::getInvocationSpanContext() {
+IoContext_EventScope::IoContext_EventScope(
+    kj::Badge<IoContext_IncomingRequest>, IoContext_EventScope& request)
+    : context(kj::mv(request.context)),
+      metrics(kj::mv(request.metrics)),
+      workerTracer(kj::mv(request.workerTracer)),
+      ioChannelFactory(kj::mv(request.ioChannelFactory)),
+      selfTokenFactory(kj::mv(request.selfTokenFactory)),
+      rootUserTraceSpan(kj::mv(request.rootUserTraceSpan)),
+      rootUserTraceScope(kj::mv(request.rootUserTraceScope)),
+      maybeTriggerInvocationSpan(kj::mv(request.maybeTriggerInvocationSpan)),
+      invocationSpanContext(kj::mv(request.invocationSpanContext)),
+      kind(Kind::WEB_SOCKET),
+      asyncTraceResource(kj::mv(request.asyncTraceResource)),
+      deliveredLocation(request.deliveredLocation) {
+  context->incomingRequests.remove(request);
+  context->incomingRequests.addFront(*this);
+}
+
+kj::Own<IoContext_EventScope> IoContext_IncomingRequest::detachWebSocket() {
+  KJ_REQUIRE(kind == Kind::REQUEST && context->actor == kj::none && !waitedForWaitUntil &&
+      context->incomingRequests.size() == 1 && &context->incomingRequests.front() == this);
+  auto session = kj::heap<IoContext_EventScope>(kj::Badge<IoContext_IncomingRequest>(), *this);
+  // Finish the isolate's delivery count at the handoff. JS callbacks still
+  // acquire its lock. Only a free lock and idle event loop permit idle GC.
+  auto& io = session->getContext();
+  KJ_IF_SOME(task, io.worker->getIsolate().completedRequest()) {
+    io.thread.addTask(kj::mv(task));
+  }
+  return session;
+}
+
+tracing::InvocationSpanContext& IoContext_EventScope::getInvocationSpanContext() {
   // Creating a new InvocationSpanContext can be a bit expensive since it needs to
   // generate random IDs, so we only create it lazily when requested, which should
   // only be when tracing is enabled and we need to record spans.
@@ -326,7 +367,7 @@ tracing::InvocationSpanContext& IoContext::IncomingRequest::getInvocationSpanCon
   return KJ_ASSERT_NONNULL(invocationSpanContext);
 }
 
-tracing::InvocationSpanContext IoContext::IncomingRequest::getInvocationSpanContextForUserSpan(
+tracing::InvocationSpanContext IoContext_EventScope::getInvocationSpanContextForUserSpan(
     SpanParent& userSpan) {
   auto& base = getInvocationSpanContext();
   tracing::SpanId sid = userSpan.getSpanId();
@@ -351,7 +392,7 @@ kj::Own<void> IoContext::IncomingRequest::enterActorEvent(jsg::Lock& lock) {
 void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
     DropQueuedCrossContextActions dropQueuedActions,
     kj::SourceLocation location) {
-  KJ_REQUIRE(!wasDelivered, "delivered() can only be called once");
+  KJ_REQUIRE(kind == Kind::NEW, "delivered() can only be called once");
   bool hadRequest = !context->incomingRequests.empty();
   if (hadRequest) {
     // There is already an IncomingRequest running in this context, and we're going to make it no
@@ -367,7 +408,7 @@ void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
   }
 
   context->incomingRequests.addFront(*this);
-  wasDelivered = true;
+  kind = Kind::REQUEST;
   context->worker->getIsolate().startedRequest();
   deliveredLocation = location;
   metrics->delivered();
@@ -410,7 +451,7 @@ void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
   }
 }
 
-kj::Date IoContext::IncomingRequest::now(kj::Maybe<kj::Date> clockClamp) {
+kj::Date IoContext_EventScope::now(kj::Maybe<kj::Date> clockClamp) {
   metrics->clockRead();
   return ioChannelFactory->getTimer().now(kj::mv(clockClamp));
 }
@@ -422,8 +463,10 @@ kj::Date IoContext::IncomingRequest::nowForTraceOnset() {
   return now();
 }
 
-IoContext::IncomingRequest::~IoContext_IncomingRequest() noexcept(false) {
-  if (!wasDelivered) {
+IoContext_EventScope::~IoContext_EventScope() noexcept(false) {
+  // The original request no longer owns the environment after detachWebSocket().
+  if (context.get() == nullptr) return;
+  if (kind == Kind::NEW) {
     KJ_IF_SOME(w, workerTracer) {
       w->markUnused();
     }
@@ -469,8 +512,10 @@ IoContext::IncomingRequest::~IoContext_IncomingRequest() noexcept(false) {
   KJ_IF_SOME(a, context->actor) {
     a.getMetrics().endRequest();
   }
-  KJ_IF_SOME(task, context->worker->getIsolate().completedRequest()) {
-    context->thread.addTask(kj::mv(task));
+  if (kind == Kind::REQUEST) {
+    KJ_IF_SOME(task, context->worker->getIsolate().completedRequest()) {
+      context->thread.addTask(kj::mv(task));
+    }
   }
   metrics->jsDone();
 
@@ -634,9 +679,11 @@ void IoContext::logUncaughtExceptionAsync(UncaughtExceptionSource source,
     kj::Exception&& exception,
     kj::Maybe<IncomingRequest&> incomingRequest) {
   // The request whose trace the exception goes in.
-  kj::Maybe<IncomingRequest&> traceRequest = incomingRequest;
-  if (traceRequest == kj::none && !incomingRequests.empty()) {
-    traceRequest = getCurrentIncomingRequest();
+  kj::Maybe<EventScope&> traceRequest;
+  KJ_IF_SOME(request, incomingRequest) {
+    traceRequest = request;
+  } else if (!incomingRequests.empty()) {
+    traceRequest = getCurrentEventScope();
   }
 
   kj::Maybe<BaseTracer&> tracer;
@@ -934,7 +981,7 @@ kj::Promise<T> addGcPassForTest(IoContext& context, kj::Promise<T> promise) {
 }  // namespace
 
 template <typename T>
-kj::Promise<T> IoContext::IncomingRequest::maybeAddGcPassForTest(kj::Promise<T> promise) {
+kj::Promise<T> IoContext_EventScope::maybeAddGcPassForTest(kj::Promise<T> promise) {
 #ifdef KJ_DEBUG
   if (isPredictableModeForTest()) {
     return addGcPassForTest(*context, kj::mv(promise));
@@ -946,9 +993,15 @@ kj::Promise<T> IoContext::IncomingRequest::maybeAddGcPassForTest(kj::Promise<T> 
 // Mark ourselves so we know that we made a best effort attempt to wait for waitUntilTasks.
 void IoContext::IncomingRequest::drain(
     kj::TaskSet& waitUntilTasks, kj::Own<IoContext_IncomingRequest>&& self) {
-  // Passing by rvalue reference keeps the call-site evaluation order safe, but does not itself
-  // consume the caller's owner. Move immediately so early returns still drop the request.
-  auto ownedSelf = kj::mv(self);
+  drainImpl(waitUntilTasks, kj::mv(self));
+}
+
+void IoContext_EventScope::drainSocket(kj::TaskSet& tasks, kj::Own<IoContext_EventScope>&& self) {
+  KJ_ASSERT(kind == Kind::WEB_SOCKET && self.get() == this);
+  drainImpl(tasks, kj::mv(self));
+}
+
+void IoContext_EventScope::drainImpl(kj::TaskSet& waitUntilTasks, kj::Own<void> ownedSelf) {
   waitedForWaitUntil = true;
 
   if (&context->incomingRequests.front() != this) {
@@ -1294,7 +1347,7 @@ void IoContext::TimeoutManagerImpl::setTimeoutImpl(IoContext& context, Iterator 
 
         // An adopted callback can precede earlier deadlines in its new queue. Observe its own
         // deadline using the channel's clock policy, and retain that time through its microtasks.
-        context.observeTime(context.getCurrentIncomingRequest().now(when));
+        context.observeTime(context.getCurrentEventScope().now(when));
         state.trigger(lock);
       }
     }, kj::mv(cs));
@@ -1406,7 +1459,7 @@ size_t IoContext::getTimeoutCount() {
   return timeoutManager.get() == nullptr ? 0 : timeoutManager->getTimeoutCount();
 }
 
-kj::Date IoContext::now(IncomingRequest& incomingRequest) {
+kj::Date IoContext::now(EventScope& incomingRequest) {
   if (getWorker().getScript().getIsolate().getApi().getFeatureFlags().getPreciseTimers()) {
     auto now = kj::systemPreciseCalendarClock().now();
     // Round to 3ms granularity
@@ -1434,7 +1487,7 @@ kj::Date IoContext::observeTime(kj::Date time) {
 }
 
 kj::Date IoContext::now() {
-  return now(getCurrentIncomingRequest());
+  return now(getCurrentEventScope());
 }
 
 kj::Rc<ExternalPusherImpl> IoContext::getExternalPusher() {
@@ -1651,7 +1704,7 @@ IoContext::RequestTraceScope::RequestTraceScope(Worker::Lock& lock, IoContext& c
 
 kj::Maybe<jsg::Value&> IoContext::getRootUserTraceScope(Worker::Lock& lock) {
   if (incomingRequests.empty()) return kj::none;
-  auto& request = getCurrentIncomingRequest();
+  auto& request = getCurrentEventScope();
   KJ_IF_SOME(value, request.rootUserTraceScope) {
     return value;
   }
@@ -1687,7 +1740,7 @@ jsg::Value IoContext::makeUserTraceScopeValue(
   }
 
   kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
-  auto& baseContext = getCurrentIncomingRequest().getInvocationSpanContext();
+  auto& baseContext = getCurrentEventScope().getInvocationSpanContext();
   auto spanId = userSpan.getSpanId();
   if (spanId != tracing::SpanId::nullId) {
     invocationSpanContext = tracing::InvocationSpanContext(baseContext.getTraceId(),
@@ -1718,11 +1771,11 @@ IoContext::ActorOutgoingContext IoContext::getActorOutgoingContext() {
   return {};
 }
 
-IoContext::IncomingRequest& IoContext::getIncomingRequestForIoChannels() {
+IoContext::EventScope& IoContext::getScopeForIoChannels() {
   KJ_IF_SOME(request, limitEnforcer->getActorEventRequest()) {
     return request;
   }
-  auto& current = getCurrentIncomingRequest();
+  auto& current = getCurrentEventScope();
   if (!util::Autogate::isEnabled(util::AutogateKey::IO_CHANNELS_FROM_RUNNING_REQUEST)) {
     return current;
   }
@@ -1793,7 +1846,7 @@ SpanParent IoContext::getCurrentUserTraceSpan() {
       }
     }
   }
-  return getCurrentIncomingRequest().getRootUserTraceSpan();
+  return getCurrentEventScope().getRootUserTraceSpan();
 }
 
 SpanBuilder IoContext::makeTraceSpan(kj::ConstString operationName) {

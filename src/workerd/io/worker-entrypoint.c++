@@ -424,18 +424,17 @@ void signalClientDisconnect(IoContext& context, jsg::Ref<api::AbortController> c
   }));
 }
 
-// The socket owns its abort registration. The IncomingRequest remains the current JS
-// invocation for its I/O channels, tracing, metrics and waitUntil work, without retaining
-// either an HTTP dispatcher or a second task waiting for the invocation to abort.
-kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::IncomingRequest> request,
+// The endpoint owns the original JS environment, including context-bound
+// callbacks and pending work. Only endpoint termination starts its drain.
+kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
     kj::TaskSet& waitUntilTasks,
     kj::Maybe<jsg::Ref<api::AbortController>> abortController,
     kj::Promise<void> socket) {
-  auto& incoming = *request;
+  auto& incoming = *session;
   auto& context = incoming.getContext();
   context.finishWebSocketHandshake();
-  auto drain = kj::defer([request = kj::mv(request), &waitUntilTasks]() mutable {
-    request->drain(waitUntilTasks, kj::mv(request));
+  auto drain = kj::defer([session = kj::mv(session), &waitUntilTasks]() mutable {
+    session->drainSocket(waitUntilTasks, kj::mv(session));
   });
   auto disconnect = kj::defer([&context, controller = kj::mv(abortController)]() mutable {
     KJ_IF_SOME(ctrl, controller) {
@@ -473,7 +472,7 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::IncomingRequest> reque
       incoming.getMetrics().reportFailure(exception, RequestObserver::FailureSource::DEFERRED_PROXY);
     } else {
       context.logUncaughtExceptionAsync(
-          UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), incoming);
+          UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), kj::none);
       incoming.getMetrics().reportFailure(exception);
     }
     markExceptionAsDelivered(exception);
@@ -689,8 +688,10 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         TRACE_EVENT("workerd", "WorkerEntrypoint::request() local WebSocket",
             PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
         drain.cancel();
+        auto session = incomingRequest->detachWebSocket();
+        incomingRequest = nullptr;
         metricsForProxyTask->takeOrdinaryWebSocket(runOrdinaryWebSocket(
-            kj::mv(incomingRequest), waitUntilTasks, kj::mv(abortController), kj::mv(socket)));
+            kj::mv(session), waitUntilTasks, kj::mv(abortController), kj::mv(socket)));
         co_return;
       }
     }  // Abort signal + drain, unless the local WebSocket owns the request.

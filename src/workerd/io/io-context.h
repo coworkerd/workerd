@@ -122,6 +122,118 @@ struct IncomingRequestAccess {
   kj::Own<IoChannelFactory> channels;
 };
 
+// The current JS environment supplies I/O channels, attribution and time. It
+// can outlive delivery of a stateless request. Actor event dispatch, request
+// weak references and request-only inputs stay with IncomingRequest.
+class IoContext_EventScope {
+ public:
+  IoContext_EventScope(kj::Badge<IoContext_IncomingRequest>, IoContext_EventScope& request);
+  KJ_DISALLOW_COPY_AND_MOVE(IoContext_EventScope);
+  ~IoContext_EventScope() noexcept(false);
+
+  IoContext& getContext() {
+    return *context;
+  }
+
+  // Access the event loop's current time point. This will remain constant between ticks. This is
+  // used to implement IoContext::now(), which should be preferred so that time can be adjusted
+  // based on setTimeout() when needed.
+  kj::Date now(kj::Maybe<kj::Date> clockClamp = kj::none);
+
+  RequestObserver& getMetrics() {
+    return *metrics;
+  }
+
+  kj::Maybe<BaseTracer&> getWorkerTracer() {
+    return workerTracer.map([](kj::Rc<BaseTracer>& tracer) -> BaseTracer& { return *tracer; });
+  }
+
+  // Returns a new reference to the root user trace span for this incoming request, or
+  // SpanParent(nullptr) if the request has no user-tracing root span.
+  SpanParent getRootUserTraceSpan() {
+    return rootUserTraceSpan.addRef();
+  }
+
+  // The invocation span context is a unique identifier for a specific
+  // worker invocation.
+  tracing::InvocationSpanContext& getInvocationSpanContext();
+
+  // Returns this request's invocation span context, with the span ID replaced by that of
+  // `userSpan` if it has one.
+  tracing::InvocationSpanContext getInvocationSpanContextForUserSpan(SpanParent& userSpan);
+
+  // The async trace REQUEST resource for this request, created by delivered(); 0 if the context
+  // is not traced.
+  AsyncId getAsyncTraceId() const {
+    return asyncTraceResource.getId();
+  }
+
+
+  void drainSocket(kj::TaskSet& tasks, kj::Own<IoContext_EventScope>&& self);
+
+ private:
+  friend class IoContext;
+  friend class IoContext_IncomingRequest;
+  IoContext_EventScope(kj::Own<IoContext> context,
+      kj::Rc<IoChannelFactory> ioChannelFactory,
+      kj::Own<RequestObserver> metrics,
+      kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
+      kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
+      kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory);
+  void drainImpl(kj::TaskSet& tasks, kj::Own<void> self);
+
+  kj::Own<IoContext> context;
+  kj::Own<RequestObserver> metrics;
+  kj::Maybe<kj::Rc<BaseTracer>> workerTracer;
+  kj::Rc<IoChannelFactory> ioChannelFactory;
+  kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory;
+
+  // Root user trace span for this request. Populated during delivered() via
+  // BaseTracer::makeUserRequestSpan(); otherwise a null SpanParent. The tracer it references
+  // is owned by workerTracer above; because user-tracing SpanSubmitters hold only a
+  // BaseTracer::WeakRef, stale SpanParent references (e.g. in AsyncContextFrame storage via
+  // IoOwn, kept alive past ~IncomingRequest by the IoContext's delete queue) cannot extend
+  // tracer lifetime.
+  SpanParent rootUserTraceSpan = SpanParent(nullptr);
+
+  // The user trace scope value for rootUserTraceSpan, made the first time
+  // IoContext::getRootUserTraceScope() needs it. The request's trace frames hold it, and
+  // tracing.getActiveSpan() caches the request's root span on it.
+  kj::Maybe<jsg::Value> rootUserTraceScope;
+
+  // The invocation span context identifies the trace id, invocation id, and root
+  // span for the current request. Every invocation of a worker function always
+  // has a root span, even if it is not explicitly traced.
+  kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan;
+  kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
+
+  enum class Kind { NEW, REQUEST, WEB_SOCKET };
+  Kind kind = Kind::NEW;
+
+  AsyncResource asyncTraceResource;
+
+  kj::UnwindDetector unwindDetector;
+
+  // Tracks whether we called drain() or some other mechanism to wait for waitUntil tasks, which
+  // happens once the request has returned, or is canceled for hibernation. Used for debugging, and
+  // by IoContext::getScopeForIoChannels() to tell whether the request is still running.
+  bool waitedForWaitUntil = false;
+
+  // If drain() was already called, this is non-null and fulfilling it will cancel the drain.
+  // This is used in particular when a new IncomingRequest starts while the drain is being
+  // awaited.
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> drainFulfiller;
+
+  // Used by IoContext::incomingRequests.
+  kj::ListLink<IoContext_EventScope> link;
+
+  // Tracks the location where delivered() was called for debugging.
+  kj::Maybe<kj::SourceLocation> deliveredLocation;
+
+  template <typename T>
+  kj::Promise<T> maybeAddGcPassForTest(kj::Promise<T> promise);
+};
+
 // Represents one incoming request being handled by a IoContext. In non-actor scenarios,
 // there is only ever one IncomingRequest per IoContext, but with actors there could be many.
 //
@@ -136,7 +248,7 @@ struct IncomingRequestAccess {
 // heuristic approximation, we attribute each subrequest (and all other forms of resource
 // usage) to the "current" incoming request, which is defined as the newest request that hasn't
 // already completed.
-class IoContext_IncomingRequest final: public kj::PtrTarget {
+class IoContext_IncomingRequest final: public kj::PtrTarget, public IoContext_EventScope {
  public:
   IoContext_IncomingRequest(kj::Own<IoContext> context,
       kj::Rc<IoChannelFactory> ioChannelFactory,
@@ -151,11 +263,11 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
   kj::Weak<IoContext_IncomingRequest> addWeak() {
     return addWeakToThis();
   }
-  ~IoContext_IncomingRequest() noexcept(false);
+  ~IoContext_IncomingRequest() noexcept(false) = default;
 
-  IoContext& getContext() {
-    return *context;
-  }
+  // Transfer the same context reference, including all attached dependencies.
+  // The caller must immediately drop the consumed request.
+  kj::Own<IoContext_EventScope> detachWebSocket();
 
   kj::Own<void> enterActorEvent(jsg::Lock& lock);
 
@@ -232,11 +344,6 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
   // and output gate breaks, which must stay armed until the actor shuts down.
   void cancelPendingWorkForHibernation();
 
-  // Access the event loop's current time point. This will remain constant between ticks. This is
-  // used to implement IoContext::now(), which should be preferred so that time can be adjusted
-  // based on setTimeout() when needed.
-  kj::Date now(kj::Maybe<kj::Date> clockClamp = kj::none);
-
   // Read the time for trace onset information, which is recorded ahead of delivered().
   //
   // Side effect: for actors this forces a clock resync (syncTime()) before reading. Actors reuse
@@ -245,20 +352,6 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
   // timestamp is read before delivered() runs, so without this the onset would be stale (and could
   // predate its own parent span). This is NOT a cheap read; prefer now() everywhere else.
   kj::Date nowForTraceOnset();
-
-  RequestObserver& getMetrics() {
-    return *metrics;
-  }
-
-  kj::Maybe<BaseTracer&> getWorkerTracer() {
-    return workerTracer.map([](kj::Rc<BaseTracer>& tracer) -> BaseTracer& { return *tracer; });
-  }
-
-  // Returns a new reference to the root user trace span for this incoming request, or
-  // SpanParent(nullptr) if the request has no user-tracing root span.
-  SpanParent getRootUserTraceSpan() {
-    return rootUserTraceSpan.addRef();
-  }
 
   // The Cloudflare Access information of this request, if the embedder provided any, which
   // populates the `ctx.access` of the events it delivers. There is deliberately no IoContext-wide
@@ -272,72 +365,8 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
     });
   }
 
-  // The invocation span context is a unique identifier for a specific
-  // worker invocation.
-  tracing::InvocationSpanContext& getInvocationSpanContext();
-
-  // Returns this request's invocation span context, with the span ID replaced by that of
-  // `userSpan` if it has one.
-  tracing::InvocationSpanContext getInvocationSpanContextForUserSpan(SpanParent& userSpan);
-
-  // The async trace REQUEST resource for this request, created by delivered(); 0 if the context
-  // is not traced.
-  AsyncId getAsyncTraceId() const {
-    return asyncTraceResource.getId();
-  }
-
  private:
-  kj::Own<IoContext> context;
-  kj::Own<RequestObserver> metrics;
-  kj::Maybe<kj::Rc<BaseTracer>> workerTracer;
-  kj::Rc<IoChannelFactory> ioChannelFactory;
   kj::Maybe<kj::Own<AccessInfo>> accessInfo;
-  kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory;
-
-  // Root user trace span for this request. Populated during delivered() via
-  // BaseTracer::makeUserRequestSpan(); otherwise a null SpanParent. The tracer it references
-  // is owned by workerTracer above; because user-tracing SpanSubmitters hold only a
-  // BaseTracer::WeakRef, stale SpanParent references (e.g. in AsyncContextFrame storage via
-  // IoOwn, kept alive past ~IncomingRequest by the IoContext's delete queue) cannot extend
-  // tracer lifetime.
-  SpanParent rootUserTraceSpan = SpanParent(nullptr);
-
-  // The user trace scope value for rootUserTraceSpan, made the first time
-  // IoContext::getRootUserTraceScope() needs it. The request's trace frames hold it, and
-  // tracing.getActiveSpan() caches the request's root span on it.
-  kj::Maybe<jsg::Value> rootUserTraceScope;
-
-  // The invocation span context identifies the trace id, invocation id, and root
-  // span for the current request. Every invocation of a worker function always
-  // has a root span, even if it is not explicitly traced.
-  kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan;
-  kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
-
-  bool wasDelivered = false;
-
-  AsyncResource asyncTraceResource;
-
-  kj::UnwindDetector unwindDetector;
-
-  // Tracks whether we called drain() or some other mechanism to wait for waitUntil tasks, which
-  // happens once the request has returned, or is canceled for hibernation. Used for debugging, and
-  // by IoContext::getIncomingRequestForIoChannels() to tell whether the request is still running.
-  bool waitedForWaitUntil = false;
-
-  // If drain() was already called, this is non-null and fulfilling it will cancel the drain.
-  // This is used in particular when a new IncomingRequest starts while the drain is being
-  // awaited.
-  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> drainFulfiller;
-
-  // Used by IoContext::incomingRequests.
-  kj::ListLink<IoContext_IncomingRequest> link;
-
-  // Tracks the location where delivered() was called for debugging.
-  kj::Maybe<kj::SourceLocation> deliveredLocation;
-
-  template <typename T>
-  kj::Promise<T> maybeAddGcPassForTest(kj::Promise<T> promise);
-
   friend class IoContext;
 };
 
@@ -375,6 +404,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // On destruction, all outstanding tasks associated with this request are canceled.
   ~IoContext() noexcept(false);
 
+  using EventScope = IoContext_EventScope;
   using IncomingRequest = IoContext_IncomingRequest;
 
   const Worker& getWorker() {
@@ -415,18 +445,18 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   Worker::Actor& getActorOrThrow();
 
   RequestObserver& getMetrics() {
-    return *getCurrentIncomingRequest().metrics;
+    return *getCurrentEventScope().metrics;
   }
 
   kj::Maybe<BaseTracer&> getWorkerTracer() {
     if (incomingRequests.empty()) return kj::none;
-    return getCurrentIncomingRequest().getWorkerTracer();
+    return getCurrentEventScope().getWorkerTracer();
   }
 
   // Returns the root user trace span for the current incoming request, if any.
   SpanParent getRootUserTraceSpan() {
     if (incomingRequests.empty()) return SpanParent(nullptr);
-    return getCurrentIncomingRequest().getRootUserTraceSpan();
+    return getCurrentEventScope().getRootUserTraceSpan();
   }
 
   LimitEnforcer& getLimitEnforcer() {
@@ -1155,7 +1185,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   size_t getTimeoutCount();
 
   // Access the event loop's current time point. This will remain constant between ticks.
-  kj::Date now(IncomingRequest& incomingRequest);
+  kj::Date now(EventScope& scope);
 
   // Access the event loop's current time point. This will remain constant between ticks.
   kj::Date now();
@@ -1428,7 +1458,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // root's spanId when no user span is active.
   tracing::InvocationSpanContext getInvocationSpanContext() {
     auto userSpan = getCurrentUserTraceSpan();
-    return getCurrentIncomingRequest().getInvocationSpanContextForUserSpan(userSpan);
+    return getCurrentEventScope().getInvocationSpanContextForUserSpan(userSpan);
   }
 
   // Returns a builder for recording tracing spans (or a no-op builder if tracing is inactive).
@@ -1456,12 +1486,12 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
 
   // The IoChannelFactory must be accessed through an IncomingRequest because it has some tracing
   // context built in, and the embedder may stamp outgoing calls with the request's metadata, such
-  // as a loop-detection TTL. getIncomingRequestForIoChannels() selects the request.
+  // as a loop-detection TTL. getScopeForIoChannels() selects the request.
   //
   // TODO(later): this is made public for Python Workers. It should be possible to make this private
   // again later.
   IoChannelFactory& getIoChannelFactory() {
-    return *getIncomingRequestForIoChannels().ioChannelFactory;
+    return *getScopeForIoChannels().ioChannelFactory;
   }
 
   struct ActorOutgoingContext {
@@ -1496,7 +1526,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   OwnedAsyncTracker asyncTracker;
 
   // List of active IncomingRequests, ordered from most-recently-started to least-recently-started.
-  kj::List<IncomingRequest, &IncomingRequest::link> incomingRequests;
+  kj::List<EventScope, &EventScope::link> incomingRequests;
 
   kj::Maybe<kj::SourceLocation> lastDeliveredLocation;
 
@@ -1599,6 +1629,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
       kj::Maybe<SpanParent> userSpanParent = kj::none);
 
   friend class IoContext_IncomingRequest;
+  friend class IoContext_EventScope;
   template <typename T>
   friend class IoOwn;
   template <typename T>
@@ -1705,10 +1736,10 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // Set by AwaitIoOperation.
   mutable kj::Maybe<kj::StringPtr> awaitIoOperationName;
 
-  // The IncomingRequest that is currently considered "current". This is always the
+  // The event supplying the current callback context. This is always the
   // latest-starting request that hasn't yet completed.
   //
-  // For stateless requests, there is only ever one IncomingRequest per IoContext. For
+  // A stateless context has one request or its WebSocket continuation. For
   // actors, there is one IoContext per actor, and each incoming request to the actor
   // creates a new  IncomingRequest.
   //
@@ -1716,7 +1747,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // usage on the part of the actor, including outgoing subrequests, is attributed to the current
   // request for logging and tracing. This is a hack, we don't actually know which request
   // "caused" any particular resource usage, so this is merely our best guess.
-  IncomingRequest& getCurrentIncomingRequest() {
+  EventScope& getCurrentEventScope() {
     KJ_REQUIRE(!incomingRequests.empty(), "the IoContext has no current IncomingRequest",
         lastDeliveredLocation);
     return incomingRequests.front();
@@ -1731,7 +1762,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // other, still-running requests make, such as calls through a long-lived JS RPC session. With it,
   // work that a request leaves running after it returns makes its calls through the newest running
   // request too, since we don't know which request started that work.
-  IncomingRequest& getIncomingRequestForIoChannels();
+  EventScope& getScopeForIoChannels();
 
   // Run the given callback within the scope of this IoContext. This encapsulates the
   // setup of a number of scopes that must be entered prior to running within the
