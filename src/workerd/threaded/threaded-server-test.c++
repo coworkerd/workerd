@@ -2398,6 +2398,27 @@ struct GuardedClearFixture {
   }
 };
 
+KJ_TEST("a facet that failed to start gives its place back while its handle lives") {
+  GuardedClearFixture test;
+  auto& ws = test.state.io.waitScope;
+  // JavaScript keeps them until it collects its garbage.
+  kj::Vector<kj::Rc<LocalFacet>> handles;
+  for (uint i = 0; i < 100; ++i) {
+    auto facet = test.hooks->getLocalFacet("child", []() -> kj::Promise<LocalFacet::StartInfo> {
+      KJ_FAIL_REQUIRE("the store does not answer");
+    });
+    auto start = facet->openSocketFacet(0, "{}"_kj);
+    KJ_REQUIRE(start.poll(ws));
+    KJ_EXPECT_THROW_MESSAGE("the store does not answer", start.wait(ws));
+    KJ_EXPECT(facet->isStopped() && test.tree->liveFacets == 0);
+    handles.add(kj::mv(facet));
+  }
+  // One that is starting has its place.
+  auto child = test.child();
+  auto waiting = child->openSocketFacet(0, "{}"_kj);
+  KJ_REQUIRE(!waiting.poll(ws) && test.entered && test.tree->liveFacets == 1);
+}
+
 KJ_TEST("a guarded clear refuses a start through a previously returned child handle") {
   GuardedClearFixture test;
   auto child = test.child();

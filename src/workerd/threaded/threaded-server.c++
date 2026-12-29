@@ -767,7 +767,7 @@ kj::Exception durableOpenRefusal(kj::Exception error, OpenRefusal refusal,
   error.setDetail(DURABLE_OPEN_REFUSAL, kj::mv(detail));
   return error;
 }
-enum class CapacityScope { PROCESS, TENANT };
+enum class CapacityScope { PROCESS, TENANT, FACETS };
 bool isCapacityError(const kj::Exception &error) {
   return error.getDetail(CAPACITY_DETAIL) != kj::none;
 }
@@ -776,6 +776,8 @@ kj::Exception capacityError(CapacityScope scope = CapacityScope::PROCESS) {
   auto error = jsg::tagCoworkerdRpcError(tenant
           ? KJ_EXCEPTION(OVERLOADED,
                 "jsg.Error: OVERLOADED: tenant execution concurrency limit reached in process")
+          : scope == CapacityScope::FACETS
+          ? KJ_EXCEPTION(OVERLOADED, "jsg.Error: OVERLOADED: this object has too many facets open")
           : KJ_EXCEPTION(OVERLOADED, "jsg.Error: OVERLOADED: process admission budget is full"),
       "OVERLOADED");
   auto detail = kj::heapArray<kj::byte>(tenant ? 1 : 0);
@@ -10681,7 +10683,8 @@ class DurableFacetReservation {
       : owner(std::move(owner)),
         tree(*this->owner) {
     std::lock_guard lock(tree.server.durableRoutingMutex);
-    if (tree.liveFacets >= 64 || !tree.server.durableAdmission->reserveAuxiliary(cost)) {
+    if (tree.liveFacets >= 64) kj::throwRecoverableException(capacityError(CapacityScope::FACETS));
+    if (!tree.server.durableAdmission->reserveAuxiliary(cost)) {
       kj::throwRecoverableException(capacityError());
     }
     ++tree.liveFacets;
@@ -11132,6 +11135,9 @@ void LocalFacet::stop(const kj::Exception &reason) {
       actor = kj::none;
     }
   }
+  // A handle in JavaScript lives until its garbage is collected. Without an actor it takes no
+  // place, or a facet that fails to start again and again uses up all of its object's.
+  if (actor == kj::none) reservation = nullptr;
 }
 
 kj::Own<WorkerInterface> LocalFacet::startRequest(IoChannelFactory::SubrequestMetadata) {
