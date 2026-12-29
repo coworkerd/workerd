@@ -859,6 +859,11 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
       auto pending = context.registerPendingEvent(Worker::Actor::PendingIoSource::LOCAL_SOCKET_TRANSPORT);
       accepted.ws.bind(kj::mv(other));
       accepted.direct = true;
+      // Both ends have found their transport. This ordinary pair cannot be
+      // coupled again or moved into a hibernating actor.
+      peer = kj::none;
+      endpoint.peer = kj::none;
+      outgoingMemory = kj::none;  // The response end will never enqueue a write.
       awaiting.waitingPeer->fulfill();
       native.state.init<Released>();
       auto terminal = endpoint.runDirect(context, remote, incomingMessageLimit(js), kj::mv(peerRef))
@@ -1275,6 +1280,12 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
   // The endpoint owns this task alongside its event scope, and the task pins the JS
   // WebSocket. Cancel the transport (including any outstanding sends) before request drain.
   auto release = kj::defer([this, &native, &context, owner = kj::mv(owner)]() mutable {
+    // A script can keep the socket (and even the event scope via waitUntil)
+    // indefinitely. Traffic observation and the ability to charge new writes
+    // end here. Queued writes already own their individual adjustments.
+    auto retiredObserver = kj::mv(observer);
+    observer = kj::none;
+    outgoingMemory = kj::none;
     KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
       native.outgoingAborted = true;
       if (native.isPumping) active.cancelIo(KJ_EXCEPTION(DISCONNECTED, "WebSocket canceled"));

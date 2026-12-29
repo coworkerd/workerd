@@ -665,9 +665,11 @@ class RecordingObserver final: public RequestObserver, public WorkerInterface {
     // Coupling a locally accepted WebSocket asks for its observer while the request's IoContext is
     // current.
     coupledContext = IoContext::current();
+    if (socketObserver.get() != nullptr) return kj::mv(socketObserver);
     return kj::none;
   }
 
+  kj::Own<WebSocketObserver> socketObserver;
   kj::Maybe<EventOutcome> outcome;
 
   uint failureCount = 0;
@@ -821,7 +823,8 @@ class DirectWebSocketRequest {
  public:
   explicit DirectWebSocketRequest(kj::Own<kj::WebSocket> transport,
       kj::StringPtr scenario,
-      kj::Maybe<kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>> channels = kj::none)
+      kj::Maybe<kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>> channels = kj::none,
+      kj::Own<WebSocketObserver> socketObserver = {})
       : fixture(TestFixture::SetupParams{
           .featureFlags = [this, scenario]() {
             auto flags = flagsMessage.initRoot<CompatibilityFlags>();
@@ -888,6 +891,14 @@ class DirectWebSocketRequest {
                   ctx.waitUntil(new Promise(resolve => { globalThis.wake = resolve; })
                       .then(value => server.send(value)));
                 }
+                if (scenario === "observe") {
+                  globalThis.retainedSocket = server;
+                  ctx.waitUntil(new Promise(resolve => { globalThis.finishWork = resolve; })
+                      .then(() => {
+                        const held = globalThis.retainedSocket;
+                        if (held === server) globalThis.events += "drained:" + held.readyState + ";";
+                      }));
+                }
                 if (scenario === "local") {
                   const [a, b] = Object.values(new WebSocketPair());
                   a.accept();
@@ -910,6 +921,7 @@ class DirectWebSocketRequest {
     headers.addPtrPtr("X-Test", scenario);
     kj::NullStream body;
     TestResponse response(kj::mv(transport));
+    observer->socketObserver = kj::mv(socketObserver);
     observer->endpointDestination = endpoint;
     KJ_DEFER(observer->endpointDestination = kj::none);
     auto request =
@@ -1540,6 +1552,67 @@ KJ_TEST("ordinary WebSocket survives the HTTP entrypoint and drains pending writ
     KJ_EXPECT(test.settle() == kj::none);
     KJ_EXPECT(test.observer->failureCount == 0);
     KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
+  }
+}
+
+KJ_TEST("an ordinary WebSocket releases its observer after the last write while waitUntil runs") {
+  struct Observer final: WebSocketObserver {
+    explicit Observer(kj::String& trace): trace(trace) {}
+    ~Observer() noexcept(false) override {
+      trace = kj::str(trace, "released;");
+    }
+    void sentMessage(size_t bytes) override {
+      trace = kj::str(trace, "out:", bytes, ";");
+    }
+    void receivedMessage(size_t bytes) override {
+      trace = kj::str(trace, "in:", bytes, ";");
+    }
+    kj::String& trace;
+  };
+
+  for (bool cancel: {false, true}) {
+    kj::String trace;
+    auto pipe = kj::newTwoWayPipe();
+    DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "observe",
+        kj::none, kj::refcounted<Observer>(trace));
+    auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+    auto& wait = test.fixture.getWaitScope();
+    auto& context = KJ_ASSERT_NONNULL(test.observer->coupledContext);
+    auto executor = context.getCrossContextExecutor();
+    // Model the pending I/O that will complete the Worker's waitUntil after the transport ends.
+    auto pending = context.registerPendingEvent();
+
+    peer->send("hello"_kj).wait(wait);
+    auto echo = peer->receive().wait(wait);
+    KJ_EXPECT(echo.get<kj::String>() == "hello");
+    test.fixture.pollEventLoop();
+    KJ_EXPECT(trace == "in:5;out:5;", trace);
+    peer->close(1000, "done").wait(wait);
+    test.fixture.pollEventLoop();
+    // The unbuffered pipe blocks the Close reply. Only the inbound reason counts so far.
+    KJ_EXPECT(trace == "in:5;out:5;in:4;", trace);
+    KJ_ASSERT(!test.endpoint.poll(wait));
+    if (cancel) {
+      test.endpoint = nullptr;
+      KJ_EXPECT(trace == "in:5;out:5;in:4;released;", trace);
+      test.fixture.pollEventLoop();
+    } else {
+      auto reply = peer->receive().wait(wait);
+      auto& close = reply.get<kj::WebSocket::Close>();
+      KJ_EXPECT(close.code == 1000 && close.reason == "done");
+      KJ_EXPECT(test.settle() == kj::none);
+      KJ_EXPECT(trace == "in:5;out:5;in:4;out:4;released;", trace);
+    }
+
+    // The original context and JS WebSocket are still live after the observer is gone.
+    KJ_ASSERT(executor.tryExecute([](jsg::Lock& js) {
+      auto done =
+          KJ_ASSERT_NONNULL(js.global().get(js, "finishWork"_kj).tryCast<jsg::JsFunction>());
+      done.call(js, js.undefined());
+    }));
+    test.fixture.pollEventLoop();
+    auto events = getJsEvents(test.fixture);
+    KJ_EXPECT(events.contains("drained:3;"), events);
   }
 }
 
