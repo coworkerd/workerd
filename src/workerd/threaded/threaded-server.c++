@@ -1407,6 +1407,12 @@ struct MemoryBudget final: v8::ArrayBuffer::Allocator {
     auto total = uint64_t(kj::max(int64_t(0), isolate->GetExternalMemory()));
     auto counted =
         isolate->GetArrayBufferExternalMemory() + isolate->GetWasmMemoryExternalMemory();
+    // The wrapper sizes inform V8's collector. They aren't an extra tenant charge.
+    // Subtract only the batch V8 has seen. The live total can already have changed
+    // during the last collection. Plain validation isolates have no JSG tracer.
+    if (isolate->GetData(jsg::SET_DATA_ISOLATE_BASE) != nullptr) {
+      counted += jsg::HeapTracer::getTracer(isolate).getReportedWrappableBytes();
+    }
     return total > counted ? total - counted : 0;
   }
   // V8 keeps a typed array of at most this many bytes on its own heap
@@ -14000,9 +14006,12 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
   }
 }
 
-// The autogates the server runs with: none, whether or not WORKERD_ALL_AUTOGATES is set.
+// JSG owns the wrapper sizes. Let it report the net changes at isolate-lock
+// boundaries so that V8 sees the native cost of retaining a JS wrapper. Keep
+// unrelated experiments (including startup snapshots) independent of the environment.
 void initializeServerAutogates() {
-  util::Autogate::initAutogateNamesForTest({}, util::IgnoreAllAutogatesEnv(true));
+  util::Autogate::initAutogateNamesForTest(
+      {"wrappable-external-memory"_kj}, util::IgnoreAllAutogatesEnv(true));
 }
 }  // namespace
 }  // namespace workerd

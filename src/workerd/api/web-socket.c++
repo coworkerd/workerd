@@ -1704,19 +1704,25 @@ void LegacyWebSocketAdapter::startPump(jsg::Lock& js, GatedMessage first) {
           [this, &native, &context, frame = jsg::AsyncContextFrame::currentRef(js),
               owner = jsg::Ref<WebSocket>(kj::addRef(shell))](
               kj::Maybe<kj::Exception>&& error) mutable -> kj::Promise<void> {
-        if (error == kj::none && !native.outgoingAborted &&
-            !native.closedIncoming && !native.closedOutgoing) {
+        if (error == kj::none && !native.outgoingAborted) {
+          // A successful direct write has no JS continuation. Only the transport
+          // owns the final-close acknowledgement. Releasing Accepted wakes a
+          // waiting runDirect(), or lets it observe a completed handshake later.
+          // A previous pump can finish while a later one is still writing.
+          if (native.closedIncoming && native.closedOutgoing && !native.isPumping) {
+            KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
+              KJ_DASSERT(live.direct);
+              native.state.init<Released>();
+            }
+          }
           return kj::READY_NOW;
         }
 
-        // Preserve the initiating frame for errors and half/fully closed
-        // sockets. Closing can race another send while the JS lock is queued.
+        // Errors are observable in JS. Keep their conversion, delivery order and
+        // originating async frame, even if the read side has already shut down.
         return context.run([this, frame = kj::mv(frame), owner = kj::mv(owner),
                                 error = kj::mv(error)](Worker::Lock& lock) mutable {
           jsg::AsyncContextFrame::Scope scope(lock, frame);
-          auto& active = *farNative;
-          if (error == kj::none && !active.outgoingAborted &&
-              !(active.closedIncoming && active.closedOutgoing)) return;
           jsg::Lock& js = lock;
           finishPump(js, js.resolvedPromise(kj::mv(error)).then(js,
               [](jsg::Lock& js, kj::Maybe<kj::Exception>&& failure) {
