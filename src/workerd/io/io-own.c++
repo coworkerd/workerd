@@ -75,16 +75,19 @@ class CrossContextDispatcher final {
   }
 };
 
-DeleteQueue::DeleteQueue(IoContext& owner, ThreadContext& thread)
-    : reverseIoOwnValidity(kj::arc<ReverseIoOwnValidity>()),
-      ownerExecutor(kj::getCurrentThreadExecutor().addRef()) {
+DeleteQueue::State::State(IoContext& owner, ThreadContext& thread): owner(owner) {
   if (thread.actionDispatcher.get() == nullptr) {
-    auto dispatcher = kj::rc<CrossContextDispatcher>();
-    thread.addTask(dispatcher->listen());
-    thread.actionDispatcher = kj::mv(dispatcher);
+    auto created = kj::rc<CrossContextDispatcher>();
+    thread.addTask(created->listen());
+    thread.actionDispatcher = kj::mv(created);
   }
-  crossThreadDeleteQueue.lockExclusive()->emplace(owner, thread.actionDispatcher.addRef());
+  dispatcher = thread.actionDispatcher.addRef();
 }
+
+DeleteQueue::DeleteQueue(State& state)
+    : reverseIoOwnValidity(kj::arc<ReverseIoOwnValidity>()),
+      crossThreadDeleteQueue(state),
+      ownerExecutor(kj::getCurrentThreadExecutor().addRef()) {}
 
 void DeleteQueue::scheduleDeletion(OwnedObject* object) const {
   if (IoContext::hasCurrent() && IoContext::current().deleteQueue.queue.get() == this) {
@@ -217,39 +220,33 @@ void ReverseIoOwnValidity::checkValid() const {
       isValid(), Error, "Couldn't complete operation because the execution context has ended.");
 }
 
+DeleteQueuePtr::DeleteQueuePtr(IoContext& owner, ThreadContext& thread)
+    : state(owner, thread),
+      queue(kj::arc<DeleteQueue>(state)) {}
+
 DeleteQueuePtr::~DeleteQueuePtr() noexcept(false) {
-  auto ptr = queue.get();
-  if (ptr != nullptr) {
-    kj::Rc<CrossContextDispatcher> dispatcher;
-    kj::Vector<kj::Function<void(jsg::Lock&)>> dropped;
-    kj::Vector<kj::Own<kj::CrossThreadPromiseFulfiller<void>>> defunctFulfillers;
-    {
-      auto lock = ptr->crossThreadDeleteQueue.lockExclusive();
-      KJ_IF_SOME(state, *lock) {
-        dispatcher = kj::mv(state.dispatcher);
-        dispatcher->remove(state);
-        dropped = kj::mv(state.actions);
-        defunctFulfillers = kj::mv(state.defunctFulfillers);
-      }
-      *lock = kj::none;
+  {
+    // Wait for any producer borrowing state, then revoke access before releasing the lock.
+    auto lock = queue->crossThreadDeleteQueue.lockExclusive();
+    *lock = kj::none;
+    state.dispatcher->remove(state);
+  }
+  // A dropped callback's captures may themselves use the executor. Release them only
+  // after unlinking the ready node, marking the queue defunct and dropping both locks.
+  auto droppedActions = state.actions.size();
+  state.actions.clear();
+  {
+    // Releasing the final dispatcher or a fulfiller may destroy a promise's node.
+    kj::AllowAsyncDestructorsScope scope;
+    state.dispatcher = nullptr;
+    for (auto& fulfiller: state.defunctFulfillers) {
+      fulfiller->fulfill();
     }
-    // A dropped callback's captures may themselves use the executor. Release them only
-    // after unlinking the ready node, marking the queue defunct and dropping both locks.
-    auto droppedActions = dropped.size();
-    dropped.clear();
-    {
-      // Releasing the final dispatcher or a fulfiller may destroy a promise's node.
-      kj::AllowAsyncDestructorsScope scope;
-      dispatcher = nullptr;
-      for (auto& fulfiller: defunctFulfillers) {
-        fulfiller->fulfill();
-      }
-      defunctFulfillers.clear();
-    }
-    if (droppedActions > 0) {
-      LOG_PERIODICALLY(WARNING,
-          "NOSENTRY IoContext dropped queued cross-context actions when destroyed", droppedActions);
-    }
+    state.defunctFulfillers.clear();
+  }
+  if (droppedActions > 0) {
+    LOG_PERIODICALLY(WARNING,
+        "NOSENTRY IoContext dropped queued cross-context actions when destroyed", droppedActions);
   }
 }
 

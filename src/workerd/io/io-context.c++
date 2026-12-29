@@ -242,7 +242,7 @@ IoContext::IoContext(ThreadContext& thread,
       asyncTracker(makeAsyncTracker(*worker, actor)),
       id(nextId()),
       threadId(getThreadId()),
-      deleteQueue(kj::arc<DeleteQueue>(*this, thread)),
+      deleteQueue(*this, thread),
       waitUntilTasks(*this),
       tasks(*this) {
   // Arrange to complain if execution resource limits (CPU/memory) are exceeded.

@@ -172,6 +172,46 @@ KJ_TEST("destroying a ready context unlinks only its queue before the shared wak
   fixture.drainAndDestroy(kj::mv(request));
 }
 
+KJ_TEST("a foreign thread can drop IoOwns on either side of queue retirement") {
+  auto io = kj::setupAsyncIo();
+  TestFixture fixture({.waitScope = io.waitScope, .useRealTimers = false});
+  uint destructionCount = 0;
+  IoOwn<TrackedObject> early = nullptr;
+  IoOwn<TrackedObject> late = nullptr;
+  auto context = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    early = env.context.addObject(kj::heap<TrackedObject>(destructionCount, 1));
+    late = env.context.addObject(kj::heap<TrackedObject>(destructionCount, 2));
+  });
+  fixture.drainAndDestroy(kj::mv(request));
+
+  auto executor = context->getCrossContextExecutor();
+  auto registered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  {
+    kj::Thread producer([&, ready = kj::mv(registered.fulfiller)]() {
+      auto other = kj::setupAsyncIo();
+      auto destroyed = executor.whenTargetDestroyed();
+      early = nullptr;
+      KJ_EXPECT(executor.tryExecute([](jsg::Lock&) { KJ_FAIL_ASSERT("request already ended"); }));
+      ready->fulfill();
+      destroyed.wait(other.waitScope);
+
+      // The state may already be gone. Neither handle may touch the retired queue.
+      late = nullptr;
+      KJ_EXPECT(executor.isTargetDestroyed());
+      KJ_EXPECT(executor.getQueuedActionCountForTest() == 0);
+      KJ_EXPECT(!executor.tryExecute([](jsg::Lock&) { KJ_FAIL_ASSERT("late notification"); }));
+      KJ_EXPECT(executor.whenTargetDestroyed().poll(other.waitScope));
+    });
+    registered.promise.wait(io.waitScope);
+    KJ_EXPECT(executor.getQueuedActionCountForTest() == 1);
+    KJ_EXPECT(destructionCount == 0);
+    context = nullptr;
+  }
+  KJ_EXPECT(destructionCount == 2);
+}
+
 KJ_TEST("an actor can release its queued wake after its ThreadContext shuts down") {
   // TestFixture destroys its ThreadContext before the actor. Leave the only owning
   // reference to the IoContext on the actor and a notification outstanding at teardown.

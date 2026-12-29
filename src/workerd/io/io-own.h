@@ -92,9 +92,6 @@ class OwnedObjectList {
 // Object which receives possibly-cross-thread deletions of owned objects.
 class DeleteQueue: public kj::AtomicRefcounted {
  public:
-  // Must be constructed on the thread of the IoContext that owns it.
-  DeleteQueue(IoContext& owner, ThreadContext& thread);
-
   void scheduleDeletion(OwnedObject* object) const;
 
   // Schedules the given action to run in the IoContext that owns this queue like one of its
@@ -138,9 +135,10 @@ class DeleteQueue: public kj::AtomicRefcounted {
   // Must be called on the owning IoContext's thread.
   bool canAccessWithoutCurrentContext() const;
 
+ private:
   struct State {
-    State(IoContext& owner, kj::Rc<CrossContextDispatcher> dispatcher)
-        : owner(owner), dispatcher(kj::mv(dispatcher)) {}
+    State(IoContext& owner, ThreadContext& thread);
+    KJ_DISALLOW_COPY_AND_MOVE(State);
 
     // Only the owning thread may follow owner. A producer holds the queue lock until it
     // finishes notifying the dispatcher. DeleteQueuePtr unlinks this state under the same
@@ -150,6 +148,8 @@ class DeleteQueue: public kj::AtomicRefcounted {
     kj::Rc<CrossContextDispatcher> dispatcher;
     kj::ListLink<State> readyLink;  // Protected by the dispatcher's lock.
 
+    // IoOwns dropped off-context. The owner drains this list on reentry. At teardown
+    // the OwnedObjectList has already destroyed every object, so discard the pointers.
     kj::Vector<OwnedObject*> queue;
     // Actions that some other IoContext has requested be executed in this IoContext.
     // See scheduleAction() for when they run.
@@ -164,11 +164,8 @@ class DeleteQueue: public kj::AtomicRefcounted {
     size_t pruneDefunctFulfillersAt = MIN_PRUNE_DEFUNCT_FULFILLERS_AT;
   };
 
-  // Pointers from IoOwns that were dropped in other threads, and therefore should be deleted
-  // whenever the IoContext gets around to it. The maybe is changed to kj::none when the
-  // IoContext goes away, at which point all OwnedObjects have already been deleted so
-  // cross-thread deletions can just be ignored.
-  kj::MutexGuarded<kj::Maybe<State>> crossThreadDeleteQueue;
+ public:
+  explicit DeleteQueue(State& state);
 
   // Invalidated by the owning IoContext's destructor before it destroys any owned objects, so
   // unlike `crossThreadDeleteQueue` it is accurate while those objects are being destroyed.
@@ -184,6 +181,11 @@ class DeleteQueue: public kj::AtomicRefcounted {
   static void checkFarGet(const DeleteQueue& deleteQueue, const std::type_info& type);
 
  private:
+  // IoOwns and executors can outlive the context. They retain only a handle to the queue.
+  // Borrow the state only while holding this lock. DeleteQueuePtr clears the reference
+  // under the same lock before releasing the context's storage.
+  kj::MutexGuarded<kj::Maybe<State&>> crossThreadDeleteQueue;
+
   template <typename T>
   SpecificOwnedObject<T>* addObjectImpl(kj::Own<T> obj, OwnedObjectList& ownedObjects) const;
 
@@ -197,6 +199,8 @@ class DeleteQueue: public kj::AtomicRefcounted {
   kj::Own<const kj::Executor> ownerExecutor;
 
   friend class IoContext;
+  friend class CrossContextDispatcher;
+  friend class DeleteQueuePtr;
 };
 
 // Object which can push actions into a specific DeleteQueue then signal its
@@ -268,16 +272,18 @@ inline ReverseIoOwn<T> DeleteQueue::addObjectReverse(
   return ReverseIoOwn<T>(reverseIoOwnValidity.addRef(), addObjectImpl(kj::mv(obj), ownedObjects));
 }
 
-// When the IoContext is destroyed, we need to null out the DeleteQueue. Complicating
-// matters a bit, we need to cancel all tasks (destroy the TaskSet) before this happens, so
-// we can't just do it in IoContext's destructor. As a hack, we customize our pointer
-// to the delete queue to get the tear-down order right.
+// The IoContext owns the live queue. Its tasks and owned objects must be destroyed
+// before we disconnect the handles that might survive the context on other threads.
 class DeleteQueuePtr {
+ private:
+  // The ready list links directly to this state. Its address must stay fixed.
+  DeleteQueue::State state;
+
  public:
-  DeleteQueuePtr(kj::Arc<DeleteQueue> queue): queue(kj::mv(queue)) {}
+  DeleteQueuePtr(IoContext& owner, ThreadContext& thread);
   KJ_DISALLOW_COPY_AND_MOVE(DeleteQueuePtr);
   ~DeleteQueuePtr() noexcept(false);
-  kj::Arc<DeleteQueue> queue;
+  const kj::Arc<DeleteQueue> queue;
 };
 
 // Owned pointer held by a V8 heap object, pointing to a KJ event loop object. Cannot be
