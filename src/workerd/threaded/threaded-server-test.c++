@@ -5199,10 +5199,51 @@ KJ_TEST("another Worker's call never lends its identity to this Worker's entry")
 }
 
 // A minimal jsg isolate, for the server's own startup entry on a real jsg::Lock.
-struct StartupEntryGlobal: public jsg::Object, public jsg::ContextGlobal {
-  JSG_RESOURCE_TYPE(StartupEntryGlobal) {}
+struct WrapperForAccounting: public jsg::Object {
+  static jsg::Ref<WrapperForAccounting> constructor(jsg::Lock& js) {
+    return js.alloc<WrapperForAccounting>();
+  }
+  JSG_RESOURCE_TYPE(WrapperForAccounting) {}
 };
-JSG_DECLARE_ISOLATE_TYPE(StartupEntryIsolate, StartupEntryGlobal);
+struct StartupEntryGlobal: public jsg::Object, public jsg::ContextGlobal {
+  JSG_RESOURCE_TYPE(StartupEntryGlobal) {
+    JSG_NESTED_TYPE(WrapperForAccounting);
+  }
+};
+JSG_DECLARE_ISOLATE_TYPE(StartupEntryIsolate, StartupEntryGlobal, WrapperForAccounting);
+
+KJ_TEST("JSG wrapper pressure reaches V8 without a second charge to a Worker") {
+  auto& system = initializeV8();
+  initializeServerAutogates();
+  KJ_DEFER(util::Autogate::deinitAutogate());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
+      10000, 128, kj::str("\"workerId\":\"a/wrappers\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = lock.newContext<StartupEntryGlobal>().getHandle(lock);
+    v8::Context::Scope inContext(context);
+    auto before = limits.memory->otherExternal();
+    auto source = v8::String::NewFromUtf8Literal(v8Isolate,
+        "globalThis.keep = Array.from({length:4096}, () => new WrapperForAccounting());");
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+    auto& tracer = jsg::HeapTracer::getTracer(v8Isolate);
+    tracer.flushExternalMemory();
+    KJ_EXPECT(tracer.getReportedWrappableBytes() >= jsg::HeapTracer::kExternalMemoryFlushBytes);
+    KJ_EXPECT(v8Isolate->GetExternalMemory() >= tracer.getReportedWrappableBytes());
+    KJ_EXPECT(limits.memory->otherExternal() == before);
+    // A still-unreported wrapper must not mask an unrelated adjustment.
+    auto extra = v8::String::NewFromUtf8Literal(v8Isolate, "keep.push(new WrapperForAccounting())");
+    KJ_ASSERT(!v8::Script::Compile(context, extra).ToLocalChecked()->Run(context).IsEmpty());
+    KJ_EXPECT(tracer.getChargedWrappableBytes() > tracer.getReportedWrappableBytes());
+    auto adjustment = lock.getExternalMemoryAdjustment(1ull << 20);
+    KJ_EXPECT(limits.memory->otherExternal() == before + (1ull << 20));
+  });
+}
 
 KJ_TEST("a startup entry opens the fatal scope of its Worker and closes it") {
   auto& system = initializeV8();
@@ -6687,6 +6728,7 @@ KJ_TEST("with WORKERD_ALL_AUTOGATES set, the server's autogates leave the startu
       before == nullptr ? std::nullopt : std::optional<std::string>(before);
   KJ_ASSERT(setenv("WORKERD_ALL_AUTOGATES", "1", 1) == 0);
   initializeServerAutogates();
+  KJ_EXPECT(util::Autogate::isEnabled(util::AutogateKey::WRAPPABLE_EXTERNAL_MEMORY));
   KJ_EXPECT(!util::Autogate::isEnabled(util::AutogateKey::STARTUP_SNAPSHOT));
   if (previous) {
     setenv("WORKERD_ALL_AUTOGATES", previous->c_str(), 1);

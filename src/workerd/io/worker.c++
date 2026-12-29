@@ -5404,7 +5404,12 @@ void Worker::Isolate::startedRequest() const {
 
 kj::Maybe<kj::Promise<void>> Worker::Isolate::completedRequest() const {
   limitEnforcer->completedRequest(id);
-  if (inFlightRequests.fetch_sub(1) == 1 &&
+  if (inFlightRequests.fetch_sub(1) != 1) return kj::none;
+  return maybeNotifyV8WhenIdle();
+}
+
+kj::Maybe<kj::Promise<void>> Worker::Isolate::maybeNotifyV8WhenIdle() const {
+  if (inFlightRequests.load() == 0 &&
       (v8Loading.load() || !util::Autogate::isEnabled(util::AutogateKey::NO_IDLE_GC)) &&
       !idleNotificationPending.exchange(true)) {
     return notifyV8WhenIdle(getWeakRef());

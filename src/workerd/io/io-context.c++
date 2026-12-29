@@ -521,10 +521,12 @@ IoContext_EventScope::~IoContext_EventScope() noexcept(false) {
   KJ_IF_SOME(a, context->actor) {
     a.getMetrics().endRequest();
   }
-  if (kind == Kind::REQUEST) {
-    KJ_IF_SOME(task, context->worker->getIsolate().completedRequest()) {
-      context->thread.addTask(kj::mv(task));
-    }
+  // A detached socket finished its HTTP delivery at upgrade. Its final
+  // callbacks can run much later, with no further requests on this isolate.
+  auto& isolate = context->worker->getIsolate();
+  KJ_IF_SOME(task, kind == Kind::REQUEST ? isolate.completedRequest()
+                                         : isolate.maybeNotifyV8WhenIdle()) {
+    context->thread.addTask(kj::mv(task));
   }
   metrics->jsDone();
 

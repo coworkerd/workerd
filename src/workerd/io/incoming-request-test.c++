@@ -241,6 +241,24 @@ KJ_TEST("a local WebSocket releases its request before reentry and drains once a
   KJ_EXPECT(cleaned);
 }
 
+KJ_TEST("detached socket release can notify idle without completing a second request") {
+  TestFixture fixture;
+  auto& wait = fixture.getWaitScope();
+  auto request = fixture.newIncomingRequest();
+  auto& isolate = request->getContext().getWorker().getIsolate();
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // HTTP still active.
+  auto session = request->detachWebSocket();
+  request = nullptr;
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // Upgrade notification pending.
+  kj::yieldUntilWouldSleep().wait(wait);
+  // No HTTP requests remain and the upgrade notification has run.
+  KJ_REQUIRE(isolate.maybeNotifyV8WhenIdle() != kj::none);
+  session = nullptr;
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // Close notification pending.
+  kj::yieldUntilWouldSleep().wait(wait);
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() != kj::none);  // No counter underflow.
+}
+
 KJ_TEST("a socket may begin tracing before or after the request has been released") {
   TestFixture fixture;
   auto& wait = fixture.getWaitScope();
