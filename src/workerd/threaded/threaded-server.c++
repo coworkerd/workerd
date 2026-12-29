@@ -2246,17 +2246,11 @@ struct Slot {
   }
 };
 
-struct Entry {
-  uint64_t startNs, endNs, cpuNs;
-  uintptr_t isolate;
-};
-
 // An invocation can outlive its HTTP response. Observe the request end
 // only if workerd actually starts a background drain.
 using RequestEnd = kj::Function<kj::Promise<void>()>;
 
 struct Measurement {
-  kj::Vector<Entry> entries;
   uint64_t totalCpu = 0;
   std::atomic<LimitCause> limitCause{LimitCause::NONE};
   std::shared_ptr<ResourcePreparation> preparation;
@@ -9449,7 +9443,9 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
   std::weak_ptr<void> budgetLifetime;
   const uint64_t nodeOwner;
   uint64_t sequence = 0;
-  std::shared_ptr<InvocationSubrequestSlots> subrequests = std::make_shared<InvocationSubrequestSlots>();
+  // Permits and active waiters own the queue. A quiet connection has
+  // neither. A response body still being consumed continues to count.
+  std::weak_ptr<InvocationSubrequestSlots> subrequests;
   threaded::InvocationLogBudget logBudget;
 
   Json::Reader input() {
@@ -9620,7 +9616,10 @@ struct Channels final: IoChannelFactory, InvocationLogBuffer {
     if (props.get() != nullptr) {
       for (auto segment: props->getSegmentsForOutput()) bytes += segment.asBytes().size();
     }
-    auto invocationPermit = co_await InvocationSubrequestSlots::acquire(subrequests, server.subrequestBudget);
+    auto group = subrequests.lock();
+    if (!group) subrequests = group = std::make_shared<InvocationSubrequestSlots>();
+    auto invocationPermit = co_await InvocationSubrequestSlots::acquire(
+        std::move(group), server.subrequestBudget);
     auto permit = std::make_shared<SubrequestPermit>(server, bytes, kj::mv(invocationPermit));
     auto target = egress
         ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server,
@@ -11777,31 +11776,34 @@ struct ExecutionAbort {
   };
   struct Link {
     kj::ListLink<Link> link;
-    std::shared_ptr<ExecutionAbort> source;
+    ExecutionAbort* source = nullptr;
     Listener* listener = nullptr;
-    void observe(std::shared_ptr<ExecutionAbort> next, Listener& target) {
+    void observe(const std::shared_ptr<ExecutionAbort>& next, Listener& target) {
       if (!next) return;
-      KJ_ASSERT(!source);
-      source = std::move(next);
-      listener = &target;
-      KJ_IF_SOME(error, source->reason) {
+      KJ_ASSERT(source == nullptr);
+      KJ_IF_SOME(error, next->reason) {
         target.canceled(error);
       } else {
+        source = next.get();
+        listener = &target;
         source->listeners.add(*this);
       }
     }
-    ~Link() noexcept(false) {
-      if (link.isLinked()) source->listeners.remove(*this);
+    void detach() {
+      if (source == nullptr) return;
+      source->listeners.remove(*this);
+      source = nullptr;
     }
+    ~Link() noexcept(false) { detach(); }
   };
   struct Subscription final: Listener {
     kj::PromiseFulfiller<void>& waiter;
     Link attempt, session, owner;
     Subscription(kj::PromiseFulfiller<void>& waiter, std::shared_ptr<ExecutionAbort> a,
         std::shared_ptr<ExecutionAbort> s, std::shared_ptr<ExecutionAbort> o): waiter(waiter) {
-      attempt.observe(std::move(a), *this);
-      session.observe(std::move(s), *this);
-      owner.observe(std::move(o), *this);
+      attempt.observe(a, *this);
+      session.observe(s, *this);
+      owner.observe(o, *this);
     }
     void canceled(const kj::Exception& error) override {
       if (waiter.isWaiting()) waiter.reject(error.clone());
@@ -11814,12 +11816,20 @@ struct ExecutionAbort {
         std::move(attempt), std::move(session), std::move(owner));
   }
 
+  // The registry, not its listeners, owns an attempt. On this loop a
+  // source and every subscriber can unlink each other synchronously. A
+  // retired attempt cannot be canceled again, but the socket must keep
+  // observing the live session. Source retirement is not a disconnect.
+  ~ExecutionAbort() noexcept(false) {
+    while (!listeners.empty()) listeners.front().detach();
+  }
+
   void cancel(const kj::Exception& error) {
     if (reason != kj::none) return;
     reason = error.clone();
     while (!listeners.empty()) {
       auto& subscriber = listeners.front();
-      listeners.remove(subscriber);
+      subscriber.detach();
       subscriber.listener->canceled(error);
     }
   }
@@ -11838,8 +11848,8 @@ public:
   PassiveBudget(ThreadState& state, capnp::Capability::Client token,
       std::shared_ptr<ExecutionAbort> attempt, std::shared_ptr<ExecutionAbort> session)
       : state(state), token(kj::mv(token)) {
-    onAttempt.observe(std::move(attempt), *this);
-    onSession.observe(std::move(session), *this);
+    onAttempt.observe(attempt, *this);
+    onSession.observe(session, *this);
   }
 
 private:

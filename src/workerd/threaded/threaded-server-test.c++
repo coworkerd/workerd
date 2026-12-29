@@ -954,7 +954,10 @@ KJ_TEST("execution cancellation follows the first owner, attempt or session to d
   KJ_EXPECT_THROW_MESSAGE("attempt gone", a->whenRevoked().wait(ws));
   KJ_EXPECT(!neighbor.poll(ws));
   b = nullptr;
+  std::weak_ptr<ExecutionAbort> retired = next;
   next.reset();
+  KJ_EXPECT(retired.expired());
+  KJ_EXPECT(!neighbor.poll(ws) && !second.poll(ws));
   session->cancel(KJ_EXCEPTION(DISCONNECTED, "session gone"));
   KJ_EXPECT_THROW_MESSAGE("session gone", neighbor.wait(ws));
   KJ_EXPECT_THROW_MESSAGE("session gone", second.wait(ws));
