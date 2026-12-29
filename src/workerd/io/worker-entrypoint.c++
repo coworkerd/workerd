@@ -694,7 +694,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
             kj::mv(session), waitUntilTasks, kj::mv(abortController), kj::mv(socket)));
         co_return;
       }
-    }  // Abort signal + drain, unless the local WebSocket owns the request.
+    }  // Abort signal + drain, unless the local WebSocket owns the event scope.
 
     // ----- Stage 3: Wait for the deferred-proxy task (if any). -----
 

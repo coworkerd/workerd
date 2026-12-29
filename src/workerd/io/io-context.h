@@ -168,7 +168,6 @@ class IoContext_EventScope {
     return asyncTraceResource.getId();
   }
 
-
   void drainSocket(kj::TaskSet& tasks, kj::Own<IoContext_EventScope>&& self);
 
  private:
@@ -806,15 +805,6 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // `promise`, or an exception `func` throws, fails the task, as it would for addTask().
   template <typename T, typename Func>
   void awaitIoAndRun(kj::Promise<T> promise, Func&& func);
-
-  // A transport already holding a pending event can observe a write's completion in its
-  // original JS turn context without manufacturing a JavaScript promise. The callback
-  // receives (Worker::Lock&, kj::Maybe<kj::Exception>&&) for success and failure alike.
-  template <typename Func>
-  void onWriteComplete(jsg::Lock& js, kj::Promise<void> promise, Func&& func) {
-    requireCurrent();
-    resumeAfterIo<void>(js, kj::mv(promise), getCriticalSection(), kj::fwd<Func>(func));
-  }
 
   // Attach the objects to the promise by creating a continuation that holds them.
   // This ensures the attachments stay alive until the promise resolves.

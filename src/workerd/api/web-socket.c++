@@ -1272,7 +1272,7 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     Native& native,
     size_t maxMessageSize,
     jsg::Ref<WebSocket> owner) {
-  // The entrypoint owns this task alongside the IncomingRequest, and the task pins the JS
+  // The endpoint owns this task alongside its event scope, and the task pins the JS
   // WebSocket. Cancel the transport (including any outstanding sends) before request drain.
   auto release = kj::defer([this, &native, &context, owner = kj::mv(owner)]() mutable {
     KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
@@ -1694,24 +1694,38 @@ void LegacyWebSocketAdapter::startPump(jsg::Lock& js, GatedMessage first) {
     });
 
     if (context.tryGetAsyncTracker() == kj::none && !context.isInspectorEnabled()) {
-      // send() returns void. A successful write on a live direct socket has no JS consumer.
-      // Keep the same metered turn and async context, but only create JS continuations when
-      // closing or reporting an error. Instrumented requests retain the full promise chain.
-      context.onWriteComplete(js, kj::mv(promise),
-          [this, owner = jsg::Ref<WebSocket>(kj::addRef(shell))](
-              Worker::Lock& lock, kj::Maybe<kj::Exception>&& error) {
-        auto& native = *farNative;
+      // send() returns void. A normal native write resolves no JS promise
+      // and the pump has already accounted for bytes and drained its queue.
+      // The task holds the shell. Its Native belongs to this I/O loop, and
+      // IoContext destroys tasks before the objects they reference.
+      KJ_DASSERT(context.getActor() == kj::none);
+      auto result = promiseForExceptionOrT<void>(kj::mv(promise));
+      context.addTask(result.then(
+          [this, &native, &context, frame = jsg::AsyncContextFrame::currentRef(js),
+              owner = jsg::Ref<WebSocket>(kj::addRef(shell))](
+              kj::Maybe<kj::Exception>&& error) mutable -> kj::Promise<void> {
         if (error == kj::none && !native.outgoingAborted &&
-            !(native.closedIncoming && native.closedOutgoing)) return;
-        jsg::Lock& js = lock;
-        // Convert failures in a microtask, then run the existing close/error continuation.
-        finishPump(js, js.resolvedPromise(kj::mv(error)).then(js,
-            [](jsg::Lock& js, kj::Maybe<kj::Exception>&& failure) {
-          KJ_IF_SOME(e, failure) {
-            js.throwException(kj::mv(e));
-          }
-        }));
-      });
+            !native.closedIncoming && !native.closedOutgoing) {
+          return kj::READY_NOW;
+        }
+
+        // Preserve the initiating frame for errors and half/fully closed
+        // sockets. Closing can race another send while the JS lock is queued.
+        return context.run([this, frame = kj::mv(frame), owner = kj::mv(owner),
+                                error = kj::mv(error)](Worker::Lock& lock) mutable {
+          jsg::AsyncContextFrame::Scope scope(lock, frame);
+          auto& active = *farNative;
+          if (error == kj::none && !active.outgoingAborted &&
+              !(active.closedIncoming && active.closedOutgoing)) return;
+          jsg::Lock& js = lock;
+          finishPump(js, js.resolvedPromise(kj::mv(error)).then(js,
+              [](jsg::Lock& js, kj::Maybe<kj::Exception>&& failure) {
+            KJ_IF_SOME(e, failure) {
+              js.throwException(kj::mv(e));
+            }
+          }));
+        });
+      }));
       return;
     }
   }
@@ -1985,7 +1999,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
     //   continuation of this promise.
     // * awaitIoLegacy() makes this promise an IoContext task. On teardown the IoContext destroys
     //   `tasks` before the `ownedObjects` that back IoOwns.
-    // * In the direct case the caller instead pins the shell and keeps its IncomingRequest
+    // * In the direct case the caller instead pins the shell and keeps its original event scope
     //   alive until after cancellation of this promise.
     // Releasing the native socket only replaces `native.state`; the Native itself stays alive, so
     // its flags and state can still be read afterwards.

@@ -37,8 +37,8 @@ struct DeferredProxy {
 
   kj::Promise<T> proxyTask;
 
-  // A locally terminated socket still needs its original IncomingRequest. The entrypoint
-  // transfers them together, after the HTTP response has stopped borrowing request data.
+  // The entrypoint transfers the local socket with its original JS event scope once the
+  // response stops borrowing HTTP request data. The delivery itself can then retire.
   kj::Maybe<kj::Promise<void>> ordinaryWebSocket = kj::none;
 };
 

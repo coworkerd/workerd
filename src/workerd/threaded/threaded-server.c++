@@ -10184,7 +10184,7 @@ kj::Promise<void> ChannelDispatcher::jsRpcSession(JsRpcSessionContext context) {
 class HttpEntryObserver final: public RequestObserver {
  public:
   HttpEntryObserver(kj::String fields = nullptr, int output = -1): fields(kj::mv(fields)), output(output) {}
-  // A request observer is retained by its IncomingRequest. It must never
+  // The event scope retains this observer. The observer must never
   // own that request's endpoint. The borrowing window ends with fetch().
   kj::Maybe<kj::Promise<void>>* destination = nullptr;
   bool supportsOrdinaryWebSocket() const override { return destination != nullptr; }
