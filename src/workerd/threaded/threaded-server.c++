@@ -3604,18 +3604,14 @@ struct OrdinaryEndpointOwner {
   virtual std::shared_ptr<void> retainEndpoint(std::shared_ptr<Slot> original) = 0;
 };
 
-class ExecutionRetention;
+class DispatchExports;
 
 struct ExecutionStart {
-  // Only available while the attempt exports a live dispatcher or socket.
-  // A transferred endpoint takes its own reference, never via this back edge.
-  ExecutionRetention* retention = nullptr;
+  // Borrowed only while the HTTP service or dispatcher is exported.
+  DispatchExports* exports = nullptr;
   coworkerd::native::UpgradeWindow upgrade;
   OrdinaryEndpointOwner* ordinary = nullptr;
-  std::shared_ptr<void> endpointPin;
   uint64_t residentInstance = 0;
-  // Retain the live record, props and callback descriptor across adoption.
-  uint64_t ordinaryBytes = 0;
   uint64_t nodeOwner = 0;
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   bool began = false;
@@ -11895,10 +11891,13 @@ struct ExecutionAttemptRecord {
 
 using ExecutionAttemptRegistry = std::map<uint64_t, std::shared_ptr<ExecutionAttemptRecord>>;
 
-struct ExecutionAttemptResources {
-  explicit ExecutionAttemptResources(ThreadState& state): state(state), background(state.errors) {}
-  ~ExecutionAttemptResources() noexcept(false) {
-    KJ_DEFER(if (registry) registry->erase(sequence));
+// The queue address is part of the callback contract. A connected JS pair
+// enqueues its drain here at termination, even if the HTTP export is long gone.
+// No reference from this queue, its borrowed lease or its final accounting
+// callback may keep the HTTP dispatch or cancellation registry alive.
+struct ExecutionCompletion {
+  explicit ExecutionCompletion(ThreadState& state): state(state), background(state.errors) {}
+  ~ExecutionCompletion() noexcept(false) {
     KJ_DEFER({
       KJ_IF_SOME(finish, settle) { finish(); }
     });
@@ -11906,11 +11905,21 @@ struct ExecutionAttemptResources {
   }
   ThreadState& state;
   kj::TaskSet background;
-  BackgroundLifetime backgroundLifetime = BackgroundLifetime::REQUEST;
   kj::Maybe<kj::Function<void()>> settle;
-  // Keep the exported lease alive until the ordinary attempt's background
-  // tasks and accounting settle. Dropping the last import ends its cancel watch.
   kj::Maybe<threaded::rpc::NativeLeaseControl::Client> ordinaryLease;
+  std::shared_ptr<void> endpointPin;
+  uint64_t ordinaryBytes = 0;
+};
+
+struct ExecutionAttemptResources {
+  explicit ExecutionAttemptResources(ThreadState& state): completion(kj::heap<ExecutionCompletion>(state)) {}
+  ~ExecutionAttemptResources() noexcept(false) {
+    KJ_DEFER(if (registry) registry->erase(sequence));
+    completion = nullptr;
+    if (start) start->ordinary = nullptr;
+  }
+  kj::Own<ExecutionCompletion> completion;
+  BackgroundLifetime backgroundLifetime = BackgroundLifetime::REQUEST;
   kj::Own<ExecutionRevocation> endpointRevocation;
   std::shared_ptr<ExecutionAttemptRegistry> registry;
   std::shared_ptr<ExecutionStart> start;
@@ -11918,36 +11927,66 @@ struct ExecutionAttemptResources {
 };
 
 uint64_t ThreadedServer::waitingOpenRecordBytes() {
-  return sizeof(ExecutionAttemptRecord) + sizeof(ExecutionAttemptResources);
+  return sizeof(ExecutionAttemptRecord) + sizeof(ExecutionAttemptResources) + sizeof(ExecutionCompletion);
 }
 
-// The last execution user starts the background drain. An accepted socket
-// and any outstanding RPC exports can finish in either order.
-class ExecutionRetention final: public kj::Refcounted {
+// Socket closure and the last RPC export may arrive in either order.
+// Start the backstop only after both are done. During loop shutdown the
+// last reference clears the queue synchronously.
+class SocketDrain final: public kj::Refcounted {
 public:
-  explicit ExecutionRetention(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
-    this->work->start->retention = this;
+  explicit SocketDrain(kj::Own<ExecutionCompletion> completion): completion(kj::mv(completion)) {}
+  ~SocketDrain() noexcept(false) {
+    auto& state = completion->state;
+    if (state.stopping || completion->background.isEmpty()) return;
+    state.tasks.add(kj::evalLater([keep = kj::mv(completion)]() mutable {
+      auto& timer = keep->state.io.provider->getTimer();
+      return settleBackground(timer, keep->background).attach(kj::mv(keep));
+    }));
   }
-  ~ExecutionRetention() noexcept(false) {
-    work->start->retention = nullptr;
-    auto& state = work->state;
+
+  kj::Own<ExecutionCompletion> completion;
+};
+
+class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted {
+public:
+  explicit DispatchExports(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
+    this->work->start->exports = this;
+  }
+  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+    return kj::none;
+  }
+  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
+  capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
+
+  ~DispatchExports() noexcept(false) {
+    work->start->exports = nullptr;
+    // After a confirmed handoff the socket has its own cancellation sources.
+    // Retire this attempt now. A late HTTP cancel can only return UNKNOWN.
+    if (socket.get() != nullptr) return;
+    auto& state = work->completion->state;
     if (state.stopping) return;
     state.tasks.add(kj::evalLater([work = kj::mv(work)]() mutable {
-      auto& timer = work->state.io.provider->getTimer();
-      auto settled = settleBackground(timer, work->background,
-          kj::systemPreciseMonotonicClock().now(),
-          work->backgroundLifetime);
+      auto& completion = *work->completion;
+      auto& timer = completion.state.io.provider->getTimer();
+      auto settled = settleBackground(timer, completion.background,
+          kj::systemPreciseMonotonicClock().now(), work->backgroundLifetime);
       if (work->start->holdAnsweredForTest)
         settled = kj::mv(settled).then([&timer] { return ThreadedServer::holdAnsweredForTest(timer); });
       return kj::mv(settled).attach(kj::mv(work));
     }));
   }
+
+  std::shared_ptr<void>& endpointPin() { return work->completion->endpointPin; }
+
   using Lease = threaded::rpc::NativeLeaseControl;
-  // Positive adoption moves ownership to the event loop. A legacy caller
-  // receives the same terminal result on the original call, without a replay.
+  // A refused or lost receipt never hands off the HTTP owner's resources.
   kj::Promise<void> transfer(kj::Promise<void> endpoint, ResourceBudget& resources,
       size_t releasedInputBytes) {
-    KJ_IF_SOME(lease, work->ordinaryLease) {
+    KJ_IF_SOME(lease, work->completion->ordinaryLease) {
       auto owner = kj::refcounted<AdoptedSocket>();
       auto offer = lease.adoptWebSocketRequest();
       offer.setOwner(kj::heap<SocketOwner>(kj::addRef(*owner)));
@@ -11960,12 +11999,13 @@ public:
       if (accepted) {
         // The remote owner now owns the single terminal task. Active
         // cancellation, not another parked task, schedules its teardown.
-        owner->start(kj::addRef(*this), kj::mv(endpoint));
+        socket = kj::refcounted<SocketDrain>(kj::mv(work->completion));
+        owner->start(kj::addRef(*socket), *work->endpointRevocation, kj::mv(endpoint));
         work->endpointRevocation = nullptr;
         // The record remains charged in full on a rejected or lost receipt.
         // This is a logical reservation, independent of physical RSS.
         if (releasedInputBytes != 0) {
-          auto& held = work->start->ordinaryBytes;
+          auto& held = socket->completion->ordinaryBytes;
           KJ_ASSERT(held >= releasedInputBytes + sizeof(ExecutionStart));
           held -= releasedInputBytes;
           resources.change(releasedInputBytes, 0, 0, 0);
@@ -11980,18 +12020,18 @@ private:
   class AdoptedSocket final: public kj::Refcounted, public ExecutionAbort::Listener,
                              private kj::TaskSet::ErrorHandler {
   public:
-    void start(kj::Own<ExecutionRetention> keep, kj::Promise<void> endpoint) {
-      retention = kj::mv(keep);
+    void start(kj::Own<SocketDrain> keep, ExecutionRevocation& revocation, kj::Promise<void> endpoint) {
+      drain = kj::mv(keep);
       // Consume the subscription directly. There is no result for a
       // second observer to keep alive until the connection closes.
       pending.add(kj::mv(endpoint).then([this] { complete(Lease::SocketEnd::COMPLETED); }));
-      retention->work->endpointRevocation->observe(onAttempt, onSession, *this);
+      revocation.observe(onAttempt, onSession, *this);
       if (released) complete(Lease::SocketEnd::DISCONNECTED);
     }
     void releasedByPeer() {
       // The owner can be dropped before the adoption reply is received.
       released = true;
-      if (retention.get() != nullptr) complete(Lease::SocketEnd::DISCONNECTED);
+      if (drain.get() != nullptr) complete(Lease::SocketEnd::DISCONNECTED);
     }
     void canceled(const kj::Exception&) override { releasedByPeer(); }
 
@@ -12003,18 +12043,18 @@ private:
     void complete(Lease::SocketEnd result) {
       if (finished) return;
       finished = true;
-      auto& state = retention->work->state;
+      auto& state = drain->completion->state;
       if (state.stopping) return;
       // Never cancel a callback on its own stack. The task set owns this
       // transition through the receipt, even if the peer drops its owner.
       state.tasks.add(kj::evalLater([self = kj::addRef(*this), result]() mutable {
         self->pending.clear();
-        auto keep = kj::mv(self->retention);
-        return keep->finishSocket(result).attach(kj::mv(keep));
+        auto keep = kj::mv(self->drain);
+        return finishSocket(*keep->completion, result).attach(kj::mv(keep));
       }));
     }
     bool released = false, finished = false;
-    kj::Own<ExecutionRetention> retention;
+    kj::Own<SocketDrain> drain;
     ExecutionAbort::Link onAttempt, onSession;
     kj::TaskSet pending{*this};
   };
@@ -12026,8 +12066,8 @@ private:
   private:
     kj::Own<AdoptedSocket> owner;
   };
-  kj::Promise<void> finishSocket(Lease::SocketEnd outcome) {
-    auto result = KJ_ASSERT_NONNULL(work->ordinaryLease).finishWebSocketRequest();
+  static kj::Promise<void> finishSocket(ExecutionCompletion& completion, Lease::SocketEnd outcome) {
+    auto result = KJ_ASSERT_NONNULL(completion.ordinaryLease).finishWebSocketRequest();
     result.setEnd(outcome);
     try {
       co_await result.send();
@@ -12036,25 +12076,8 @@ private:
     }
   }
 
+  kj::Own<SocketDrain> socket;
   kj::Own<ExecutionAttemptResources> work;
-};
-
-// Only live RPC exports need a membrane. A socket that outlives the last
-// export holds the execution directly, without any dispatcher bookkeeping.
-class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted {
-public:
-  explicit DispatchExports(kj::Own<ExecutionRetention> retention): retention(kj::mv(retention)) {}
-  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
-    return kj::none;
-  }
-  kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
-    return kj::none;
-  }
-  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
-  capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
-
-private:
-  kj::Own<ExecutionRetention> retention;
 };
 
 class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
@@ -12176,8 +12199,7 @@ public:
         refuse(Refusal::FENCED);
         co_return;
       }
-      const auto memory = bytes + sizeof(ExecutionStart) + sizeof(ExecutionAttemptRecord) +
-          sizeof(ExecutionAttemptResources);
+      const auto memory = bytes + sizeof(ExecutionStart) + ThreadedServer::waitingOpenRecordBytes();
       if (server.ordinaryRssRefusal() != nullptr) {
         refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::MEMORY);
         co_return;
@@ -12202,11 +12224,10 @@ public:
           refuse(Refusal::FENCED);
           co_return;
         }
-        kj::Function<void()> settle = [owner = owner, &server = server, start = work->start.get()] {
-          auto pin = std::move(start->endpointPin);  // drop outside the mailbox lock
-          start->ordinary = nullptr;
+        kj::Function<void()> settle = [owner = owner, &server = server, completion = work->completion.get()] {
+          auto pin = std::move(completion->endpointPin);  // drop outside the mailbox lock
           std::lock_guard lock(owner->mailboxMutex);
-          server.resources->change(std::exchange(start->ordinaryBytes, 0), 0, 0, 0);
+          server.resources->change(std::exchange(completion->ordinaryBytes, 0), 0, 0, 0);
           if (pin) ++owner->served;
           else server.settleOrdinaryAttemptLocked(*owner, nowNs());
         };
@@ -12215,14 +12236,14 @@ public:
           co_return;
         }
         server.claimOrdinaryAttemptLocked(*owner);
-        work->start->ordinaryBytes = memory;
+        work->completion->ordinaryBytes = memory;
         work->start->ordinary = owner;
-        work->settle = kj::mv(settle);
+        work->completion->settle = kj::mv(settle);
       }
       const bool ingressHttp = params.getIngressHttp() && params.hasLease();
       kj::Maybe<threaded::rpc::NativeLeaseControl::Client> lease;
       if (params.hasLease()) {
-        work->ordinaryLease = params.getLease();
+        work->completion->ordinaryLease = params.getLease();
         if (bulk && params.hasSocketUpgrade()) {
           // Only the reply route is borrowed outside the dispatch membranes.
           // Adoption and terminal receipts still use the lease.
@@ -12246,7 +12267,7 @@ public:
         budget = std::make_shared<PassiveBudget>(state, params.getBudgetLifetime(), record->abort, session);
       }
       if (ingressHttp) {
-        auto http = kj::heap<Invocation>(server, state, work->background,
+        auto http = kj::heap<Invocation>(server, state, work->completion->background,
             kj::mv(descriptor), kj::mv(props), std::move(budget), kj::none, record->start);
         // The node already sends a fenced cancel when the lease ends. A lost
         // session wakes the same local subscriber. Keep the lease grant alive
@@ -12256,7 +12277,7 @@ public:
         };
         directHttp = Invocation::serve(kj::mv(http));
       } else {
-        dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->background,
+        dispatcher = rpc::EventDispatcher::Client(kj::heap<Dispatcher>(server, state, work->completion->background,
             kj::mv(descriptor), kj::mv(props), std::move(budget), kj::mv(lease), record->start));
       }
     } else {
@@ -12530,7 +12551,7 @@ public:
           server.detachDurableForeground(state, ticket, *foreground);
         });
       }
-      work->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database, foreground] {
+      work->completion->settle = [&server = server, &state = state, scope, ticket, budgetTicket, database, foreground] {
         auto found = state.durableAttempts.find(ticket.tree);
         if (found != state.durableAttempts.end()) {
           found->second.erase(ticket.event);
@@ -12552,7 +12573,7 @@ public:
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
       if (sql) scope->sqlCancellation = server.sqlCancellations.track(budgetTicket, attempt);
-      auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->background,
+      auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->completion->background,
           std::move(route), ticket, scope, kj::mv(descriptor), kj::mv(props), kj::mv(budget), kj::none, record->start));
       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
       const auto liveNow = Admission::Clock::now();
@@ -12601,7 +12622,7 @@ public:
     // Either grant has the same lifetime, cancellation and value boundaries.
     auto publish = [&](auto client) {
       auto retained = capnp::membrane(kj::mv(client),
-          kj::refcounted<DispatchExports>(kj::refcounted<ExecutionRetention>(kj::mv(work))));
+          kj::refcounted<DispatchExports>(kj::mv(work)));
       client = capnp::membrane(kj::mv(retained), kj::mv(revocation));
       if (values.get() != nullptr) client = capnp::membrane(kj::mv(client), kj::mv(values));
       return client;
@@ -12994,9 +13015,10 @@ class LimitedResponse final: public kj::HttpService::Response {
   bool transferLocalPair(ExecutionStart& start, std::shared_ptr<Slot> original) {
     auto live = accepted.lock();
     if (!live || start.ordinary == nullptr) return false;
-    KJ_REQUIRE(!start.endpointPin && !live->pin, "duplicate ordinary endpoint registration");
-    start.endpointPin = start.ordinary->retainEndpoint(std::move(original));
-    live->pin = start.endpointPin;
+    auto& pin = start.exports->endpointPin();
+    KJ_REQUIRE(!pin && !live->pin, "duplicate ordinary endpoint registration");
+    pin = start.ordinary->retainEndpoint(std::move(original));
+    live->pin = pin;
     return true;
   }
 
@@ -13177,13 +13199,13 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   // Standalone callers without a lease drain all background work before
   // returning the original HTTP call. Keep that ordering intact.
   if (prepared.invocation->measurement.requestLeaseEnded != kj::none &&
-      execution && execution->bulk && execution->ordinary && execution->retention &&
+      execution && execution->bulk && execution->ordinary && execution->exports &&
       method == kj::HttpMethod::GET && headers.isWebSocket() &&
       headers.get(kj::HttpHeaderId::CONTENT_LENGTH) == kj::none &&
       headers.get(kj::HttpHeaderId::TRANSFER_ENCODING) == kj::none &&
       body.tryGetLength() == uint64_t(0)) {
     const auto releasedInputBytes = prepared.releasedInputBytes;
-    auto retention = kj::addRef(*execution->retention);
+    auto exports = kj::addRef(*execution->exports);
     auto invocation = kj::addRef(*prepared.invocation);
     LimitedResponse checked(response, *invocation, execution.get());
     kj::Maybe<kj::Promise<void>> endpoint;
@@ -13204,7 +13226,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
       if (!checked.transferLocalPair(*execution, std::move(slot))) {
         co_return co_await kj::mv(task);
       }
-      co_await retention->transfer(kj::mv(task), *server.resources, releasedInputBytes);
+      co_await exports->transfer(kj::mv(task), *server.resources, releasedInputBytes);
     }
     co_return;
   }

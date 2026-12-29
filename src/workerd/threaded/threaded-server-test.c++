@@ -1050,10 +1050,10 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     Record& record;
   };
   enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
-    CANCELED_BEFORE_REPLY, PEER_RELEASE, NORMAL };
+    CANCELED_BEFORE_REPLY, PEER_RELEASE, DELAYED_DRAIN, NORMAL };
   for (auto scenario:
       {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
-          CANCELED_BEFORE_REPLY, PEER_RELEASE, NORMAL}) {
+          CANCELED_BEFORE_REPLY, PEER_RELEASE, DELAYED_DRAIN, NORMAL}) {
     Record record;
     ThreadState state;
     auto& wait = state.io.waitScope;
@@ -1061,22 +1061,37 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     auto session = std::make_shared<ExecutionAbort>();
     auto attempt = std::make_shared<ExecutionAbort>();
     auto work = kj::heap<ExecutionAttemptResources>(state);
-    work->start = std::make_shared<ExecutionStart>();
-    auto start = work->start;
+    auto attempts = std::make_shared<ExecutionAttemptRegistry>();
+    work->registry = attempts;
+    work->sequence = 27;
+    auto& active = (*attempts)[27];
+    active = std::make_shared<ExecutionAttemptRecord>("adoption");
+    active->abort = attempt;
+    work->start = active->start;
+    std::weak_ptr<ExecutionStart> start = work->start;
+    std::weak_ptr<ExecutionAttemptRecord> registered = active;
+    auto& completion = *work->completion;
     ResourceBudget resources(128 * ResourceBudget::MiB, 1, 1);
     const auto base = resources.memoryReserved.load();
     const auto held = sizeof(ExecutionStart) + 34000;
-    start->ordinaryBytes = held;
+    completion.ordinaryBytes = held;
     KJ_REQUIRE(resources.change(0, held, 0, 0));
-    work->ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
+    completion.ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
     work->endpointRevocation = kj::refcounted<ExecutionRevocation>(session, attempt);
-    work->settle = [&] {
-      resources.change(std::exchange(start->ordinaryBytes, 0), 0, 0, 0);
+    completion.settle = [&] {
+      resources.change(std::exchange(completion.ordinaryBytes, 0), 0, 0, 0);
       ++record.releases;
       record.settled.fulfiller->fulfill();
     };
-    auto retention = kj::refcounted<ExecutionRetention>(kj::mv(work));
+    auto retention = kj::refcounted<DispatchExports>(kj::mv(work));
     auto endpoint = kj::newPromiseAndFulfiller<void>();
+    auto background = kj::newPromiseAndFulfiller<void>();
+    if (scenario == DELAYED_DRAIN) {
+      // The JS endpoint queues its last drain only as the socket terminates.
+      endpoint.promise = endpoint.promise.attach(kj::defer([&completion, &background] {
+        completion.background.add(kj::mv(background.promise));
+      }));
+    }
     auto transfer = retention->transfer(kj::mv(endpoint.promise), resources, 32768);
     KJ_ASSERT(!transfer.poll(wait) && record.offers == 1 && record.owner != kj::none);
     KJ_EXPECT(record.releases == 0 && record.ends == 0);
@@ -1096,20 +1111,25 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       // An actual RPC export can outlive both the HTTP owner and the terminal
       // receipt. Other cases must settle without a surviving membrane.
       kj::Own<DispatchExports> exported;
-      if (scenario == NORMAL) exported = kj::refcounted<DispatchExports>(kj::addRef(*retention));
+      if (scenario == NORMAL) exported = kj::addRef(*retention);
+      KJ_EXPECT(!start.expired() && !registered.expired() && attempts->size() == 1);
       retention = nullptr;
+      if (scenario != NORMAL) {
+        KJ_EXPECT(start.expired() && registered.expired() && attempts->empty(),
+            "an independent socket retained its HTTP registration");
+      }
       if (scenario != CLOSED_BEFORE_REPLY && scenario != CANCELED_BEFORE_REPLY) {
         KJ_EXPECT(!record.notification.promise.poll(wait));
         KJ_EXPECT(record.ends == 0 && record.releases == 0 && endpoint.fulfiller->isWaiting());
       }
-      if (scenario == NORMAL) endpoint.fulfiller->fulfill();
+      if (scenario == NORMAL || scenario == DELAYED_DRAIN) endpoint.fulfiller->fulfill();
       if (scenario == PEER_RELEASE) record.owner = kj::none;
       if (scenario == ENDPOINT_FAILED) endpoint.fulfiller->reject(KJ_EXCEPTION(FAILED, "listener failed"));
       if (scenario == ATTEMPT_LOST) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "attempt lost"));
       if (scenario == SESSION_LOST) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session lost"));
       timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.notification.promise)).wait(wait);
       KJ_EXPECT(record.ends == 1 && record.releases == 0);
-      auto expected = scenario == NORMAL ? End::COMPLETED
+      auto expected = (scenario == NORMAL || scenario == DELAYED_DRAIN) ? End::COMPLETED
           : scenario == ENDPOINT_FAILED ? End::FAILED
                                         : End::DISCONNECTED;
       KJ_EXPECT(record.result == expected);
@@ -1126,10 +1146,17 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       if (scenario == NORMAL) {
         KJ_EXPECT(!record.settled.promise.poll(wait) && record.releases == 0);
         exported = nullptr;
+        KJ_EXPECT(start.expired() && registered.expired() && attempts->empty());
+      }
+      if (scenario == DELAYED_DRAIN) {
+        KJ_EXPECT(!record.settled.promise.poll(wait) && record.releases == 0);
+        KJ_EXPECT(background.fulfiller->isWaiting());
+        background.fulfiller->fulfill();
       }
     }
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(record.settled.promise)).wait(wait);
     KJ_EXPECT(record.releases == 1 && record.offers == 1);
+    KJ_EXPECT(start.expired() && registered.expired() && attempts->empty());
     KJ_EXPECT(resources.memoryReserved.load() == base);
     KJ_EXPECT(record.ends == (scenario == REPLY_LOST ? 0 : 1));
     KJ_EXPECT(!endpoint.fulfiller->isWaiting());
@@ -3301,7 +3328,7 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
   for (auto scenario: {Case::COMPILER_MEMORY, Case::EVALUATION, Case::PACKAGE, Case::CPU,
            Case::WAL, Case::ROUTE, Case::CLASS, Case::COPY_WAIT, Case::COPY_TIMEOUT}) {
     KJ_CONTEXT(static_cast<int>(scenario));
-    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
     kj::AutoCloseFd walPeer;
     kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
@@ -12376,7 +12403,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
   auto package = makePackage(modules);
   for (auto& selection: REGISTRY_SELECTIONS) {
     KJ_CONTEXT(selection.date, selection.flag);
-    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
