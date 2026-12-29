@@ -7421,6 +7421,67 @@ kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::Stri
       [&] { slot.worker = server.compile(slot, descriptor.get(), source); });
 }
 
+KJ_TEST("empty stateless drains release the event asynchronously without observing a lease") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  auto slot = std::make_shared<Slot>();
+  KJ_REQUIRE(loadModule(server, *slot, "export default {};"_kj) == kj::none);
+  auto& wait = state.io.waitScope;
+
+  enum class Case { EMPTY, SOCKET, LATE, BUSY, ABORT, ABORT_EARLY };
+  for (auto kind: {Case::EMPTY, Case::SOCKET, Case::LATE, Case::BUSY, Case::ABORT, Case::ABORT_EARLY}) {
+    uint subscriptions = 0;
+    bool released = false;
+    bool canceled = false;
+    Measurement measurement;
+    OpenResponse response(measurement);
+    measurement.requestLeaseEnded = [&]() -> kj::Promise<void> {
+      ++subscriptions;
+      return kj::NEVER_DONE;
+    };
+    kj::TaskSet background(state.errors);
+    auto context = kj::refcounted<IoContext>(state.context,
+        kj::atomicAddRef(*KJ_REQUIRE_NONNULL(slot->worker)), kj::none,
+        kj::heap<RequestLimits>(*slot, measurement, state.timer, kj::str("\"workerId\":\"test/source\",")));
+    auto request = kj::heap<IoContext::IncomingRequest>(kj::mv(context),
+        kj::rc<Channels>(state, server, slot, "{}"_kj),
+        kj::refcounted<RequestObserver>().attachToThisReference(kj::defer([&] { released = true; })),
+        kj::none, kj::none);
+    request->delivered();
+    auto& active = request->getContext();
+    auto work = kj::newPromiseAndFulfiller<void>();
+    if (kind == Case::BUSY || kind == Case::ABORT) {
+      active.addWaitUntil(kj::mv(work.promise).attach(kj::defer([&] { canceled = true; })));
+    }
+    if (kind == Case::ABORT_EARLY) active.abort(KJ_EXCEPTION(DISCONNECTED, "early abort"));
+    if (kind == Case::SOCKET) {
+      auto socket = request->detachWebSocket();
+      request = nullptr;
+      active.finishWebSocketHandshake();
+      socket->drainSocket(background, kj::mv(socket));
+    } else {
+      request->drain(background, kj::mv(request));
+    }
+    KJ_REQUIRE(!released && !background.isEmpty());
+    const bool normalDrain = kind == Case::BUSY || kind == Case::ABORT || kind == Case::ABORT_EARLY;
+    KJ_EXPECT(subscriptions == (normalDrain ? 1u : 0u));
+    if (kind == Case::LATE) {
+      // The empty snapshot has already resolved. Adding work cannot restart a completed drain.
+      active.addWaitUntil(kj::mv(work.promise).attach(kj::defer([&] { canceled = true; })));
+    }
+    auto done = background.onEmpty();
+    if (kind == Case::BUSY || kind == Case::ABORT) {
+      KJ_REQUIRE(!done.poll(wait) && !released);
+      if (kind == Case::ABORT) active.abort(KJ_EXCEPTION(DISCONNECTED, "aborted during drain"));
+      else work.fulfiller->fulfill();
+    }
+    KJ_REQUIRE(done.poll(wait), "an empty or completed drain must not wait for response EOF");
+    done.wait(wait);
+    KJ_EXPECT(released && measurement.openResponse != kj::none);
+    if (kind == Case::ABORT || kind == Case::LATE) KJ_EXPECT(canceled);
+  }
+}
+
 KJ_TEST("stateless limits abort directly and explicit subscribers observe the first failure") {
   ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
   ThreadState state;
@@ -10406,6 +10467,33 @@ KJ_TEST("waitUntil drain outlives child-call authority and ends 30 seconds after
   if (ended) drain.wait(waitScope);
 }
 
+KJ_TEST("canceling a response unlinks its drain waiters before the next event") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  Measurement measurement;
+  auto signal = kj::newPromiseAndFulfiller<void>();
+  auto serve = [&]() -> kj::Promise<void> {
+    OpenResponse response(measurement);
+    co_await signal.promise;
+  };
+  auto running = serve();
+  KJ_ASSERT(!running.poll(wait));
+  auto& open = KJ_ASSERT_NONNULL(measurement.openResponse);
+  auto first = open.whenEnded();
+  auto second = open.whenEnded();
+  KJ_EXPECT(!first.poll(wait) && !second.poll(wait));
+  first = nullptr;
+  running = nullptr;
+  KJ_EXPECT(measurement.openResponse == kj::none);
+  KJ_ASSERT(second.poll(wait));
+  second.wait(wait);
+  {
+    OpenResponse noWaiters(measurement);
+    KJ_EXPECT(measurement.openResponse != kj::none);
+  }
+  KJ_EXPECT(measurement.openResponse == kj::none);
+}
+
 // A streamed body keeps the call's response open: the 30 seconds of waitUntil
 // work start when it ends (or the client goes away), not when the handler
 // returned.
@@ -10420,14 +10508,14 @@ KJ_TEST("waitUntil's 30 seconds start when the response ends, not when the handl
   Slot slot;
   slot.limits = isolateLimits.get();
   Measurement measurement;
-  auto responseEnd = kj::newPromiseAndFulfiller<void>();
-  measurement.responseEnded = responseEnd.promise.fork();
+  auto response = kj::heap<OpenResponse>(measurement);
   RequestLimits limits(slot, measurement, timer, kj::str("\"workerId\":\"a/stream\","));
   auto drain = limits.limitDrain();  // the handler returned; the body streams for 40 s
   clock.advanceTo(start + 35 * kj::SECONDS);
   KJ_EXPECT(!drain.poll(waitScope), "a 35 s waitUntil task must outlive the handler while the body streams");
   clock.advanceTo(start + 40 * kj::SECONDS);
-  responseEnd.fulfiller->fulfill();
+  response = nullptr;
+  KJ_EXPECT(measurement.openResponse == kj::none);
   KJ_EXPECT(!drain.poll(waitScope));
   clock.advanceTo(start + 70 * kj::SECONDS - 1 * kj::MILLISECONDS);
   KJ_EXPECT(!drain.poll(waitScope), "the 30 s start at the response's end");
@@ -14437,102 +14525,33 @@ KJ_TEST("rotationWaitsForPendingLogs") {
   KJ_EXPECT(f.sourceService->hasMessage("rot-background", "after-response"));
 }
 
-// Point 5: Settled log backlog retains charge for the full allocated Cap'n Proto segment capacity
-// (not merely occupied words) of retained Channels descriptors, for both small and large descriptors.
+// Once a log is queued, only its delivery envelope is retained. Enlarging an unrelated
+// service binding must change neither the reservation nor the lifetime of the log post.
 KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
-  constexpr uint64_t firstSegmentCapacityBytes =
-      uint64_t(capnp::SUGGESTED_FIRST_SEGMENT_WORDS) * sizeof(capnp::word);
-
-  // Subtest A: Small descriptor allocates a full 8 KiB first segment even though occupied words
-  // are much smaller. Charging only occupied words must fail this check.
-  {
-    LogFlushReviewFixture f("test/descriptor-charge-small");
-    auto& state = *f.stateStorage;
-    auto& wait = state.io.waitScope;
-    auto& timer = state.io.provider->getTimer();
-    JsonDoc full(f.describe("probe"));
-    TrackedJsonDoc probeDoc(ordinaryChannelInput(full.get(), full.original));
-    uint64_t usedWordsBytes = 0;
-    for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
-      usedWordsBytes += segment.asBytes().size();
-    }
-    KJ_REQUIRE(usedWordsBytes < firstSegmentCapacityBytes,
-        "small descriptor should occupy strictly less than the 8 KiB first segment",
-        usedWordsBytes, firstSegmentCapacityBytes);
-    KJ_REQUIRE(probeDoc.arena.allocatedBytes >= firstSegmentCapacityBytes);
-
-    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
-    f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
-
-    auto post1Arrived = f.sourceService->waitForNextPost();
-    f.runSync(1, "small-1", "a");
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
-    f.runSync(2, "small-2", "b");
-    wait.poll();
-
-    KJ_REQUIRE(f.owner->inFlight == 0);
-    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-    const uint64_t retainedLogsCharge = f.reservedLogBytes();
-    const uint64_t minExpectedAllocated =
-        2 * (sizeof(Channels) + probeDoc.original.size() + firstSegmentCapacityBytes);
-    KJ_EXPECT(retainedLogsCharge >= minExpectedAllocated,
-        "small settled descriptors must charge full allocated segment capacity, not just used words",
-        retainedLogsCharge, minExpectedAllocated, usedWordsBytes);
-
-    f.sourceService->releaseNextPost();
-    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
-    KJ_EXPECT(f.sourceService->hasMessage("small-1", "a"));
-    KJ_EXPECT(f.sourceService->hasMessage("small-2", "b"));
-    KJ_EXPECT(f.reservedLogBytes() == 0);
-  }
-
-  // Subtest B: Large descriptor (64 KiB pad) grows across multiple segments; allocated segment
-  // capacity exceeds occupied words and is charged against both reservation->logs and memoryReserved.
-  {
-    std::string pad(64 * 1024, 'x');
-    // Pad a retained invocation field. Load-only fields are no longer in the queue.
-    auto extra = kj::str(R"("serviceVersions":{"binding":{"versionId":")", pad.c_str(), R"("}},)");
-    LogFlushReviewFixture f("test/descriptor-charge-large", kj::mv(extra));
+  auto measure = [](kj::String extra) {
+    LogFlushReviewFixture f("test/log-identity", kj::mv(extra));
     auto& state = *f.stateStorage;
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
     auto& server = *f.serverStorage;
-    // Observe the allocations of a plain Cap'n Proto builder independently of Channels.
-    struct SegmentProbe final: capnp::MallocMessageBuilder {
-      kj::Vector<size_t> capacities;
-      kj::ArrayPtr<capnp::word> allocateSegment(uint minimumSize) override {
-        auto segment = capnp::MallocMessageBuilder::allocateSegment(minimumSize);
-        capacities.add(segment.size() * sizeof(capnp::word));
-        return segment;
-      }
-    } probe;
-    JsonDoc full(f.describe("desc-1"));
-    auto descriptor = ordinaryChannelInput(full.get(), full.original);
-    decodeJson(descriptor, probe);
-    uint64_t capacity = 0, usedWordsBytes = 0;
-    for (auto bytes: probe.capacities) capacity += bytes;
-    for (auto segment: probe.getSegmentsForOutput()) usedWordsBytes += segment.asBytes().size();
-    KJ_REQUIRE(descriptor.size() > 64 * 1024 && probe.capacities.size() > 1);
-    KJ_REQUIRE(capacity > usedWordsBytes && capacity > firstSegmentCapacityBytes);
-    const uint64_t allocatedBytes = descriptor.size() + capacity;
-
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
     f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
 
-    auto post1Arrived = f.sourceService->waitForNextPost();
+    auto arrived = f.sourceService->waitForNextPost();
     f.runSync(1, "desc-1", "a");
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(arrived)).wait(wait);
     f.runSync(2, "desc-2", "b");
     wait.poll();
-
-    KJ_REQUIRE(f.owner->inFlight == 0);
-    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-    const uint64_t retainedLogsCharge = f.reservedLogBytes();
-    const uint64_t reservedWhileQueued = server.resources->memoryReserved.load();
-    KJ_EXPECT(retainedLogsCharge >= 2 * (sizeof(Channels) + allocatedBytes),
-        "settled backlog must charge full allocated segment capacity and original descriptor bytes",
-        retainedLogsCharge, allocatedBytes, usedWordsBytes);
+    KJ_REQUIRE(f.owner->inFlight == 0 && f.owner->resident->contexts.load() == 0);
+    KJ_EXPECT(server.pendingLogFlushes.load() == 2);
+    const auto retained = f.reservedLogBytes();
+    const auto before = server.resources->memoryReserved.load();
+    auto url = "/v1/log?processId=p0&processGeneration=1"_kj;
+    auto prefix = R"({"workerId":"test/log-identity","versionId":"v1","invocationId":"desc-1","lines":[)"_kj;
+    auto row = consoleLogRow("log", "a");
+    const auto perQueue = sizeof(InvocationLogFlush) + url.size() + prefix.size() + 2 +
+        sizeof(kj::String) + row.size();
+    KJ_EXPECT(retained == 2 * perQueue, retained, perQueue);
 
     f.sourceService->releaseNextPost();
     timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
@@ -14540,9 +14559,13 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
     KJ_EXPECT(f.sourceService->hasMessage("desc-1", "a"));
     KJ_EXPECT(f.sourceService->hasMessage("desc-2", "b"));
     KJ_EXPECT(f.reservedLogBytes() == 0);
-    KJ_EXPECT(reservedWhileQueued >= server.resources->memoryReserved.load() + 2 * allocatedBytes,
-        "process ResourceBudget memoryReserved must account for retained allocated descriptor capacity");
-  }
+    KJ_EXPECT(before >= server.resources->memoryReserved.load() + retained);
+    return retained;
+  };
+  auto small = measure(kj::str(""));
+  auto large = measure(kj::str(R"("serviceVersions":{"binding":{"versionId":")",
+      kj::repeat('x', 64 * 1024), R"("}},)"));
+  KJ_EXPECT(small == large);
 }
 
 // Point 6: Serialized round-robin asserts max 1 active POST and exact sequence A1, B1, A2.

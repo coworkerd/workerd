@@ -1010,6 +1010,19 @@ void IoContext_EventScope::drainImpl(kj::TaskSet& waitUntilTasks, kj::Own<void> 
     return;
   }
 
+  // On a directly enforced stateless call, an empty waitUntil set has no work to time out
+  // or interrupt. TaskSet::onEmpty() is already ready at this point, even if another task
+  // arrives later. Keep the asynchronous release of the event scope (including its metrics
+  // and request lease) on the caller's task set. A disconnect that needs to run JS has
+  // already queued its waitUntil task and goes through the normal drain below.
+  if (context->actor == kj::none && context->waitUntilTasks.isEmpty() &&
+      context->abortException == kj::none && workerTracer == kj::none &&
+      context->limitEnforcer->abortsContextOnLimitsExceeded() && !context->isInspectorEnabled()) {
+    auto ready = context->waitUntilTasks.onEmpty().attach(kj::mv(ownedSelf));
+    waitUntilTasks.add(maybeAddGcPassForTest(ready.catch_([](kj::Exception&&) {})));
+    return;
+  }
+
   kj::Promise<void> timeoutPromise = nullptr;
   KJ_IF_SOME(a, context->actor) {
     // For actors, all promises are canceled on actor shutdown, not on a fixed timeout,
