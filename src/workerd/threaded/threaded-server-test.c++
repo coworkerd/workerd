@@ -349,8 +349,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_SYSCALL(read(node.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -511,9 +510,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
   KJ_EXPECT(retry.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
   server.reapOrdinaryOwners();
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
   if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
   KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
@@ -974,7 +973,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     auto start = work->start;
     ResourceBudget resources(128 * ResourceBudget::MiB, 1, 1);
     const auto base = resources.memoryReserved.load();
-    const auto held = ExecutionStart::ORDINARY_EXECUTION_BYTES + 34000;
+    const auto held = sizeof(ExecutionStart) + 34000;
     start->ordinaryBytes = held;
     KJ_REQUIRE(resources.change(0, held, 0, 0));
     work->ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
@@ -1805,9 +1804,10 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     auto* current = replacement.get();
     std::unique_ptr<ThreadedServer::OrdinaryOwner> retired;
     uint failures = 0;
+    const auto beforeLaunch = server.resources->memoryReserved.load();
     server.ordinaryLaunchFailureForTest = [&]() {
       ++failures;
-      KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+      KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
       std::unique_lock directory(server.registryMutex, std::try_to_lock);
       KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
       if (transition == Transition::FENCE || transition == Transition::REPLACE) {
@@ -1827,7 +1827,7 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     const auto* refusal = server.routeOrdinary(child, "route");
     KJ_EXPECT(failures == 1);
     KJ_EXPECT(server.ordinaryOwners.size() == 1);
-    KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
     char receipt = 0;
     const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
     if (transition == Transition::FENCE || transition == Transition::EXITED) {
@@ -1953,7 +1953,6 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   kj::AutoCloseFd node(pair[0]), child(pair[1]);
   const auto memory = server.resources->memoryReserved.load();
   const auto descriptors = server.ordinaryDescriptorsReserved.load();
-  const auto bytes = server.executionSocketBytes(child.get());
   std::optional<PendingOrdinaryRegistration> pending;
   KJ_EXPECT(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_REQUIRE(pending.has_value());
@@ -1961,7 +1960,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_EXPECT(child.get() == -1 && pending->socket.get() == pair[1] && pending->route == route);
   KJ_EXPECT(ordinaryPeerCanWait(pending->socket.get()));
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0 && server.ordinaryOwners.size() == 1);
 
   const auto start = nowNs();
@@ -2002,7 +2001,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_EXPECT(pending->socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
 
   int mailboxes[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mailboxes));
@@ -2017,7 +2016,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_REQUIRE(owner.executionSockets.size() == 1 && child.get() < 0);
   KJ_EXPECT(owner.executionSockets.front().socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
   // The run loop takes this batch before checking the idle owner. Until the
   // first matching Open or disconnect, neither reclaimer can retire it.
   std::vector<IncomingExecutionSocket> handedOff;
@@ -4863,15 +4862,16 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
     auto reservation = std::make_shared<ResourceReservation>(budget, 128);
     KJ_ASSERT(reservation->registerPreparation());
     auto seed = budget->memoryReserved.load();
-    KJ_EXPECT(seed > baseline && budget->residents.load() == 1);
+    KJ_EXPECT(baseline == 0 && seed == ResourceBudget::PREPARATION_HEAP &&
+        budget->residents.load() == 1);
     KJ_EXPECT(reservation->retainSource(100));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
     KJ_EXPECT(reservation->allocateExternal(4096));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
     KJ_EXPECT(!reservation->allocateExternal(2ull << 30));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
     reservation->freeExternal(4096);
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
     {
       ResourcePreparation preparation(reservation);
       KJ_EXPECT(reservation->preparing == 1);
@@ -4880,11 +4880,15 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
   }
   KJ_EXPECT(budget->memoryReserved.load() == baseline && budget->residents.load() == 0);
   auto memory = budget->memoryReserved.load();
-  KJ_EXPECT(!budget->change(0, budget->admissionMaximum, 0, 0, true));
+  KJ_EXPECT(budget->change(0, budget->admissionMaximum, 0, 0, true));
+  KJ_EXPECT(!budget->change(0, 1, 0, 0, true));
+  KJ_EXPECT(budget->change(budget->admissionMaximum, 0, 0, 0));
   KJ_EXPECT(budget->memoryReserved.load() == memory);
-  KJ_EXPECT(!budget->change(0, budget->memoryMaximum, 0, 0, false, true));
+  KJ_EXPECT(budget->change(0, budget->memoryMaximum, 0, 0, false, true));
+  KJ_EXPECT(budget->withinMaximum());
+  KJ_EXPECT(!budget->change(0, 1, 0, 0, false, true));
   KJ_EXPECT(!budget->withinMaximum() && budget->reclaimRequested.load());
-  KJ_EXPECT(budget->change(budget->memoryMaximum, 0, 0, 0, false, true));
+  KJ_EXPECT(budget->change(budget->memoryMaximum + 1, 0, 0, 0, false, true));
   KJ_EXPECT(budget->memoryReserved.load() == baseline);
 }
 
@@ -5013,8 +5017,7 @@ KJ_TEST("child subrequest memory and descriptors admit recursive calls and retur
     }
     SubrequestPermit nestedEgress(server, bytes);
     KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
-    const auto reserved = server.resources->snapshotMemory();
-    KJ_EXPECT(reserved.total == baseline + 34 * bytes && reserved.ordinaryOwners == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
     KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
   KJ_EXPECT(budget.active.load() == 0);
@@ -14172,14 +14175,15 @@ KJ_TEST("releaseWhileChannelsAlive") {
     return f.reservedLogBytes();
   };
 
-  // Batch 1 (~2 KiB message -> ~6.4 KiB row charge) held in flight as POST #1 (HOLD_OK).
+  // Batch 1 (serialized row plus its shared descriptor) held in flight as POST #1 (HOLD_OK).
   std::string big1(2048, 'A');
   auto post1Arrived = f.sourceService->waitForNextPost();
   writeLine(big1.c_str());
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
   const uint64_t chargeBatch1Only = f.reservedLogBytes();
-  KJ_REQUIRE(chargeBatch1Only > 6000);
+  const auto rowBytes = consoleLogRow("log", big1.c_str()).size() + sizeof(kj::String);
+  KJ_REQUIRE(chargeBatch1Only > rowBytes);
 
   // Queue overlapping Batch 2 (~2 KiB message) on the SAME live Channels while POST #1 is in flight.
   std::string big2(2048, 'B');
@@ -14187,7 +14191,7 @@ KJ_TEST("releaseWhileChannelsAlive") {
   const uint64_t chargeBatch1And2 = waitChargeAbove(chargeBatch1Only);
   // The first two lines have equal serialized sizes and share one descriptor.
   const auto bigRowCharge = chargeBatch1And2 - chargeBatch1Only;
-  KJ_REQUIRE(bigRowCharge > 6000);
+  KJ_REQUIRE(bigRowCharge == rowBytes);
 
   // Complete POST #1 (200) while Batch 2 immediately starts POST #2 (HOLD_503).
   // Batch 1's flushed charge must be released immediately even though flushing stays true.
