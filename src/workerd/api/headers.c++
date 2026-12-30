@@ -8,7 +8,6 @@
 #include <workerd/util/strings.h>
 
 #include <algorithm>
-#include <bit>
 
 namespace workerd::api {
 
@@ -343,44 +342,7 @@ Headers::HeaderKey getHeaderKeyFor(kj::StringPtr name) {
   // Not a common header, so allocate lowercase copy for uncommon header
   return toLower(name);
 }
-
-inline uint64_t commonBit(uint id) {
-  KJ_REQUIRE(id <= Headers::MAX_COMMON_HEADER_ID);
-  return uint64_t{1} << id;
-}
 }  // namespace
-
-kj::Maybe<Headers::Header&> Headers::findCommon(uint id) {
-  auto bit = commonBit(id);
-  if ((commonMask & bit) == 0) return kj::none;
-  return commonHeaders[std::popcount(commonMask & (bit - 1))];
-}
-
-Headers::Header& Headers::insertCommon(uint id) {
-  auto bit = commonBit(id);
-  KJ_DASSERT(id != 0 && (commonMask & bit) == 0);
-  auto pos = std::popcount(commonMask & (bit - 1));
-  auto it = commonHeaders.emplace(commonHeaders.begin() + pos, kj::none);
-  commonMask |= bit;
-  return *it;
-}
-
-void Headers::eraseCommon(uint id) {
-  auto bit = commonBit(id);
-  if ((commonMask & bit) == 0) return;
-  auto pos = std::popcount(commonMask & (bit - 1));
-  commonHeaders.erase(commonHeaders.begin() + pos);
-  commonMask &= ~bit;
-}
-
-template <typename Func>
-void Headers::forEachCommon(Func&& func) const {
-  auto bits = commonMask;
-  for (const auto& header: commonHeaders) {
-    func(static_cast<uint>(std::countr_zero(bits)), header);
-    bits &= bits - 1;
-  }
-}
 
 Headers::Headers(jsg::Lock& js, jsg::Dict<kj::String, kj::String> dict): guard(Guard::NONE) {
   // Because the headers might end up in either of our two tables,
@@ -391,19 +353,14 @@ Headers::Headers(jsg::Lock& js, jsg::Dict<kj::String, kj::String> dict): guard(G
 }
 
 Headers::Headers(jsg::Lock& js, const Headers& other): guard(Guard::NONE) {
-  copyFrom(other);
-}
-
-void Headers::copyFrom(const Headers& other) {
-  commonHeaders.reserve(other.commonHeaders.size());
-  for (const auto& header: other.commonHeaders) {
-    commonHeaders.push_back(header.clone());
+  for (kj::uint i = 1; i < other.commonHeaders.size(); i++) {
+    commonHeaders[i] =
+        other.commonHeaders[i].map([](const kj::Own<Header>& h) { return h->clone(); });
   }
-  commonMask = other.commonMask;
   uncommonHeaders.reserve(other.uncommonHeaders.size());
   for (auto& [key, header]: other.uncommonHeaders) {
     // It should not be possible to have duplicate keys here.
-    uncommonHeaders.insert(kj::str(key), kj::heap(header->clone()));
+    uncommonHeaders.insert(kj::str(key), header->clone());
   }
 }
 
@@ -422,7 +379,7 @@ Headers::Headers(jsg::Lock& js, const kj::HttpHeaders& other, Guard guard): guar
 kj::Maybe<Headers::Header&> Headers::tryGetHeader(const HeaderKey& key) {
   KJ_SWITCH_ONEOF(key) {
     KJ_CASE_ONEOF(idx, kj::uint) {
-      return findCommon(idx);
+      return commonHeaders[idx].map([](kj::Own<Header>& header) -> Header& { return *header; });
     }
     KJ_CASE_ONEOF(name, kj::String) {
       return uncommonHeaders.find(name).map(
@@ -441,20 +398,34 @@ jsg::Ref<Headers> Headers::clone(jsg::Lock& js) const {
 kj::Maybe<kj::Own<jsg::Wrappable>> Headers::snapshotClone() const {
   auto clone = kj::refcounted<Headers>();
   clone->guard = guard;
-  clone->copyFrom(*this);
+  for (auto i: kj::indices(commonHeaders)) {
+    KJ_IF_SOME(header, commonHeaders[i]) {
+      clone->commonHeaders[i] = header->clone();
+    }
+  }
+  for (auto& entry: uncommonHeaders) {
+    clone->uncommonHeaders.insert(kj::str(entry.key), entry.value->clone());
+  }
   return ownAsWrappable(kj::mv(clone));
 }
 
 // Fill in the given HttpHeaders with these headers. Note that strings are inserted by
 // reference, so the output must be consumed immediately.
 void Headers::shallowCopyTo(kj::HttpHeaders& out) {
-  forEachCommon([&](uint id, const Header& header) {
-    auto name = header.name.map([](const kj::String& s) { return s.asPtr(); })
-                    .orDefault(getCommonHeaderName(id));
-    for (const auto& value: header.values) {
-      out.addPtrPtr(name, value);
+  for (kj::uint i = 1; i < commonHeaders.size(); i++) {
+    KJ_IF_SOME(header, commonHeaders[i]) {
+      KJ_IF_SOME(name, header->name) {
+        for (auto& value: header->values) {
+          out.addPtrPtr(name, value);
+        }
+      } else {
+        auto name = getCommonHeaderName(i);
+        for (auto& value: header->values) {
+          out.addPtrPtr(name, value);
+        }
+      }
     }
-  });
+  }
 
   // This is unfortunate... but we have to sort the uncommon headers by name
   // before passing them off to kj::HttpHeaders...While the actual header order
@@ -487,10 +458,15 @@ void Headers::shallowCopyTo(kj::HttpHeaders& out) {
 kj::Array<Headers::DisplayedHeader> Headers::getDisplayedHeaders(jsg::Lock& js) {
   auto getSetCookie = FeatureFlags::get(js).getHttpHeadersGetSetCookie();
 
-  size_t reserved = commonHeaders.size();
-  if (getSetCookie) {
-    KJ_IF_SOME(cookies, findCommon(static_cast<uint>(capnp::CommonHeaderName::SET_COOKIE))) {
-      reserved += cookies.values.size() - 1;
+  size_t reserved = 0;
+
+  for (kj::uint i = 1; i < commonHeaders.size(); i++) {
+    KJ_IF_SOME(header, commonHeaders[i]) {
+      if (getSetCookie && i == static_cast<uint>(capnp::CommonHeaderName::SET_COOKIE)) {
+        reserved += header->values.size();
+      } else {
+        reserved += 1;
+      }
     }
   }
   for (auto& header: uncommonHeaders) {
@@ -498,22 +474,24 @@ kj::Array<Headers::DisplayedHeader> Headers::getDisplayedHeaders(jsg::Lock& js) 
   }
   kj::Vector<Headers::DisplayedHeader> vec(reserved);
 
-  forEachCommon([&](uint id, const Header& header) {
-    auto name = getCommonHeaderName(id);
-    if (getSetCookie && id == static_cast<uint>(capnp::CommonHeaderName::SET_COOKIE)) {
-      for (const auto& value: header.values) {
+  for (kj::uint i = 1; i < commonHeaders.size(); i++) {
+    auto name = getCommonHeaderName(i);
+    KJ_IF_SOME(header, commonHeaders[i]) {
+      if (getSetCookie && i == static_cast<uint>(capnp::CommonHeaderName::SET_COOKIE)) {
+        for (auto& value: header->values) {
+          vec.add(Headers::DisplayedHeader{
+            .key = kj::str(name),
+            .value = kj::str(value),
+          });
+        }
+      } else {
         vec.add(Headers::DisplayedHeader{
           .key = kj::str(name),
-          .value = kj::str(value),
+          .value = kj::strArray(header->values, ", "),
         });
       }
-    } else {
-      vec.add(Headers::DisplayedHeader{
-        .key = kj::str(name),
-        .value = kj::strArray(header.values, ", "),
-      });
     }
-  });
+  }
 
   for (auto& header: uncommonHeaders) {
     vec.add(Headers::DisplayedHeader{
@@ -583,13 +561,15 @@ kj::Maybe<kj::String> Headers::getPtr(jsg::Lock& js, kj::StringPtr name) {
 }
 
 kj::Maybe<kj::String> Headers::getCommon(jsg::Lock& js, capnp::CommonHeaderName idx) {
-  return findCommon(static_cast<uint>(idx)).map(
-      [](Header& header) { return kj::strArray(header.values, ", "); });
+  kj::uint index = static_cast<kj::uint>(idx);
+  KJ_DASSERT(index <= Headers::MAX_COMMON_HEADER_ID);
+  return commonHeaders[index].map([](auto& header) { return kj::strArray(header->values, ", "); });
 }
 
 kj::Array<kj::StringPtr> Headers::getSetCookie() {
-  KJ_IF_SOME(h, findCommon(static_cast<uint>(capnp::CommonHeaderName::SET_COOKIE))) {
-    return KJ_MAP(value, h.values) { return value.asPtr(); };
+  auto& header = commonHeaders[static_cast<kj::uint>(capnp::CommonHeaderName::SET_COOKIE)];
+  KJ_IF_SOME(h, header) {
+    return KJ_MAP(value, h->values) { return value.asPtr(); };
   }
   return nullptr;
 }
@@ -610,7 +590,9 @@ bool Headers::has(kj::String name) {
 }
 
 bool Headers::hasCommon(capnp::CommonHeaderName idx) {
-  return (commonMask & commonBit(static_cast<uint>(idx))) != 0;
+  kj::uint index = static_cast<kj::uint>(idx);
+  KJ_DASSERT(index <= Headers::MAX_COMMON_HEADER_ID);
+  return commonHeaders[index] != kj::none;
 }
 
 void Headers::set(jsg::Lock& js, kj::String name, kj::String value) {
@@ -622,15 +604,16 @@ void Headers::set(jsg::Lock& js, kj::String name, kj::String value) {
 void Headers::setUnguarded(jsg::Lock& js, kj::String name, kj::String value) {
   KJ_SWITCH_ONEOF(getHeaderKeyFor(name)) {
     KJ_CASE_ONEOF(id, kj::uint) {
-      KJ_IF_SOME(existing, findCommon(id)) {
-        existing.values.resize(1);
-        existing.values[0] = kj::mv(value);
+      KJ_IF_SOME(existing, commonHeaders[id]) {
+        existing->values.resize(1);
+        existing->values[0] = kj::mv(value);
       } else {
-        auto& created = insertCommon(id);
+        auto& created = commonHeaders[id].emplace(kj::heap(Header()));
         if (name != getCommonHeaderName(id)) {
-          created.name = kj::mv(name);
+          created->name = kj::mv(name);
         }
-        created.values.add(kj::mv(value));
+        created->values.resize(1);
+        created->values[0] = kj::mv(value);
       }
       return;
     }
@@ -657,11 +640,13 @@ void Headers::setUnguarded(jsg::Lock& js, kj::String name, kj::String value) {
 void Headers::setCommon(capnp::CommonHeaderName idx, kj::String value) {
   kj::uint index = static_cast<kj::uint>(idx);
   value = normalizeHeaderValue(getCommonHeaderName(index), kj::mv(value));
-  KJ_IF_SOME(existing, findCommon(index)) {
-    existing.values.resize(1);
-    existing.values[0] = kj::mv(value);
+  KJ_IF_SOME(existing, commonHeaders[index]) {
+    existing->values.resize(1);
+    existing->values[0] = kj::mv(value);
   } else {
-    insertCommon(index).values.add(kj::mv(value));
+    auto& created = commonHeaders[index].emplace(kj::heap(Header()));
+    created->values.resize(1);
+    created->values[0] = kj::mv(value);
   }
 }
 
@@ -674,14 +659,15 @@ void Headers::append(jsg::Lock& js, kj::String name, kj::String value) {
 void Headers::appendUnguarded(jsg::Lock& js, kj::String name, kj::String value) {
   KJ_SWITCH_ONEOF(getHeaderKeyFor(name)) {
     KJ_CASE_ONEOF(id, kj::uint) {
-      KJ_IF_SOME(existing, findCommon(id)) {
-        existing.values.add(kj::mv(value));
+      KJ_IF_SOME(existing, commonHeaders[id]) {
+        existing->values.add(kj::mv(value));
       } else {
-        auto& created = insertCommon(id);
+        auto& created = commonHeaders[id].emplace(kj::heap(Header()));
         if (name != getCommonHeaderName(id)) {
-          created.name = kj::mv(name);
+          created->name = kj::mv(name);
         }
-        created.values.add(kj::mv(value));
+        created->values.resize(1);
+        created->values[0] = kj::mv(value);
       }
       return;
     }
@@ -712,7 +698,7 @@ void Headers::delete_(kj::String name) {
   checkGuard();
   KJ_SWITCH_ONEOF(getHeaderKeyFor(name)) {
     KJ_CASE_ONEOF(id, kj::uint) {
-      eraseCommon(id);
+      commonHeaders[id] = kj::none;
       return;
     }
     KJ_CASE_ONEOF(n, kj::String) {
@@ -724,7 +710,9 @@ void Headers::delete_(kj::String name) {
 }
 
 void Headers::deleteCommon(capnp::CommonHeaderName idx) {
-  eraseCommon(static_cast<uint>(idx));
+  kj::uint index = static_cast<kj::uint>(idx);
+  KJ_DASSERT(index <= Headers::MAX_COMMON_HEADER_ID);
+  commonHeaders[index] = kj::none;
 }
 
 // There are a couple implementation details of the Headers iterators worth calling out.
@@ -799,8 +787,6 @@ bool Headers::inspectImmutable() {
 }
 
 void Headers::visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
-  tracker.trackFieldWithSize(
-      "unused header capacity", (commonHeaders.capacity() - commonHeaders.size()) * sizeof(Header));
   for (const auto& header: commonHeaders) {
     tracker.trackField("header", header);
   }
@@ -832,8 +818,10 @@ void Headers::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
 
   // Write the count of headers.
   uint count = 0;
-  for (const auto& header: commonHeaders) {
-    count += header.values.size();
+  for (auto& header: commonHeaders) {
+    KJ_IF_SOME(h, header) {
+      count += h->values.size();
+    }
   }
   for (auto& header: uncommonHeaders) {
     count += header.value->values.size();
@@ -841,12 +829,14 @@ void Headers::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
   serializer.writeRawUint32(count);
 
   // Now write key/values.
-  forEachCommon([&](uint id, const Header& header) {
-    for (const auto& value: header.values) {
-      serializer.writeRawUint32(id);
-      serializer.writeLengthDelimited(value);
+  for (kj::uint i = 1; i < commonHeaders.size(); i++) {
+    KJ_IF_SOME(header, commonHeaders[i]) {
+      for (auto& value: header->values) {
+        serializer.writeRawUint32(i);
+        serializer.writeLengthDelimited(value);
+      }
     }
-  });
+  }
   for (auto& header: uncommonHeaders) {
     auto name = ([&] -> kj::StringPtr {
       KJ_IF_SOME(name, header.value->name) {

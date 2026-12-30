@@ -37,9 +37,6 @@
     },
     {
       "name": "capnp-cpp",
-      "patches": [
-        "//:patches/capnp/0001-Allow-an-idle-two-party-stream-to-start-its-pending-batch.patch"
-      ],
       "type": "github_tarball",
       "owner": "capnproto",
       "repo": "capnproto",

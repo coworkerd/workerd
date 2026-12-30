@@ -2186,11 +2186,9 @@ void handleLog(jsg::Lock& js,
     return kj::str("[", kj::delimited(stringified, ", "_kj), "]");
   };
 
-  // Top-level console calls have no current request.
+  // Only check tracing if console.log() was not invoked at the top level.
   KJ_IF_SOME(ioContext, IoContext::tryCurrent()) {
-    auto tracer = ioContext.getWorkerTracer();
-    auto console = ConsoleLogSink::from(ioContext);
-    if (tracer != kj::none || console != kj::none) {
+    KJ_IF_SOME(tracer, ioContext.getWorkerTracer()) {
       auto timestamp = ioContext.now();
 
       // Scan all arguments for native Errors and build a positional ErrorInfo array: slot `i`
@@ -2243,12 +2241,8 @@ void handleLog(jsg::Lock& js,
         }
       }
 
-      KJ_IF_SOME(t, tracer) {
-        t.addLog(ioContext.getInvocationSpanContext(), timestamp, level, message(),
-            kj::mv(capturedErrors));
-      } else {
-        KJ_ASSERT_NONNULL(console).addConsoleLog(level, message());
-      }
+      tracer.addLog(ioContext.getInvocationSpanContext(), timestamp, level, message(),
+          kj::mv(capturedErrors));
     }
   }
 
@@ -4194,9 +4188,7 @@ void Worker::Isolate::logWarning(kj::StringPtr description, Lock& lock) {
   }
 
   KJ_IF_SOME(ioContext, IoContext::tryCurrent()) {
-    auto tracer = ioContext.getWorkerTracer();
-    auto console = ConsoleLogSink::from(ioContext);
-    if (tracer != kj::none || console != kj::none) {
+    KJ_IF_SOME(tracer, ioContext.getWorkerTracer()) {
       // json encoding is required over simply wrapping it in quotes to correctly escape the string.
       capnp::JsonCodec json;
       auto jsonDescription = kj::str("[", json.encode(capnp::Text::Reader(description)), "]");
@@ -4206,15 +4198,11 @@ void Worker::Isolate::logWarning(kj::StringPtr description, Lock& lock) {
       // active user span, which creates V8 handles. Our callers are not
       // required to have a HandleScope and eg. the GC destructors in
       // worker-rpc.c++ reach here without one.  We establish one here.
-      KJ_IF_SOME(t, tracer) {
-        js.withinHandleScope([&] {
-          auto timestamp = ioContext.now();
-          t.addLog(ioContext.getInvocationSpanContext(), timestamp, LogLevel::WARN,
-              kj::mv(jsonDescription));
-        });
-      } else {
-        KJ_ASSERT_NONNULL(console).addConsoleLog(LogLevel::WARN, kj::mv(jsonDescription));
-      }
+      js.withinHandleScope([&] {
+        auto timestamp = ioContext.now();
+        tracer.addLog(ioContext.getInvocationSpanContext(), timestamp, LogLevel::WARN,
+            kj::mv(jsonDescription));
+      });
     }
   }
 }
@@ -5404,12 +5392,7 @@ void Worker::Isolate::startedRequest() const {
 
 kj::Maybe<kj::Promise<void>> Worker::Isolate::completedRequest() const {
   limitEnforcer->completedRequest(id);
-  if (inFlightRequests.fetch_sub(1) != 1) return kj::none;
-  return maybeNotifyV8WhenIdle();
-}
-
-kj::Maybe<kj::Promise<void>> Worker::Isolate::maybeNotifyV8WhenIdle() const {
-  if (inFlightRequests.load() == 0 &&
+  if (inFlightRequests.fetch_sub(1) == 1 &&
       (v8Loading.load() || !util::Autogate::isEnabled(util::AutogateKey::NO_IDLE_GC)) &&
       !idleNotificationPending.exchange(true)) {
     return notifyV8WhenIdle(getWeakRef());

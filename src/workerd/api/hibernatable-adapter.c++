@@ -35,7 +35,7 @@ void HibernatableWebSocketAdapter::accept(jsg::Lock&, jsg::Optional<WebSocket::A
   unimplemented();
 }
 
-void HibernatableWebSocketAdapter::send(jsg::Lock&, kj::OneOf<kj::ArrayPtr<const byte>, kj::String>) {
+void HibernatableWebSocketAdapter::send(jsg::Lock&, kj::OneOf<kj::Array<byte>, kj::String>) {
   unimplemented();
 }
 

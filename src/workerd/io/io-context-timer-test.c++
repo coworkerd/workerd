@@ -9,40 +9,6 @@ namespace {
 
 using test::TimerTest;
 
-KJ_TEST("clock reads and clearTimeout work before the first timer is scheduled") {
-  TimerTest test(R"JS(
-    import { DurableObject } from 'cloudflare:workers';
-    globalThis.events = '';
-    export default class extends DurableObject {
-      async fetch() {
-        clearTimeout(123);
-        await this.ctx.blockConcurrencyWhile(async () => {
-          clearInterval(42);
-          events += `first:${performance.now()};`;
-        });
-        await fetch('https://example.com');
-        events += `next:${performance.now()};`;
-        await scheduler.wait(10);
-        events += `timer:${performance.now()};`;
-        return new Response('OK');
-      }
-    }
-  )JS"_kj);
-
-  test.expectEvents("first:0;");
-  test.expectTimeoutCount(0);
-  test.advanceTo(30);
-  test.expectTimeOutsideContext(30);
-  test.completeFetch();
-  test.expectTimeoutCount(1);
-  test.advanceTo(39);
-  test.expectEvents("first:0;next:30;");
-  test.advanceTo(40);
-  test.expectEvents("first:0;next:30;timer:40;");
-  test.expectDone();
-  test.expectTimeoutCount(0);
-}
-
 KJ_TEST("a queue change retries a deadline whose timer wait failed to arm") {
   TimerTest test(R"JS(
     import { DurableObject } from 'cloudflare:workers';

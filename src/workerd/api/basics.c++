@@ -89,72 +89,9 @@ jsg::Ref<EventTarget> EventTarget::constructor(jsg::Lock& js) {
   return js.alloc<EventTarget>();
 }
 
-size_t EventTarget::EventHandlerSet::size() const {
-  KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    return table->size();
-  }
-  return handlers.is<Single>() ? 1 : 0;
-}
-
-bool EventTarget::EventHandlerSet::contains(const jsg::HashableV8Ref<v8::Object>& identity) const {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    return single->identity == identity;
-  }
-  KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    return table->find(identity) != kj::none;
-  }
-  return false;
-}
-
-bool EventTarget::EventHandlerSet::add(Single handler) {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    if (single->identity == handler->identity) return false;
-    auto table = kj::heap<Table>();
-    table->reserve(2);
-    table->insert(kj::mv(single));
-    table->insert(kj::mv(handler));
-    handlers.init<Indexed>(kj::mv(table));
-    return true;
-  }
-  KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    auto before = table->size();
-    table->upsert(kj::mv(handler), [](auto&&...) {});
-    return table->size() != before;
-  }
-  handlers.init<Single>(kj::mv(handler));
-  return true;
-}
-
-bool EventTarget::EventHandlerSet::remove(const jsg::HashableV8Ref<v8::Object>& identity) {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    if (!(single->identity == identity)) return false;
-    handlers = decltype(handlers)();
-    return true;
-  }
-  KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    if (!table->eraseMatch(identity)) return false;
-    if (table->size() == 1) {
-      // Move the traced owner out before destroying the table holding its old slot.
-      auto remaining = kj::mv(*table->begin());
-      handlers.init<Single>(kj::mv(remaining));
-    }
-    return true;
-  }
-  return false;
-}
-
-template <typename Func>
-void EventTarget::EventHandlerSet::forEachOrdered(Func&& visit) {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    visit(single);
-  } else KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    for (auto& handler: table->ordered<kj::InsertionOrderIndex>()) visit(handler);
-  }
-}
-
 size_t EventTarget::getHandlerCount(kj::StringPtr type) const {
   KJ_IF_SOME(handlerSet, typeMap.find(type)) {
-    return handlerSet.size();
+    return handlerSet.handlers.size();
   } else {
     return 0;
   }
@@ -184,10 +121,10 @@ void EventTarget::forEachSnapshotListener(
       }
     }
 
-    entry.value.forEachOrdered([&](auto& handler) {
+    for (auto& handler: entry.value.handlers.ordered<kj::InsertionOrderIndex>()) {
       auto identity = handler->identity.getHandle(js);
       KJ_IF_SOME(trampoline, trampolineIdentity) {
-        if (identity == trampoline) return;
+        if (identity == trampoline) continue;
       }
       KJ_REQUIRE(handler->abortHandler == kj::none,
           "startup snapshot: top-level addEventListener with a `signal` option is not supported",
@@ -204,7 +141,7 @@ void EventTarget::forEachSnapshotListener(
         .once = handler->once,
         .passive = handler->passive,
       });
-    });
+    }
   }
 }
 
@@ -213,12 +150,18 @@ void EventTarget::restoreSnapshotListener(jsg::Lock& js,
     v8::Local<v8::Object> identity,
     HandlerFunction callback,
     SnapshotListenerOptions options) {
-  addHandler(js, type, kj::heap<EventHandler>(EventHandler{
-    .identity = jsg::HashableV8Ref<v8::Object>(js.v8Isolate, identity),
-    .callback = kj::mv(callback),
-    .once = options.once,
-    .passive = options.passive,
-  }));
+  auto& handlerSet = getOrCreate(type);
+  auto sizeBefore = handlerSet.handlers.size();
+  handlerSet.handlers.upsert(kj::heap<EventHandler>(EventHandler{
+                               .identity = jsg::HashableV8Ref<v8::Object>(js.v8Isolate, identity),
+                               .callback = kj::mv(callback),
+                               .once = options.once,
+                               .passive = options.passive,
+                             }),
+      [&](auto&&...) {});
+  if (handlerSet.handlers.size() != sizeBefore) {
+    notifyListenerCountChanged(js, type, handlerSet.handlers.size());
+  }
 }
 
 void EventTarget::addEventListener(jsg::Lock& js,
@@ -310,7 +253,12 @@ void EventTarget::addEventListener(jsg::Lock& js,
         .abortHandler = kj::mv(maybeAbortHandler),
       });
 
-      addHandler(js, type, kj::mv(eventHandler));
+      auto& handlerSet = getOrCreate(type);
+      auto sizeBefore = handlerSet.handlers.size();
+      handlerSet.handlers.upsert(kj::mv(eventHandler), [&](auto&&...) {});
+      if (handlerSet.handlers.size() != sizeBefore) {
+        notifyListenerCountChanged(js, type, handlerSet.handlers.size());
+      }
     });
   }
 }
@@ -334,8 +282,8 @@ void EventTarget::removeEventListener(jsg::Lock& js,
   KJ_IF_SOME(handler, maybeHandler) {
     js.withinHandleScope([&] {
       KJ_IF_SOME(handlerSet, typeMap.find(type)) {
-        if (handlerSet.remove(handler)) {
-          notifyListenerCountChanged(js, type, handlerSet.size());
+        if (handlerSet.handlers.eraseMatch(handler)) {
+          notifyListenerCountChanged(js, type, handlerSet.handlers.size());
         }
       }
     });
@@ -355,12 +303,8 @@ void EventTarget::notifyListenerCountChanged(jsg::Lock& js, kj::StringPtr type, 
   }
 }
 
-void EventTarget::addHandler(jsg::Lock& js, kj::StringPtr type, kj::Own<EventHandler> handler) {
-  auto& set = typeMap.findOrCreate(
-      type, [&] { return decltype(typeMap)::Entry{kj::str(type), {}}; });
-  if (set.add(kj::mv(handler))) {
-    notifyListenerCountChanged(js, type, set.size());
-  }
+EventTarget::EventHandlerSet& EventTarget::getOrCreate(kj::StringPtr type) {
+  return typeMap.upsert(kj::str(type), EventHandlerSet(), [&](auto&&...) {}).value;
 }
 
 void EventTarget::addEventHandlerListener(jsg::Lock& js,
@@ -371,7 +315,12 @@ void EventTarget::addEventHandlerListener(jsg::Lock& js,
     .identity = kj::mv(identity),
     .callback = kj::mv(callback),
   });
-  addHandler(js, type, kj::mv(eventHandler));
+  auto& handlerSet = getOrCreate(type);
+  auto sizeBefore = handlerSet.handlers.size();
+  handlerSet.handlers.upsert(kj::mv(eventHandler), [&](auto&&...) {});
+  if (handlerSet.handlers.size() != sizeBefore) {
+    notifyListenerCountChanged(js, type, handlerSet.handlers.size());
+  }
 }
 
 kj::Maybe<jsg::JsValue> EventTarget::getEventHandlerAttribute(jsg::Lock& js, kj::StringPtr type) {
@@ -527,15 +476,15 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
     }
 
     KJ_IF_SOME(handlerSet, typeMap.find(event->getType())) {
-      callbacks.reserve(handlerSet.size());
-      handlerSet.forEachOrdered([&](auto& handler) {
+      callbacks.reserve(handlerSet.handlers.size());
+      for (auto& handler: handlerSet.handlers.ordered<kj::InsertionOrderIndex>()) {
         callbacks.add(Callback{
           .identity = handler->identity.addRef(js),
           .callback = handler->callback.addRef(js),
           .once = handler->once,
           .passive = handler->passive,
         });
-      });
+      }
     }
 
     const auto isRemoved = [&](jsg::HashableV8Ref<v8::Object>& identity) {
@@ -545,7 +494,7 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
       // again to see if it still exists in the list. The entire way the storage of the
       // handlers is done here can be improved to make this more efficient.
       KJ_IF_SOME(handlerSet, typeMap.find(event->getType())) {
-        return !handlerSet.contains(identity);
+        return handlerSet.handlers.find(identity) == kj::none;
       }
       return true;
     };
@@ -1511,17 +1460,9 @@ void AbortController::abort(jsg::Lock& js, jsg::Optional<jsg::JsValue> maybeReas
   signal->triggerAbort(js, maybeReason);
 }
 
-void EventTarget::EventHandlerSet::visitForGc(jsg::GcVisitor& visitor) {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    visitor.visit(single);
-  } else KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    visitor.visitAll(*table);
-  }
-}
-
 void EventTarget::visitForGc(jsg::GcVisitor& visitor) {
   for (auto& entry: typeMap) {
-    entry.value.visitForGc(visitor);
+    visitor.visitAll(entry.value.handlers);
   }
   for (auto& entry: eventHandlerAttributes) {
     KJ_IF_SOME(handler, entry.value.handler) {
@@ -1596,13 +1537,8 @@ size_t EventTarget::EventHandlerSet::jsgGetMemorySelfSize() const {
 }
 
 void EventTarget::EventHandlerSet::jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const {
-  KJ_IF_SOME(single, handlers.tryGet<Single>()) {
-    tracker.trackField("handler", single);
-  } else KJ_IF_SOME(table, handlers.tryGet<Indexed>()) {
-    tracker.trackFieldWithSize("handlers", sizeof(Table));
-    for (const auto& handler: *table) {
-      tracker.trackField("handler", handler);
-    }
+  for (const auto& handler: handlers) {
+    tracker.trackField("handler", handler);
   }
 }
 

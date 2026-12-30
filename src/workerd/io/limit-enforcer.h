@@ -247,13 +247,6 @@ class LimitEnforcer {
 
   // Only used for internal metrics.
   virtual size_t getSqliteMemoryUsage() const = 0;
-
-  // Return true only if every terminal limit notification also directly aborts the owning
-  // IoContext. This lets stateless requests skip a redundant onLimitsExceeded() subscription.
-  // Other subscribers, including the inspector, must still receive the same notification.
-  virtual bool abortsContextOnLimitsExceeded() const {
-    return false;
-  }
 };
 
 }  // namespace workerd

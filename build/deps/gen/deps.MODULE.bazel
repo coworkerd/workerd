@@ -37,10 +37,6 @@ bazel_dep(name = "brotli", version = "1.2.1")
 # capnp-cpp
 http.archive(
     name = "capnp-cpp",
-    patch_strip = 1,
-    patches = [
-        "//:patches/capnp/0001-Allow-an-idle-two-party-stream-to-start-its-pending-batch.patch",
-    ],
     sha256 = "70fba593549e696c1f9c1b2dc298d693cdd1610fb97f1e7b45415c778e5cec51",
     strip_prefix = "capnproto-capnproto-976ea9c/c++",
     type = "tgz",

@@ -179,10 +179,11 @@ AsyncLockWaiter<Resource>::AsyncLockWaiter(
       queue(queue),
       resource(kj::mv(resourceParam)) {
   auto lock = queue.waiters.lockExclusive();
-  // An uncontended turn, including later acquisitions sharing that turn,
-  // has no predecessor to notify it. Only allocate a signal when joining
-  // behind another waiter. The fulfiller remains present even after firing.
-  if (lock->tail != &lock->head) {
+  if (lock->tail == &lock->head) {
+    // Queue is empty, so it's immediately our turn.
+    readyPromise = kj::Promise<void>(kj::READY_NOW).fork();
+    // `readyFulfiller` can stay null; nobody will ever invoke it.
+  } else {
     auto paf = kj::newPromiseAndCrossThreadFulfiller<void>();
     readyPromise = paf.promise.fork();
     readyFulfiller = kj::mv(paf.fulfiller);
@@ -248,9 +249,7 @@ kj::Promise<typename AsyncLockQueue<Resource>::Lock> AsyncLockQueue<Resource>::l
             KJ_ASSERT_NONNULL(currentLoad), false /* coalesced */, blockedByOtherResourceCount);
       }
       auto newWaiter = kj::refcounted<Waiter>(*this, kj::mv(resource));
-      if (newWaiter->readyFulfiller.get() != nullptr) {
-        co_await newWaiter->readyPromise;
-      }
+      co_await newWaiter->readyPromise;
       co_return Lock(kj::mv(newWaiter));
     } else if (&waiter->queue == this) {
       // Thread is already queued for this same resource, so share its turn.
@@ -259,9 +258,7 @@ kj::Promise<typename AsyncLockQueue<Resource>::Lock> AsyncLockQueue<Resource>::l
             KJ_ASSERT_NONNULL(currentLoad), true /* coalesced */, blockedByOtherResourceCount);
       }
       auto newWaiterRef = kj::addRef(*waiter);
-      if (newWaiterRef->readyFulfiller.get() != nullptr) {
-        co_await newWaiterRef->readyPromise;
-      }
+      co_await newWaiterRef->readyPromise;
       co_return Lock(kj::mv(newWaiterRef));
     } else {
       // Thread holds, or is waiting for, a lock on a different resource. Wait for that to be

@@ -525,11 +525,6 @@ class Worker::Isolate: public kj::AtomicRefcounted {
   // the first notification ends, and NO_IDLE_GC stops the notifications after that one.
   kj::Maybe<kj::Promise<void>> completedRequest() const;
 
-  // Also used after the last work for a detached WebSocket drains. Its HTTP
-  // delivery already completed at upgrade. This does not settle a request.
-  // Like completedRequest(), at most one outstanding task per isolate.
-  kj::Maybe<kj::Promise<void>> maybeNotifyV8WhenIdle() const;
-
   // See Worker::takeAsyncLock().
   kj::Promise<AsyncLock> takeAsyncLockWithoutRequest(SpanParent parentSpan) const;
 

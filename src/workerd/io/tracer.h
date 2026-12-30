@@ -18,26 +18,6 @@ class TailStreamWriter;
 
 class WorkerTracer;
 
-// A stateless embedder that only consumes console output can implement this on its
-// IoChannelFactory. The active event owns the channels, including after a WebSocket handoff.
-// A real tracer always takes precedence. Actors have multiple overlapping event scopes and
-// continue to use their request-specific tracer.
-class ConsoleLogSink {
- public:
-  virtual ~ConsoleLogSink() noexcept(false) = default;
-  virtual void addConsoleLog(LogLevel level, kj::String message) = 0;
-
-  static kj::Maybe<ConsoleLogSink&> from(IoContext& context) {
-    if (!context.hasCurrentIncomingRequest() || context.getActor() != kj::none ||
-        context.getWorkerTracer() != kj::none) {
-      return kj::none;
-    }
-    // This is a cross-cast to a sibling interface, not a downcast of IoChannelFactory.
-    if (auto* sink = dynamic_cast<ConsoleLogSink*>(&context.getIoChannelFactory())) return *sink;
-    return kj::none;
-  }
-};
-
 // Takes the logs and exceptions of an invocation whose span is exported, along with its spans (see
 // BaseTracer::setStartInvocationSpanFunc()). They are the ones the streaming tail would get as
 // `log` and `exception` events. `spanId` is the span that was active, and `message` is a log's

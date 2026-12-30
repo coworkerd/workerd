@@ -122,34 +122,6 @@ KJ_TEST("Listener-count hooks see every change in the number of listeners of the
       "message1,message2,message1,message2,message1,message0,message1,message0"_kj);
 }
 
-KJ_TEST("Changing between one and several listeners preserves the running dispatch snapshot") {
-  expectSeamScript(R"js(
-    const target = new EventTarget();
-    const calls = [];
-    const ignored = new AbortController();
-    const removed = new AbortController();
-    let first = true;
-    const a = () => {
-      calls.push('a');
-      if (!first) return;
-      first = false;
-      removed.abort();
-      target.addEventListener('message', () => { calls.push('c'); }, { once: true });
-      target.dispatchEvent(new Event('message'));
-    };
-    target.addEventListener('message', a);
-    target.addEventListener('message', a, { once: true, signal: ignored.signal });
-    ignored.abort();
-    target.addEventListener('message', () => { calls.push('b'); }, { signal: removed.signal });
-    target.dispatchEvent(new Event('message'));
-    target.dispatchEvent(new Event('message'));
-    target.removeEventListener('message', a);
-    target.dispatchEvent(new Event('message'));
-    return calls.join();
-  )js"_kj,
-      "a,a,c,a"_kj);
-}
-
 KJ_TEST("A listener-count hook replaces the previous hook for its type") {
   expectSeamScript(R"js(
     const target = new EventTarget();
