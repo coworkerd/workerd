@@ -495,7 +495,9 @@ class WebSocketAdapter {
   // -------------------------------------------------------------------------
 
   virtual void accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> options) = 0;
-  virtual void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) = 0;
+  // Binary data is borrowed only for the call. Snapshot it under the JS
+  // lock before queueing, even if the caller passed a mutable buffer.
+  virtual void send(jsg::Lock& js, kj::OneOf<kj::ArrayPtr<const byte>, kj::String> message) = 0;
   virtual void close(
       jsg::Lock& js, jsg::Optional<int> code, jsg::Optional<jsg::USVString> reason) = 0;
   virtual void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) = 0;
@@ -628,7 +630,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // ---------------------------------------------------------------------------
 
   void accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> options) override;
-  void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) override;
+  void send(jsg::Lock& js, kj::OneOf<kj::ArrayPtr<const byte>, kj::String> message) override;
   void close(jsg::Lock& js, jsg::Optional<int> code, jsg::Optional<jsg::USVString> reason) override;
   void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) override;
   kj::Maybe<jsg::JsValue> deserializeAttachment(jsg::Lock& js) override;

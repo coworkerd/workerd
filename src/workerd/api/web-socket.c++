@@ -193,13 +193,11 @@ void WebSocket::send(
   markWebSocketPerfEvent("ws_sent"_kjc);
   KJ_SWITCH_ONEOF(message) {
     KJ_CASE_ONEOF(data, kj::Array<byte>) {
-      impl->send(js, kj::mv(data));
+      impl->send(js, kj::ArrayPtr<const byte>(data.asPtr()));
     }
     KJ_CASE_ONEOF(blob, jsg::Ref<Blob>) {
-      // The spec reads the Blob asynchronously but sends it in order with the other send() calls.
-      // A Blob's bytes are always in memory, so copying them now and queuing them like any other
-      // binary message keeps that order.
-      impl->send(js, kj::heapArray(blob->getData(js)));
+      // The adapter takes the snapshot while this Blob is still pinned.
+      impl->send(js, blob->getData(js));
     }
     KJ_CASE_ONEOF(text, kj::String) {
       impl->send(js, kj::mv(text));
@@ -1351,13 +1349,14 @@ void LegacyWebSocketAdapter::requireHibernatableMutationAllowed() {
   }
 }
 
-void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) {
+void LegacyWebSocketAdapter::send(
+    jsg::Lock& js, kj::OneOf<kj::ArrayPtr<const byte>, kj::String> message) {
   if (abandonedUpgrade) return;
   requireHibernatableMutationAllowed();
   auto& native = *farNative;
   JSG_REQUIRE(!native.closedOutgoing, TypeError, "Can't call WebSocket send() after close().");
   auto payloadBytes = message.is<kj::String>() ? message.get<kj::String>().size()
-                                               : message.get<kj::Array<byte>>().size();
+      : message.get<kj::ArrayPtr<const byte>>().size();
   if (native.outgoingAborted || native.state.is<Released>()) {
     // The standard counts data that send() discards in bufferedAmount, too.
     native.bufferedAmount += payloadBytes;
@@ -1398,7 +1397,7 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
         return kj::mv(text);
         break;
       }
-      KJ_CASE_ONEOF(data, kj::Array<byte>) {
+      KJ_CASE_ONEOF(data, kj::ArrayPtr<const byte>) {
         // `data` aliases the V8 BackingStore, which lives inside the V8
         // sandbox, which may be MPK protected. The message is queued here and
         // only framed and written by pump() on the kj event loop, without the
@@ -1406,7 +1405,7 @@ void LegacyWebSocketAdapter::send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::
         // the lock. This also decouples the queued message from the
         // BackingStore, so detaching the buffer after send() cannot change
         // what gets sent.
-        return kj::heapArray(data.asPtr());
+        return kj::heapArray(data);
         break;
       }
     }
