@@ -4185,6 +4185,9 @@ struct ThreadedServer {
     }
 
     uint64_t idleSince = nowNs();
+    // Under mailboxMutex. Only the normal linger wait can cover another
+    // quiet transition. A drain or retirement retry has its own deadline.
+    uint64_t lingerCheckAt = 0;
     bool detaching = false;
     bool shrinking = false;
 
@@ -7261,6 +7264,12 @@ struct ThreadedServer {
       owner.idleSince = now;
       // A cancelled or retryable bootstrap leaves no reusable slot.
       if (!owner.loaded.load(std::memory_order_acquire)) owner.detaching = true;
+      // A registered call can start and finish on this loop while its
+      // previous linger timer is still waiting. That earlier wake will
+      // recheck idleSince. Keep the wake for a due timer, forced retirement
+      // or a new log drain that the outer wait may not be observing.
+      if (now < owner.lingerCheckAt && !owner.detaching && !owner.shrinking &&
+          owner.pendingLogFlushes.load(std::memory_order_acquire) == 0) return;
       wakeOwner(owner);
     }
   }
@@ -7333,9 +7342,11 @@ struct ThreadedServer {
         std::lock_guard lock(owner.mailboxMutex);
         incoming.swap(owner.incoming);
         executionSockets.swap(owner.executionSockets);
+        owner.lingerCheckAt = 0;
         if (owner.quietLocked()) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
+          if (!checkRetirement) owner.lingerCheckAt = owner.idleSince + ordinaryLingerNs;
           idleDeadline = kj::systemPreciseMonotonicClock().now() + (checkRetirement ? 250 * kj::MILLISECONDS
               : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS);
         }

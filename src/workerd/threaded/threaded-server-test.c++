@@ -1372,6 +1372,45 @@ KJ_TEST("execution cancellation follows the first owner, attempt or session to d
       ExecutionAbort::watch(std::make_shared<ExecutionAbort>(), session).wait(ws));
 }
 
+KJ_TEST("ordinary attempts reuse an earlier linger check without delaying forced wakeups") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadedServer::OrdinaryOwner owner("route/1");
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+  owner.notify = kj::AutoCloseFd(pair[0]);
+  owner.mailbox = kj::AutoCloseFd(pair[1]);
+  owner.loaded = true;
+  std::lock_guard lock(owner.mailboxMutex);
+  auto settle = [&](uint64_t now, bool expectWake) {
+    server.claimOrdinaryAttemptLocked(owner);
+    server.settleOrdinaryAttemptLocked(owner, now);
+    KJ_EXPECT(owner.quietLocked() && owner.idleSince == now);
+    char byte;
+    if (expectWake) KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == 1);
+    KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  };
+  settle(100, true);  // No timer during the preceding busy wait.
+  owner.lingerCheckAt = 200;
+  settle(101, false);
+  settle(199, false);
+  KJ_EXPECT(owner.lingerCheckAt == 200);
+  settle(200, true);  // The old timer is due but the loop hasn't rechecked.
+  settle(201, true);
+  owner.lingerCheckAt = 300;
+  owner.pendingLogFlushes = 1;
+  settle(202, true);
+  owner.pendingLogFlushes = 0;
+  owner.shrinking = true;
+  settle(203, true);
+  owner.shrinking = false;
+  owner.detaching = true;
+  settle(204, true);
+  owner.detaching = false;
+  owner.loaded = false;
+  settle(205, true);
+  KJ_EXPECT(owner.detaching);
+}
+
 KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket and execution") {
   for (bool socketFirst: {true, false}) {
     ThreadedServer::OrdinaryOwner owner("endpoint");
