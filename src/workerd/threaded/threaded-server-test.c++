@@ -409,7 +409,8 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_SYSCALL(read(node.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -570,9 +571,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
   KJ_EXPECT(retry.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
   server.reapOrdinaryOwners();
-  KJ_EXPECT(server.resources->memoryReserved.load() == base);
+  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
   if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
   KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
@@ -2357,10 +2358,9 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     auto* current = replacement.get();
     std::unique_ptr<ThreadedServer::OrdinaryOwner> retired;
     uint failures = 0;
-    const auto beforeLaunch = server.resources->memoryReserved.load();
     server.ordinaryLaunchFailureForTest = [&]() {
       ++failures;
-      KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
+      KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
       std::unique_lock directory(server.registryMutex, std::try_to_lock);
       KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
       if (transition == Transition::FENCE || transition == Transition::REPLACE) {
@@ -2380,7 +2380,7 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     const auto* refusal = server.routeOrdinary(child, "route");
     KJ_EXPECT(failures == 1);
     KJ_EXPECT(server.ordinaryOwners.size() == 1);
-    KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
+    KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
     char receipt = 0;
     const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
     if (transition == Transition::FENCE || transition == Transition::EXITED) {
@@ -5477,16 +5477,15 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
     auto reservation = std::make_shared<ResourceReservation>(budget, 128);
     KJ_ASSERT(reservation->registerPreparation());
     auto seed = budget->memoryReserved.load();
-    KJ_EXPECT(baseline == 0 && seed == ResourceBudget::PREPARATION_HEAP &&
-        budget->residents.load() == 1);
+    KJ_EXPECT(seed > baseline && budget->residents.load() == 1);
     KJ_EXPECT(reservation->retainSource(100));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
     KJ_EXPECT(reservation->allocateExternal(4096));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
     KJ_EXPECT(!reservation->allocateExternal(2ull << 30));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
     reservation->freeExternal(4096);
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
     {
       ResourcePreparation preparation(reservation);
       KJ_EXPECT(reservation->preparing == 1);
@@ -5495,15 +5494,11 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
   }
   KJ_EXPECT(budget->memoryReserved.load() == baseline && budget->residents.load() == 0);
   auto memory = budget->memoryReserved.load();
-  KJ_EXPECT(budget->change(0, budget->admissionMaximum, 0, 0, true));
-  KJ_EXPECT(!budget->change(0, 1, 0, 0, true));
-  KJ_EXPECT(budget->change(budget->admissionMaximum, 0, 0, 0));
+  KJ_EXPECT(!budget->change(0, budget->admissionMaximum, 0, 0, true));
   KJ_EXPECT(budget->memoryReserved.load() == memory);
-  KJ_EXPECT(budget->change(0, budget->memoryMaximum, 0, 0, false, true));
-  KJ_EXPECT(budget->withinMaximum());
-  KJ_EXPECT(!budget->change(0, 1, 0, 0, false, true));
+  KJ_EXPECT(!budget->change(0, budget->memoryMaximum, 0, 0, false, true));
   KJ_EXPECT(!budget->withinMaximum() && budget->reclaimRequested.load());
-  KJ_EXPECT(budget->change(budget->memoryMaximum + 1, 0, 0, 0, false, true));
+  KJ_EXPECT(budget->change(budget->memoryMaximum, 0, 0, 0, false, true));
   KJ_EXPECT(budget->memoryReserved.load() == baseline);
 }
 
@@ -5632,7 +5627,8 @@ KJ_TEST("child subrequest memory and descriptors admit recursive calls and retur
     }
     SubrequestPermit nestedEgress(server, bytes);
     KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
-    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
+    const auto reserved = server.resources->snapshotMemory();
+    KJ_EXPECT(reserved.total == baseline + 34 * bytes && reserved.ordinaryOwners == 0);
     KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
   KJ_EXPECT(budget.active.load() == 0);

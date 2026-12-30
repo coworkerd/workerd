@@ -344,10 +344,9 @@ struct DatabaseReservationReturn {
 struct ResourceBudget {
   enum class ReclaimMode { BACKGROUND, NONE };
   static constexpr uint64_t MiB = 1ull << 20;
+  static constexpr uint64_t NATIVE_OVERHEAD = 512ull << 10;
   static constexpr uint64_t PREPARATION_HEAP = 2 * MiB;
-  // Bound concurrently starting V8 heaps until observe() replaces this with
-  // the heap measurement. No permanent native allowance per isolate.
-  static constexpr uint64_t PREPARATION_MEMORY = PREPARATION_HEAP;
+  static constexpr uint64_t PREPARATION_MEMORY = NATIVE_OVERHEAD + PREPARATION_HEAP;
   ResourceBudget(uint64_t maximum,
       uint32_t residents,
       uint32_t callThreads,
@@ -358,10 +357,7 @@ struct ResourceBudget {
         addressMaximum(v8::IsolateGroup::CanCreateNewGroups()
                 ? UINT64_MAX
                 : (4ull << 30) - MAX_SINGLE_HEAP_OBJECT - (256ull << 20)),
-        // Ordinary admission already samples process RSS, including the runtime.
-        // The durable process has no RSS sampler and still uses its startup floor.
-        baselineMemory(reclaimMode == ReclaimMode::NONE
-                ? 64 * MiB + uint64_t(callThreads + 16) * (256ull << 10) : 0),
+        baselineMemory(64 * MiB + uint64_t(callThreads + 16) * (256ull << 10)),
         configuredResidentMaximum(residents),
         residentMaximum(residents),
         memoryReserved(baselineMemory) {
@@ -532,7 +528,26 @@ struct ResourceBudget {
         memoryBeforeRelease, sqliteDelta, refusal);
   }
 
+  bool changeOrdinaryOwnerMemory(uint64_t oldMemory, uint64_t newMemory) {
+    std::lock_guard lock(mutex);
+    if (!changeLocked(oldMemory, newMemory, 0, 0, newMemory > oldMemory)) return false;
+    ordinaryOwnerMemoryReserved = ordinaryOwnerMemoryReserved - oldMemory + newMemory;
+    return true;
+  }
+
+  struct MemorySnapshot {
+    uint64_t total;
+    uint64_t ordinaryOwners;
+  };
+  MemorySnapshot snapshotMemory() {
+    std::lock_guard lock(mutex);
+    return {memoryReserved.load(), ordinaryOwnerMemoryReserved};
+  }
+
  private:
+  // The part of memoryReserved charged until a copy owner's startup fails or it is joined.
+  uint64_t ordinaryOwnerMemoryReserved = 0;
+
   bool changeLocked(uint64_t oldMemory,
       uint64_t newMemory,
       uint64_t oldAddress,
@@ -569,6 +584,7 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
   static constexpr uint64_t MiB = ResourceBudget::MiB;
   // The capacity acquisition records heap and RSS deltas to validate this seed
   // and fixed native overhead separately from each isolate's own heap ceiling.
+  static constexpr uint64_t NATIVE_OVERHEAD = ResourceBudget::NATIVE_OVERHEAD;
   static constexpr uint64_t PREPARATION_HEAP = ResourceBudget::PREPARATION_HEAP;
   ResourceReservation(std::shared_ptr<ResourceBudget> budget, uint32_t memoryMiB,
       bool platformDatabase = false)
@@ -601,7 +617,7 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
   bool resize(bool admission = false, bool observe = false, int64_t sqliteDelta = 0,
       const char** refusal = nullptr) {
     auto memory =
-        source + heap + otherExternal + ownedExternal + logs + sqliteBytes;
+        NATIVE_OVERHEAD + source + heap + otherExternal + ownedExternal + logs + sqliteBytes;
     auto address = kj::max(2 * MiB, heap);
     bool fits = budget->change(
         memoryCharge, memory, addressCharge, address, admission, observe, nullptr, sqliteDelta, refusal);
@@ -622,7 +638,7 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
           ",\"ownedExternalBytes\":" + std::to_string(ownedExternal) +
           ",\"otherExternalBytes\":" + std::to_string(otherExternal) +
           ",\"sourceBytes\":" + std::to_string(source) + ",\"logBytes\":" + std::to_string(logs) +
-          ",\"fixedNativeBytes\":0"
+          ",\"fixedNativeBytes\":" + std::to_string(NATIVE_OVERHEAD) +
           ",\"memoryCharge\":" + std::to_string(memoryCharge) +
           ",\"preparations\":" + std::to_string(preparing) + "}";
     }
@@ -672,7 +688,7 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
       return false;
     }
     auto old = source;
-    source = length;
+    source = length * 5;
     if (resize(false, false, 0, refusal)) return true;
     source = old;
     return false;
@@ -4214,8 +4230,18 @@ struct ThreadedServer {
   }
   const uint64_t ordinaryCpuPermille = ordinaryCpuCapacity();
   std::atomic<uint64_t> ordinaryCpuUsedPermille{0};
-  // The process RSS sampler sees touched stack and loop pages. Neither
-  // pthread virtual stack capacity nor guard pages are resident allocations.
+  static uint64_t ordinaryOwnerMemory() {
+    pthread_attr_t attr;
+    KJ_REQUIRE(pthread_getattr_default_np(&attr) == 0);
+    KJ_DEFER(pthread_attr_destroy(&attr));
+    size_t stack, guard;
+    KJ_REQUIRE(pthread_attr_getstacksize(&attr, &stack) == 0);
+    KJ_REQUIRE(pthread_attr_getguardsize(&attr, &guard) == 0);
+    // The stack can become resident while the owner runs. Charge the whole
+    // reservation and a separate allowance for native loop state.
+    return uint64_t(stack) + guard + (256ull << 10);
+  }
+  const uint64_t ordinaryOwnerBytes = ordinaryOwnerMemory();
   std::atomic<uint64_t> nextExecutionSession{0};
   static constexpr uint64_t ORDINARY_RSS_SAMPLE_NS = 500000000;
   static constexpr uint64_t ORDINARY_RSS_MAX_AGE_NS = 1500000000;
@@ -4481,17 +4507,19 @@ struct ThreadedServer {
       ownerRows.append(json, index++, owner, [&] { return owner.json(); });
     }
     ownerRows.finish(index);
+    const auto memory = resources->snapshotMemory();
     json += "],\"copyThreadsExitedAwaitingJoin\":" + std::to_string(exitedOwners) +
         ",\"copyCpuUsedPermille\":" + std::to_string(ordinaryCpuUsedPermille.load()) +
         ",\"copyCpuCapacityPermille\":" + std::to_string(ordinaryCpuPermille) +
         ",\"rotateForThreadStarts\":" +
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
-        ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
+        ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(memory.total) +
         ",\"processRssBytes\":" + std::to_string(residentBytes) +
         ",\"claimHeadroomBytes\":" + std::to_string(resources->memoryMaximum - resources->admissionMaximum) +
         ",\"descriptors\":" + std::to_string(descriptors) +
         ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
-        ",\"copyThreadChargeBytes\":0,\"copyThreadReservedBytes\":0"
+        ",\"copyThreadChargeBytes\":" + std::to_string(ordinaryOwnerBytes) +
+        ",\"copyThreadReservedBytes\":" + std::to_string(memory.ordinaryOwners) +
         ",\"memoryMaximum\":" + std::to_string(resources->memoryMaximum) +
         ",\"admissionMaximum\":" + std::to_string(resources->admissionMaximum) +
         ",\"pressureTerminations\":" + std::to_string(resources->pressureTerminations.load()) +
@@ -6357,6 +6385,7 @@ struct ThreadedServer {
       auto key = released->key;
       released.reset();
       ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
+      resources->changeOrdinaryOwnerMemory(ordinaryOwnerBytes, 0);
       notifyOrdinaryRoute(key);
     }
   }
@@ -6557,7 +6586,15 @@ struct ThreadedServer {
     return std::exchange(ordinaryChangedRoutes, {});
   }
 
-  // Account for allocated data and in-flight transfers, never socket capacity.
+  bool reserveOrdinaryOwnerMemory() {
+    if (resources->changeOrdinaryOwnerMemory(0, ordinaryOwnerBytes)) return true;
+    std::lock_guard lock(resources->mutex);
+    resources->requestReclaimLocked(ordinaryOwnerBytes);
+    return false;
+  }
+
+  // Session buffers and subrequests share the process memory ceiling.
+  // Only the copy-owner startup charge belongs in the owner-specific metric.
   bool reserveOrdinaryBytes(uint64_t bytes) {
     if (resources->change(0, bytes, 0, 0, true)) return true;
     std::lock_guard lock(resources->mutex);
@@ -7116,6 +7153,11 @@ struct ThreadedServer {
     owner->loaded = owner->resident != nullptr;
     if (owner->resident) owner->instance = owner->resident->instance;
     KJ_ASSERT(ordinaryOwners.emplace(key, std::move(reserved)).second);
+    if (!reserveOrdinaryOwnerMemory()) {
+      ordinaryOwners.erase(key);
+      refusal = "memory";
+      return nullptr;
+    }
     ordinaryDescriptorsReserved += ORDINARY_OWNER_DESCRIPTORS;
     owner->generation = ++nextOrdinaryOwnerGeneration;
     owner->startedAt = nowNs();
@@ -7131,6 +7173,7 @@ struct ThreadedServer {
       directory.unlock();
       released.reset();
       ordinaryDescriptorsReserved -= ORDINARY_OWNER_DESCRIPTORS;
+      resources->changeOrdinaryOwnerMemory(ordinaryOwnerBytes, 0);
       growthFailures.fetch_add(1);
       directory.lock();
       notifyOrdinaryRoute(prefix);
