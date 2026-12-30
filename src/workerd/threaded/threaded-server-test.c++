@@ -923,6 +923,127 @@ KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releas
   KJ_EXPECT(reserved == 0);
 }
 
+KJ_TEST("direct WebSocket reservations have one owner unless they wait for the wire") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t charged = 0, owners = 0;
+  BulkTransport transport(kj::none, [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(outgoing);
+    charged += bytes;
+    ++owners;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] {
+      charged -= bytes;
+      --owners;
+    }));
+  });
+  constexpr size_t size = BulkTransport::FRAGMENT_BYTES;
+  {
+    auto small = transport.tryReserveSmallMessage(size);
+    KJ_ASSERT(small != kj::none);
+    KJ_EXPECT(owners == 1);
+    KJ_EXPECT(charged == 2 * size + (16 << 10) + 4096);
+    KJ_EXPECT(transport.writeCredits().bytes == size + 4096);
+  }
+  KJ_EXPECT(charged == 0 && owners == 0 && transport.writeCredits().senders == 0);
+  kj::Vector<kj::Own<void>> busy;
+  for (;;) {
+    auto write = transport.tryReserveSmallMessage(size);
+    if (write == kj::none) break;
+    busy.add(kj::mv(KJ_ASSERT_NONNULL(write)));
+  }
+  KJ_ASSERT(busy.size() != 0);
+  auto before = charged;
+  {
+    auto waiting = transport.reserveOutgoingMessage(size);
+    KJ_EXPECT(!waiting.poll(ws));
+    KJ_EXPECT(owners == busy.size() + 1 && charged == before + size + (16 << 10));
+  }
+  KJ_EXPECT(charged == before && owners == busy.size());
+  auto waiting = transport.reserveOutgoingMessage(size);
+  KJ_EXPECT(!waiting.poll(ws));
+  busy.clear();
+  auto released = waiting.wait(ws);
+  KJ_EXPECT(charged == 2 * size + (16 << 10) + 4096);
+  released = nullptr;
+  KJ_EXPECT(charged == 0 && owners == 0 && transport.writeCredits().senders == 0);
+}
+
+KJ_TEST("accepted WebSocket data keeps its receiver charge until dispatch or cancellation") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool cancel: {false, true}) {
+    SocketInbox inbox;
+    bool held = true;
+    bool called = false;
+    auto terminal = inbox.subscribe(8, [&](kj::WebSocket::Message) -> kj::Promise<bool> {
+      KJ_EXPECT(!held);
+      called = true;
+      return false;
+    });
+    auto received = inbox.deliver(kj::str("data"),
+        kj::heap<int>(0).attach(kj::defer([&] { held = false; })));
+    KJ_EXPECT(held && !called);
+    if (cancel) terminal = nullptr;
+    else terminal.wait(ws);
+    received.wait(ws);
+    KJ_EXPECT(!held && called == !cancel);
+  }
+}
+
+KJ_TEST("a subscribed socket acknowledges acceptance and cancels only an unaccepted frame") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t charged = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    charged += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { charged -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  uint calls = 0;
+  auto terminal = inbox->subscribe(8, [&](kj::WebSocket::Message message) -> kj::Promise<bool> {
+    if (++calls == 1) {
+      KJ_EXPECT(message.get<kj::String>() == "one");
+      return kj::mv(gate.promise);
+    }
+    KJ_EXPECT(message.is<kj::WebSocket::Close>());
+    return false;
+  });
+  auto send = [&](uint64_t sequence) {
+    auto request = socket.deliverRequest();
+    request.setSequence(sequence);
+    request.setText(true);
+    request.setData("one"_kj.asBytes());
+    return request.sendIgnoringResult();
+  };
+  auto cancel = [&](uint64_t sequence) {
+    auto request = socket.cancelDeliveryRequest();
+    request.setSequence(sequence);
+    request.sendIgnoringResult().wait(ws);
+  };
+  send(1).wait(ws);
+  KJ_EXPECT(!terminal.poll(ws) && calls == 1 && charged == 0);
+  auto next = send(2);
+  KJ_EXPECT(!next.poll(ws) && charged > 0);
+  cancel(1);
+  KJ_EXPECT(!next.poll(ws) && calls == 1);
+  cancel(2);
+  KJ_EXPECT_THROW_MESSAGE("canceled", next.wait(ws));
+  KJ_EXPECT(charged == 0);
+  auto close = socket.closeRequest().sendIgnoringResult();
+  KJ_EXPECT(!close.poll(ws));
+  gate.fulfiller->fulfill(true);
+  close.wait(ws);
+  terminal.wait(ws);
+  KJ_EXPECT(calls == 2 && charged == 0);
+}
+
 KJ_TEST("direct native WebSocket delivery shares ordering with fragmented messages") {
   using namespace coworkerd::native;
   kj::EventLoop loop;

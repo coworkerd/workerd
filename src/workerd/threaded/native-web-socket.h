@@ -40,14 +40,19 @@ public:
   // network, even when a canceled delivery keeps this transport alive.
   kj::Maybe<kj::Function<void()>> flushIfIdle;
 
-  kj::Own<void> reserveMessageSource(size_t bytes) {
-    KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
-    return reserveDirection(bytes + MESSAGE_OVERHEAD, true);
+  // An immediately writable message has one lifetime for its source and
+  // wire bytes. Reserve the same total once, including through cancellation.
+  kj::Maybe<kj::Own<void>> tryReserveSmallMessage(size_t bytes) {
+    KJ_REQUIRE(bytes <= FRAGMENT_BYTES);
+    return tryReserveWrite(bytes, bytes + 4096, 2 * bytes + MESSAGE_OVERHEAD + 4096);
   }
 
-  kj::Maybe<kj::Own<void>> tryReserveSmallWindow(size_t bytes) {
-    KJ_REQUIRE(bytes <= FRAGMENT_BYTES);
-    return tryReserveWrite(bytes, bytes + 4096, bytes + 4096);
+  kj::Promise<kj::Own<void>> reserveOutgoingMessage(size_t bytes) {
+    KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
+    // Keep the source charged if it waits for space to write.
+    auto source = reserveDirection(bytes + MESSAGE_OVERHEAD, true);
+    auto window = co_await reserveValueWindow(bytes);
+    co_return kj::mv(source).attach(kj::mv(window));
   }
 
   kj::Own<void> reserveIncomingMessage(size_t bytes) {
@@ -202,8 +207,11 @@ class SocketInbox {
     kj::PromiseFulfiller<void>& done;
     SocketInbox& inbox;
     Message value;
-    Write(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, Message value)
-        : done(done), inbox(inbox), value(kj::mv(value)) { inbox.writer = this; }
+    kj::Own<void> credit;
+    Write(kj::PromiseFulfiller<void>& done, SocketInbox& inbox, Message value, kj::Own<void> credit)
+        : done(done), inbox(inbox), value(kj::mv(value)), credit(kj::mv(credit)) {
+      inbox.writer = this;
+    }
     ~Write() { if (inbox.writer == this) inbox.writer = nullptr; }
   };
   using Listener = workerd::WebSocketEvents::Listener;
@@ -241,14 +249,14 @@ class SocketInbox {
       if (inbox.ended) {
         if (done.isWaiting()) done.reject(KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected"));
       } else if (auto* next = std::exchange(inbox.writer, nullptr)) {
-        if (accept(kj::mv(next->value))) {
+        if (accept(kj::mv(next->value), kj::mv(next->credit))) {
           next->done.fulfill();
         } else {
           next->done.reject(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
         }
       }
     }
-    bool accept(Message message) {
+    bool accept(Message message, kj::Own<void> credit) {
       const auto bytes = size(message);
       if (bytes > limit) {
         taskFailed(KJ_EXCEPTION(FAILED, "WebSocket message too large"));
@@ -258,7 +266,10 @@ class SocketInbox {
       inbox.received += bytes;
       // Never enter the isolate from the RPC handler. Acknowledge this
       // delivery now. At most one subsequent writer can wait for a turn.
-      tasks.add(kj::evalLater([this, message = kj::mv(message)]() mutable {
+      // The acknowledgement releases the sender. Keep the receiver's
+      // charge with the queued frame until dispatch or cancellation.
+      tasks.add(kj::evalLater([this, message = kj::mv(message), credit = kj::mv(credit)]() mutable {
+        credit = nullptr;
         return listener(kj::mv(message));
       }).then([this](bool more) {
         if (more) {
@@ -303,11 +314,13 @@ public:
     }
     return kj::newAdaptedPromise<Message, Read>(*this, limit);
   }
-  kj::Promise<void> deliver(Message value) {
+  kj::Promise<void> deliver(Message value, kj::Own<void> credit = {}) {
     KJ_REQUIRE(writer == nullptr, "overlapping WebSocket deliveries");
     if (ended) return KJ_EXCEPTION(DISCONNECTED, "WebSocket disconnected");
     if (subscription && !subscription->busy) {
-      if (!subscription->accept(kj::mv(value))) return KJ_EXCEPTION(FAILED, "WebSocket message too large");
+      if (!subscription->accept(kj::mv(value), kj::mv(credit))) {
+        return KJ_EXCEPTION(FAILED, "WebSocket message too large");
+      }
       return kj::READY_NOW;
     }
     if (auto* ready = std::exchange(reader, nullptr)) {
@@ -319,7 +332,7 @@ public:
       ready->done.fulfill(kj::mv(value));
       return kj::READY_NOW;
     }
-    return kj::newAdaptedPromise<void, Write>(*this, kj::mv(value));
+    return kj::newAdaptedPromise<void, Write>(*this, kj::mv(value), kj::mv(credit));
   }
   void end();
 
@@ -479,13 +492,17 @@ public:
     KJ_REQUIRE(data.size() <= BulkTransport::FRAGMENT_BYTES, "oversized direct WebSocket message");
     auto credit = transport->reserveIncomingMessage(data.size());
     ++sequence;
-    kj::Canceler stop;
-    delivering = &stop;
-    KJ_DEFER(delivering = nullptr);
     kj::Promise<void> sent = nullptr;
     if (inbox) {
-      if (params.getText()) sent = inbox->deliver(kj::heapString(data.asChars()));
-      else sent = inbox->deliver(kj::heapArray(data.asBytes()));
+      if (params.getText()) {
+        sent = inbox->deliver(kj::heapString(data.asChars()), kj::mv(credit));
+      } else {
+        sent = inbox->deliver(kj::heapArray(data.asBytes()), kj::mv(credit));
+      }
+      // The inbox either handed off the owned bytes (or rejected them)
+      // synchronously, or installed exactly one pending writer. Only the
+      // latter can still be canceled. JS is dispatched outside this call.
+      if (!inbox->writer) return sent;
     } else if (params.getText()) {
       auto request = KJ_ASSERT_NONNULL(target).sendTextRequest();
       request.initText(data.size()).asArray().asBytes().copyFrom(data);
@@ -495,7 +512,7 @@ public:
       request.setData(data);
       sent = request.send();
     }
-    co_await stop.wrap(kj::mv(sent));
+    return waitForDelivery(kj::mv(sent), kj::mv(credit));
   }
 
   kj::Promise<void> cancelDelivery(CancelDeliveryContext context) override {
@@ -558,6 +575,13 @@ public:
   }
 
 private:
+  kj::Promise<void> waitForDelivery(kj::Promise<void> sent, kj::Own<void> credit) {
+    kj::Canceler stop;
+    delivering = &stop;
+    KJ_DEFER(delivering = nullptr);
+    co_await stop.wrap(kj::mv(sent));
+  }
+
   kj::Maybe<capnp::WebSocket::Client> target;
   std::shared_ptr<BulkTransport> transport;
   std::shared_ptr<SocketInbox> inbox;
@@ -598,22 +622,22 @@ private:
     KJ_REQUIRE(!closed && !sending && sequence != kj::maxValue, "invalid native WebSocket send");
     sending = true;
     KJ_DEFER(sending = false);
-    // Reserve the source even while waiting for credit. A first co_await always yields
-    // to the JS thread's event loop, including when the window is already available.
-    auto source = transport->reserveMessageSource(value.size());
     const bool direct = directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES;
-    auto window = direct ? transport->tryReserveSmallWindow(value.size()) : kj::none;
-    if (window == kj::none) window = co_await transport->reserveValueWindow(value.size());
-    auto credit = kj::mv(source).attach(kj::mv(KJ_ASSERT_NONNULL(window)));
+    auto ready = direct ? transport->tryReserveSmallMessage(value.size()) : kj::none;
+    auto credit = ready == kj::none ? co_await transport->reserveOutgoingMessage(value.size())
+                                    : kj::mv(KJ_ASSERT_NONNULL(ready));
     if (direct) {
       // Upgrade resolution and disconnect can replace target during the write.
       // Cancellation belongs to the same ordered capability as delivery.
       auto endpoint = kj::cp(target);
-      auto request = endpoint.deliverRequest();
+      // RPC adds the envelope. The parameters contain one byte list and no capabilities.
+      const size_t words = (value.size() + sizeof(capnp::word) - 1) / sizeof(capnp::word);
+      auto request = endpoint.deliverRequest(
+          capnp::MessageSize{capnp::sizeInWords<WireSocket::DeliverParams>() + words, 0});
       request.setSequence(++sequence);
       request.setText(text);
       request.setData(value);
-      auto sent = request.send();
+      auto sent = request.sendIgnoringResult();
       bool delivered = false;
       KJ_DEFER(if (!delivered) {
         // Never retry a lost result. Cancel by sequence on the already-owned
