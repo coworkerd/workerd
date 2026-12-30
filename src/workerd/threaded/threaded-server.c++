@@ -610,16 +610,25 @@ struct ResourceReservation final: SqliteProcessMemoryBudget {
     }
     return fits;
   }
-  std::string metrics() {
+  struct Metrics {
+    uint64_t heap, heapPhysical, ownedExternal, otherExternal, source, logs, memoryCharge;
+    uint32_t preparing;
+
+    bool operator==(const Metrics&) const = default;
+    std::string json() const {
+      return "{\"heapBytes\":" + std::to_string(heap) +
+          ",\"heapPhysicalBytes\":" + std::to_string(heapPhysical) +
+          ",\"ownedExternalBytes\":" + std::to_string(ownedExternal) +
+          ",\"otherExternalBytes\":" + std::to_string(otherExternal) +
+          ",\"sourceBytes\":" + std::to_string(source) + ",\"logBytes\":" + std::to_string(logs) +
+          ",\"fixedNativeBytes\":0"
+          ",\"memoryCharge\":" + std::to_string(memoryCharge) +
+          ",\"preparations\":" + std::to_string(preparing) + "}";
+    }
+  };
+  Metrics observe() {
     std::lock_guard lock(mutex);
-    return "{\"heapBytes\":" + std::to_string(heap) +
-        ",\"heapPhysicalBytes\":" + std::to_string(heapPhysical) +
-        ",\"ownedExternalBytes\":" + std::to_string(ownedExternal) +
-        ",\"otherExternalBytes\":" + std::to_string(otherExternal) +
-        ",\"sourceBytes\":" + std::to_string(source) + ",\"logBytes\":" + std::to_string(logs) +
-        ",\"fixedNativeBytes\":0"
-        ",\"memoryCharge\":" + std::to_string(memoryCharge) +
-        ",\"preparations\":" + std::to_string(preparing) + "}";
+    return {heap, heapPhysical, ownedExternal, otherExternal, source, logs, memoryCharge, preparing};
   }
   bool registerPreparation(DatabasePreparationReplacement* replacement = nullptr,
       const char** refusal = nullptr) {
@@ -3871,6 +3880,82 @@ kj::Promise<bool> registerDurablePreparation(
   co_return replacement && reservation.registerPreparation(replacement.get());
 }
 
+// The ordinary manager is the sole sampler. It must observe drain counters
+// every pass, but constructing a diagnostic row is not part of doing so.
+// Reuse only an exactly equal row at the same position. Reordering, eviction
+// and replacement need no invalidation protocol. Never retain a Slot, even
+// weakly, or anything owned by a copy's event loop between samples.
+template <typename Sample>
+class LifecycleRows {
+ public:
+  template <typename Render>
+  void append(std::string& json, size_t cursor, const Sample& sample, Render&& render) {
+    if (cursor != 0) json += ',';
+    if (cursor == rows.size()) {
+      rows.push_back({sample, render()});
+    } else if (!(rows[cursor].sample == sample)) {
+      rows[cursor] = {sample, render()};
+    }
+    json += rows[cursor].text;
+  }
+
+  void finish(size_t count) { rows.resize(count); }
+
+ private:
+  struct Row {
+    Sample sample;
+    std::string text;
+  };
+  std::vector<Row> rows;
+};
+
+struct OwnerObservation {
+  uint64_t instance, cpuPermille, queued, inFlight, retainedEndpoints, settled;
+  bool ready, draining;
+
+  bool operator==(const OwnerObservation&) const = default;
+  std::string json() const {
+    return "{\"instance\":" + std::to_string(instance) +
+        ",\"cpuPermille\":" + std::to_string(cpuPermille) +
+        ",\"queued\":" + std::to_string(queued) +
+        ",\"inFlight\":" + std::to_string(inFlight) +
+        ",\"retainedEndpoints\":" + std::to_string(retainedEndpoints) +
+        ",\"settled\":" + std::to_string(settled) +
+        ",\"ready\":" + (ready ? "true" : "false") +
+        ",\"draining\":" + (draining ? "true" : "false") + "}";
+  }
+};
+
+struct ResidentObservation {
+  // nextInstance is unique within a process. The five name fields are
+  // initialized before insertion in registry and immutable for that instance.
+  uint64_t instance;
+  uint32_t contexts;
+  bool complete, hasBackground;
+  ResourceReservation::Metrics memory;
+
+  bool operator==(const ResidentObservation&) const = default;
+  std::string json(const Slot& slot) const {
+    auto quote = [](const std::string& value) {
+      capnp::MallocMessageBuilder arena;
+      auto root = arena.initRoot<Json>();
+      root.setString(value.c_str());
+      return std::string(encode(root.asReader()).cStr());
+    };
+    auto separator = slot.workerId.find('/');
+    return "{\"tenant\":" + quote(slot.workerId.substr(0, separator)) +
+        ",\"workerId\":" + quote(slot.workerId) + ",\"versionId\":" + quote(slot.versionId) +
+        ",\"planRevision\":" + quote(slot.planRevision) +
+        ",\"isolate\":" + quote(slot.isolateLabel) +
+        ",\"loadGeneration\":" + std::to_string(instance) +
+        ",\"instance\":" + std::to_string(instance) +
+        ",\"active\":" + std::to_string(contexts) +
+        ",\"loading\":" + (complete ? "false" : "true") +
+        ",\"backgroundActive\":" + (hasBackground ? "true" : "false") +
+        ",\"nativeMemory\":" + memory.json() + "}";
+  }
+};
+
 // The maintenance pass's view of the residents, which it formats into the
 // lifecycle row outside the registry lock (tens of milliseconds with hundreds
 // of residents, every 100 ms). Weak references: a strong one made every idle
@@ -3971,6 +4056,8 @@ struct ThreadedServer {
   const uint maxDurableHomes;
   static constexpr int STOPPED = -5;
   LifecycleChannel lifecycle;
+  LifecycleRows<ResidentObservation> residentRows;
+  LifecycleRows<OwnerObservation> ownerRows;
   const uint64_t slotMemory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30);
   std::shared_ptr<ResourceBudget> resources;
   std::shared_ptr<TenantBudget> tenantBudget;
@@ -4022,12 +4109,12 @@ struct ThreadedServer {
     // The owner touches the resident only on its own thread after publication.
     std::shared_ptr<Slot> resident;
     std::atomic<bool> loaded{false};
-    bool published = false;  // registryMutex
+    bool published = false;  // Write under both locks, read under either.
     std::optional<clockid_t> cpuClock;  // immutable after publication
     uint64_t cpuAt = 0, cpuNs = 0, busyPermille = 0;  // mailboxMutex after publication
-    uint64_t assignedSinceSample = 0;  // mailboxMutex
-    uint64_t lowSince = 0, assigned = 0, startedAt = 0;  // registryMutex
-    uint64_t generation = 0;  // registryMutex
+    uint64_t assignedSinceSample = 0, assigned = 0;  // mailboxMutex
+    uint64_t lowSince = 0, startedAt = 0;  // registryMutex
+    uint64_t generation = 0;  // immutable after publication
     // Stable across evaluation or replacement of the Worker in this copy.
     uint64_t executionOwner = 0;  // immutable after publication
     std::atomic<uint64_t> served{0}, instance{0};
@@ -4080,7 +4167,8 @@ struct ThreadedServer {
     bool detaching = false;
     bool shrinking = false;
 
-    // Read with the directory and mailbox locks held.
+    // Requires mailboxMutex. An open on this owner's event loop already
+    // has a live owner until that loop exits and its thread is joined.
     bool accepting() const {
       return published && !detaching && !exited.load(std::memory_order_acquire);
     }
@@ -4108,7 +4196,7 @@ struct ThreadedServer {
   std::map<std::string, std::unique_ptr<OrdinaryOwner>, std::less<>> ordinaryOwners;
   uint64_t nextOrdinaryCopy = 0;
   uint64_t nextOrdinaryOwnerGeneration = 0;
-  uint64_t nextOrdinaryAssignment = 0;
+  std::atomic<uint64_t> nextOrdinaryAssignment{0};
   std::atomic<uint64_t> ordinaryOwnerStarts{0};
   std::atomic<uint64_t> ordinaryDescriptorsReserved{0};
   uint64_t ordinaryDescriptorBudget = 0;
@@ -4341,41 +4429,27 @@ struct ThreadedServer {
     const auto observedAt = nowNs();
     std::vector<std::weak_ptr<Slot>> snapshot;
     uint64_t exitedOwners = 0, descriptors = 0, residentBytes = 0;
-    std::string owners = "[";
+    std::vector<OwnerObservation> owners;
     {
       std::lock_guard lock(registryMutex);
       snapshot = residentSnapshot(registry, retiredSlots);
       descriptors = ordinaryDescriptorsReserved;
-      bool firstOwner = true;
+      owners.reserve(ordinaryOwners.size());
       for (const auto& [_, owner]: ordinaryOwners) {
         exitedOwners += owner->exited.load(std::memory_order_acquire);
         std::lock_guard ownerLock(owner->mailboxMutex);
-        if (!firstOwner) owners += ',';
-        firstOwner = false;
-        owners += "{\"instance\":" + std::to_string(owner->instance.load()) +
-            ",\"cpuPermille\":" + std::to_string(owner->busyPermille) +
-            ",\"queued\":" + std::to_string(owner->incoming.size()) +
-            ",\"inFlight\":" + std::to_string(owner->inFlight) +
-            ",\"retainedEndpoints\":" + std::to_string(owner->retainedEndpoints) +
-            ",\"settled\":" + std::to_string(owner->served.load()) +
-            ",\"ready\":" + (owner->loaded.load() ? "true" : "false") +
-            ",\"draining\":" + (owner->detaching || owner->shrinking ? "true" : "false") + "}";
+        owners.push_back({owner->instance.load(), owner->busyPermille, owner->incoming.size(),
+          owner->inFlight, owner->retainedEndpoints, owner->served.load(), owner->loaded.load(),
+          owner->detaching || owner->shrinking});
       }
     }
-    owners += ']';
     {
       std::lock_guard lock(ordinaryRssMutex);
       residentBytes = ordinaryRssBytes;
     }
-    auto quote = [](const std::string &value) {
-      capnp::MallocMessageBuilder arena;
-      auto root = arena.initRoot<Json>();
-      root.setString(value.c_str());
-      return std::string(encode(root.asReader()).cStr());
-    };
     std::string json = "{\"ordinaryServer\":\"threaded\",\"residentWorkers\":[";
     uint64_t active = 0, background = 0, unknown = 0;
-    bool first = true;
+    size_t residents = 0;
     for (auto &held: snapshot) {
       // Evicted since the snapshot: gone from the row as well.
       auto slot = held.lock();
@@ -4389,26 +4463,20 @@ struct ThreadedServer {
       const bool hasBackground = (contexts && js == 0) || slotPendingLogs != 0;
       active += contexts;
       background += hasBackground;
-      json += first ? "" : ",";
-      first = false;
-      auto separator = slot->workerId.find('/');
-      json += "{\"tenant\":" + quote(slot->workerId.substr(0, separator)) +
-          ",\"workerId\":" + quote(slot->workerId) + ",\"versionId\":" + quote(slot->versionId) +
-          ",\"planRevision\":" + quote(slot->planRevision) +
-          ",\"isolate\":" + quote(slot->isolateLabel) +
-          ",\"loadGeneration\":" + std::to_string(slot->instance) +
-          ",\"instance\":" + std::to_string(slot->instance) +
-          ",\"active\":" + std::to_string(contexts) +
-          ",\"loading\":" + (complete ? "false" : "true") +
-          ",\"backgroundActive\":" + (hasBackground ? "true" : "false") +
-          ",\"nativeMemory\":" + slot->reservation->metrics();
-      json += "}";
+      ResidentObservation row{slot->instance, contexts, complete, hasBackground,
+        slot->reservation->observe()};
+      residentRows.append(json, residents++, row, [&] { return row.json(*slot); });
     }
+    residentRows.finish(residents);
     json += "],\"createdIsolates\":" + std::to_string(compilations.load()) +
         ",\"copyThreadStarts\":" + std::to_string(ordinaryOwnerStarts.load()) +
-        ",\"copyThreads\":" + std::to_string(liveThreads.load()) +
-        ",\"copyOwners\":" + owners +
-        ",\"copyThreadsExitedAwaitingJoin\":" + std::to_string(exitedOwners) +
+        ",\"copyThreads\":" + std::to_string(liveThreads.load()) + ",\"copyOwners\":[";
+    size_t index = 0;
+    for (const auto& owner: owners) {
+      ownerRows.append(json, index++, owner, [&] { return owner.json(); });
+    }
+    ownerRows.finish(index);
+    json += "],\"copyThreadsExitedAwaitingJoin\":" + std::to_string(exitedOwners) +
         ",\"copyCpuUsedPermille\":" + std::to_string(ordinaryCpuUsedPermille.load()) +
         ",\"copyCpuCapacityPermille\":" + std::to_string(ordinaryCpuPermille) +
         ",\"rotateForThreadStarts\":" +
@@ -6872,12 +6940,16 @@ struct ThreadedServer {
   // The ordinary owner keeps the warm path local. Ask the node to refresh
   // its cached session only when a different accepting copy can take work.
   bool rebalanceOrdinarySession(OrdinaryOwner& serving, std::string_view route, bool nodeCpuHeadroom) {
-    std::unique_lock directory(registryMutex);
-    {
+    auto saturated = [&] {
       std::lock_guard lock(serving.mailboxMutex);
-      if (!serving.accepting() || serving.shrinking || !serving.loaded.load(std::memory_order_acquire) ||
-          serving.busyPermille < ORDINARY_GROW_PERMILLE) return false;
-    }
+      return serving.accepting() && !serving.shrinking && serving.loaded.load(std::memory_order_acquire) &&
+          serving.busyPermille >= ORDINARY_GROW_PERMILLE;
+    };
+    if (!saturated()) return false;
+    // Never wait for the directory with a mailbox locked. Sampling or
+    // retirement may change the decision while we wait for the directory.
+    std::unique_lock directory(registryMutex);
+    if (!saturated()) return false;
     const auto prefix = std::string(route) + "/";
     OrdinaryOwner* shrinking = nullptr;
     bool starting = false;
@@ -6929,7 +7001,7 @@ struct ThreadedServer {
       OrdinaryOwner* target = nullptr;
       OrdinaryOwner* bootstrap = nullptr;
       OrdinaryOwner* shrinking = nullptr;
-      uint64_t bestScore = 0;
+      uint64_t bestScore = 0, bestAssignment = 0;
       uint64_t shrinkingShare = 0;
       bool saturated = true, starting = false, joining = false;
       for (auto at = ordinaryOwners.lower_bound(prefix);
@@ -6959,9 +7031,10 @@ struct ThreadedServer {
         // published copy cannot take the whole window's work.
         const auto score = owner.placementScore();
         if (target == nullptr || score < bestScore ||
-            (score == bestScore && owner.assigned < target->assigned)) {
+            (score == bestScore && owner.assigned < bestAssignment)) {
           target = &owner;
           bestScore = score;
+          bestAssignment = owner.assigned;
         }
       }
       const bool grow = target != nullptr && saturated && !starting && nodeCpuHeadroom &&
@@ -7068,7 +7141,10 @@ struct ThreadedServer {
       notifyOrdinaryRoute(prefix);
       return nullptr;
     }
-    owner->published = true;
+    {
+      std::lock_guard lock(owner->mailboxMutex);
+      owner->published = true;
+    }
     liveThreads.fetch_add(1);
     notifyOrdinaryRoute(prefix);
     return owner;
@@ -7152,7 +7228,8 @@ struct ThreadedServer {
   void claimOrdinaryAttemptLocked(OrdinaryOwner& owner) {
     ++owner.inFlight;
     ++owner.assignedSinceSample;
-    owner.assigned = ++nextOrdinaryAssignment;
+    // This sequence only breaks ties. The mailbox publishes the score and sequence together.
+    owner.assigned = nextOrdinaryAssignment.fetch_add(1, std::memory_order_relaxed) + 1;
   }
 
   void settleOrdinaryAttemptLocked(OrdinaryOwner& owner, uint64_t now) {
@@ -12309,7 +12386,8 @@ public:
       }
 #endif
       {
-        std::lock_guard directory(server.registryMutex);
+        // A registered session runs on this owner. The same mailbox lock
+        // fences retirement and serializes the identity check with the claim.
         std::lock_guard lock(owner->mailboxMutex);
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
         if (owner->generation == 1 && server.ordinaryJoinGateForTest != nullptr &&

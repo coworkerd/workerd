@@ -5902,7 +5902,7 @@ void allocationComponent(kj::StringPtr code,
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
   KJ_EXPECT(!isolate->IsExecutionTerminating());
-  auto metrics = reservation->metrics();
+  auto metrics = reservation->observe().json();
   KJ_EXPECT(reservation->heapPhysical > 0);
   KJ_EXPECT(threaded::rawField(metrics, "heapPhysicalBytes") ==
       std::to_string(reservation->heapPhysical));
@@ -14102,6 +14102,56 @@ KJ_TEST("an ordinary target belongs to its copy and service pins remain per invo
   KJ_EXPECT(text(fallback.get(), "contentHash") == "different");
 }
 
+KJ_TEST("a warm registered HTTP open proceeds while maintenance holds the ordinary directory") {
+  LogFlushReviewFixture f("test/local-open");
+  auto& server = *f.serverStorage;
+  auto& state = *f.stateStorage;
+  f.runSync(1, "load", "load");
+  KJ_REQUIRE(f.owner->resident != nullptr);
+  const auto instance = f.owner->resident->instance;
+  const auto previous = f.owner->assigned;
+  f.owner->busyPermille = ThreadedServer::ORDINARY_GROW_PERMILLE - 1;
+  auto open = [&](uint64_t sequence, kj::StringPtr id) {
+    auto request = KJ_ASSERT_NONNULL(f.session).openRequest();
+    auto attempt = request.initAttempt();
+    f.endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId(id);
+    request.setCfBlobJson(f.describe(id));
+    request.setResidentInstance(instance);
+    request.setIngressHttp(true);
+    request.setLease(kj::heap<LogFlushReviewFixture::ControllableLease>(
+        kj::Promise<void>(kj::NEVER_DONE).fork()));
+    server.ordinaryRssSampledAt = nowNs();
+    return state.io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, request.send())
+        .wait(state.io.waitScope);
+  };
+
+  std::promise<void> locked, release;
+  auto holder = std::async(std::launch::async, [&, done = release.get_future()] {
+    std::lock_guard lock(server.registryMutex);
+    locked.set_value();
+    // Bound a regression that would otherwise deadlock the test's event loop.
+    return done.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  });
+  {
+    KJ_DEFER(release.set_value());
+    locked.get_future().get();
+    auto reply = open(2, "warm");
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    auto grant = reply.getResult().getPrepared();
+    KJ_EXPECT(grant.hasHttp() && grant.getResidentInstance() == instance);
+    KJ_EXPECT(f.owner->assigned > previous);
+  }
+  KJ_REQUIRE(holder.get());
+  const auto last = f.owner->assigned;
+  f.owner->detaching = true;
+  auto refused = open(3, "retired");
+  KJ_REQUIRE(refused.getResult().isRefused());
+  KJ_EXPECT(refused.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+  KJ_EXPECT(f.owner->assigned == last);
+}
+
 KJ_TEST("a confirmed ordinary copy accepts a reference and fences retired and different versions") {
   LogFlushReviewFixture f("test/resident");
   auto& state = *f.stateStorage;
@@ -14527,6 +14577,56 @@ KJ_TEST("canceledLogFlushWaitersUnlinkBeforeIdle") {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(first)).wait(wait);
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(second)).wait(wait);
   KJ_EXPECT(!state.hasPendingLogFlushes() && !state.hasLogFlushWaiters());
+}
+
+KJ_TEST("ordinary lifecycle reuses only unchanged values and forgets an evicted row") {
+  LifecycleRows<ResidentObservation> rows;
+  ResidentObservation row{1, 1, false, true, {}};
+  unsigned renders = 0;
+  auto present = [&]() {
+    std::string json;
+    rows.append(json, 0, row, [&] {
+      ++renders;
+      return std::to_string(row.instance) + ":" + row.memory.json();
+    });
+    rows.finish(1);
+    return json;
+  };
+  auto loading = present();
+  KJ_EXPECT(present() == loading);
+  KJ_EXPECT(renders == 1);
+  row.complete = true;
+  present();
+  row.hasBackground = false;
+  present();
+  row.contexts = 0;
+  present();
+  KJ_EXPECT(renders == 4);
+  row.memory.heapPhysical = 333;
+  KJ_EXPECT(present().find("\"heapPhysicalBytes\":333") != std::string::npos);
+  row.instance = 2;
+  KJ_EXPECT(present().starts_with("2:"));
+  KJ_EXPECT(renders == 6);
+  rows.finish(0);
+  present();
+  KJ_EXPECT(renders == 7);
+
+  LifecycleRows<OwnerObservation> copies;
+  OwnerObservation first{1, 0, 0, 0, 1, 2, true, false};
+  OwnerObservation second{2, 0, 0, 0, 0, 0, false, true};
+  auto publish = [&] {
+    std::string json;
+    copies.append(json, 0, first, [&] { return first.json(); });
+    copies.append(json, 1, second, [&] { return second.json(); });
+    copies.finish(2);
+    KJ_EXPECT(json == first.json() + "," + second.json());
+  };
+  publish();
+  std::swap(first, second);
+  publish();
+  ++first.settled;
+  ++second.retainedEndpoints;
+  publish();
 }
 
 // Point 4: Planned rotation lifecycle drain accounting waits while detached log flushes remain pending,
