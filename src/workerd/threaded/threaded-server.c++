@@ -12986,9 +12986,18 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
       boundary.emplace(plain, [&network] { return network->getCurrentQueueCount() != 0; });
       network.emplace(*boundary, capnp::rpc::twoparty::Side::SERVER, options);
     }
+    // Already-produced bytes need not wait for JS to return to the event loop. Keep a
+    // single ordered writer; never bypass a blocked write or the session's read boundary.
+    bulk->flushIfIdle = kj::Function<void()>([&network] {
+      // Don't pull a large backlog of unrelated responses into a JS callback's CPU budget.
+      if (network->getCurrentQueueSize() <= coworkerd::native::BulkTransport::BODY_WRITE_BYTES) {
+        network->flushQueuedIfIdle();
+      }
+    });
+    KJ_DEFER(bulk->flushIfIdle = kj::none);
     auto rpc = capnp::makeRpcServer(*network, capnp::Capability::Client(
         kj::heap<RegisteredExecutionBootstrap>(
-            *this, state, ordinary, endpoint, closed, std::move(bulk),
+            *this, state, ordinary, endpoint, closed, bulk,
             kj::mv(incoming.firstOrdinaryOpen))));
     KJ_DEFER({
       if (observed) observed->sample = kj::none;

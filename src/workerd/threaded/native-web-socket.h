@@ -36,12 +36,18 @@ public:
   BulkTransport(kj::Maybe<int> fd, Reserve reserve)
       : sendWindow(socketWindow(fd)), reserve(kj::mv(reserve)), draining(*this) {}
 
-  kj::Promise<kj::Own<void>> reserveOutgoingMessage(size_t bytes) {
+  // One borrow per registered session. The session clears it before tearing down the
+  // network, even when a canceled delivery keeps this transport alive.
+  kj::Maybe<kj::Function<void()>> flushIfIdle;
+
+  kj::Own<void> reserveMessageSource(size_t bytes) {
     KJ_REQUIRE(bytes <= MESSAGE_BYTES, "native message is too large");
-    // Keep the source charged if it waits for space to write.
-    auto source = reserveDirection(bytes + MESSAGE_OVERHEAD, true);
-    auto window = co_await reserveValueWindow(bytes);
-    co_return kj::mv(source).attach(kj::mv(window));
+    return reserveDirection(bytes + MESSAGE_OVERHEAD, true);
+  }
+
+  kj::Maybe<kj::Own<void>> tryReserveSmallWindow(size_t bytes) {
+    KJ_REQUIRE(bytes <= FRAGMENT_BYTES);
+    return tryReserveWrite(bytes, bytes + 4096, bytes + 4096);
   }
 
   kj::Own<void> reserveIncomingMessage(size_t bytes) {
@@ -592,8 +598,14 @@ private:
     KJ_REQUIRE(!closed && !sending && sequence != kj::maxValue, "invalid native WebSocket send");
     sending = true;
     KJ_DEFER(sending = false);
-    auto credit = co_await transport->reserveOutgoingMessage(value.size());
-    if (directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES) {
+    // Reserve the source even while waiting for credit. A first co_await always yields
+    // to the JS thread's event loop, including when the window is already available.
+    auto source = transport->reserveMessageSource(value.size());
+    const bool direct = directMessages && value.size() <= BulkTransport::FRAGMENT_BYTES;
+    auto window = direct ? transport->tryReserveSmallWindow(value.size()) : kj::none;
+    if (window == kj::none) window = co_await transport->reserveValueWindow(value.size());
+    auto credit = kj::mv(source).attach(kj::mv(KJ_ASSERT_NONNULL(window)));
+    if (direct) {
       // Upgrade resolution and disconnect can replace target during the write.
       // Cancellation belongs to the same ordered capability as delivery.
       auto endpoint = kj::cp(target);
@@ -611,6 +623,7 @@ private:
         stop.setSequence(sequence);
         transport->holdCanceledSend(stop.send().ignoreResult(), kj::mv(credit));
       });
+      KJ_IF_SOME(flush, transport->flushIfIdle) { flush(); }
       co_await sent;
       delivered = true;
       co_return;
@@ -719,7 +732,9 @@ public:
     request.setCode(code);
     request.setReason(reason);
     sent += reason.size() + 2;
-    return request.send().ignoreResult();
+    auto sent = request.send().ignoreResult();
+    KJ_IF_SOME(flush, output->transport->flushIfIdle) { flush(); }
+    return sent;
   }
   void disconnect() override { output->closed = true; output->target = nullptr; }
   void abort() override { input->end(); disconnect(); }
