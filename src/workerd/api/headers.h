@@ -6,6 +6,8 @@
 #include <workerd/io/worker-interface.capnp.h>
 #include <kj/compat/http.h>
 
+#include <vector>
+
 namespace workerd::api {
 
 class Headers final: public jsg::Object {
@@ -182,15 +184,13 @@ private:
     kj::Maybe<kj::String> name;
     kj::Vector<kj::String> values;
     Header() = default;
-    explicit Header(kj::Maybe<kj::String> name): name(kj::mv(name)) {
-      values.reserve(1);
-    }
+    explicit Header(kj::Maybe<kj::String> name): name(kj::mv(name)), values(1) {}
 
-    kj::Own<Header> clone() const {
+    Header clone() const {
       Header header;
       header.name = name.map([](const kj::String& s) { return kj::str(s); });
       header.values = KJ_MAP(v, values) { return kj::str(v); };
-      return kj::heap(kj::mv(header));
+      return header;
     }
 
     JSG_MEMORY_INFO(Header) {
@@ -201,8 +201,20 @@ private:
     }
   };
 
-  // This wastes one slot, but it is a fixed array for fast access.
-  kj::FixedArray<kj::Maybe<kj::Own<Header>>, MAX_COMMON_HEADER_ID + 1> commonHeaders;
+  // Only present common headers occupy storage. Bit i marks ID i; the number of
+  // lower bits set is its index in the vector. Keep the wire order by ID without
+  // allocating a table of empty slots or a separate heap object per common name.
+  static_assert(MAX_COMMON_HEADER_ID < 64);
+  uint64_t commonMask = 0;
+  std::vector<Header> commonHeaders;
+
+  // References into commonHeaders are valid only until insertion or deletion.
+  kj::Maybe<Header&> findCommon(uint id);
+  Header& insertCommon(uint id);
+  void eraseCommon(uint id);
+  template <typename Func>
+  void forEachCommon(Func&& func) const;
+  void copyFrom(const Headers& other);
 
   // The key is always lower-case.
   kj::HashMap<kj::String, kj::Own<Header>> uncommonHeaders;
