@@ -1311,9 +1311,7 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
     // A write failure in that interval still belongs to this same terminal task.
     KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
-      if (accepted.writeFailure.get() != nullptr) {
-        failure = kj::mv(*accepted.writeFailure);
-      } else {
+      if (accepted.writeFailure.get() == nullptr) {
         auto closed = kj::newPromiseAndFulfiller<void>();
         accepted.closeWritten = kj::mv(closed.fulfiller);
         auto socket = accepted.ws.addRef();
@@ -1329,9 +1327,19 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
   KJ_IF_SOME(reason, context.getAbortReason()) {
     kj::throwFatalException(kj::mv(reason));
   }
+  // A canceled receive or Close wait is only the wake-up. Keep the original write failure
+  // together with its pump's context. A throwing listener still belongs to the read loop.
+  kj::Own<Accepted::WriteFailure> write;
+  if (!*native.dispatchFailed) {
+    KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
+      write = kj::mv(accepted.writeFailure);
+    }
+  }
+  if (write.get() != nullptr) failure = kj::mv(write->error);
   KJ_IF_SOME(error, failure) {
-    co_await context.run([this, &frame, copy = error.clone()](Worker::Lock& lock) mutable {
-      jsg::AsyncContextFrame::Scope scope(lock, frame);
+    co_await context.run([this, &frame, write = kj::mv(write), copy = error.clone()](
+                             Worker::Lock& lock) mutable {
+      jsg::AsyncContextFrame::Scope scope(lock, write.get() != nullptr ? write->frame : frame);
       reportReadFailure(lock, kj::mv(copy));
     }).exclusiveJoin(context.onAbort());
     // A retryable JS exception is represented as DISCONNECTED. Do not let the entrypoint
@@ -1671,16 +1679,20 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
     if (accepted.direct) {
       // The direct session must fail even if the read never completes. Run this *outside*
       // wrapIo() so that canceling a pending read cannot cancel the write's own continuation.
-      promise = promise.catch_([&native](kj::Exception&& error) -> kj::Promise<void> {
+      promise = promise.catch_([&native, frame = jsg::AsyncContextFrame::currentRef(js)](
+                                   kj::Exception&& error) mutable -> kj::Promise<void> {
         KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
-          if (live.closeWritten.get() != nullptr) {
-            if (live.closeWritten->isWaiting()) live.closeWritten->reject(error.clone());
-          } else if (live.writeFailure.get() == nullptr) {
-            live.writeFailure = kj::heap<kj::Exception>(error.clone());
-            live.cancelIo(error);
+          if (live.writeFailure.get() == nullptr) {
+            live.writeFailure = kj::heap<Accepted::WriteFailure>(
+                Accepted::WriteFailure{error.clone(), kj::mv(frame)});
+            if (live.closeWritten.get() != nullptr) {
+              if (live.closeWritten->isWaiting()) live.closeWritten->reject(kj::mv(error));
+            } else {
+              live.cancelIo(error);
+            }
           }
         }
-        // runDirect reports the original exception once, under the accept frame.
+        // runDirect is the sole terminal reporter.
         return kj::READY_NOW;
       });
     }
@@ -1986,7 +1998,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
       //
       // Note that we'll throw if the websocket has enabled hibernation.
       auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
-      if (accepted.writeFailure.get() != nullptr) co_return kj::mv(*accepted.writeFailure);
+      if (accepted.writeFailure.get() != nullptr) co_return kj::none;
       auto message = co_await accepted.receive(maxMessageSize);
 
       auto size = countBytesFromMessage(message);

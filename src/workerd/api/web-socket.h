@@ -796,7 +796,13 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     // Transfer this frame to the local read loop or to the direct terminal task on bind.
     kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> acceptFrame;
     // A send can fail while JS is running, with no receive or Close waiter to cancel.
-    kj::Own<kj::Exception> writeFailure;
+    // The pump owns the frame of the send that started it. Even an empty frame differs from
+    // falling back to the accept frame. Only a failed direct pump leaves this record behind.
+    struct WriteFailure {
+      kj::Exception error;
+      kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> frame;
+    };
+    kj::Own<WriteFailure> writeFailure;
     // Only allocated if the read loop reaches a Close before the reply has been written.
     kj::Own<kj::PromiseFulfiller<void>> closeWritten;
     bool direct = false;

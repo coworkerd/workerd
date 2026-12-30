@@ -843,7 +843,11 @@ constexpr kj::StringPtr FRAME_SOCKET_SOURCE = R"JS(
         a.addEventListener("message", () => fail(test));
         b.send("go");
       }
-      server.addEventListener("message", ({ data }) => fail(data));
+      server.addEventListener("message", ({ data }) => {
+        if (data === "write") return server.send("plain");
+        if (data === "write-scoped") return als.run("send-frame", () => server.send("scoped"));
+        fail(data);
+      });
       return new Response(null, { status: 101, webSocket: client });
     }
   };
@@ -996,6 +1000,9 @@ class ControlledWebSocket final: public kj::WebSocket {
     return kj::NEVER_DONE;
   }
   kj::Promise<Message> receive(size_t maxSize) override {
+    KJ_IF_SOME(message, kj::mv(firstMessage)) {
+      return kj::mv(message);
+    }
     KJ_IF_SOME(close, peerClose) {
       Message message(kj::mv(close));
       peerClose = kj::none;
@@ -1015,6 +1022,7 @@ class ControlledWebSocket final: public kj::WebSocket {
 
   kj::StickyFlag closeResult;
   kj::StickyFlag writeResult;
+  kj::Maybe<kj::Promise<Message>> firstMessage;
   bool blockWrite = false;
   uint writes = 0;
 
@@ -1640,6 +1648,38 @@ KJ_TEST("canceling a direct socket reports the disconnect under its accept conte
   test.fixture.pollEventLoop();
   KJ_EXPECT(destroyed);
   KJ_EXPECT(getJsEvents(test.fixture) == "1006:accepted;");
+}
+
+KJ_TEST("a direct socket reports write errors in the pump frame and listener errors in the accept frame") {
+  for (auto message: {"write-scoped"_kj, "write"_kj, "throw"_kj, "cancel"_kj}) {
+    bool destroyed = false;
+    auto socket = kj::heap<ControlledWebSocket>(destroyed);
+    auto& control = *socket;
+    auto incoming = kj::newPromiseAndFulfiller<kj::WebSocket::Message>();
+    control.firstMessage = kj::mv(incoming.promise);
+    control.blockWrite = true;
+    DirectWebSocketRequest test(kj::mv(socket), "frames");
+    incoming.fulfiller->fulfill(kj::WebSocket::Message(kj::str(message == "cancel" ? "write-scoped"_kj : message)));
+    if (message != "throw") {
+      KJ_ASSERT(!test.endpoint.poll(test.fixture.getWaitScope()));
+      KJ_ASSERT(!destroyed && control.writes == 1);
+      if (message == "cancel") {
+        test.endpoint = nullptr;
+        test.fixture.pollEventLoop();
+        KJ_EXPECT(destroyed && getJsEvents(test.fixture) == "1006:accepted;");
+        continue;
+      }
+      control.writeResult.reject(KJ_EXCEPTION(FAILED, "worker_do_not_log; write refused"));
+    }
+    auto failure = test.settle();
+    auto& error = KJ_ASSERT_NONNULL(failure);
+    KJ_EXPECT(destroyed && test.observer->failureCount == 1);
+    if (message != "throw") KJ_EXPECT(error.getDescription().contains("write refused"));
+    auto expected = message == "write-scoped" ? "error:send-frame;"_kj
+        : message == "write" ? "error:undefined;"_kj : "error:accepted;"_kj;
+    auto actual = getJsEvents(test.fixture);
+    KJ_EXPECT(actual == expected, message, actual, expected);
+  }
 }
 
 KJ_TEST("a local write refusal survives a blocked receive and a peer Close") {
