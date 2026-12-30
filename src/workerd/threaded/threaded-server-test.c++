@@ -203,6 +203,66 @@ struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
 };
 JSG_DECLARE_ISOLATE_TYPE(RetirementTestIsolate, RetirementTestGlobal);
 
+KJ_TEST("watchdog shares a pending check across short turns and admits earlier deadlines") {
+  CpuWatchdog::Wakeup wakeup;
+  std::atomic<LimitCause> cause = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  CpuWatchdog::Entry entry{.clock = CLOCK_THREAD_CPUTIME_ID, .isolate = nullptr, .cause = cause,
+      .memory = memory, .started = 0, .allowance = 100, .due = 100, .identity = "test",
+      .cpuMs = 1, .memoryMiB = 1};
+
+  KJ_EXPECT(wakeup.request(entry));
+  // The first turn finished before the watchdog acquired the mutex.
+  wakeup.scanned(10, 1010, false);
+  KJ_EXPECT(wakeup.at == 100);
+  KJ_EXPECT(!wakeup.request(entry));
+  entry.due = 200;
+  KJ_EXPECT(!wakeup.request(entry));
+  entry.due = 50;
+  KJ_EXPECT(wakeup.request(entry));
+  wakeup.scanned(20, 200, true);
+  KJ_EXPECT(wakeup.at == 50);
+  wakeup.scanned(50, 200, true);
+  KJ_EXPECT(wakeup.at == 200);
+  wakeup.scanned(200, 1200, false);
+  KJ_EXPECT(wakeup.at == UINT64_MAX);
+
+  entry.due = 5000;
+  KJ_EXPECT(wakeup.request(entry));
+  wakeup.scanned(250, 1250, true);
+  KJ_EXPECT(wakeup.at == 1250);  // The periodic scan still bounds long allowances.
+  memory->store(LimitCause::MEMORY);
+  KJ_EXPECT(wakeup.request(entry));
+  KJ_EXPECT(wakeup.at == 0 && entry.due == 0);
+  wakeup.scanned(300, 1300, false);
+  memory->store(LimitCause::NONE);
+  cause.store(LimitCause::CPU);
+  entry.due = 5000;
+  KJ_EXPECT(wakeup.request(entry));
+  KJ_EXPECT(wakeup.at == 0 && entry.due == 0);
+}
+
+KJ_TEST("watchdog observes an exhausted account after leaving a SQL deadline") {
+  RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
+  std::atomic<LimitCause> cause = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  constexpr uint32_t allowanceMs = 60000;
+  constexpr uint64_t used = uint64_t(allowanceMs) * 1000000;
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, cause, memory, nullptr, 0, allowanceMs, 0, "test");
+    auto& watchdog = CpuWatchdog::instance();
+    KJ_REQUIRE(watchdog.switchAccount(turn.entry, nowNs(CLOCK_THREAD_CPUTIME_ID), used, "sql", true));
+    KJ_EXPECT(turn.entry.allowance == UINT64_MAX);
+    KJ_REQUIRE(watchdog.switchAccount(turn.entry, nowNs(CLOCK_THREAD_CPUTIME_ID), used, "js", false));
+    const auto until = nowNs() + 1000000000;
+    while (cause.load() == LimitCause::NONE && nowNs() < until)
+      std::this_thread::yield();
+    turn.finish();
+    KJ_EXPECT(turn.entry.terminatedAt != 0 && cause.load() == LimitCause::CPU);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+}
+
 KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
   RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
   std::atomic<LimitCause> outgoing = LimitCause::NONE;

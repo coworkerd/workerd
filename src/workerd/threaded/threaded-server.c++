@@ -1812,6 +1812,25 @@ class CpuWatchdog {
     uint32_t cpuMs, memoryMiB;
     bool culpritReported = false;
   };
+  // Under mutex. Keep only a time, never a borrow of an entry that remove() can retire.
+  struct Wakeup {
+    uint64_t at = UINT64_MAX;
+    bool request(Entry &entry) {
+      // An already known failure must reach the termination path on the next scan,
+      // even if this turn still has CPU time left.
+      if (entry.cause.load() != LimitCause::NONE || entry.memory->load() != LimitCause::NONE)
+        entry.due = 0;
+      if (entry.due >= at) return false;
+      at = entry.due;
+      return true;
+    }
+    void scanned(uint64_t now, uint64_t next, bool active) {
+      // The turn that woke us may already be gone. Keep its earlier wakeup until it
+      // expires, including across empty scans, so a burst of short turns can share it.
+      if (at <= now) at = UINT64_MAX;
+      if (active || at != UINT64_MAX) at = std::min(at, next);
+    }
+  };
   static CpuWatchdog &instance() {
     static auto *watchdog = new CpuWatchdog();
     return *watchdog;
@@ -1819,7 +1838,7 @@ class CpuWatchdog {
   void add(Entry &entry) {
     std::lock_guard lock(mutex);
     entries.push_back(&entry);
-    changed.notify_one();
+    if (wakeup.request(entry)) changed.notify_one();
   }
   void remove(Entry &entry, kj::Maybe<uint64_t> completedCallCpu) {
     std::lock_guard lock(mutex);
@@ -1843,7 +1862,7 @@ class CpuWatchdog {
     entry.allowance = maximum == 0 || sqlDeadline ? UINT64_MAX : maximum - std::min(maximum, used);
     entry.due = nowNs() + (entry.allowance == UINT64_MAX ? 1000000 : entry.allowance);
     entry.identity = identity;
-    changed.notify_one();
+    if (wakeup.request(entry)) changed.notify_one();
     return true;
   }
 
@@ -1851,6 +1870,7 @@ class CpuWatchdog {
   std::mutex mutex;
   std::condition_variable changed;
   std::vector<Entry *> entries;
+  Wakeup wakeup;
   std::thread thread;
   CpuWatchdog(): thread([this] { run(); }) {}
   void run() {
@@ -1886,11 +1906,12 @@ class CpuWatchdog {
         }
         next = std::min(next, entry->due);
       }
-      if (entries.empty())
+      wakeup.scanned(now, next, !entries.empty());
+      if (wakeup.at == UINT64_MAX)
         changed.wait(lock);
       else {
         auto sampled = nowNs();
-        changed.wait_for(lock, std::chrono::nanoseconds(next > sampled ? next - sampled : 0));
+        changed.wait_for(lock, std::chrono::nanoseconds(wakeup.at > sampled ? wakeup.at - sampled : 0));
       }
     }
   }
