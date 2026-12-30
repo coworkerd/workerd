@@ -32,7 +32,6 @@
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/isolate-thread-exit.h>
 #include <workerd/jsg/setup.h>
-#include <workerd/jsg/util.h>
 #include <workerd/server/factory/coworkerd-alarm-limit.h>
 #include <workerd/server/factory/coworkerd-durable-admission.h>
 #include <workerd/server/factory/coworkerd-durable-cpu.h>
@@ -2230,14 +2229,7 @@ struct Reporter final: Worker::ValidationErrorReporter {
   void addError(kj::String error) override {
     if (failure == kj::none) failure = kj::mv(error);
   }
-  void requireValid(LimitCause startup = LimitCause::NONE) {
-    // A short evaluation can finish before a pending interrupt reaches V8.
-    // The synchronous end-of-startup sample remains authoritative. Preserve
-    // the first reported error and use the normal module error spelling.
-    if (startup == LimitCause::MEMORY && failure == kj::none) {
-      auto error = limitException(startup);
-      addError(kj::heapString(jsg::extractTunneledExceptionDescription(error.getDescription())));
-    }
+  void requireValid() {
     KJ_IF_SOME(error, failure) {
       kj::throwRecoverableException(
           kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(error)));
@@ -7895,8 +7887,7 @@ struct ThreadedServer {
       });
       isolateAddress = reinterpret_cast<uintptr_t>(lock.getIsolate());
     });
-    // The durable loader makes its own post-compile check.
-    reporter.requireValid(slot.limits->durableEvents ? LimitCause::NONE : slot.limits->memoryState->load());
+    reporter.requireValid();
     slot.httpEntrypoints = std::move(reporter.httpEntrypoints);
     slot.entrypoints = std::move(reporter.entrypoints);
     slot.actorClasses = std::move(reporter.actorClasses);

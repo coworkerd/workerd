@@ -12857,15 +12857,6 @@ KJ_TEST("the startup CPU limit ends a statically imported top level on both regi
   }
 }
 
-KJ_TEST("a late startup memory failure cannot publish an ordinary Worker") {
-  Reporter reporter;
-  reporter.requireValid();
-  KJ_EXPECT_THROW_MESSAGE("Error: MEMORY_LIMIT_EXCEEDED", reporter.requireValid(LimitCause::MEMORY));
-  Reporter earlier;
-  earlier.addError(kj::str("first evaluation error"));
-  KJ_EXPECT_THROW_MESSAGE("first evaluation error", earlier.requireValid(LimitCause::MEMORY));
-}
-
 // A package whose module source cannot fit in the Worker's whole memory limit fails its trial load
 // with a named load error.
 KJ_TEST("a module source larger than the Worker's memory limit fails the trial load by name") {
