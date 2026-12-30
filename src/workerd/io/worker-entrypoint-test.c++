@@ -814,34 +814,98 @@ class LocalWebSocketRequest {
   kj::Promise<void> request = nullptr;
 };
 
+constexpr kj::StringPtr FRAME_SOCKET_SOURCE = R"JS(
+  import { AsyncLocalStorage } from "node:async_hooks";
+  globalThis.events = "";
+  const als = new AsyncLocalStorage();
+  function observe(ws) {
+    ws.addEventListener("error", () => { globalThis.events += "error:" + als.getStore() + ";"; });
+    ws.addEventListener("close", e => { globalThis.events += e.code + ":" + als.getStore() + ";"; });
+  }
+  export default {
+    fetch(request) {
+      const [client, server] = Object.values(new WebSocketPair());
+      als.run("accepted", () => server.accept());
+      observe(server);
+      const fail = data => { throw Object.assign(new Error("listener"), {
+        retryable: data.endsWith("retryable")
+      }); };
+      const test = request.headers.get("X-Test");
+      if (test.startsWith("frames-")) {
+        // Construct the local pair in fetch, while the fixture still allows a deferred pair.
+        // After the HTTP task returns the observer disables the upgrade destination.
+        const [a, b] = Object.values(new WebSocketPair());
+        const first = () => als.run("A", () => a.accept());
+        const second = () => als.run("B", () => b.accept());
+        if (test.startsWith("frames-AB")) { first(); second(); }
+        else { second(); first(); }
+        observe(a);
+        a.addEventListener("message", () => fail(test));
+        b.send("go");
+      }
+      server.addEventListener("message", ({ data }) => fail(data));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+  };
+)JS"_kj;
+
 // This fixture deliberately destroys the entrypoint, response, headers and body at the end of
 // its constructor. All further work must be owned by the endpoint or the fixture's drain tasks.
 class DirectWebSocketRequest {
  public:
   explicit DirectWebSocketRequest(kj::Own<kj::WebSocket> transport, kj::StringPtr scenario)
       : fixture(TestFixture::SetupParams{
-          .featureFlags = [this]() {
+          .featureFlags = [this, scenario]() {
             auto flags = flagsMessage.initRoot<CompatibilityFlags>();
             flags.setEnableRequestSignal(true);
+            flags.setNodeJsAls(scenario.startsWith("frames"));
             flags.setWebSocketAutoReplyToClose(true);
+            flags.setHandleCrossRequestPromiseResolution(scenario == "wake");
             return flags.asReader();
           }(),
-          .mainModuleSource = R"JS(
+          .mainModuleSource = scenario.startsWith("frames") ? FRAME_SOCKET_SOURCE : R"JS(
             globalThis.events = "";
             export default {
-              fetch(request) {
+              fetch(request, env, ctx) {
                 const scenario = request.headers.get("X-Test");
                 const [client, server] = Object.values(new WebSocketPair());
                 server.accept({allowHalfOpen: scenario === "async"});
+                let resume;
                 request.signal.addEventListener("abort", () => { globalThis.events += "abort;"; });
                 server.addEventListener("error", () => { globalThis.events += "error;"; });
                 server.addEventListener("message", event => {
+                  if (scenario === "burst") {
+                    globalThis.events += "start:" + server.bufferedAmount + ";";
+                    if (event.data === "first") {
+                      ctx.waitUntil(new Promise(done => { resume = done; })
+                          .then(() => server.send("resumed")));
+                      server.send("first");
+                      const bytes = new Uint8Array([2, 3, 4]);
+                      server.send(bytes.buffer);
+                      bytes.fill(9);
+                      Promise.resolve().then(() => {
+                        server.send("last");
+                        globalThis.events += "queued:" + server.bufferedAmount + ";";
+                      });
+                    } else {
+                      server.send(event.data);
+                      resume();
+                    }
+                    return;
+                  }
+                  if (event.data === "abort") {
+                    globalThis.events += "message;";
+                    ctx.abort(new Error("listener aborted its context"));
+                    globalThis.events += "continued;";
+                  }
                   if (event.data === "throw" || event.data === "retryable") {
                     const error = new Error("listener failed");
                     if (event.data === "retryable") error.retryable = true;
                     throw error;
                   }
-                  Promise.resolve().then(() => server.send(event.data));
+                  Promise.resolve().then(() => {
+                    server.send(event.data);
+                  });
                 });
                 server.addEventListener("close", event => {
                   globalThis.events += "close:" + event.code + ";";
@@ -851,6 +915,10 @@ class DirectWebSocketRequest {
                 });
                 if (scenario === "welcome" || scenario === "early") server.send("welcome");
                 if (scenario === "early" || scenario === "close") server.close(1000, "done");
+                if (scenario === "wake") {
+                  ctx.waitUntil(new Promise(resolve => { globalThis.wake = resolve; })
+                      .then(value => server.send(value)));
+                }
                 if (scenario === "local") {
                   const [a, b] = Object.values(new WebSocketPair());
                   a.accept();
@@ -913,6 +981,10 @@ class ControlledWebSocket final: public kj::WebSocket {
     return kj::READY_NOW;
   }
   kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
+    if (blockWrite) {
+      ++writes;
+      return writeResult.whenSignaled();
+    }
     return kj::READY_NOW;
   }
   kj::Promise<void> close(uint16_t code, kj::StringPtr reason) override {
@@ -942,6 +1014,9 @@ class ControlledWebSocket final: public kj::WebSocket {
   }
 
   kj::StickyFlag closeResult;
+  kj::StickyFlag writeResult;
+  bool blockWrite = false;
+  uint writes = 0;
 
  private:
   bool& destroyed;
@@ -1452,6 +1527,63 @@ KJ_TEST("ordinary WebSocket survives the HTTP entrypoint and drains pending writ
   }
 }
 
+KJ_TEST("a promise settled by another request can wake an idle ordinary WebSocket") {
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "wake");
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto& wait = test.fixture.getWaitScope();
+  auto reply = peer->receive();
+  KJ_ASSERT(!reply.poll(wait));
+
+  // The HTTP entrypoint is gone and the peer never sends data. The only way to deliver
+  // this frame is to wake the socket's original IoContext and run its promise reactions.
+  auto other = test.fixture.newIncomingRequest();
+  test.fixture.enterContext(*other, [](TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto wake = KJ_ASSERT_NONNULL(js.global().get(js, "wake"_kj).tryCast<jsg::JsFunction>());
+    wake.call(js, js.undefined(), js.str("outside"_kj));
+  });
+  test.fixture.drainAndDestroy(kj::mv(other));
+  KJ_ASSERT(reply.poll(wait));
+  auto message = reply.wait(wait);
+  KJ_EXPECT(message.get<kj::String>() == "outside");
+  peer->close(1000, "done").wait(wait);
+  auto close = peer->receive().wait(wait);
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(test.settle() == kj::none);
+  KJ_EXPECT(getJsEvents(test.fixture) == "close:1000;");
+}
+
+KJ_TEST("an ordinary WebSocket drains and restarts its backlog with work spanning two messages") {
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "burst");
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  auto& wait = test.fixture.getWaitScope();
+  peer->send("first"_kj).wait(wait);
+  test.fixture.pollEventLoop();
+  // The unbuffered pipe blocks the first send. Both later writes must queue in order.
+  KJ_EXPECT(getJsEvents(test.fixture) == "start:0;queued:12;");
+  auto first = peer->receive().wait(wait);
+  KJ_EXPECT(first.get<kj::String>() == "first");
+  auto second = peer->receive().wait(wait);
+  auto& bytes = second.get<kj::Array<kj::byte>>();
+  KJ_EXPECT(bytes.size() == 3 && bytes[0] == 2 && bytes[1] == 3 && bytes[2] == 4);
+  auto last = peer->receive().wait(wait);
+  KJ_EXPECT(last.get<kj::String>() == "last");
+  test.fixture.pollEventLoop();
+
+  peer->send("again"_kj).wait(wait);
+  auto again = peer->receive().wait(wait);
+  KJ_EXPECT(again.get<kj::String>() == "again");
+  auto resumed = peer->receive().wait(wait);
+  KJ_EXPECT(resumed.get<kj::String>() == "resumed");
+  peer->close(1000, "done").wait(wait);
+  auto close = peer->receive().wait(wait);
+  KJ_EXPECT(close.get<kj::WebSocket::Close>().code == 1000);
+  KJ_EXPECT(test.settle() == kj::none);
+  KJ_EXPECT(getJsEvents(test.fixture) == "start:0;queued:12;start:0;close:1000;");
+}
+
 KJ_TEST("ordinary WebSocket queues a welcome message and a Close before the 101") {
   auto pipe = kj::newTwoWayPipe();
   DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "early");
@@ -1478,6 +1610,60 @@ KJ_TEST("canceling an ordinary WebSocket releases a blocked write before request
   auto events = getJsEvents(test.fixture);
   KJ_EXPECT(events.contains("abort;"), events);
   KJ_EXPECT(events.contains("close:1006;"), events);
+}
+
+KJ_TEST("ordinary socket errors and abnormal closes use each end's accept context") {
+  for (auto mode: {"AB"_kj, "BA"_kj, "direct"_kj}) {
+    for (bool retryable: {false, true}) {
+      auto pipe = kj::newTwoWayPipe();
+      auto message = kj::str(mode, retryable ? "-retryable" : "-throw");
+      auto scenario = mode == "direct" ? kj::str("frames") : kj::str("frames-", message);
+      DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), scenario);
+      auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+      if (mode == "direct") peer->send(message).wait(test.fixture.getWaitScope());
+      test.fixture.pollEventLoop();
+      if (mode == "direct") {
+        KJ_EXPECT(test.settle() != kj::none);
+        KJ_EXPECT(test.observer->failureCount == 1);
+      }
+      auto expected = kj::str(retryable ? "1006:" : "error:", mode == "direct" ? "accepted;" : "A;");
+      auto actual = getJsEvents(test.fixture);
+      KJ_EXPECT(actual == expected, message, actual, expected);
+    }
+  }
+}
+
+KJ_TEST("canceling a direct socket reports the disconnect under its accept context") {
+  bool destroyed = false;
+  DirectWebSocketRequest test(kj::heap<ControlledWebSocket>(destroyed), "frames");
+  test.endpoint = nullptr;
+  test.fixture.pollEventLoop();
+  KJ_EXPECT(destroyed);
+  KJ_EXPECT(getJsEvents(test.fixture) == "1006:accepted;");
+}
+
+KJ_TEST("a local write refusal survives a blocked receive and a peer Close") {
+  for (auto type: {kj::Exception::Type::FAILED, kj::Exception::Type::OVERLOADED}) {
+    for (bool closing: {false, true}) {
+      bool destroyed = false;
+      kj::Maybe<kj::WebSocket::Close> close;
+      if (closing) close = kj::WebSocket::Close{1000, kj::str("done")};
+      auto socket = kj::heap<ControlledWebSocket>(destroyed, kj::mv(close));
+      auto& control = *socket;
+      control.blockWrite = true;
+      DirectWebSocketRequest test(kj::mv(socket), "welcome");
+      KJ_ASSERT(!destroyed && control.writes == 1);
+      auto reason = type == kj::Exception::Type::FAILED ? "oversized message"_kj : "credit refused"_kj;
+      control.writeResult.reject(
+          kj::Exception(type, __FILE__, __LINE__, kj::str("worker_do_not_log; ", reason)));
+      auto failure = test.settle();
+      auto& error = KJ_ASSERT_NONNULL(failure);
+      KJ_EXPECT(error.getType() == type && error.getDescription().contains(reason), error);
+      KJ_EXPECT(test.observer->failureCount == 1 && destroyed);
+      auto events = getJsEvents(test.fixture);
+      KJ_EXPECT(events == (closing ? "close:1000;error;" : "error;"), events);
+    }
+  }
 }
 
 KJ_TEST("ordinary WebSocket listener failures retain their origin after the 101") {
@@ -1944,6 +2130,35 @@ kj::Exception cpuLimitException() {
   auto exception = KJ_EXCEPTION(OVERLOADED, "worker_do_not_log; script exceeded its CPU limit");
   exception.setDetail(CPU_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
   return exception;
+}
+
+KJ_TEST("ordinary socket abort reaches both an idle receive and a blocked close") {
+  for (bool closing: {false, true}) {
+    bool destroyed = false;
+    kj::Maybe<kj::WebSocket::Close> close;
+    if (closing) close = kj::WebSocket::Close{1000, kj::str("done")};
+    DirectWebSocketRequest test(
+        kj::heap<ControlledWebSocket>(destroyed, kj::mv(close)), "listen");
+    KJ_ASSERT_NONNULL(test.observer->coupledContext).abort(cpuLimitException());
+    KJ_EXPECT(!destroyed);
+    auto failure = test.settle();
+    KJ_EXPECT(destroyed);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDetail(CPU_LIMIT_DETAIL_ID) != kj::none);
+    KJ_EXPECT(test.observer->failureCount == 1);
+    KJ_EXPECT(KJ_ASSERT_NONNULL(test.observer->outcome) == EventOutcome::EXCEEDED_CPU);
+    KJ_EXPECT(getJsEvents(test.fixture) == (closing ? "close:1000;" : ""));
+  }
+}
+
+KJ_TEST("ctx.abort in an ordinary socket listener stops the current turn") {
+  auto pipe = kj::newTwoWayPipe();
+  DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), "listen");
+  auto peer = kj::newWebSocket(kj::mv(pipe.ends[1]), kj::none);
+  peer->send("abort"_kj).wait(test.fixture.getWaitScope());
+  auto failure = test.settle();
+  KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDescription().contains("listener aborted its context"));
+  KJ_EXPECT(test.observer->failureCount == 1);
+  KJ_EXPECT(getJsEvents(test.fixture) == "message;");
 }
 
 KJ_TEST("an ordinary WebSocket close reply failure does not override a concurrent abort") {

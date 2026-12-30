@@ -8,6 +8,7 @@
 
 #include <workerd/io/io-gate.h>
 #include <workerd/io/observer.h>
+#include <workerd/jsg/async-context.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/util/checked-queue.h>
 #include <workerd/util/strong-bool.h>
@@ -791,6 +792,11 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     // is safe only because it is declared after `ws`, and so is destroyed first.
     kj::Promise<void> whenAbortedTask = nullptr;
 
+    // The first accept can run before its peer binds a pipe or returns an upgrade.
+    // Transfer this frame to the local read loop or to the direct terminal task on bind.
+    kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> acceptFrame;
+    // A send can fail while JS is running, with no receive or Close waiter to cancel.
+    kj::Own<kj::Exception> writeFailure;
     // Only allocated if the read loop reaches a Close before the reply has been written.
     kj::Own<kj::PromiseFulfiller<void>> closeWritten;
     bool direct = false;

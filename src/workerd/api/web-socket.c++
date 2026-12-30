@@ -1072,7 +1072,8 @@ void LegacyWebSocketAdapter::internalAccept(
           auto& unbound = KJ_ASSERT_NONNULL(
               adapter.farNative->state.tryGet<AwaitingAcceptanceOrCoupling>());
           KJ_ASSERT(unbound.ws.get() == nullptr && context.getActor() == kj::none);
-          native.state.init<Accepted>(kj::Own<kj::WebSocket>(), native, context);
+          auto& accepted = native.state.init<Accepted>(kj::Own<kj::WebSocket>(), native, context);
+          accepted.acceptFrame = jsg::AsyncContextFrame::currentRef(js);
           // A local peer might be collected before it is ever used. Keep the accepted shell
           // alive as the regular read loop does. Dropping the unbound peer breaks this promise
           // and delivers the same disconnect as an abandoned pipe.
@@ -1128,6 +1129,9 @@ void LegacyWebSocketAdapter::bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> 
   auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
   accepted.ws.bind(kj::mv(socket));
   accepted.whenAbortedTask = accepted.createAbortTask(native, IoContext::current());
+  // awaitIoLegacy captures its caller. The second accept may run under a different frame.
+  auto frame = kj::mv(accepted.acceptFrame);
+  jsg::AsyncContextFrame::Scope scope(js, frame);
   startReadLoop(js, kj::none);
   if (outgoingMessages->size() != 0) ensurePumping(js);
 }
@@ -1278,8 +1282,9 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     Native& native,
     size_t maxMessageSize,
     jsg::Ref<WebSocket> owner) {
-  // The entrypoint owns this task alongside the IncomingRequest, and the task pins the JS
-  // WebSocket. Cancel the transport (including any outstanding sends) before request drain.
+  // Only the endpoint owns the accept frame after binding. A retained JS shell must not
+  // keep it alive after delivery of the terminal event.
+  auto frame = kj::mv(KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>()).acceptFrame);
   KJ_DEFER({
     KJ_IF_SOME(active, native.state.tryGet<Accepted>()) {
       native.outgoingAborted = true;
@@ -1289,18 +1294,46 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
         // A caller can cancel the task before receive() reports a peer disconnect. The old
         // pipe's read loop ran in waitUntil and delivered the 1006 in that case. Only move
         // the shell to drain, never the transport or a pending send.
-        context.addWaitUntil(context.run([this, owner = kj::mv(owner)](Worker::Lock& lock) {
+        context.addWaitUntil(context.run([this, owner = kj::mv(owner), frame = kj::mv(frame)](
+                                             Worker::Lock& lock) mutable {
+          jsg::AsyncContextFrame::Scope scope(lock, frame);
           reportReadFailure(lock, KJ_EXCEPTION(DISCONNECTED, "WebSocket request canceled"));
         }), IoContext::ActorTask::LOCAL_SOCKET_TRANSPORT);
       }
     }
   });
 
-  auto failure = co_await readLoop(kj::none, maxMessageSize);
+  auto failure = co_await readLoop(kj::none, maxMessageSize)
+                     .exclusiveJoin(context.onAbort().then([]() -> kj::Maybe<kj::Exception> {
+    KJ_UNREACHABLE;
+  }));
+  if (failure == kj::none) {
+    // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
+    // A write failure in that interval still belongs to this same terminal task.
+    KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
+      if (accepted.writeFailure.get() != nullptr) {
+        failure = kj::mv(*accepted.writeFailure);
+      } else {
+        auto closed = kj::newPromiseAndFulfiller<void>();
+        accepted.closeWritten = kj::mv(closed.fulfiller);
+        auto socket = accepted.ws.addRef();
+        KJ_TRY {
+          co_await closed.promise.exclusiveJoin(socket->whenAborted()).exclusiveJoin(context.onAbort());
+        }
+        KJ_CATCH(error) {
+          failure = kj::mv(error);
+        }
+      }
+    }
+  }
+  KJ_IF_SOME(reason, context.getAbortReason()) {
+    kj::throwFatalException(kj::mv(reason));
+  }
   KJ_IF_SOME(error, failure) {
-    co_await context.run([this, copy = error.clone()](Worker::Lock& lock) mutable {
+    co_await context.run([this, &frame, copy = error.clone()](Worker::Lock& lock) mutable {
+      jsg::AsyncContextFrame::Scope scope(lock, frame);
       reportReadFailure(lock, kj::mv(copy));
-    });
+    }).exclusiveJoin(context.onAbort());
     // A retryable JS exception is represented as DISCONNECTED. Do not let the entrypoint
     // classify a failed listener as an ordinary client disconnect.
     if (*native.dispatchFailed && error.getType() == kj::Exception::Type::DISCONNECTED) {
@@ -1311,14 +1344,6 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
     kj::throwFatalException(kj::mv(error));
   }
 
-  // A Close may precede our final send, or JS may reply asynchronously with allowHalfOpen.
-  // Only then do we need a separate writer completion signal and abort watcher.
-  KJ_IF_SOME(accepted, native.state.tryGet<Accepted>()) {
-    auto closed = kj::newPromiseAndFulfiller<void>();
-    accepted.closeWritten = kj::mv(closed.fulfiller);
-    auto socket = accepted.ws.addRef();
-    co_await closed.promise.exclusiveJoin(socket->whenAborted());
-  }
   if (!native.closeHandshake.sent || !native.closeHandshake.received) {
     kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "WebSocket close handshake interrupted"));
   }
@@ -1650,11 +1675,13 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
         KJ_IF_SOME(live, native.state.tryGet<Accepted>()) {
           if (live.closeWritten.get() != nullptr) {
             if (live.closeWritten->isWaiting()) live.closeWritten->reject(error.clone());
-          } else {
+          } else if (live.writeFailure.get() == nullptr) {
+            live.writeFailure = kj::heap<kj::Exception>(error.clone());
             live.cancelIo(error);
           }
         }
-        return kj::mv(error);
+        // runDirect reports the original exception once, under the accept frame.
+        return kj::READY_NOW;
       });
     }
 
@@ -1668,9 +1695,11 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
     // TODO(soon): Use a direct strong or weak ref to `this` instead.
     context.awaitIoLegacy(js, kj::mv(promise))
         .then(js,
-            [this, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](jsg::Lock& js) {
+            [this, direct = accepted.direct, thisHandle = jsg::Ref<WebSocket>(kj::addRef(shell))](
+                jsg::Lock& js) {
       auto& native = *farNative;
       if (native.outgoingAborted) {
+        if (direct) return;
         if (awaitingHibernatableRelease()) {
           // We have a hibernatable websocket -- we don't want to dispatch a regular error event.
           tryReleaseNative(js);
@@ -1917,7 +1946,9 @@ void LegacyWebSocketAdapter::tryReleaseNative(jsg::Lock& js) {
   auto& native = *farNative;
   if ((native.closedOutgoing || native.outgoingAborted) && !native.isPumping) {
     // Native WebSocket no longer needed; release.
-    KJ_ASSERT(native.state.is<Accepted>());
+    auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
+    // Keep a failed direct writer's cause until runDirect has taken it, even if Close raced it.
+    if (accepted.direct && native.outgoingAborted) return;
     native.state.init<Released>();
   }
 }
@@ -1955,11 +1986,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
       //
       // Note that we'll throw if the websocket has enabled hibernation.
       auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
-      if (accepted.direct && native.outgoingAborted) {
-        // The write may have failed while we were dispatching the last message, with no
-        // pending receive for the write failure handler to cancel.
-        co_return KJ_EXCEPTION(DISCONNECTED, "WebSocket write failed");
-      }
+      if (accepted.writeFailure.get() != nullptr) co_return kj::mv(*accepted.writeFailure);
       auto message = co_await accepted.receive(maxMessageSize);
 
       auto size = countBytesFromMessage(message);
