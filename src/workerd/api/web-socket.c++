@@ -863,13 +863,15 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
         peerRef->setObserver(kj::mv(observer));
       }
       auto pending = context.registerPendingEvent(Worker::Actor::PendingIoSource::LOCAL_SOCKET_TRANSPORT);
-      accepted.ws.bind(kj::mv(other));
+      auto pendingPump = accepted.ws.bind(kj::mv(other));
       accepted.direct = true;
       awaiting.waitingPeer->fulfill();
       native.state.init<Released>();
       auto terminal = endpoint.runDirect(context, remote, incomingMessageLimit(js), kj::mv(peerRef))
                           .attach(kj::mv(pending));
-      if (endpoint.outgoingMessages->size() != 0) endpoint.ensurePumping(js);
+      KJ_IF_SOME(pump, pendingPump) {
+        pump.resume(js, endpoint);
+      }
       return DeferredProxy<void>{kj::READY_NOW, kj::mv(terminal)};
     }
     // The peer wasn't accepted at the point of return, or the response requires a proxy.
@@ -1127,13 +1129,15 @@ void LegacyWebSocketAdapter::materializePair(jsg::Lock& js) {
 void LegacyWebSocketAdapter::bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> socket) {
   auto& native = *farNative;
   auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
-  accepted.ws.bind(kj::mv(socket));
+  auto pendingPump = accepted.ws.bind(kj::mv(socket));
   accepted.whenAbortedTask = accepted.createAbortTask(native, IoContext::current());
   // awaitIoLegacy captures its caller. The second accept may run under a different frame.
   auto frame = kj::mv(accepted.acceptFrame);
   jsg::AsyncContextFrame::Scope scope(js, frame);
   startReadLoop(js, kj::none);
-  if (outgoingMessages->size() != 0) ensurePumping(js);
+  KJ_IF_SOME(pump, pendingPump) {
+    pump.resume(js, *this);
+  }
 }
 
 LegacyWebSocketAdapter::Accepted::Accepted(
@@ -1662,7 +1666,7 @@ void LegacyWebSocketAdapter::ensurePumping(jsg::Lock& js) {
     auto& accepted = KJ_ASSERT_NONNULL(native.state.tryGet<Accepted>());
     // Preserve the regular FIFO, its output gates and external-memory charges before the
     // second end is bound. Binding the transport restarts the pump.
-    if (accepted.ws.pending()) return;
+    if (accepted.ws.pending()) return accepted.ws.deferPump(js);
     kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion;
     if (accepted.isHibernatable()) {
       auto completion = kj::newPromiseAndFulfiller<void>();
@@ -2295,9 +2299,28 @@ LegacyWebSocketAdapter::Accepted::WrappedWebSocket::WrappedWebSocket(kj::Own<kj:
   if (ws.get() != nullptr) bind(kj::mv(ws));
 }
 
-void LegacyWebSocketAdapter::Accepted::WrappedWebSocket::bind(kj::Own<kj::WebSocket> socket) {
+void LegacyWebSocketAdapter::Accepted::WrappedWebSocket::deferPump(jsg::Lock& js) {
+  KJ_ASSERT(pending());
+  if (!inner.is<PendingPump>()) {
+    inner.init<PendingPump>(PendingPump{jsg::AsyncContextFrame::currentRef(js)});
+  }
+}
+
+kj::Maybe<LegacyWebSocketAdapter::Accepted::PendingPump> LegacyWebSocketAdapter::Accepted::
+    WrappedWebSocket::bind(kj::Own<kj::WebSocket> socket) {
   KJ_ASSERT(pending() && socket.get() != nullptr);
+  kj::Maybe<PendingPump> deferred;
+  KJ_IF_SOME(pump, inner.tryGet<PendingPump>()) {
+    deferred = kj::mv(pump);
+  }
   inner.init<kj::Rc<kj::WebSocket>>(kj::mv(socket));
+  return deferred;
+}
+
+void LegacyWebSocketAdapter::Accepted::PendingPump::resume(
+    jsg::Lock& js, LegacyWebSocketAdapter& endpoint) {
+  jsg::AsyncContextFrame::Scope scope(js, frame);
+  endpoint.ensurePumping(js);
 }
 
 kj::WebSocket* LegacyWebSocketAdapter::Accepted::WrappedWebSocket::operator->() {
@@ -2307,6 +2330,9 @@ kj::WebSocket* LegacyWebSocketAdapter::Accepted::WrappedWebSocket::operator->() 
     }
     KJ_CASE_ONEOF(hibernatable, Hibernatable) {
       return hibernatable.ws.get();
+    }
+    KJ_CASE_ONEOF(_, PendingPump) {
+      KJ_UNREACHABLE;
     }
   }
   KJ_UNREACHABLE;
@@ -2319,6 +2345,9 @@ kj::Rc<kj::WebSocket> LegacyWebSocketAdapter::Accepted::WrappedWebSocket::addRef
     }
     KJ_CASE_ONEOF(hibernatable, Hibernatable) {
       return hibernatable.ws.addRef();
+    }
+    KJ_CASE_ONEOF(_, PendingPump) {
+      KJ_UNREACHABLE;
     }
   }
   KJ_UNREACHABLE;

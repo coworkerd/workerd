@@ -831,6 +831,23 @@ constexpr kj::StringPtr FRAME_SOCKET_SOURCE = R"JS(
         retryable: data.endsWith("retryable")
       }); };
       const test = request.headers.get("X-Test");
+      if (test === "framesUnbound") {
+        // Keep both shells reachable but never accept the peer or return it.
+        const [a, b] = Object.values(new WebSocketPair());
+        a.accept();
+        als.run("unbound", () => a.send("queued"));
+        globalThis.unbound = [a, b];
+        globalThis.events += "queued;";
+      }
+      if (test.startsWith("framesEarly")) {
+        // No client message starts this pump. Binding happens after fetch returns.
+        const first = () => server.send("first");
+        if (test.endsWith("Plain")) first();
+        else als.run("first-frame", first);
+        if (test.startsWith("framesEarlyTwo")) {
+          als.run("second-frame", () => server.send("second"));
+        }
+      }
       if (test.startsWith("frames-")) {
         // Construct the local pair in fetch, while the fixture still allows a deferred pair.
         // After the HTTP task returns the observer disables the upgrade destination.
@@ -985,8 +1002,7 @@ class ControlledWebSocket final: public kj::WebSocket {
     return kj::READY_NOW;
   }
   kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
-    if (blockWrite) {
-      ++writes;
+    if (blockWrite && ++writes > successfulWrites) {
       return writeResult.whenSignaled();
     }
     return kj::READY_NOW;
@@ -1024,6 +1040,7 @@ class ControlledWebSocket final: public kj::WebSocket {
   kj::StickyFlag writeResult;
   kj::Maybe<kj::Promise<Message>> firstMessage;
   bool blockWrite = false;
+  uint successfulWrites = 0;
   uint writes = 0;
 
  private:
@@ -1682,6 +1699,53 @@ KJ_TEST("a direct socket reports write errors in the pump frame and listener err
   }
 }
 
+KJ_TEST("a deferred WebSocket pump keeps the first send frame, even when empty") {
+  for (auto scenario:
+      {"framesEarly"_kj, "framesEarlyPlain"_kj, "framesEarlyTwo"_kj, "framesEarlyTwoPlain"_kj}) {
+    bool destroyed = false;
+    auto socket = kj::heap<ControlledWebSocket>(destroyed);
+    auto& control = *socket;
+    control.blockWrite = true;
+    control.successfulWrites = scenario.startsWith("framesEarlyTwo") ? 1 : 0;
+    DirectWebSocketRequest test(kj::mv(socket), scenario);
+    KJ_ASSERT(!destroyed && control.writes == control.successfulWrites + 1);
+    control.writeResult.reject(KJ_EXCEPTION(FAILED, "worker_do_not_log; early write refused"));
+    auto failure = test.settle();
+    KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDescription().contains("early write refused"));
+    KJ_EXPECT(destroyed && test.observer->failureCount == 1);
+    auto expected = scenario.endsWith("Plain") ? "error:undefined;"_kj : "error:first-frame;"_kj;
+    auto actual = getJsEvents(test.fixture);
+    KJ_EXPECT(actual == expected, scenario, actual, expected);
+  }
+}
+
+KJ_TEST("a deferred WebSocket pump gives up its frame on success or cancellation") {
+  for (bool cancel: {false, true}) {
+    bool destroyed = false;
+    auto socket = kj::heap<ControlledWebSocket>(destroyed);
+    auto& control = *socket;
+    control.blockWrite = true;
+    control.successfulWrites = cancel ? 0 : 1;
+    auto incoming = kj::newPromiseAndFulfiller<kj::WebSocket::Message>();
+    control.firstMessage = kj::mv(incoming.promise);
+    DirectWebSocketRequest test(kj::mv(socket), "framesEarly");
+    KJ_ASSERT(!destroyed && control.writes == 1);
+    if (cancel) {
+      test.endpoint = nullptr;
+      test.fixture.pollEventLoop();
+      KJ_EXPECT(destroyed && getJsEvents(test.fixture) == "1006:accepted;");
+    } else {
+      incoming.fulfiller->fulfill(kj::WebSocket::Message(kj::str("write-scoped")));
+      KJ_ASSERT(!test.endpoint.poll(test.fixture.getWaitScope()));
+      KJ_ASSERT(!destroyed && control.writes == 2);
+      control.writeResult.reject(KJ_EXCEPTION(FAILED, "worker_do_not_log; later write refused"));
+      auto failure = test.settle();
+      KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDescription().contains("later write refused"));
+      KJ_EXPECT(destroyed && getJsEvents(test.fixture) == "error:send-frame;");
+    }
+  }
+}
+
 KJ_TEST("a local write refusal survives a blocked receive and a peer Close") {
   for (auto type: {kj::Exception::Type::FAILED, kj::Exception::Type::OVERLOADED}) {
     for (bool closing: {false, true}) {
@@ -2170,6 +2234,19 @@ kj::Exception cpuLimitException() {
   auto exception = KJ_EXCEPTION(OVERLOADED, "worker_do_not_log; script exceeded its CPU limit");
   exception.setDetail(CPU_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
   return exception;
+}
+
+KJ_TEST("a send on an unbound pair cannot keep the aborted request alive") {
+  bool destroyed = false;
+  DirectWebSocketRequest test(kj::heap<ControlledWebSocket>(destroyed), "framesUnbound");
+  auto& context = KJ_ASSERT_NONNULL(test.observer->coupledContext);
+  auto weak = context.getWeakRef();
+  KJ_ASSERT(getJsEvents(test.fixture) == "queued;" && weak->tryGet() != kj::none);
+  context.abort(cpuLimitException());
+  auto failure = test.settle();
+  KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDetail(CPU_LIMIT_DETAIL_ID) != kj::none);
+  KJ_EXPECT(destroyed && test.observer->failureCount == 1);
+  KJ_EXPECT(weak->tryGet() == kj::none);
 }
 
 KJ_TEST("ordinary socket abort reaches both an idle receive and a blocked close") {

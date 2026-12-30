@@ -736,6 +736,13 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
 
     ~Accepted() noexcept(false);
 
+    // Exists only between the first queued write and transport binding. The record itself
+    // distinguishes a write with no async context from a pump that has not started yet.
+    struct PendingPump {
+      kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> frame;
+      void resume(jsg::Lock& js, LegacyWebSocketAdapter& endpoint);
+    };
+
     // A simple wrapper to make it easier to access the underlying kj::WebSocket.
     class WrappedWebSocket {
      public:
@@ -745,7 +752,8 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       bool pending() const {
         return !inner.is<kj::Rc<kj::WebSocket>>() && !inner.is<Hibernatable>();
       }
-      void bind(kj::Own<kj::WebSocket> socket);
+      void deferPump(jsg::Lock& js);
+      kj::Maybe<PendingPump> bind(kj::Own<kj::WebSocket> socket);
 
       // For synchronous use only. Asynchronous operations must go through Accepted::wrapIo(),
       // which gives them their own reference to the socket.
@@ -766,7 +774,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       bool isAwaitingError();
 
      private:
-      kj::OneOf<kj::Rc<kj::WebSocket>, Hibernatable> inner;
+      kj::OneOf<kj::Rc<kj::WebSocket>, Hibernatable, PendingPump> inner;
     };
 
     WrappedWebSocket ws;
