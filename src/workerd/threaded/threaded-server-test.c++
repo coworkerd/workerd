@@ -537,6 +537,165 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(server.resources->memoryReserved.load() == base);
 }
 
+KJ_TEST("a deleted tenant's copy leaves the directory and its owner exits with a call open; a neighbor stays") {
+  constexpr auto goneRoute = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  constexpr auto keptRoute = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(managerWake.get() >= 0);
+  server.managerWake = managerWake.get();
+  server.ready = true;
+  server.ordinaryDescriptorBudget = 2 * (ThreadedServer::ORDINARY_OWNER_DESCRIPTORS + 1);
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = server.resources->admissionMaximum;
+
+  // One owner with one call: the socket's other end stays open, so the owner is never quiet.
+  // Its copy is put where the loader leaves one: in the directory and with the owner.
+  auto start = [&](const char* route, const char* worker) {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    kj::AutoCloseFd child(descriptors[0]), node(descriptors[1]);
+    server.ordinaryRssSampledAt = nowNs();
+    if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
+    char receipt;
+    KJ_SYSCALL(read(node.get(), &receipt, 1));
+    KJ_REQUIRE(receipt == 'A');
+    std::lock_guard lock(server.registryMutex);
+    auto at = server.ordinaryOwners.lower_bound(route);
+    KJ_REQUIRE(at != server.ordinaryOwners.end() && at->first.starts_with(route));
+    auto* owner = at->second.get();
+    auto slot = std::make_shared<Slot>();
+    slot->workerId = worker;
+    slot->complete = true;
+    owner->resident = slot;
+    owner->loaded = true;
+    KJ_REQUIRE(server.registry.emplace(owner->key, std::move(slot)).second);
+    return std::pair(owner, kj::mv(node));
+  };
+  auto exits = [](ThreadedServer::OrdinaryOwner* owner, unsigned ms) {
+    for (unsigned waited = 0; waited < ms && !owner->exited.load(); waited += 10) usleep(10000);
+    return owner->exited.load();
+  };
+  auto [acme, acmeNode] = start(goneRoute, "acme/site");
+  auto [frost, frostNode] = start(keptRoute, "frost/site");
+  KJ_REQUIRE(server.liveThreads.load() == 2);
+
+  // A tenant this process holds nothing of changes nothing.
+  server.tenantGone("acm");
+  KJ_EXPECT(!exits(acme, 300) && !frost->exited.load());
+
+  server.tenantGone("acme");
+  {
+    std::lock_guard lock(server.registryMutex);
+    KJ_EXPECT(server.registry.size() == 1 && server.registry.begin()->second->workerId == "frost/site");
+    KJ_EXPECT(server.retiredSlots.size() == 1);
+    // A late call of the tenant gets no new copy; other tenants do.
+    KJ_EXPECT(server.tenantIsGoneLocked("acme/site") && server.tenantIsGoneLocked("acme/other"));
+    KJ_EXPECT(!server.tenantIsGoneLocked("frost/site") && !server.tenantIsGoneLocked("acme") &&
+        !server.tenantIsGoneLocked("acmes/site"));
+  }
+  KJ_REQUIRE(exits(acme, 5000), "the deleted tenant's owner should exit although its call is open");
+  // Its call ended with it: the node's end of the socket reads the end.
+  pollfd ended{acmeNode.get(), POLLIN, 0};
+  KJ_REQUIRE(poll(&ended, 1, 5000) == 1);
+  char byte;
+  KJ_EXPECT(read(acmeNode.get(), &byte, 1) == 0);
+  // The neighbor's owner runs on and its call is open.
+  pollfd neighbor{frostNode.get(), POLLIN, 0};
+  KJ_EXPECT(poll(&neighbor, 1, 300) == 0 && !frost->exited.load());
+  server.reapOrdinaryOwners();
+  server.reapRetired();
+  KJ_EXPECT(server.liveThreads.load() == 1 && server.ordinaryOwners.size() == 1);
+  {
+    std::lock_guard lock(server.registryMutex);
+    KJ_EXPECT(server.retiredSlots.empty() && server.registry.size() == 1);
+  }
+
+  // The neighbor leaves the ordinary way, once its call has ended.
+  frostNode = nullptr;
+  bool fenced = false;
+  for (unsigned waited = 0; waited < 5000 && !fenced; waited += 10) {
+    fenced = server.retireIdleOrdinaryOwners();
+    if (!fenced) usleep(10000);
+  }
+  KJ_REQUIRE(fenced && exits(frost, 5000), "the neighbor's owner should exit when it is quiet");
+  server.reapOrdinaryOwners();
+  {
+    std::lock_guard lock(server.registryMutex);
+    server.registry.clear();
+  }
+  KJ_EXPECT(server.liveThreads.load() == 0 && server.ordinaryOwners.empty());
+}
+
+KJ_TEST("a deleted tenant's copy owner leaves at the handoff limit while a node's session stays connected") {
+  constexpr auto route = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  KJ_REQUIRE(managerWake.get() >= 0);
+  server.managerWake = managerWake.get();
+  server.ready = true;
+  server.ordinaryDescriptorBudget = ThreadedServer::ORDINARY_OWNER_DESCRIPTORS + 2;
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = server.resources->admissionMaximum;
+  auto socket = [] {
+    int descriptors[2];
+    KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+    return std::pair(kj::AutoCloseFd(descriptors[0]), kj::AutoCloseFd(descriptors[1]));
+  };
+  auto [child, node] = socket();
+  if (auto* failure = server.routeOrdinary(child, route)) KJ_FAIL_REQUIRE(failure);
+  char receipt;
+  KJ_SYSCALL(read(node.get(), &receipt, 1));
+  KJ_REQUIRE(receipt == 'A');
+  auto& owner = *server.ordinaryOwners.begin()->second;
+  {
+    std::lock_guard lock(server.registryMutex);
+    auto slot = std::make_shared<Slot>();
+    slot->workerId = "acme/site";
+    slot->complete = true;
+    owner.resident = slot;
+    owner.loaded = true;
+    KJ_REQUIRE(server.registry.emplace(owner.key, std::move(slot)).second);
+  }
+
+  // A node's registered session on that owner, with no call open on it.
+  capnp::MallocMessageBuilder registration;
+  auto offer = registration.initRoot<threaded::rpc::NativeExecutionRegistration>();
+  offer.setProcessIdentity("p0:1");
+  offer.setProtocol(threaded::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
+  offer.setOrdinaryRoute(route);
+  const ExecutionEndpoint requested{0, "fixture-epoch", 1, 0, 0, 0};
+  requested.write(offer.initEndpoint());
+  auto [nativeChild, nativeNode] = socket();
+  auto request = capnp::JsonCodec().encode(offer.asReader());
+  server.ordinaryRssSampledAt = nowNs();
+  KJ_REQUIRE(!server.registerExecutionSocket(nativeChild, request.asArray()));
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto stream = io.lowLevelProvider->wrapSocketFd(kj::mv(nativeNode));
+  kj::byte accepted;
+  timer.timeoutAfter(5 * kj::SECONDS, stream->read(kj::arrayPtr(&accepted, 1))).wait(io.waitScope);
+  KJ_REQUIRE(accepted == 'A');
+  timer.timeoutAfter(5 * kj::SECONDS, capnp::readMessage(*stream)).wait(io.waitScope);
+
+  // The node closes nothing and asks nothing. The owner does not wait for it
+  // beyond the limit, and the session ends with the owner: the node's end
+  // reads the end of the stream.
+  const auto told = nowNs();
+  server.tenantGone("acme");
+  kj::byte rest;
+  KJ_EXPECT(timer.timeoutAfter(5 * kj::SECONDS, stream->tryRead(&rest, 1, 1)).wait(io.waitScope) == 0);
+  const auto took = (nowNs() - told) / 1000000;
+  for (unsigned waited = 0; waited < 5000 && !owner.exited.load(); waited += 10) usleep(10000);
+  KJ_REQUIRE(owner.exited.load(), "the deleted tenant's owner should exit while a session is connected");
+  KJ_EXPECT(took >= 500 && took < 4000, took);
+  server.reapOrdinaryOwners();
+  server.reapRetired();
+  KJ_EXPECT(server.liveThreads.load() == 0 && server.ordinaryOwners.empty());
+  std::lock_guard lock(server.registryMutex);
+  KJ_EXPECT(server.registry.empty() && server.retiredSlots.empty());
+}
+
 KJ_TEST("a native reuse hint waits for the registering node to publish its session") {
   struct DrainObserver final: threaded::rpc::NativeExecutionDrainObserver::Server {
     kj::Promise<void> draining(DrainingContext) override { return kj::READY_NOW; }
@@ -1254,14 +1413,16 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
     const uint64_t length = payload.asBytes().size();
     if (fragmented) {
       KJ_REQUIRE(write(node.get(), &length, 3) == 3);
-      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); },
+          [](kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected tenant command"); }));
       KJ_REQUIRE(!first->load());
       KJ_REQUIRE(write(node.get(), reinterpret_cast<const char*>(&length) + 3, 5) == 5);
     } else {
       KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
     }
     KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
-    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); },
+          [](kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected tenant command"); }));
   };
 
   attempt.getEndpoint().setSessionIncarnation(99);
@@ -1274,6 +1435,50 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
   KJ_EXPECT(first->load() && !sibling->load());
   cancellations.forget(10, first);
   KJ_EXPECT(!cancellations.cancel(command.asReader()));
+}
+
+KJ_TEST("parent control names a deleted tenant beside drains and keeps the next command whole") {
+  NativeSqlCancellations cancellations;
+  NativeExecutionControls control;
+  int descriptors[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+  kj::AutoCloseFd node(descriptors[0]), parent(descriptors[1]);
+  unsigned drains = 0;
+  std::vector<std::string> gone;
+  auto receive = [&] {
+    return control.receive(parent.get(), cancellations, [&] { ++drains; },
+        [&](kj::StringPtr tenant) { gone.emplace_back(tenant.cStr()); });
+  };
+  const uint64_t kind = threaded::rpc::NATIVE_TENANT_GONE_CONTROL;
+  const uint64_t drain = threaded::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
+  auto sendTenant = [&](kj::StringPtr tenant, bool fragmented) {
+    capnp::MallocMessageBuilder message;
+    message.initRoot<threaded::rpc::NativeTenantGone>().setTenant(tenant);
+    auto payload = capnp::messageToFlatArray(message);
+    const uint64_t length = payload.asBytes().size();
+    KJ_REQUIRE(write(node.get(), &kind, sizeof(kind)) == sizeof(kind));
+    if (fragmented) {
+      // The prefix alone names nobody yet.
+      KJ_REQUIRE(receive());
+      KJ_REQUIRE(gone.empty());
+    }
+    KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
+    KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
+  };
+  sendTenant("acme", true);
+  KJ_REQUIRE(receive());
+  KJ_EXPECT(gone.size() == 1 && gone[0] == "acme" && drains == 0);
+
+  KJ_REQUIRE(write(node.get(), &drain, sizeof(drain)) == sizeof(drain));
+  sendTenant("frost", false);
+  KJ_REQUIRE(receive());
+  KJ_EXPECT(gone.size() == 2 && gone[1] == "frost" && drains == 1);
+
+  // A drain where the message's length belongs ends the channel.
+  KJ_REQUIRE(write(node.get(), &kind, sizeof(kind)) == sizeof(kind));
+  KJ_REQUIRE(write(node.get(), &drain, sizeof(drain)) == sizeof(drain));
+  KJ_EXPECT(!receive());
+  KJ_EXPECT(gone.size() == 2 && drains == 1);
 }
 
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
