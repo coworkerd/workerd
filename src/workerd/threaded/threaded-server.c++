@@ -2772,7 +2772,8 @@ private:
 
 class NativeExecutionControls {
 public:
-  bool receive(int parent, NativeSqlCancellations& sql, kj::FunctionParam<void()> startDrain) {
+  bool receive(int parent, NativeSqlCancellations& sql, kj::FunctionParam<void()> startDrain,
+      kj::FunctionParam<void(kj::StringPtr)> tenantGone) {
     // Limit each turn while preserving partial reads. The parent socket is
     // level-triggered, so complete commands still queued get another turn.
     for (unsigned commands = 0; commands < 8;) {
@@ -2788,12 +2789,17 @@ public:
       if (used != size) continue;
       used = 0;
       if (readingLength) {
-        if (lengthBuffer == threaded::rpc::NATIVE_EXECUTION_DRAIN_CONTROL) {
+        if (lengthBuffer == threaded::rpc::NATIVE_TENANT_GONE_CONTROL && !tenantNext) {
+          tenantNext = true;
+          continue;
+        }
+        if (lengthBuffer == threaded::rpc::NATIVE_EXECUTION_DRAIN_CONTROL && !tenantNext) {
           startDrain();
           ++commands;
           continue;
         }
-        if (lengthBuffer > sizeof(payload) || lengthBuffer % sizeof(capnp::word) != 0) return false;
+        if (lengthBuffer == 0 || lengthBuffer > sizeof(payload) || lengthBuffer % sizeof(capnp::word) != 0)
+          return false;
         length = lengthBuffer;
       } else {
         auto error = kj::runCatchingExceptions([&] {
@@ -2801,9 +2807,11 @@ public:
           bounds.traversalLimitInWords = payload.size();
           bounds.nestingLimit = 8;
           capnp::FlatArrayMessageReader message(kj::arrayPtr(payload.data(), length / sizeof(capnp::word)), bounds);
-          sql.cancel(message.getRoot<threaded::rpc::NativeSqlCancel>());
+          if (tenantNext) tenantGone(message.getRoot<threaded::rpc::NativeTenantGone>().getTenant());
+          else sql.cancel(message.getRoot<threaded::rpc::NativeSqlCancel>());
         });
         if (error != kj::none) return false;
+        tenantNext = false;
         length = 0;
         ++commands;
       }
@@ -2815,6 +2823,8 @@ private:
   uint64_t lengthBuffer = 0;
   size_t length = 0;
   size_t used = 0;
+  // The prefix of one was read: the next message names a deleted tenant.
+  bool tenantNext = false;
   std::array<capnp::word, 64> payload;
 };
 
@@ -2898,6 +2908,8 @@ struct ExecutionPeer {
   }
 
   ExecutionEndpoint endpoint;
+  // Ends every call of this session as a disconnect of its socket does.
+  std::function<void()> endCalls;
   // Pending publications are visible to Open before either socket can
   // deliver a hint. Completing an older write cannot restore a claimed binding.
   std::map<uint64_t, uint32_t> databaseHints;
@@ -3889,6 +3901,10 @@ struct ThreadedServer {
   std::mutex registryMutex;
   std::map<std::string, std::shared_ptr<Slot>> registry;
   std::vector<std::shared_ptr<Slot>> retiredSlots;
+  // Deleted tenants as "<tenant>/" with the time the node reported them
+  // (registryMutex). A late call of one gets no new copy for this long.
+  std::map<std::string, uint64_t, std::less<>> goneTenants;
+  static constexpr uint64_t GONE_TENANT_NS = 60000000000;
   const uint maxDurableHomes;
   static constexpr int STOPPED = -5;
   std::shared_ptr<ResourceBudget> resources;
@@ -3967,6 +3983,8 @@ struct ThreadedServer {
     uint64_t idleSince = nowNs();
     bool detaching = false;
     bool shrinking = false;
+    // A tenant was deleted: this owner looks whether it was its own (tenantGone).
+    bool checkGone = false;
 
     // Read with the directory and mailbox locks held.
     bool accepting() const {
@@ -6190,6 +6208,65 @@ struct ThreadedServer {
     }
   }
 
+  // The node deleted a tenant (NativeTenantGone on the parent socket), and
+  // nothing of it stays in this process. Its copies leave the directory at
+  // once and are freed as a copy over its memory limit is: when the last
+  // call has left. The owner of each takes no new call and ends the ones it
+  // runs (runOrdinaryOwner, checkGone). A call that was admitted before the deletion
+  // and arrives after it gets no new copy (tenantIsGoneLocked). Other
+  // tenants' copies are not looked at. This never throws: an error here
+  // would be taken for a broken control channel.
+  void tenantGone(kj::StringPtr tenant) noexcept {
+    if (durableAdmission || tenant.size() == 0) return;
+    try {
+      const auto prefix = std::string(tenant.cStr()) + '/';
+      const auto now = nowNs();
+      std::unique_lock lock(registryMutex);
+      std::erase_if(goneTenants, [&](const auto& entry) {
+        return now - std::min(now, entry.second) >= GONE_TENANT_NS;
+      });
+      goneTenants[prefix] = now;
+      for (auto at = registry.begin(); at != registry.end();) {
+        if (!at->second->workerId.starts_with(prefix)) {
+          ++at;
+          continue;
+        }
+        retiredSlots.push_back(std::move(at->second));
+        at = registry.erase(at);
+        resources->evictions.fetch_add(1);
+      }
+      // Every owner looks once at its own copy, also one whose copy left
+      // the directory earlier. An owner that is still starting reads the
+      // flag in its first turn.
+      for (auto& entry: ordinaryOwners) {
+        auto& owner = *entry.second;
+        std::lock_guard ownerLock(owner.mailboxMutex);
+        owner.checkGone = true;
+        if (!owner.published || owner.notify.get() < 0) continue;
+        char notification = 0;
+        ssize_t sent;
+        do {
+          sent = send(owner.notify.get(), &notification, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (sent < 0 && errno == EINTR);
+      }
+      lock.unlock();
+      wake(managerWake);
+    } catch (...) {
+      // Out of memory in the middle: what was reached is gone, the rest
+      // leaves when it is idle, as before this command existed.
+    }
+  }
+
+  // registryMutex held.
+  bool tenantIsGoneLocked(std::string_view workerId) const {
+    if (goneTenants.empty()) return false;
+    const auto slash = workerId.find('/');
+    if (slash == std::string_view::npos) return false;
+    const auto at = goneTenants.find(workerId.substr(0, slash + 1));
+    const auto now = nowNs();
+    return at != goneTenants.end() && now - std::min(now, at->second) < GONE_TENANT_NS;
+  }
+
   // Fence dormant owners before concluding a reclaim. Only owners that have
   // no invocations to settle are waited for, so a call asking to reclaim
   // never has to finish before the manager can satisfy its request.
@@ -7151,15 +7228,40 @@ struct ThreadedServer {
       });
       kj::Maybe<kj::TimePoint> idleDeadline;
       bool checkRetirement = false;
+      bool checkGone = false;
       {
         std::lock_guard lock(owner.mailboxMutex);
         incoming.swap(owner.incoming);
         executionSockets.swap(owner.executionSockets);
+        checkGone = std::exchange(owner.checkGone, false);
         if (owner.inFlight == 0) {
           auto age = nowNs() - owner.idleSince;
           checkRetirement = owner.detaching || owner.shrinking || age >= ordinaryLingerNs;
           idleDeadline = kj::systemPreciseMonotonicClock().now() + (checkRetirement ? 250 * kj::MILLISECONDS
               : int64_t(ordinaryLingerNs - age) * kj::NANOSECONDS);
+        }
+      }
+      if (checkGone && !state.ownerDraining && owner.resident) {
+        bool gone;
+        {
+          std::lock_guard directory(registryMutex);
+          gone = tenantIsGoneLocked(owner.resident->workerId);
+        }
+        if (gone) {
+          // The copy's tenant was deleted: this owner does not wait to be
+          // quiet. It takes no new call, its sessions' calls end now as
+          // after a disconnect, and the loop leaves at the handoff limit
+          // with whatever they still wait for.
+          {
+            std::lock_guard lock(owner.mailboxMutex);
+            owner.detaching = true;
+          }
+          state.ownerDraining = true;
+          drainBy = timer.now() + ORDINARY_OWNER_HANDOFF_LIMIT;
+          drain.fulfiller->fulfill();
+          for (auto& peer: state.executionPeers) {
+            if (peer.second.endCalls) peer.second.endCalls();
+          }
         }
       }
       if (checkRetirement && !state.ownerDraining && retireOrdinaryIfQuiet(owner)) {
@@ -7922,6 +8024,7 @@ struct ThreadedServer {
       for (;;) {
         std::shared_ptr<Slot> condemned;
         bool full = false;
+        bool gone = false;
         {
           std::lock_guard lock(registryMutex);
           auto at = registry.find(key);
@@ -7934,6 +8037,8 @@ struct ThreadedServer {
           }
           if (at != registry.end())
             slot = at->second;
+          else if (tenantIsGoneLocked(str(descriptor, "workerId")))
+            gone = true;
           else {
             auto reservation = std::make_shared<ResourceReservation>(
                 resources, workerLimit(descriptor, "memoryLimitMiB", "COWORKERD_MEMORY_LIMIT_MIB"));
@@ -7963,6 +8068,7 @@ struct ThreadedServer {
           reapRetired();
           if (full) continue;
         }
+        if (gone) kj::throwRecoverableException(KJ_EXCEPTION(FAILED, "the tenant was deleted"));
         if (!full) break;
         if (!reclaimForOrdinaryClaim()) {
           resources->rejections.fetch_add(1);
@@ -12295,6 +12401,9 @@ kj::Promise<void> ThreadedServer::serveExecutionSocket(
     capnp::ReaderOptions options;
     options.traversalLimitInWords = ORDINARY_RPC_WORDS;
     auto closed = std::make_shared<ExecutionAbort>();
+    at->second.endCalls = [closed] {
+      closed->cancel(KJ_EXCEPTION(DISCONNECTED, "the tenant was deleted"));
+    };
     auto bulk = std::make_shared<coworkerd::native::BulkTransport>(stream->getFd(),
         [this](size_t bytes, bool) -> kj::Own<void> {
       if (durableAdmission) {
@@ -12940,6 +13049,8 @@ void acceptLoop(ThreadedServer &server, int listener, int parent) {
       if (fd == parent) {
         if (!parentControls.receive(parent, server.sqlCancellations, [&server] {
               server.beginExecutionDrain();
+            }, [&server](kj::StringPtr tenant) {
+              server.tenantGone(tenant);
             })) _exit(0);
         continue;
       }

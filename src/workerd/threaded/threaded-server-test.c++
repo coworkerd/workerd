@@ -1038,14 +1038,16 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
     const uint64_t length = payload.asBytes().size();
     if (fragmented) {
       KJ_REQUIRE(write(node.get(), &length, 3) == 3);
-      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+      KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); },
+          [](kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected tenant command"); }));
       KJ_REQUIRE(!first->load());
       KJ_REQUIRE(write(node.get(), reinterpret_cast<const char*>(&length) + 3, 5) == 5);
     } else {
       KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
     }
     KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
-    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); }));
+    KJ_REQUIRE(control.receive(parent.get(), cancellations, [] { KJ_FAIL_REQUIRE("unexpected drain command"); },
+          [](kj::StringPtr) { KJ_FAIL_REQUIRE("unexpected tenant command"); }));
   };
 
   attempt.getEndpoint().setSessionIncarnation(99);
@@ -1058,6 +1060,50 @@ KJ_TEST("parent control interrupts only its matching synchronous SQL transaction
   KJ_EXPECT(first->load() && !sibling->load());
   cancellations.forget(10, first);
   KJ_EXPECT(!cancellations.cancel(command.asReader()));
+}
+
+KJ_TEST("parent control names a deleted tenant beside drains and keeps the next command whole") {
+  NativeSqlCancellations cancellations;
+  NativeExecutionControls control;
+  int descriptors[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors));
+  kj::AutoCloseFd node(descriptors[0]), parent(descriptors[1]);
+  unsigned drains = 0;
+  std::vector<std::string> gone;
+  auto receive = [&] {
+    return control.receive(parent.get(), cancellations, [&] { ++drains; },
+        [&](kj::StringPtr tenant) { gone.emplace_back(tenant.cStr()); });
+  };
+  const uint64_t kind = threaded::rpc::NATIVE_TENANT_GONE_CONTROL;
+  const uint64_t drain = threaded::rpc::NATIVE_EXECUTION_DRAIN_CONTROL;
+  auto sendTenant = [&](kj::StringPtr tenant, bool fragmented) {
+    capnp::MallocMessageBuilder message;
+    message.initRoot<threaded::rpc::NativeTenantGone>().setTenant(tenant);
+    auto payload = capnp::messageToFlatArray(message);
+    const uint64_t length = payload.asBytes().size();
+    KJ_REQUIRE(write(node.get(), &kind, sizeof(kind)) == sizeof(kind));
+    if (fragmented) {
+      // The prefix alone names nobody yet.
+      KJ_REQUIRE(receive());
+      KJ_REQUIRE(gone.empty());
+    }
+    KJ_REQUIRE(write(node.get(), &length, sizeof(length)) == sizeof(length));
+    KJ_REQUIRE(write(node.get(), payload.asBytes().begin(), length) == length);
+  };
+  sendTenant("acme", true);
+  KJ_REQUIRE(receive());
+  KJ_EXPECT(gone.size() == 1 && gone[0] == "acme" && drains == 0);
+
+  KJ_REQUIRE(write(node.get(), &drain, sizeof(drain)) == sizeof(drain));
+  sendTenant("frost", false);
+  KJ_REQUIRE(receive());
+  KJ_EXPECT(gone.size() == 2 && gone[1] == "frost" && drains == 1);
+
+  // A drain where the message's length belongs ends the channel.
+  KJ_REQUIRE(write(node.get(), &kind, sizeof(kind)) == sizeof(kind));
+  KJ_REQUIRE(write(node.get(), &drain, sizeof(drain)) == sizeof(drain));
+  KJ_EXPECT(!receive());
+  KJ_EXPECT(gone.size() == 2 && drains == 1);
 }
 
 KJ_TEST("ordinary reclaim waits for the fenced generations in its original snapshot") {
