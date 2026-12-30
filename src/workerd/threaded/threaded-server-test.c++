@@ -368,51 +368,6 @@ KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample interv
   KJ_EXPECT(!server.ordinaryRssReclaim.load());
 }
 
-KJ_TEST("ordinary admission uses a fresh sample of the other execution processes exactly once") {
-  char path[] = "/tmp/coworkerd-peer-rss-XXXXXX";
-  kj::AutoCloseFd fd(mkstemp(path));
-  KJ_REQUIRE(fd.get() >= 0);
-  KJ_SYSCALL(unlink(path));
-  KJ_SYSCALL(ftruncate(fd.get(), LifecycleChannel::POOL_SIZE));
-  auto* mapped = static_cast<char*>(mmap(nullptr, LifecycleChannel::POOL_SIZE,
-      PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
-  KJ_REQUIRE(mapped != MAP_FAILED);
-  KJ_DEFER(munmap(mapped, LifecycleChannel::POOL_SIZE));
-  *reinterpret_cast<uint32_t*>(mapped + 8) = 0x434c5743;
-  *reinterpret_cast<uint32_t*>(mapped + 12) = LifecycleChannel::CAPACITY;
-  auto* pool = reinterpret_cast<uint64_t*>(mapped + LifecycleChannel::SIZE);
-  pool[0] = 4ull << 30;
-  auto prev = getenv("COWORKERD_LIFECYCLE_FD");
-  std::optional<std::string> saved;
-  if (prev) saved = prev;
-  KJ_DEFER({
-    if (saved) setenv("COWORKERD_LIFECYCLE_FD", saved->c_str(), 1);
-    else unsetenv("COWORKERD_LIFECYCLE_FD");
-  });
-  int childFd;
-  KJ_SYSCALL(childFd = dup(fd.get()));
-  KJ_SYSCALL(setenv("COWORKERD_LIFECYCLE_FD", std::to_string(childFd).c_str(), 1));
-  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
-  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-  server.managerWake = managerWake.get();
-  KJ_EXPECT(server.resources->memoryMaximum == pool[0]);
-  server.ordinaryRssSampledAt = nowNs();
-  server.ordinaryRssBytes = 2ull << 30;
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
-  pool[1] = nowNs();
-  pool[2] = server.resources->admissionMaximum - server.ordinaryRssBytes;
-  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
-  ++pool[2];
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory");
-  KJ_EXPECT(server.ordinaryRssPressure());
-  --server.ordinaryRssBytes;
-  KJ_EXPECT(!server.ordinaryRssPressure());
-  pool[2] = UINT64_MAX;
-  KJ_EXPECT(server.ordinaryRssPressure());
-  pool[1] = nowNs() - ThreadedServer::ORDINARY_RSS_MAX_AGE_NS - 1;
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
-}
-
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
   constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};

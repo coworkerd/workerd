@@ -3397,48 +3397,22 @@ class LifecycleChannel {
  public:
   static constexpr uint32_t CAPACITY = 8 << 20;
   static constexpr size_t SIZE = 64 + 2 * (16 + size_t(CAPACITY));
-  // A newer node can append a pressure sample after the existing buffers.
-  // Older nodes and explicitly capped processes retain the slot limit.
-  static constexpr size_t POOL_SIZE = SIZE + 3 * sizeof(uint64_t);
   LifecycleChannel() {
     auto fd = configuredCount("COWORKERD_LIFECYCLE_FD", 0);
     if (fd == 0) return;
     struct stat facts;
     KJ_REQUIRE(fd > 2 && fstat(fd, &facts) == 0 && facts.st_size >= off_t(SIZE),
         "invalid lifecycle descriptor");
-    if (facts.st_size == off_t(POOL_SIZE)) mapped = POOL_SIZE;
-    auto mapping = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    auto mapping = mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     KJ_REQUIRE(mapping != MAP_FAILED, "cannot map lifecycle channel");
     close(fd);
     base = static_cast<char *>(mapping);
     KJ_REQUIRE(*reinterpret_cast<uint32_t *>(base + 8) == 0x434c5743 &&
             *reinterpret_cast<uint32_t *>(base + 12) == CAPACITY,
         "invalid lifecycle channel header");
-    if (mapped == POOL_SIZE) {
-      pool = reinterpret_cast<const uint64_t*>(base + SIZE);
-      poolBytes = __atomic_load_n(pool, __ATOMIC_ACQUIRE);
-      KJ_REQUIRE(poolBytes > 0, "missing execution pool size");
-    }
   }
   ~LifecycleChannel() {
-    if (base) munmap(base, mapped);
-  }
-  uint64_t memoryMaximum(uint64_t slotBytes) const {
-    return pool ? poolBytes : slotBytes;
-  }
-
-  // The node invalidates the timestamp before replacing this value. Local
-  // RSS is always measured separately so reclamation sees its own progress.
-  std::optional<uint64_t> peerRss(uint64_t now, uint64_t maxAge) const {
-    if (!pool) return 0;
-    for (unsigned i = 0; i < 3; ++i) {
-      const auto at = __atomic_load_n(pool + 1, __ATOMIC_ACQUIRE);
-      const auto peers = __atomic_load_n(pool + 2, __ATOMIC_RELAXED);
-      __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      if (at != __atomic_load_n(pool + 1, __ATOMIC_RELAXED)) continue;
-      if (at && at <= now && now - at <= maxAge) return peers;
-    }
-    return std::nullopt;
+    if (base) munmap(base, SIZE);
   }
   void publish(const std::string &json, uint64_t active, uint64_t background, uint64_t unknown,
       uint64_t observedAt = nowNs()) {
@@ -3468,9 +3442,6 @@ class LifecycleChannel {
   }
 
  private:
-  size_t mapped = SIZE;
-  const uint64_t* pool = nullptr;
-  uint64_t poolBytes = 0;
   char *base = nullptr;
   std::mutex writer;
 };
@@ -4084,11 +4055,10 @@ struct ThreadedServer {
   std::vector<std::shared_ptr<Slot>> retiredSlots;
   const uint maxDurableHomes;
   static constexpr int STOPPED = -5;
+  std::shared_ptr<ResourceBudget> resources;
   LifecycleChannel lifecycle;
   LifecycleRows<ResidentObservation> residentRows;
   LifecycleRows<OwnerObservation> ownerRows;
-  const uint64_t slotMemory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30);
-  std::shared_ptr<ResourceBudget> resources;
   std::shared_ptr<TenantBudget> tenantBudget;
   std::atomic<uint64_t> nextInstance{0};
   struct Thread {
@@ -4344,7 +4314,10 @@ struct ThreadedServer {
                 16384))
             : 0),
         resources(std::make_shared<ResourceBudget>(
-            this->durableStorage ? slotMemory - slotMemory / 8 : lifecycle.memoryMaximum(slotMemory),
+            configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) -
+                (this->durableStorage
+                        ? configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8
+                        : 0),
             configuredCount("COWORKERD_THREADED_RESIDENT_LIMIT", 1840),
             0,
             this->durableStorage ? ResourceBudget::ReclaimMode::NONE
@@ -4515,8 +4488,6 @@ struct ThreadedServer {
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
         ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
         ",\"processRssBytes\":" + std::to_string(residentBytes) +
-        ",\"peerRssBytes\":" +
-        std::to_string(lifecycle.peerRss(nowNs(), ORDINARY_RSS_MAX_AGE_NS).value_or(0)) +
         ",\"claimHeadroomBytes\":" + std::to_string(resources->memoryMaximum - resources->admissionMaximum) +
         ",\"descriptors\":" + std::to_string(descriptors) +
         ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
@@ -6476,15 +6447,9 @@ struct ThreadedServer {
     return ordinaryRssBytes;
   }
 
-  bool exceedsRssLine(uint64_t peers) const {
-    const auto line = resources->admissionMaximum;
-    return peers > line || ordinaryRssBytes > line - peers;
-  }
-
   bool ordinaryRssPressure() {
     std::lock_guard lock(ordinaryRssMutex);
-    auto peers = lifecycle.peerRss(nowNs(), ORDINARY_RSS_MAX_AGE_NS);
-    return peers && exceedsRssLine(*peers);
+    return ordinaryRssBytes > resources->admissionMaximum;
   }
 
   static constexpr uint64_t ORDINARY_GROW_PERMILLE = 700;
@@ -6649,11 +6614,9 @@ struct ThreadedServer {
 
   const char* ordinaryRssRefusal() {
     std::lock_guard lock(ordinaryRssMutex);
-    const auto now = nowNs();
-    const auto peers = lifecycle.peerRss(now, ORDINARY_RSS_MAX_AGE_NS);
-    if (!peers || ordinaryRssBytes == 0 || now - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
+    if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
       return "memory-sample-unavailable";
-    if (exceedsRssLine(*peers)
+    if (ordinaryRssBytes > resources->admissionMaximum
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
         || (ordinaryJoinGateForTest != nullptr &&
             access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0)
