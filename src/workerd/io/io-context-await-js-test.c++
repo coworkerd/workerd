@@ -162,5 +162,88 @@ KJ_TEST("awaitJs() doesn't run the continuation once the KJ promise is destroyed
   fixture.drainAndDestroy(kj::mv(request));
 }
 
+// Use an AsyncContextFrame as the JSG resource in place of Response, so we can also verify
+// that the microtask runs in the same async context as a promise reaction would.
+using Frame = jsg::AsyncContextFrame;
+using FrameRef = jsg::Ref<Frame>;
+
+KJ_TEST("a fulfilled fetch result preserves microtask order, context and immediate KJ ownership") {
+  TestFixture fixture;
+  int order = 0;
+  bool destroyed = false;
+  kj::Maybe<kj::Promise<kj::Own<Tracked>>> sending;
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    js.resolvedPromise().then(js, [&](jsg::Lock& js) {
+      order = order * 10 + 1;
+      js.resolvedPromise().then(js, [&](jsg::Lock&) { order = order * 10 + 4; });
+    });
+    {
+      Frame::StorageScope scope(js, kj::ArrayPtr<Frame::StorageEntry>());
+      auto result = js.resolvedPromise(scope.frame.addRef());
+      auto original = result.whenResolved(js).consumeHandle(js);
+      sending = env.context.awaitFetchResponse(js, kj::mv(result),
+          [&](jsg::Lock& js, FrameRef frame) -> kj::Promise<kj::Own<Tracked>> {
+        order = order * 10 + 2;
+        KJ_EXPECT(&KJ_ASSERT_NONNULL(Frame::current(js)) == frame.get());
+        return kj::heap<Tracked>(destroyed);
+      });
+      KJ_EXPECT(!original->HasHandler());
+    }
+    js.resolvedPromise().then(js, [&](jsg::Lock&) {
+      order = order * 10 + 3;
+      KJ_EXPECT(!destroyed);
+      sending = kj::none;
+      KJ_EXPECT(destroyed);
+    });
+  });
+  KJ_EXPECT(order == 1234);
+}
+
+KJ_TEST("a fetch canceled before its queued send never calls into the HTTP response") {
+  TestFixture fixture;
+  bool ran = false;
+  kj::Maybe<kj::Promise<void>> sending;
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    js.resolvedPromise().then(js, [&](jsg::Lock&) { sending = kj::none; });
+    auto response = Frame::create(js, kj::ArrayPtr<Frame::StorageEntry>());
+    sending = env.context.awaitFetchResponse(js, js.resolvedPromise(kj::mv(response)),
+        [&](jsg::Lock&, FrameRef) { ran = true; });
+  });
+  KJ_EXPECT(sending == kj::none);
+  KJ_EXPECT(!ran);
+}
+
+KJ_TEST("a fulfilled fetch result tunnels a throwing send back to KJ") {
+  TestFixture fixture;
+  auto exception = kj::runCatchingExceptions([&]() {
+    fixture.runInIoContext([&](const TestFixture::Environment& env) {
+      auto& js = env.js;
+      auto response = Frame::create(js, kj::ArrayPtr<Frame::StorageEntry>());
+      return env.context.awaitFetchResponse(js, js.resolvedPromise(kj::mv(response)),
+          [](jsg::Lock&, FrameRef) { JSG_FAIL_REQUIRE(TypeError, "bad response"); });
+    });
+  });
+  auto& e = KJ_ASSERT_NONNULL(exception);
+  KJ_EXPECT(e.getDescription().contains("bad response"), e.getDescription());
+  KJ_EXPECT(jsg::isTunneledException(e.getDescription()), e.getDescription());
+}
+
+KJ_TEST("a pending fetch result still uses promise reactions") {
+  TestFixture fixture;
+  auto value = fixture.runInIoContext([](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto pair = js.newPromiseAndResolver<FrameRef>();
+    auto original = pair.promise.whenResolved(js).consumeHandle(js);
+    auto sending = env.context.awaitFetchResponse(
+        js, kj::mv(pair.promise), [](jsg::Lock&, FrameRef) { return 42; });
+    KJ_EXPECT(original->HasHandler());
+    pair.resolver.resolve(js, Frame::create(js, kj::ArrayPtr<Frame::StorageEntry>()));
+    return sending;
+  });
+  KJ_EXPECT(value == 42);
+}
+
 }  // namespace
 }  // namespace workerd

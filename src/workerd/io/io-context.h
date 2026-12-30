@@ -32,6 +32,7 @@
 #include <kj/function.h>
 #include <kj/mutex.h>
 #include <kj/sticky-flag.h>
+#include <v8-microtask-queue.h>
 
 #include <concepts>
 
@@ -940,6 +941,15 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   template <typename T, typename Func>
   auto awaitJs(jsg::Lock& js, jsg::Promise<T> promise, Func&& func);
 
+  // A fetch handler may return a Response directly. JSG presents that value as an already
+  // fulfilled promise. Schedule the send in its usual microtask slot without creating a pair
+  // of JavaScript handlers and a derived promise just to get back into C++.
+  template <typename T, typename Func>
+  auto awaitFetchResponse(jsg::Lock& js, jsg::Promise<jsg::Ref<T>> promise, Func&& send) {
+    using Result = decltype(send(js, kj::instance<jsg::Ref<T>&&>()));
+    return awaitJsImpl<Result, true>(js, kj::mv(promise), kj::fwd<Func>(send));
+  }
+
  private:
   // Implements both awaitJs() overloads. `func` maps the value `promise` resolves to into a
   // `Result`, which is handed directly to the KJ fulfiller: it's called as `func(js, T&&)`, or
@@ -947,7 +957,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // The plain overload passes a `func` that forwards ordinary values, unwraps IoOwn values, and
   // handles void; the other overload passes the caller's `func`. See AwaitJsFulfiller for when
   // `func` runs.
-  template <typename Result, typename T, typename Func>
+  template <typename Result, bool fetchResponse = false, typename T, typename Func>
   kj::_::ReducePromises<Result> awaitJsImpl(jsg::Lock& js, jsg::Promise<T> promise, Func&& func);
 
   template <typename Result, typename Func>
@@ -2274,13 +2284,69 @@ class IoContext::AwaitJsFulfiller final: public kj::Refcounted {
   }
 };
 
-template <typename Result, typename T, typename Func>
+template <typename Result, bool fetchResponse, typename T, typename Func>
 kj::_::ReducePromises<Result> IoContext::awaitJsImpl(
     jsg::Lock& js, jsg::Promise<T> jsPromise, Func&& func) {
   auto paf = kj::newPromiseAndFulfiller<Result>();
   auto& isolate = Worker::Isolate::from(js);
-  auto fulfiller = kj::rc<AwaitJsFulfiller<Result, kj::Decay<Func>>>(
+  using Fulfiller = AwaitJsFulfiller<Result, kj::Decay<Func>>;
+  auto fulfiller = kj::rc<Fulfiller>(
       isolate.getWeakRef(), kj::mv(paf.fulfiller), kj::fwd<Func>(func), makeAwaitJsResource());
+  auto waitForCompletion = [&]() -> kj::_::ReducePromises<Result> {
+    return paf.promise.exclusiveJoin(onAbort().then([]() -> Result { KJ_UNREACHABLE; }));
+  };
+
+  if constexpr (fetchResponse) {
+    // Preserve the real promise reaction for output gates and observers of promise hooks.
+    // A pending (including thenable) or rejected result also follows the usual path below.
+    if (!hasOutputGate() && !isInspectorEnabled() && tryGetAsyncTracker() == kj::none &&
+        !js.isPreparingSnapshot()) {
+      KJ_IF_SOME(response, jsPromise.tryConsumeResolved(js)) {
+        // V8 owns the job even if termination discards the microtask. As in the ordinary
+        // reactions, only the IoContext owns the callback that borrows the HTTP response.
+        struct SendTask {
+          IoOwn<Fulfiller> target;
+          T response;
+
+          void visitForGc(jsg::GcVisitor& visitor) {
+            visitor.visit(response);
+          }
+
+          static void run(v8::Local<v8::Data> data) {
+            auto* v8Isolate = v8::Isolate::GetCurrent();
+            // fulfill() tunnels application errors to KJ. A native V8 microtask can only
+            // propagate termination, even if the embedder itself fails during teardown.
+            // NOLINTNEXTLINE(custom-raw-v8-trycatch): termination must reach the checkpoint.
+            v8::TryCatch boundary(v8Isolate);
+            jsg::liftKj<void>(v8Isolate, [&]() {
+              auto task = jsg::unwrapOpaque<SendTask>(v8Isolate, data.As<v8::Value>());
+              KJ_IF_SOME(waiter, task.target.tryGet()) {
+                // V8 restores the continuation data, but a native callback has no realm
+                // of its own or promise hook to notify the async context observer.
+                auto& lock = IoContext::current().getCurrentLock();
+                v8::Context::Scope contextScope(lock.getContext());
+                jsg::AsyncContextFrame::notifyObserver(v8Isolate);
+                KJ_DEFER(jsg::AsyncContextFrame::notifyObserver(v8Isolate, false));
+                waiter.fulfill(static_cast<jsg::Lock&>(lock), kj::mv(task.response));
+              }
+            });
+            if (boundary.HasCaught()) {
+              if (!boundary.CanContinue() || v8Isolate->DeliverRequestedTermination()) {
+                boundary.ReThrow();
+              } else {
+                KJ_LOG(ERROR, "Unexpected exception in native fetch response microtask");
+              }
+            }
+          }
+        };
+        auto context = js.v8Context();
+        auto data =
+            jsg::wrapOpaque(context, SendTask{addObject(kj::mv(fulfiller)), kj::mv(response)});
+        context->GetMicrotaskQueue()->EnqueueMicrotask(js.v8Isolate, &SendTask::run, data);
+        return waitForCompletion();
+      }
+    }
+  }
 
   auto errorHandler = [fulfiller = addObject(fulfiller.addRef())](
                           jsg::Lock& js, jsg::Value jsException) mutable {
@@ -2298,7 +2364,7 @@ kj::_::ReducePromises<Result> IoContext::awaitJsImpl(
     }, kj::mv(errorHandler));
   }
 
-  return paf.promise.exclusiveJoin(onAbort().then([]() -> Result { KJ_UNREACHABLE; }));
+  return waitForCompletion();
 }
 
 template <IoContext::TopUpFlag topUp, typename Func>
