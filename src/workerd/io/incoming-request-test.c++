@@ -194,6 +194,115 @@ KJ_TEST("cloning an incoming request tracer keeps it alive until the clone is dr
   complete.wait(fixture.getWaitScope());
 }
 
+KJ_TEST("a local WebSocket releases its request before reentry and drains once at close") {
+  TestFixture fixture;
+  auto& wait = fixture.getWaitScope();
+  ErrorHandlerImpl errors;
+  kj::TaskSet drain(errors);
+  bool cleaned = false;
+  auto request = fixture.newIncomingRequest();
+  auto weak = request->addWeak();
+  auto& context = request->getContext();
+  auto& observer = request->getMetrics();
+  auto work = kj::newPromiseAndFulfiller<void>();
+  // Like a real timer or subrequest this work has an I/O source. A
+  // bare promise with no pending event is subject to hang detection.
+  context.addWaitUntil(work.promise.attach(context.registerPendingEvent()));
+  context.addTask(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&] {
+    KJ_EXPECT(context.hasCurrentIncomingRequest());
+    cleaned = true;
+  })));
+
+  auto session = request->detachWebSocket();
+  request = nullptr;
+  KJ_EXPECT(weak.tryGet() == kj::none);
+  KJ_EXPECT(!cleaned);
+  KJ_EXPECT(&session->getContext() == &context);
+  KJ_EXPECT(&session->getMetrics() == &observer);
+  context.finishWebSocketHandshake();
+  bool entered = false;
+  {
+    auto event = context.registerPendingEvent();
+    context.run([&](Worker::Lock&, IoContext& active) {
+      KJ_EXPECT(&active == &context);
+      KJ_EXPECT(&active.getMetrics() == &observer);
+      (void)active.now();
+      entered = true;
+    }).wait(wait);
+  }
+  KJ_EXPECT(entered);
+  session->drainSocket(drain, kj::mv(session));
+  KJ_EXPECT(session.get() == nullptr);
+  auto complete = drain.onEmpty();
+  KJ_REQUIRE(!complete.poll(wait));
+  KJ_EXPECT(!cleaned);
+  work.fulfiller->fulfill();
+  complete.wait(wait);
+  KJ_EXPECT(cleaned);
+}
+
+KJ_TEST("detached socket release can notify idle without completing a second request") {
+  TestFixture fixture({.ignoreAllAutogatesEnv = true});
+  auto& wait = fixture.getWaitScope();
+  auto request = fixture.newIncomingRequest();
+  auto& isolate = request->getContext().getWorker().getIsolate();
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // HTTP still active.
+  auto session = request->detachWebSocket();
+  request = nullptr;
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // Upgrade notification pending.
+  fixture.pollEventLoop();
+  // No HTTP requests remain and the upgrade notification has run.
+  auto check = isolate.maybeNotifyV8WhenIdle();
+  KJ_REQUIRE_NONNULL(check).wait(wait);
+  session = nullptr;
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() == kj::none);  // Close notification pending.
+  fixture.pollEventLoop();
+  KJ_EXPECT(isolate.maybeNotifyV8WhenIdle() != kj::none);  // No counter underflow.
+}
+
+KJ_TEST("a socket may begin tracing before or after the request has been released") {
+  TestFixture fixture;
+  auto& wait = fixture.getWaitScope();
+  ErrorHandlerImpl errors;
+  kj::TaskSet drain(errors);
+  for (bool inherited: {false, true}) {
+    constexpr tracing::TraceId trigger(0x1234, 0x5678);
+    auto request = [&]() -> kj::Own<IoContext::IncomingRequest> {
+      if (!inherited) return fixture.newIncomingRequest();
+      auto result = kj::heap<IoContext::IncomingRequest>(fixture.newIoContext(),
+          kj::rc<TestFixture::DummyIoChannelFactory>(fixture.getTimerChannel()),
+          kj::refcounted<RequestObserver>(), kj::none,
+          tracing::InvocationSpanContext(trigger, tracing::TraceId::nullId,
+              tracing::SpanId::nullId, kj::none), kj::none, kj::none);
+      result->delivered();
+      return result;
+    }();
+    kj::Maybe<tracing::InvocationSpanContext> before;
+    if (inherited) before = request->getInvocationSpanContext().clone();
+    auto session = request->detachWebSocket();
+    request = nullptr;
+    auto& trace = session->getInvocationSpanContext();
+    KJ_EXPECT(&trace == &session->getInvocationSpanContext());
+    KJ_IF_SOME(original, before) {
+      KJ_EXPECT(trace.getTraceId() == trigger);
+      KJ_EXPECT(trace.getInvocationId() == original.getInvocationId());
+    }
+    session->drainSocket(drain, kj::mv(session));
+    if (!drain.isEmpty()) drain.onEmpty().wait(wait);
+  }
+}
+
+KJ_TEST("a WebSocket cannot detach actor events or undelivered requests") {
+  TestFixture fixture({.actorId = Worker::Actor::Id(kj::str("socket-detach-test"))});
+  auto context = fixture.newIoContext();
+  auto request = fixture.newUndeliveredIncomingRequest(*context);
+  KJ_EXPECT_THROW(FAILED, request->detachWebSocket());
+  request->delivered();
+  KJ_EXPECT_THROW(FAILED, request->detachWebSocket());
+  KJ_EXPECT(&request->getContext() == context.get());
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
 KJ_TEST("final request cancels context tasks before it stops being current") {
   TestFixture fixture;
   auto request = fixture.newIncomingRequest();

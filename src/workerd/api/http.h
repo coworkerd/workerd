@@ -1327,6 +1327,9 @@ class FetchEvent final: public ExtendableEvent {
   static jsg::Ref<FetchEvent> constructor(kj::String type) = delete;
 
   jsg::Ref<Request> getRequest();
+  // Both module handlers and event listeners must respect Durable Object output locks.
+  static jsg::Promise<jsg::Ref<Response>> applyOutputGate(
+      jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> promise);
   void respondWith(jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> promise);
 
   void passThroughOnException();

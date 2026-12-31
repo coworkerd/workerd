@@ -36,6 +36,10 @@ struct DeferredProxy {
   //    pure I/O. This will require some refactoring, though.
 
   kj::Promise<T> proxyTask;
+
+  // The entrypoint transfers the local socket with its original JS event scope once the
+  // response stops borrowing HTTP request data. The delivery itself can then retire.
+  kj::Maybe<kj::Promise<void>> ordinaryWebSocket = kj::none;
 };
 
 inline DeferredProxy<void> newNoopDeferredProxy() {

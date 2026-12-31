@@ -8,6 +8,7 @@
 
 #include <workerd/io/io-gate.h>
 #include <workerd/io/observer.h>
+#include <workerd/jsg/async-context.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/util/checked-queue.h>
 #include <workerd/util/strong-bool.h>
@@ -446,6 +447,7 @@ class WebSocket: public EventTarget {
   // gate disabled, swapping it after a trace leaves the old adapter's handles traced with nothing
   // visiting them, so don't swap it until the gate is removed.
   jsg::TracedOwn<WebSocketAdapter> impl;
+  friend class LegacyWebSocketAdapter;
   bool peerMustUpgrade = false;
   bool handoffSocketListened = false;
   kj::String stagedNodeUpgrade;
@@ -494,7 +496,9 @@ class WebSocketAdapter {
   // -------------------------------------------------------------------------
 
   virtual void accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> options) = 0;
-  virtual void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) = 0;
+  // Binary data is borrowed only for the call. Snapshot it under the JS
+  // lock before queueing, even if the caller passed a mutable buffer.
+  virtual void send(jsg::Lock& js, kj::OneOf<kj::ArrayPtr<const byte>, kj::String> message) = 0;
   virtual void close(
       jsg::Lock& js, jsg::Optional<int> code, jsg::Optional<jsg::USVString> reason) = 0;
   virtual void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) = 0;
@@ -627,7 +631,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // ---------------------------------------------------------------------------
 
   void accept(jsg::Lock& js, jsg::Optional<WebSocket::AcceptOptions> options) override;
-  void send(jsg::Lock& js, kj::OneOf<kj::Array<byte>, kj::String> message) override;
+  void send(jsg::Lock& js, kj::OneOf<kj::ArrayPtr<const byte>, kj::String> message) override;
   void close(jsg::Lock& js, jsg::Optional<int> code, jsg::Optional<jsg::USVString> reason) override;
   void serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) override;
   kj::Maybe<jsg::JsValue> deserializeAttachment(jsg::Lock& js) override;
@@ -707,7 +711,10 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   };
   struct AwaitingAcceptanceOrCoupling {
     explicit AwaitingAcceptanceOrCoupling(kj::Own<kj::WebSocket> ws): ws(kj::mv(ws)) {}
+    // Ordinary pairs have no transport until the second end is used. If the other end has
+    // already called accept(), this signals its temporary keepalive when we bind the transport.
     kj::Own<kj::WebSocket> ws;
+    kj::Own<kj::PromiseFulfiller<void>> waitingPeer;
   };
   struct Accepted {
     // A `Hibernatable` WebSocket shares a sub-set of behavior that's already implemented for
@@ -731,11 +738,24 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
 
     ~Accepted() noexcept(false);
 
+    // Exists only between the first queued write and transport binding. The record itself
+    // distinguishes a write with no async context from a pump that has not started yet.
+    struct PendingPump {
+      kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> frame;
+      void resume(jsg::Lock& js, LegacyWebSocketAdapter& endpoint);
+    };
+
     // A simple wrapper to make it easier to access the underlying kj::WebSocket.
     class WrappedWebSocket {
      public:
       explicit WrappedWebSocket(Hibernatable ws);
       explicit WrappedWebSocket(kj::Own<kj::WebSocket> ws);
+
+      bool pending() const {
+        return !inner.is<kj::Rc<kj::WebSocket>>() && !inner.is<Hibernatable>();
+      }
+      void deferPump(jsg::Lock& js);
+      kj::Maybe<PendingPump> bind(kj::Own<kj::WebSocket> socket);
 
       // For synchronous use only. Asynchronous operations must go through Accepted::wrapIo(),
       // which gives them their own reference to the socket.
@@ -756,7 +776,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       bool isAwaitingError();
 
      private:
-      kj::OneOf<kj::Rc<kj::WebSocket>, Hibernatable> inner;
+      kj::OneOf<kj::Rc<kj::WebSocket>, Hibernatable, PendingPump> inner;
     };
 
     WrappedWebSocket ws;
@@ -782,6 +802,22 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     // is safe only because it is declared after `ws`, and so is destroyed first.
     kj::Promise<void> whenAbortedTask = nullptr;
 
+    // The first accept can run before its peer binds a pipe or returns an upgrade.
+    // The local read loop takes this on bind. A direct socket keeps it only until teardown.
+    kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> acceptFrame;
+    // A send can fail while JS is running, with no receive or Close waiter to cancel.
+    // The pump owns the frame of the send that started it. Even an empty frame differs from
+    // falling back to the accept frame. Only a failed direct pump leaves this record behind.
+    struct WriteFailure {
+      kj::Exception error;
+      kj::Maybe<jsg::Ref<jsg::AsyncContextFrame>> frame;
+    };
+    kj::Own<WriteFailure> writeFailure;
+    // Only allocated if the read loop reaches a Close before the reply has been written.
+    kj::Own<kj::PromiseFulfiller<void>> closeWritten;
+    bool direct = false;
+    void cancelIo(const kj::Exception& error) { canceler.cancel(error); }
+
     kj::Maybe<kj::Own<ActorObserver>> actorMetrics;
 
     // Set when this WebSocket counts toward its actor's limit on non-hibernatable WebSockets. The
@@ -797,39 +833,6 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   using NativeState =
       kj::OneOf<AwaitingConnection, AwaitingAcceptanceOrCoupling, Accepted, Released>;
   friend kj::StringPtr KJ_STRINGIFY(const NativeState&);
-
-  struct Native {
-    NativeState state;
-
-    // Is there currently a task running to pump outgoing messages?
-    bool isPumping = false;
-
-    // Has a Close message been enqueued for send? (It may still be in outgoingMessages.
-    // Check closedOutgoing && !isPumping to check if it has gone out.)
-    bool closedOutgoing = false;
-
-    // Has a Close message been received, or has a premature disconnection occurred?
-    bool closedIncoming = false;
-
-    // Have we detected that the peer has stopped accepting messages?
-    bool outgoingAborted = false;
-
-    // Payload bytes passed to send() and not yet written. See WebSocket::getBufferedAmount(). As
-    // the standard requires, this never goes down for messages that are dropped rather than
-    // written, such as when the connection fails, so it keeps growing if the application keeps
-    // sending to a dead connection.
-    uint64_t bufferedAmount = 0;
-
-    // Did dispatching a received message into JavaScript fail? See getDispatchFailed().
-    //
-    // TODO(someday): Instead of this flag, reject a promise that couple() joins with its pumps,
-    //   passing the dispatch failure tagged with an exception detail that marks its origin. (The
-    //   type alone cannot, since JSG converts a retryable Error to DISCONNECTED.) The request would
-    //   then fail with the listener's own exception rather than the pipe's DISCONNECTED.
-    kj::Pin<bool> dispatchFailed;
-
-    WebSocket::CloseHandshake closeHandshake;
-  };
 
   struct GatedMessage {
     kj::Maybe<kj::Promise<void>> outputLock;  // must wait for this before actually sending
@@ -854,8 +857,48 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     kj::Maybe<kj::ForkedPromise<void>> maybePumpCompletion;
     workerd::util::Queue<Pending> pendingAutoResponseDeque;
     size_t queuedAutoResponses = 0;
+  };
+
+  struct Native {
+    // Is there currently a task running to pump outgoing messages?
     bool isPumping = false;
-    bool isClosed = false;
+
+    // Has a Close message been enqueued for send? (It may still be queued.
+    // Check closedOutgoing && !isPumping to check if it has gone out.)
+    bool closedOutgoing = false;
+
+    // Has a Close message been received, or has a premature disconnection occurred?
+    bool closedIncoming = false;
+
+    // Have we detected that the peer has stopped accepting messages?
+    bool outgoingAborted = false;
+
+    // Payload bytes passed to send() and not yet written. See WebSocket::getBufferedAmount(). As
+    // the standard requires, this never goes down for messages that are dropped rather than
+    // written, such as when the connection fails, so it keeps growing if the application keeps
+    // sending to a dead connection.
+    uint64_t bufferedAmount = 0;
+
+    // Did dispatching a received message into JavaScript fail? See getDispatchFailed().
+    //
+    // TODO(someday): Instead of this flag, reject a promise that couple() joins with its pumps,
+    //   passing the dispatch failure tagged with an exception detail that marks its origin. (The
+    //   type alone cannot, since JSG converts a retryable Error to DISCONNECTED.) The request would
+    //   then fail with the listener's own exception rather than the pipe's DISCONNECTED.
+    kj::Pin<bool> dispatchFailed;
+
+    WebSocket::CloseHandshake closeHandshake;
+
+    // An uncontended write goes directly to the pump. Only pre-bind messages or messages
+    // waiting behind another write require a backlog. It is dropped when the pump exits.
+    kj::Own<OutgoingMessagesMap> backlog;
+    kj::Maybe<GatedMessage> takeNext();
+
+    // Only a socket accepted for hibernation participates in auto-response ordering.
+    kj::Own<AutoResponse> autoResponse;
+
+    // Destroy Accepted (and cancel its I/O) before the storage borrowed by the pump.
+    NativeState state;
   };
 
   // Maximum allowed size for WebSocket messages
@@ -876,29 +919,22 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       bool closedOutgoingConn);
 
   void dispatchOpen(jsg::Lock& js);
-  void ensurePumping(jsg::Lock& js);
+  void sendOrQueue(jsg::Lock& js, GatedMessage message, size_t payloadBytes = 0);
+  void startPump(jsg::Lock& js, GatedMessage first);
+  void finishPump(jsg::Lock& js, jsg::Promise<void> result, bool direct);
 
   // Defers to readLoop; broken out separately so that both `accept(opts)` and
   // `internalAccept` (the URL-ctor success continuation) can launch the loop with shared
   // setup logic.
   void startReadLoop(jsg::Lock& js, kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs);
 
-  // Returns the number of pending auto-responses that should be sent before the next
-  // outgoing message, advancing the queued counter. Called each time a `GatedMessage` is
-  // inserted into `outgoingMessages` to guarantee ordering between user sends and
-  // auto-pongs.
-  size_t getPendingAutoResponseCount();
-
-  // Drains queued outgoing messages (and any auto-responses) onto the wire. Runs without
-  // an isolate lock on the IoContext's thread. Started via `Accepted::wrapIo()`, which supplies
-  // `ws` and cancels the pump when the active state is torn down. The function is `static`
-  // (taking `outgoingMessages`/`autoResponse`/`observer`/`native` by reference) to make
-  // it explicit that the pump must not touch JSG-owned state without the isolate lock.
+  // Drains the first write, any backlog and hibernatable auto-responses in order. The
+  // Accepted state cancels the pump before Native is destroyed. Outside the isolate lock
+  // it can only touch the request-owned Native and the native observer.
   static kj::Promise<void> pump(IoContext& context,
-      OutgoingMessagesMap& outgoingMessages,
+      GatedMessage first,
       kj::Rc<kj::WebSocket> ws,
       Native& native,
-      AutoResponse& autoResponse,
       kj::Maybe<kj::Own<WebSocketObserver>>& observer,
       kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion);
 
@@ -912,6 +948,14 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   void requireHibernatableMutationAllowed();
 
   void tryReleaseNative(jsg::Lock& js);
+
+  void materializePair(jsg::Lock& js);
+  void bindLocalEnd(jsg::Lock& js, kj::Own<kj::WebSocket> socket);
+  kj::Promise<void> runDirect(IoContext& context,
+      Native& native,
+      size_t maxMessageSize,
+      jsg::Ref<WebSocket> owner);
+  void reportReadFailure(jsg::Lock& js, kj::Exception&& error);
 
   // Returns an adjustment that counts a message queued by send() with a payload of `payloadBytes`
   // as isolate external memory. The queue lives outside the V8 heap, so without this a peer that
@@ -976,16 +1020,6 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
 
   // The isolate's external memory, to which queued outgoing messages are charged.
   kj::Maybe<kj::Arc<const jsg::ExternalMemoryTarget>> outgoingMemory;
-
-  // Queue of messages to be sent. Wrapped in an IoOwn so the pump loop can safely access
-  // the map without locking the isolate.
-  IoOwn<OutgoingMessagesMap> outgoingMessages;
-
-  // Auto-responses can run without a current IoContext, in the HibernationManager's read loop.
-  // The owning IoContext can be destroyed while the HibernationManager still holds this WebSocket
-  // (an actor abort, or a reset that skips hibernation, does it), so code that may run outside it
-  // must use `tryGetWithoutCurrentContext()`.
-  IoOwn<AutoResponse> autoResponseStatus;
 
   kj::Maybe<kj::Own<WebSocketObserver>> observer;
 

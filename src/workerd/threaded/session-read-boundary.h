@@ -60,12 +60,12 @@ class SessionReadBoundary final: public capnp::MessageStream {
 
   kj::Promise<void> writeMessage(kj::ArrayPtr<const int> fds,
       kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>> segments) override {
-    return track(inner.writeMessage(fds, segments));
+    return track([&] { return inner.writeMessage(fds, segments); });
   }
 
   kj::Promise<void> writeMessages(
       kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
-    return track(inner.writeMessages(messages));
+    return track([&] { return inner.writeMessages(messages); });
   }
 
   kj::Maybe<int> getSendBufferSize() override {
@@ -121,12 +121,15 @@ class SessionReadBoundary final: public capnp::MessageStream {
     }
   };
 
-  kj::Promise<void> track(kj::Promise<void> write) {
+  template <typename Start>
+  kj::Promise<void> track(Start&& start) {
     KJ_REQUIRE(!writing, "concurrent session message writes");
     writing = true;
     auto lifetime = kj::heap<WriteLifetime>(*this);
     auto* state = lifetime.get();
-    return write
+    // Publish the write boundary before calling the stream. A synchronous error must
+    // fail held and subsequent reads just like a rejected asynchronous write.
+    return kj::evalNow(kj::fwd<Start>(start))
         .then([this, state]() {
       state->settled = true;
       writing = false;

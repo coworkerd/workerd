@@ -1,0 +1,114 @@
+diff --git a/src/capnp/rpc-twoparty.h b/src/capnp/rpc-twoparty.h
+--- a/src/capnp/rpc-twoparty.h
++++ b/src/capnp/rpc-twoparty.h
+@@ -100,8 +100,13 @@
+   kj::Duration getOutgoingMessageWaitTime();
+   // Get how long the current outgoing message has been waiting to be sent on this connection.
+   // Returns 0 if the queue is empty. This may be useful for backpressure.
+
++  void flushQueuedIfIdle();
++  // Start (but do not wait for) the queued batch now if the stream has no write in flight.
++  // A caller about to run synchronous work can let the kernel service an already-produced
++  // response. Leaves backpressure, failure propagation and shutdown on the normal write chain.
++
+   // implements VatNetwork -----------------------------------------------------
+
+   kj::Maybe<kj::Own<TwoPartyVatNetworkBase::Connection>> connect(
+       rpc::twoparty::VatId::Reader ref) override;
+@@ -130,8 +135,13 @@
+
+   kj::Canceler readCanceler;
+   kj::Maybe<kj::Exception> readCancelReason;
+   // Used to propagate write errors into (permanent) read errors.
++
++  bool writing = false;
++  kj::Maybe<kj::Promise<void>> earlyWrite;
++  // Only the head of the write chain may claim the stream. If it has started early, the
++  // scheduled callback consumes this promise instead of writing the following batch.
+
+   kj::Maybe<kj::Promise<void>> previousWrite;
+   // Resolves when the previous write completes.  This effectively serves as the write queue.
+   // Becomes null when shutdown() is called.
+diff --git a/src/capnp/rpc-twoparty.c++ b/src/capnp/rpc-twoparty.c++
+--- a/src/capnp/rpc-twoparty.c++
++++ b/src/capnp/rpc-twoparty.c++
+@@ -186,20 +186,18 @@
+
+     // On the other hand, if pendingMessages was empty, then we should set up the delayed write.
+     network.previousWrite = previousWrite.then([&network = network, sendTime]() {
+       return kj::evalLast([&network, sendTime]() -> kj::Promise<void> {
++        KJ_IF_SOME(started, network.earlyWrite) {
++          auto result = kj::mv(started);
++          network.earlyWrite = kj::none;
++          return result;
++        }
+         network.currentOutgoingMessageSendTime = sendTime;
+-        // Swap out the connection's pending messages and write all of them together.
+-        auto ownMessages = kj::mv(network.queuedMessages);
+-        network.currentQueueSize = 0;
+-        auto messages =
+-          kj::heapArray<MessageAndFds>(ownMessages.size());
+-        for (int i = 0; i < messages.size(); ++i) {
+-          messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
+-          messages[i].fds = ownMessages[i]->fds;
+-        }
+-        return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
+-      }).catch_([&network](kj::Exception&& e) {
++        return startBatch(network);
++      }).then([&network]() {
++        network.writing = false;
++      }, [&network](kj::Exception&& e) {
+         // Since no one checks write failures, we need to propagate them into read failures,
+         // otherwise we might get stuck sending all messages into a black hole and wondering why
+         // the peer never replies.
+         network.readCancelReason = e.clone();
+@@ -210,8 +208,21 @@
+       });
+     }).eagerlyEvaluate(nullptr);
+   }
+
++  static kj::Promise<void> startBatch(TwoPartyVatNetwork& network) {
++    KJ_REQUIRE(!network.writing && !network.queuedMessages.empty());
++    network.writing = true;
++    auto ownMessages = kj::mv(network.queuedMessages);
++    network.currentQueueSize = 0;
++    auto messages = kj::heapArray<MessageAndFds>(ownMessages.size());
++    for (size_t i = 0; i < messages.size(); ++i) {
++      messages[i].segments = ownMessages[i]->message.getSegmentsForOutput();
++      messages[i].fds = ownMessages[i]->fds;
++    }
++    return network.getStream().writeMessages(messages).attach(kj::mv(ownMessages), kj::mv(messages));
++  }
++
+   size_t sizeInWords() override {
+     return message.sizeInWords();
+   }
+
+@@ -219,8 +230,14 @@
+   TwoPartyVatNetwork& network;
+   MallocMessageBuilder message;
+   kj::Array<int> fds;
+ };
++
++void TwoPartyVatNetwork::flushQueuedIfIdle() {
++  if (queuedMessages.empty() || writing || previousWrite == kj::none ||
++      readCancelReason != kj::none) return;
++  earlyWrite = kj::evalNow([this]() { return OutgoingMessageImpl::startBatch(*this); });
++}
+
+ kj::Duration TwoPartyVatNetwork::getOutgoingMessageWaitTime() {
+   if (queuedMessages.size() > 0) {
+     return clock.now() - currentOutgoingMessageSendTime;
+@@ -342,8 +359,12 @@
+   kj::Promise<void> result = KJ_ASSERT_NONNULL(previousWrite, "already shut down").then([this]() {
+     return getStream().end();
+   });
+   previousWrite = kj::none;
++  if (earlyWrite != kj::none) {
++    // Cancellation before evalLast should drop the write even if the network stays alive.
++    return result.attach(kj::defer([this]() { earlyWrite = kj::none; }));
++  }
+   return kj::mv(result);
+ }
+
+ void TwoPartyVatNetwork::setIdle(bool idle) {
