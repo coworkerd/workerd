@@ -252,6 +252,35 @@ KJ_TEST("AsyncLockQueue: tryLock takes a free resource only if the thread holds 
 // =======================================================================================
 // Cross-thread behaviour
 
+KJ_TEST("AsyncLockQueue: canceling the original waiter leaves a coalesced turn in order") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto resource = kj::atomicRefcounted<FakeResource>("r"_kj);
+  kj::MutexGuarded<bool> release(false);
+  kj::Thread holder([&] {
+    kj::EventLoop otherLoop;
+    kj::WaitScope otherWait(otherLoop);
+    auto held = resource->lock().wait(otherWait);
+    release.when([](bool ready) { return ready; }, [](bool&) {});
+  });
+  waitForLoad(*resource, 1);
+  KJ_DEFER(*release.lockExclusive() = true);
+  auto first = resource->lock();
+  RecordingHooks hooks;
+  auto second = resource->lock(hooks);
+  KJ_EXPECT(hooks.coalesced && resource->getCurrentLoad() == 2);
+  KJ_EXPECT(!first.poll(ws) && !second.poll(ws));
+  first = nullptr;
+  KJ_EXPECT(!second.poll(ws) && resource->getCurrentLoad() == 2);
+  *release.lockExclusive() = true;
+  {
+    auto granted = second.wait(ws);
+    KJ_EXPECT(&granted.getResource() == resource.get());
+    KJ_EXPECT(resource->getCurrentLoad() == 1);
+  }
+  KJ_EXPECT(resource->getCurrentLoad() == 0);
+}
+
 KJ_TEST("AsyncLockQueue: turns are granted across threads in the order they were requested") {
   struct State {
     bool firstHolds = false;

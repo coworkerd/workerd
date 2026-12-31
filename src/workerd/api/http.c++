@@ -1558,11 +1558,8 @@ kj::Maybe<jsg::Promise<jsg::Ref<Response>>> FetchEvent::getResponsePromise(jsg::
   KJ_UNREACHABLE;
 }
 
-void FetchEvent::respondWith(jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> promise) {
-  // The runtime uses the canceled flag to skip default handling once a response is provided.
-  // A passive listener must still be able to respond, so this bypasses the passive check.
-  forcePreventDefault();
-
+jsg::Promise<jsg::Ref<Response>> FetchEvent::applyOutputGate(
+    jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> promise) {
   if (IoContext::current().hasOutputGate()) {
     // Once a Response is returned, we need to apply the output lock.
     promise = promise.then(js, [](jsg::Lock& js, jsg::Ref<Response>&& response) {
@@ -1571,6 +1568,15 @@ void FetchEvent::respondWith(jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> pro
           [response = kj::mv(response)](jsg::Lock&) mutable { return kj::mv(response); });
     });
   }
+  return kj::mv(promise);
+}
+
+void FetchEvent::respondWith(jsg::Lock& js, jsg::Promise<jsg::Ref<Response>> promise) {
+  // The runtime uses the canceled flag to skip default handling once a response is provided.
+  // A passive listener must still be able to respond, so this bypasses the passive check.
+  forcePreventDefault();
+
+  promise = applyOutputGate(js, kj::mv(promise));
 
   KJ_SWITCH_ONEOF(state) {
     KJ_CASE_ONEOF(_, AwaitingRespondWith) {

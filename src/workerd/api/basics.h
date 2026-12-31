@@ -533,12 +533,20 @@ class EventTarget: public jsg::Object {
   };
 
   struct EventHandlerSet {
-    kj::Table<jsg::TracedOwn<EventHandler>,
-        kj::HashIndex<EventHandlerHashCallbacks>,
-        kj::InsertionOrderIndex>
-        handlers;
+    // A WebSocket typically has one callback for each event type. Identity lookup and
+    // registration order need no index until a second distinct listener is registered.
+    using Single = jsg::TracedOwn<EventHandler>;
+    using Table = kj::Table<Single, kj::HashIndex<EventHandlerHashCallbacks>, kj::InsertionOrderIndex>;
+    using Indexed = kj::Own<Table>;
+    kj::OneOf<Single, Indexed> handlers;
 
-    EventHandlerSet(): handlers(EventHandlerHashCallbacks(), {}) {}
+    size_t size() const;
+    bool contains(const jsg::HashableV8Ref<v8::Object>& identity) const;
+    bool add(Single handler);
+    bool remove(const jsg::HashableV8Ref<v8::Object>& identity);
+    template <typename Func>
+    void forEachOrdered(Func&& visit);
+    void visitForGc(jsg::GcVisitor& visitor);
 
     kj::StringPtr jsgGetMemoryName() const {
       return "EventHandlerSet"_kjc;
@@ -547,7 +555,7 @@ class EventTarget: public jsg::Object {
     void jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const;
   };
 
-  EventHandlerSet& getOrCreate(kj::StringPtr str) KJ_LIFETIMEBOUND;
+  void addHandler(jsg::Lock& js, kj::StringPtr type, kj::Own<EventHandler> handler);
 
   jsg::PropertyReflection<kj::OneOf<HandlerFunction, jsg::Value>> onEvents;
 

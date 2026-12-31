@@ -19,7 +19,9 @@ class FakeStream final: public capnp::MessageStream {
  public:
   unsigned reads = 0;
   unsigned writes = 0;
+  size_t batchSize = 0;
   bool control = false;
+  bool failImmediately = false;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> completion;
   kj::Promise<kj::Maybe<capnp::MessageReaderAndFds>> tryReadMessage(
       kj::ArrayPtr<kj::OwnFd>, capnp::ReaderOptions, kj::ArrayPtr<capnp::word>) override {
@@ -38,12 +40,14 @@ class FakeStream final: public capnp::MessageStream {
   kj::Promise<void> writeMessage(
       kj::ArrayPtr<const int>, kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>) override {
     ++writes;
+    if (failImmediately) kj::throwRecoverableException(KJ_EXCEPTION(DISCONNECTED, "early EPIPE"));
     auto gate = kj::newPromiseAndFulfiller<void>();
     completion = kj::mv(gate.fulfiller);
     return kj::mv(gate.promise);
   }
   kj::Promise<void> writeMessages(
-      kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>>) override {
+      kj::ArrayPtr<kj::ArrayPtr<const kj::ArrayPtr<const capnp::word>>> messages) override {
+    batchSize = messages.size();
     return writeMessage(nullptr, nullptr);
   }
   kj::Maybe<int> getSendBufferSize() override {
@@ -128,6 +132,19 @@ KJ_TEST("session write failure rejects blocked and future reads") {
   KJ_EXPECT_THROW_MESSAGE(
       "broken socket", boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait));
   KJ_EXPECT(stream.reads == 1);
+}
+
+KJ_TEST("synchronous write failure cannot open an early read gap") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  stream.failImmediately = true;
+  SessionReadBoundary boundary(stream, [] { return false; });
+  auto write = boundary.writeMessage(nullptr, nullptr).eagerlyEvaluate(nullptr);
+  auto read = boundary.tryReadMessage(nullptr, {}, nullptr);
+  KJ_EXPECT_THROW_MESSAGE("early EPIPE", read.wait(wait));
+  KJ_EXPECT_THROW_MESSAGE("early EPIPE", write.wait(wait));
+  KJ_EXPECT_THROW_MESSAGE("early EPIPE", boundary.tryReadMessage(nullptr, {}, nullptr).wait(wait));
 }
 
 KJ_TEST("canceling a blocked session read does not consume the next message") {
@@ -261,6 +278,94 @@ KJ_TEST("peer close in the middle of a large reply ends the held read with an er
   KJ_EXPECT_THROW(DISCONNECTED, write.wait(wait));
   KJ_EXPECT_THROW(DISCONNECTED, read.wait(wait));
 }
+
+KJ_TEST("an early RPC batch never starts a second write or drops a queued follow-up") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  capnp::TwoPartyVatNetwork network(stream, capnp::rpc::twoparty::Side::SERVER);
+  auto connection = network.accept().wait(wait);
+  connection->setIdle(false);
+  auto send = [&] {
+    auto message = connection->newOutgoingMessage(16);
+    message->getBody().initAs<capnp::rpc::Message>().initReturn();
+    message->send();
+  };
+
+  network.flushQueuedIfIdle();
+  send();
+  send();
+  KJ_EXPECT(stream.writes == 0 && network.getCurrentQueueCount() == 2);
+  network.flushQueuedIfIdle();
+  KJ_EXPECT(stream.writes == 1 && network.getCurrentQueueSize() == 0);
+  KJ_EXPECT(stream.batchSize == 2);
+  send();
+  network.flushQueuedIfIdle();
+  KJ_EXPECT(stream.writes == 1 && network.getCurrentQueueCount() == 1);
+  auto drained = connection->shutdown();
+  network.flushQueuedIfIdle();
+  KJ_EXPECT(!drained.poll(wait));
+  KJ_EXPECT(stream.writes == 1);
+  KJ_ASSERT_NONNULL(stream.completion)->fulfill();
+  KJ_EXPECT(!drained.poll(wait));
+  KJ_EXPECT(stream.writes == 2 && stream.batchSize == 1);
+  KJ_ASSERT_NONNULL(stream.completion)->fulfill();
+  drained.wait(wait);
+  KJ_EXPECT(stream.writes == 2 && network.getCurrentQueueCount() == 0);
+}
+
+KJ_TEST("an early RPC write failure remains terminal for the writer and reader") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  capnp::TwoPartyVatNetwork network(stream, capnp::rpc::twoparty::Side::SERVER);
+  auto connection = network.accept().wait(wait);
+  connection->setIdle(false);
+  auto message = connection->newOutgoingMessage(16);
+  message->getBody().initAs<capnp::rpc::Message>().initReturn();
+  message->send();
+  network.flushQueuedIfIdle();
+  KJ_EXPECT(stream.writes == 1);
+  KJ_ASSERT_NONNULL(stream.completion)->reject(KJ_EXCEPTION(DISCONNECTED, "broken early write"));
+  KJ_EXPECT_THROW_MESSAGE("broken early write", connection->shutdown().wait(wait));
+  KJ_EXPECT_THROW_MESSAGE("broken early write", connection->receiveIncomingMessage().wait(wait));
+  KJ_EXPECT(stream.writes == 1 && stream.reads == 0);
+}
+
+KJ_TEST("canceling shutdown drops the early batch before its queued callback runs") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  capnp::TwoPartyVatNetwork network(stream, capnp::rpc::twoparty::Side::SERVER);
+  auto connection = network.accept().wait(wait);
+  connection->setIdle(false);
+  auto message = connection->newOutgoingMessage(16);
+  message->getBody().initAs<capnp::rpc::Message>().initReturn();
+  message->send();
+  network.flushQueuedIfIdle();
+  KJ_EXPECT(KJ_ASSERT_NONNULL(stream.completion)->isWaiting());
+  auto shutdown = connection->shutdown();
+  shutdown = nullptr;
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(stream.completion)->isWaiting());
+}
+
+KJ_TEST("dropping a session before the next turn cancels an early RPC write") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  FakeStream stream;
+  {
+    capnp::TwoPartyVatNetwork network(stream, capnp::rpc::twoparty::Side::SERVER);
+    auto connection = network.accept().wait(wait);
+    connection->setIdle(false);
+    auto message = connection->newOutgoingMessage(16);
+    message->getBody().initAs<capnp::rpc::Message>().initReturn();
+    message->send();
+    network.flushQueuedIfIdle();
+    KJ_EXPECT(stream.writes == 1 && KJ_ASSERT_NONNULL(stream.completion)->isWaiting());
+  }
+  KJ_EXPECT(!KJ_ASSERT_NONNULL(stream.completion)->isWaiting());
+}
+
 
 KJ_TEST("two actual RPC networks flush both sessions at the idle boundary") {
   kj::EventLoop loop;

@@ -18,6 +18,7 @@
 #include <workerd/io/io-timers.h>
 #include <workerd/io/limit-enforcer.h>
 #include <workerd/io/trace.h>
+#include <workerd/io/web-socket-events.h>
 #include <workerd/io/worker-fs.h>
 #include <workerd/jsg/async-context.h>
 #include <workerd/jsg/jsg.h>
@@ -31,6 +32,7 @@
 #include <kj/function.h>
 #include <kj/mutex.h>
 #include <kj/sticky-flag.h>
+#include <v8-microtask-queue.h>
 
 #include <concepts>
 
@@ -150,7 +152,8 @@ class IoContext_EventScope {
   // Returns a new reference to the root user trace span for this incoming request, or
   // SpanParent(nullptr) if the request has no user-tracing root span.
   SpanParent getRootUserTraceSpan() {
-    return rootUserTraceSpan.addRef();
+    if (traceState.get() == nullptr) return SpanParent(nullptr);
+    return traceState->rootUserTraceSpan.addRef();
   }
 
   // The invocation span context is a unique identifier for a specific
@@ -167,7 +170,6 @@ class IoContext_EventScope {
     return asyncTraceResource.getId();
   }
 
-
   void drainSocket(kj::TaskSet& tasks, kj::Own<IoContext_EventScope>&& self);
 
  private:
@@ -177,7 +179,6 @@ class IoContext_EventScope {
       kj::Rc<IoChannelFactory> ioChannelFactory,
       kj::Own<RequestObserver> metrics,
       kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-      kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory);
   void drainImpl(kj::TaskSet& tasks, kj::Own<void> self);
 
@@ -187,24 +188,18 @@ class IoContext_EventScope {
   kj::Rc<IoChannelFactory> ioChannelFactory;
   kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory;
 
-  // Root user trace span for this request. Populated during delivered() via
-  // BaseTracer::makeUserRequestSpan(); otherwise a null SpanParent. The tracer it references
-  // is owned by workerTracer above; because user-tracing SpanSubmitters hold only a
-  // BaseTracer::WeakRef, stale SpanParent references (e.g. in AsyncContextFrame storage via
-  // IoOwn, kept alive past ~IncomingRequest by the IoContext's delete queue) cannot extend
-  // tracer lifetime.
-  SpanParent rootUserTraceSpan = SpanParent(nullptr);
-
-  // The user trace scope value for rootUserTraceSpan, made the first time
-  // IoContext::getRootUserTraceScope() needs it. The request's trace frames hold it, and
-  // tracing.getActiveSpan() caches the request's root span on it.
-  kj::Maybe<jsg::Value> rootUserTraceScope;
-
-  // The invocation span context identifies the trace id, invocation id, and root
-  // span for the current request. Every invocation of a worker function always
-  // has a root span, even if it is not explicitly traced.
-  kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan;
-  kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
+  // Per-event, never shared by overlapping actor requests. Keep the trace's references
+  // below workerTracer so they are released before the tracer and the I/O context.
+  struct TraceState {
+    SpanParent rootUserTraceSpan = SpanParent(nullptr);
+    // Trace frames cache the root on first use. Their submitters hold only weak tracer
+    // references, so an old async frame cannot extend the tracer's lifetime.
+    kj::Maybe<jsg::Value> rootUserTraceScope;
+    kj::Maybe<tracing::InvocationSpanContext> trigger;
+    kj::Maybe<tracing::InvocationSpanContext> invocation;
+  };
+  kj::Own<TraceState> traceState;
+  TraceState& ensureTraceState();
 
   enum class Kind { NEW, REQUEST, WEB_SOCKET };
   Kind kind = Kind::NEW;
@@ -247,7 +242,12 @@ class IoContext_EventScope {
 // heuristic approximation, we attribute each subrequest (and all other forms of resource
 // usage) to the "current" incoming request, which is defined as the newest request that hasn't
 // already completed.
-class IoContext_IncomingRequest final: public kj::PtrTarget, public IoContext_EventScope {
+// Keep the storage for traced requests inline, including each actor event. This base must
+// precede EventScope so its storage outlives EventScope's owning reference through teardown.
+// A detached WebSocket has no such storage and only owns a trace if one is actually used.
+class IoContext_IncomingRequest final: public kj::PtrTarget,
+                                       private kj::SpaceFor<IoContext_EventScope::TraceState>,
+                                       public IoContext_EventScope {
  public:
   IoContext_IncomingRequest(kj::Own<IoContext> context,
       kj::Rc<IoChannelFactory> ioChannelFactory,
@@ -569,9 +569,14 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // Returns a promise that will reject with an exception if and when the request should be
   // aborted, e.g. because its CPU time expired. This should be joined with any promises for
   // incoming tasks.
-  kj::Promise<void> onAbort() {
-    return abortFlag.whenSignaled();
-  }
+  kj::Promise<void> onAbort();
+
+  // An accepted stateless socket uses its subscription as the abort target. Its owner keeps
+  // this context alive until the subscription is dropped, including on cancellation.
+  kj::Promise<void> subscribeWebSocket(
+      WebSocketEvents& socket, size_t limit, WebSocketEvents::Listener listener);
+  // After the fetch has returned, release its abort fan-out if no other JS waits still use it.
+  void finishWebSocketHandshake();
 
   // If this IoContext has been aborted already, return the abort reason.
   kj::Maybe<kj::Exception> getAbortReason() {
@@ -936,6 +941,15 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   template <typename T, typename Func>
   auto awaitJs(jsg::Lock& js, jsg::Promise<T> promise, Func&& func);
 
+  // A fetch handler may return a Response directly. JSG presents that value as an already
+  // fulfilled promise. Schedule the send in its usual microtask slot without creating a pair
+  // of JavaScript handlers and a derived promise just to get back into C++.
+  template <typename T, typename Func>
+  auto awaitFetchResponse(jsg::Lock& js, jsg::Promise<jsg::Ref<T>> promise, Func&& send) {
+    using Result = decltype(send(js, kj::instance<jsg::Ref<T>&&>()));
+    return awaitJsImpl<Result, true>(js, kj::mv(promise), kj::fwd<Func>(send));
+  }
+
  private:
   // Implements both awaitJs() overloads. `func` maps the value `promise` resolves to into a
   // `Result`, which is handed directly to the KJ fulfiller: it's called as `func(js, T&&)`, or
@@ -943,7 +957,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // The plain overload passes a `func` that forwards ordinary values, unwraps IoOwn values, and
   // handles void; the other overload passes the caller's `func`. See AwaitJsFulfiller for when
   // `func` runs.
-  template <typename Result, typename T, typename Func>
+  template <typename Result, bool fetchResponse = false, typename T, typename Func>
   kj::_::ReducePromises<Result> awaitJsImpl(jsg::Lock& js, jsg::Promise<T> promise, Func&& func);
 
   template <typename Result, typename Func>
@@ -1537,7 +1551,13 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   DeleteQueuePtr deleteQueue;
 
   kj::Maybe<kj::Exception> abortException;
-  kj::StickyFlag abortFlag;
+  struct AbortWaiters {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> branches = signal.promise.fork();
+    ~AbortWaiters() noexcept(false);
+  };
+  kj::Maybe<AbortWaiters> abortWaiters;
+  WebSocketEvents::Abort socketAbort;
 
   class PendingEvent;
 
@@ -1547,9 +1567,9 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // Objects pointed to by IoOwn<T>s.
   // NOTE: This must live below `deleteQueue`, as some of these OwnedObjects may own attachctx()'ed
   //   objects which reference `deleteQueue` in their destructors.
-  // NOTE: This must also live below `abortException` and `abortFlag`: the half of a Rust
+  // NOTE: This must also live below `abortException` and `abortWaiters`: the half of a Rust
   //   await_js() wait that settles it reads `abortException` when it is destroyed, and destroys a
-  //   branch of `abortFlag`.
+  //   branch of `abortWaiters`.
   OwnedObjectList ownedObjects;
 
   kj::Maybe<kj::Rc<ExternalPusherImpl>> externalPusher;
@@ -1750,8 +1770,9 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
       kj::Maybe<InputGate::Lock> inputLock,
       kj::Function<void(Worker::Lock&)> func);
 
-  kj::Promise<void> deleteQueueSignalTask;
-  static kj::Promise<void> startDeleteQueueSignalTask(IoContext* context);
+  // Called on our thread after the shared cross-context dispatcher drops its lock.
+  void wakeQueuedActions();
+  friend class CrossContextDispatcher;
 
   // Runs the actions queued on deleteQueue under the input lock and current IncomingRequest. If
   // the run loses its request while waiting for a lock, they stay queued; other failures abort.
@@ -2263,13 +2284,69 @@ class IoContext::AwaitJsFulfiller final: public kj::Refcounted {
   }
 };
 
-template <typename Result, typename T, typename Func>
+template <typename Result, bool fetchResponse, typename T, typename Func>
 kj::_::ReducePromises<Result> IoContext::awaitJsImpl(
     jsg::Lock& js, jsg::Promise<T> jsPromise, Func&& func) {
   auto paf = kj::newPromiseAndFulfiller<Result>();
   auto& isolate = Worker::Isolate::from(js);
-  auto fulfiller = kj::rc<AwaitJsFulfiller<Result, kj::Decay<Func>>>(
+  using Fulfiller = AwaitJsFulfiller<Result, kj::Decay<Func>>;
+  auto fulfiller = kj::rc<Fulfiller>(
       isolate.getWeakRef(), kj::mv(paf.fulfiller), kj::fwd<Func>(func), makeAwaitJsResource());
+  auto waitForCompletion = [&]() -> kj::_::ReducePromises<Result> {
+    return paf.promise.exclusiveJoin(onAbort().then([]() -> Result { KJ_UNREACHABLE; }));
+  };
+
+  if constexpr (fetchResponse) {
+    // Preserve the real promise reaction for output gates and observers of promise hooks.
+    // A pending (including thenable) or rejected result also follows the usual path below.
+    if (!hasOutputGate() && !isInspectorEnabled() && tryGetAsyncTracker() == kj::none &&
+        !js.isPreparingSnapshot()) {
+      KJ_IF_SOME(response, jsPromise.tryConsumeResolved(js)) {
+        // V8 owns the job even if termination discards the microtask. As in the ordinary
+        // reactions, only the IoContext owns the callback that borrows the HTTP response.
+        struct SendTask {
+          IoOwn<Fulfiller> target;
+          T response;
+
+          void visitForGc(jsg::GcVisitor& visitor) {
+            visitor.visit(response);
+          }
+
+          static void run(v8::Local<v8::Data> data) {
+            auto* v8Isolate = v8::Isolate::GetCurrent();
+            // fulfill() tunnels application errors to KJ. A native V8 microtask can only
+            // propagate termination, even if the embedder itself fails during teardown.
+            // NOLINTNEXTLINE(custom-raw-v8-trycatch): termination must reach the checkpoint.
+            v8::TryCatch boundary(v8Isolate);
+            jsg::liftKj<void>(v8Isolate, [&]() {
+              auto task = jsg::unwrapOpaque<SendTask>(v8Isolate, data.As<v8::Value>());
+              KJ_IF_SOME(waiter, task.target.tryGet()) {
+                // V8 restores the continuation data, but a native callback has no realm
+                // of its own or promise hook to notify the async context observer.
+                auto& lock = IoContext::current().getCurrentLock();
+                v8::Context::Scope contextScope(lock.getContext());
+                jsg::AsyncContextFrame::notifyObserver(v8Isolate);
+                KJ_DEFER(jsg::AsyncContextFrame::notifyObserver(v8Isolate, false));
+                waiter.fulfill(static_cast<jsg::Lock&>(lock), kj::mv(task.response));
+              }
+            });
+            if (boundary.HasCaught()) {
+              if (!boundary.CanContinue() || v8Isolate->DeliverRequestedTermination()) {
+                boundary.ReThrow();
+              } else {
+                KJ_LOG(ERROR, "Unexpected exception in native fetch response microtask");
+              }
+            }
+          }
+        };
+        auto context = js.v8Context();
+        auto data =
+            jsg::wrapOpaque(context, SendTask{addObject(kj::mv(fulfiller)), kj::mv(response)});
+        context->GetMicrotaskQueue()->EnqueueMicrotask(js.v8Isolate, &SendTask::run, data);
+        return waitForCompletion();
+      }
+    }
+  }
 
   auto errorHandler = [fulfiller = addObject(fulfiller.addRef())](
                           jsg::Lock& js, jsg::Value jsException) mutable {
@@ -2287,7 +2364,7 @@ kj::_::ReducePromises<Result> IoContext::awaitJsImpl(
     }, kj::mv(errorHandler));
   }
 
-  return paf.promise.exclusiveJoin(onAbort().then([]() -> Result { KJ_UNREACHABLE; }));
+  return waitForCompletion();
 }
 
 template <IoContext::TopUpFlag topUp, typename Func>

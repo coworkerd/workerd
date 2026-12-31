@@ -432,6 +432,7 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
     kj::Promise<void> socket) {
   auto& incoming = *session;
   auto& context = incoming.getContext();
+  context.finishWebSocketHandshake();
   auto drain = kj::defer([session = kj::mv(session), &waitUntilTasks]() mutable {
     session->drainSocket(waitUntilTasks, kj::mv(session));
   });

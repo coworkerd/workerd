@@ -203,6 +203,66 @@ struct RetirementTestGlobal: public jsg::Object, public jsg::ContextGlobal {
 };
 JSG_DECLARE_ISOLATE_TYPE(RetirementTestIsolate, RetirementTestGlobal);
 
+KJ_TEST("watchdog shares a pending check across short turns and admits earlier deadlines") {
+  CpuWatchdog::Wakeup wakeup;
+  std::atomic<LimitCause> cause = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  CpuWatchdog::Entry entry{.clock = CLOCK_THREAD_CPUTIME_ID, .isolate = nullptr, .cause = cause,
+      .memory = memory, .started = 0, .allowance = 100, .due = 100, .identity = "test",
+      .cpuMs = 1, .memoryMiB = 1};
+
+  KJ_EXPECT(wakeup.request(entry));
+  // The first turn finished before the watchdog acquired the mutex.
+  wakeup.scanned(10, 1010, false);
+  KJ_EXPECT(wakeup.at == 100);
+  KJ_EXPECT(!wakeup.request(entry));
+  entry.due = 200;
+  KJ_EXPECT(!wakeup.request(entry));
+  entry.due = 50;
+  KJ_EXPECT(wakeup.request(entry));
+  wakeup.scanned(20, 200, true);
+  KJ_EXPECT(wakeup.at == 50);
+  wakeup.scanned(50, 200, true);
+  KJ_EXPECT(wakeup.at == 200);
+  wakeup.scanned(200, 1200, false);
+  KJ_EXPECT(wakeup.at == UINT64_MAX);
+
+  entry.due = 5000;
+  KJ_EXPECT(wakeup.request(entry));
+  wakeup.scanned(250, 1250, true);
+  KJ_EXPECT(wakeup.at == 1250);  // The periodic scan still bounds long allowances.
+  memory->store(LimitCause::MEMORY);
+  KJ_EXPECT(wakeup.request(entry));
+  KJ_EXPECT(wakeup.at == 0 && entry.due == 0);
+  wakeup.scanned(300, 1300, false);
+  memory->store(LimitCause::NONE);
+  cause.store(LimitCause::CPU);
+  entry.due = 5000;
+  KJ_EXPECT(wakeup.request(entry));
+  KJ_EXPECT(wakeup.at == 0 && entry.due == 0);
+}
+
+KJ_TEST("watchdog observes an exhausted account after leaving a SQL deadline") {
+  RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
+  std::atomic<LimitCause> cause = LimitCause::NONE;
+  auto memory = std::make_shared<std::atomic<LimitCause>>(LimitCause::NONE);
+  constexpr uint32_t allowanceMs = 60000;
+  constexpr uint64_t used = uint64_t(allowanceMs) * 1000000;
+  isolate.runInLockScope([&](RetirementTestIsolate::Lock& lock) {
+    CpuExecution turn(lock.v8Isolate, cause, memory, nullptr, 0, allowanceMs, 0, "test");
+    auto& watchdog = CpuWatchdog::instance();
+    KJ_REQUIRE(watchdog.switchAccount(turn.entry, nowNs(CLOCK_THREAD_CPUTIME_ID), used, "sql", true));
+    KJ_EXPECT(turn.entry.allowance == UINT64_MAX);
+    KJ_REQUIRE(watchdog.switchAccount(turn.entry, nowNs(CLOCK_THREAD_CPUTIME_ID), used, "js", false));
+    const auto until = nowNs() + 1000000000;
+    while (cause.load() == LimitCause::NONE && nowNs() < until)
+      std::this_thread::yield();
+    turn.finish();
+    KJ_EXPECT(turn.entry.terminatedAt != 0 && cause.load() == LimitCause::CPU);
+    KJ_EXPECT(!lock.v8Isolate->IsExecutionTerminating());
+  });
+}
+
 KJ_TEST("stateless turn settlement leaves the next call's CPU cause clear") {
   RetirementTestIsolate isolate(initializeV8(), kj::heap<jsg::IsolateObserver>());
   std::atomic<LimitCause> outgoing = LimitCause::NONE;
@@ -308,6 +368,84 @@ KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample interv
   KJ_EXPECT(!server.ordinaryRssReclaim.load());
 }
 
+KJ_TEST("ordinary admission uses a fresh sample of the other execution processes exactly once") {
+  char path[] = "/tmp/coworkerd-peer-rss-XXXXXX";
+  kj::AutoCloseFd fd(mkstemp(path));
+  KJ_REQUIRE(fd.get() >= 0);
+  KJ_SYSCALL(unlink(path));
+  KJ_SYSCALL(ftruncate(fd.get(), LifecycleChannel::POOL_SIZE));
+  auto* mapped = static_cast<char*>(mmap(nullptr, LifecycleChannel::POOL_SIZE,
+      PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+  KJ_REQUIRE(mapped != MAP_FAILED);
+  KJ_DEFER(munmap(mapped, LifecycleChannel::POOL_SIZE));
+  *reinterpret_cast<uint32_t*>(mapped + 8) = 0x434c5743;
+  *reinterpret_cast<uint32_t*>(mapped + 12) = LifecycleChannel::CAPACITY;
+  auto* pool = reinterpret_cast<uint64_t*>(mapped + LifecycleChannel::SIZE);
+  pool[0] = 4ull << 30;
+  auto prev = getenv("COWORKERD_LIFECYCLE_FD");
+  std::optional<std::string> saved;
+  if (prev) saved = prev;
+  KJ_DEFER({
+    if (saved) setenv("COWORKERD_LIFECYCLE_FD", saved->c_str(), 1);
+    else unsetenv("COWORKERD_LIFECYCLE_FD");
+  });
+  int childFd;
+  KJ_SYSCALL(childFd = dup(fd.get()));
+  KJ_SYSCALL(setenv("COWORKERD_LIFECYCLE_FD", std::to_string(childFd).c_str(), 1));
+  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
+  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  server.managerWake = managerWake.get();
+  KJ_EXPECT(server.resources->memoryMaximum == pool[0]);
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = 2ull << 30;
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
+  pool[1] = nowNs();
+  pool[2] = server.resources->admissionMaximum - server.ordinaryRssBytes;
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  ++pool[2];
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory");
+  KJ_EXPECT(server.ordinaryRssPressure());
+  --server.ordinaryRssBytes;
+  KJ_EXPECT(!server.ordinaryRssPressure());
+  pool[2] = UINT64_MAX;
+  KJ_EXPECT(server.ordinaryRssPressure());
+  pool[1] = nowNs() - ThreadedServer::ORDINARY_RSS_MAX_AGE_NS - 1;
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
+
+  // No new admission in this process. A real local statm sample and a fresh
+  // peer value must be sufficient to wake its manager. Missing or stale samples
+  // cannot evict a resident. The owner's idle and pin checks still run there.
+  uint64_t signals;
+  KJ_SYSCALL(read(server.managerWake, &signals, sizeof(signals)));
+  KJ_REQUIRE(server.ordinaryRssReclaim.exchange(false));
+  char localPath[] = "/tmp/coworkerd-local-rss-XXXXXX";
+  server.ordinaryRssFd = kj::AutoCloseFd(mkstemp(localPath));
+  KJ_SYSCALL(unlink(localPath));
+  auto sample = "100 42 7 0 0 0 0\n"_kj;
+  KJ_SYSCALL(write(server.ordinaryRssFd.get(), sample.begin(), sample.size()));
+  server.refreshOrdinaryRss(nowNs());
+  KJ_EXPECT(!server.ordinaryRssReclaim.load());
+  KJ_REQUIRE(server.ordinaryRssBytes == 42 * uint64_t(sysconf(_SC_PAGESIZE)));
+  pool[1] = nowNs();
+  pool[2] = server.resources->admissionMaximum - server.ordinaryRssBytes;
+  server.refreshOrdinaryRss(nowNs());
+  KJ_EXPECT(!server.ordinaryRssReclaim.load());
+  ++pool[2];
+  server.refreshOrdinaryRss(nowNs());
+  server.refreshOrdinaryRss(nowNs());
+  KJ_EXPECT(server.ordinaryRssReclaim.load());
+  KJ_SYSCALL(read(server.managerWake, &signals, sizeof(signals)));
+  KJ_EXPECT(signals == 1);
+  --pool[2];
+  KJ_EXPECT(!server.ordinaryRssPressure());
+  KJ_SYSCALL(ftruncate(server.ordinaryRssFd.get(), 0));
+  pool[2] = UINT64_MAX;
+  server.ordinaryRssReclaim.store(false);
+  server.refreshOrdinaryRss(nowNs());
+  KJ_EXPECT(!server.ordinaryRssReclaim.load());
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
+}
+
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
   constexpr auto route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
@@ -349,8 +487,7 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_SYSCALL(read(node.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
   KJ_EXPECT(server.liveThreads.load() == 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == base + server.ordinaryOwnerBytes);
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
 
   auto [rejected, unused] = socket();
   auto failure = server.routeOrdinary(rejected, route);
@@ -511,9 +648,9 @@ KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it af
   KJ_EXPECT(detaching == ThreadedServer::ORDINARY_HANDOFF_PENDING);
   KJ_EXPECT(retry.get() >= 0);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 1);
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
   server.reapOrdinaryOwners();
-  KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
+  KJ_EXPECT(server.resources->memoryReserved.load() == base);
   if (auto* failure = server.routeOrdinary(retry, route)) KJ_FAIL_REQUIRE(failure);
   KJ_SYSCALL(read(retryPeer.get(), &receipt, 1));
   KJ_EXPECT(receipt == 'A');
@@ -834,6 +971,564 @@ KJ_TEST("a reselected ordinary open keeps a live owner when CPU samples reverse"
   expectRefusal(secondSession, secondEndpoint, 6, true, Refusal::RETIRING);
 }
 
+KJ_TEST("fixed HTTP replies deliver headers immediately and require an offered bounded response") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  struct Probe {
+    uint ordinary = 0;
+    uint direct = 0;
+    uint writes = 0;
+    uint aborted = 0;
+    size_t charged = 0;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
+  };
+  struct Receipt final: MessageReceipt::Server {
+    explicit Receipt(Probe& probe): probe(probe) {}
+    kj::Promise<void> abort(AbortContext) override {
+      ++probe.aborted;
+      KJ_IF_SOME(pending, probe.pending) { pending->reject(KJ_EXCEPTION(DISCONNECTED, "stopped")); }
+      return kj::READY_NOW;
+    }
+    Probe& probe;
+  };
+  struct Reply final: WireReply::Server {
+    explicit Reply(Probe& probe): probe(probe) {}
+    kj::Promise<void> startResponse(StartResponseContext context) override {
+      ++probe.ordinary;
+      context.getResults().setBody(kj::heap<WireBodyStream::Server>());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> startFixed(StartFixedContext context) override {
+      ++probe.direct;
+      context.getResults().setReceipt(kj::heap<Receipt>(probe));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> writeFixed(WriteFixedContext context) override {
+      ++probe.writes;
+      KJ_REQUIRE(context.getParams().getBytes().size() == 3);
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      probe.pending = kj::mv(pair.fulfiller);
+      return pair.promise.attach(kj::defer([&p = probe] { p.pending = kj::none; }));
+    }
+    Probe& probe;
+  };
+  auto test = [&](bool offered, uint status, bool head, int size, bool direct, bool cancel = false) {
+    Probe probe;
+    auto transport = std::make_shared<BulkTransport>(kj::none,
+        [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+      KJ_ASSERT(outgoing);
+      probe.charged += bytes;
+      return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { probe.charged -= bytes; }));
+    });
+    {
+      WireReply::Client target = kj::heap<Reply>(probe);
+      capnp::HttpService::ClientRequestContext::Client callback = kj::heap<SocketContext>(
+          kj::mv(target), transport, HttpSide::EXECUTOR, head, std::make_shared<HttpReplyStart>(), offered);
+      auto start = callback.startResponseRequest();
+      auto metadata = start.initResponse();
+      metadata.setStatusCode(status);
+      if (size >= 0) metadata.getBodySize().setFixed(size);
+      auto stream = start.send().wait(ws).getBody();
+      KJ_EXPECT(probe.direct == uint(direct) && probe.ordinary == uint(!direct) && probe.writes == 0);
+      if (!direct) return;
+      auto out = transport->bytes.capnpToKjExplicitEnd(kj::mv(stream));
+      auto writing = out->write("abc"_kj.asBytes());
+      KJ_EXPECT(!writing.poll(ws) && probe.pending != kj::none && probe.charged > 0);
+      if (!cancel) {
+        KJ_ASSERT_NONNULL(probe.pending)->fulfill();
+        writing.wait(ws);
+        KJ_EXPECT(probe.charged == 0);
+        if (size == 3) out->end().wait(ws);
+        else KJ_EXPECT_THROW_MESSAGE("incomplete native response", out->end().wait(ws));
+      }
+    }
+    kj::Promise<void> idle = kj::NEVER_DONE;
+    KJ_EXPECT(!idle.poll(ws));
+    KJ_EXPECT(probe.writes == 1 && probe.aborted == uint(cancel || size != 3) && probe.charged == 0);
+  };
+  test(true, 200, false, 3, true);
+  test(true, 200, false, 3, true, true);
+  test(true, 200, false, BulkTransport::BODY_WRITE_BYTES, true);
+  test(true, 200, false, BulkTransport::BODY_WRITE_BYTES + 1, false);
+  test(false, 200, false, 3, false);
+  test(true, 200, false, -1, false);
+  test(true, 200, false, 0, false);
+  test(true, 200, true, 3, false);
+  for (auto status: {204u, 205u, 304u}) test(true, status, false, 3, false);
+}
+
+KJ_TEST("whole HTTP reply only when both bytes and write window are immediately available") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  struct Reply final: WireReply::Server {
+    uint whole = 0, starts = 0, writes = 0, cancels = 0;
+    kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pending;
+    kj::Promise<void> deliverFixed(DeliverFixedContext context) override {
+      ++whole;
+      auto params = context.getParams();
+      KJ_ASSERT(params.getResponse().getStatusCode() == 201);
+      KJ_ASSERT(params.getResponse().getBodySize().getFixed() == 3);
+      KJ_ASSERT(params.getBytes().asChars() == "abc"_kj.asArray());
+      auto writing = kj::newPromiseAndFulfiller<void>();
+      pending = kj::mv(writing.fulfiller);
+      return writing.promise.attach(kj::defer([this] { pending = kj::none; }));
+    }
+    kj::Promise<void> cancelFixed(CancelFixedContext) override {
+      ++cancels;
+      KJ_ASSERT_NONNULL(pending)->reject(KJ_EXCEPTION(DISCONNECTED, "canceled"));
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> startFixed(StartFixedContext context) override {
+      ++starts;
+      context.getResults().setReceipt(kj::heap<MessageReceipt::Server>());
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> writeFixed(WriteFixedContext) override {
+      ++writes;
+      return kj::READY_NOW;
+    }
+  };
+  for (auto mode: {"complete"_kj, "cancel"_kj, "late"_kj, "split"_kj, "blocked"_kj}) {
+    auto transport = std::make_shared<BulkTransport>(kj::none,
+        [](size_t bytes, bool) -> kj::Own<void> { return kj::heap<size_t>(bytes); });
+    auto target = kj::heap<Reply>();
+    auto& seen = *target;
+    WireReply::Client client = kj::mv(target);
+    kj::HttpHeaderTable table;
+    kj::HttpHeaders headers(table);
+    kj::Vector<kj::Own<void>> full;
+    if (mode == "blocked"_kj) {
+      for (;;) {
+        KJ_IF_SOME(c, transport->tryReserveBodyChunk(3)) { full.add(kj::mv(c)); }
+        else break;
+      }
+    }
+    {
+      BodyOutput body(kj::cp(client), 201, "Created", headers, 3, transport);
+      if (mode == "late"_kj) {
+        kj::Promise<void> idle = kj::NEVER_DONE;
+        KJ_EXPECT(!idle.poll(ws) && seen.starts == 1);
+      }
+      auto write = body.write(mode == "split"_kj ? "a"_kj.asBytes() : "abc"_kj.asBytes());
+      if (mode == "complete"_kj || mode == "cancel"_kj) {
+        KJ_EXPECT(!write.poll(ws) && seen.whole == 1 && seen.starts == 0);
+        KJ_EXPECT(transport->writeCredits().senders == 1);
+        if (mode == "complete"_kj) {
+          KJ_ASSERT_NONNULL(seen.pending)->fulfill();
+          write.wait(ws);
+          body.end().wait(ws);
+        }
+      } else {
+        if (mode == "blocked"_kj) {
+          KJ_EXPECT(!write.poll(ws) && seen.starts == 1 && seen.writes == 0);
+          full.clear();
+        }
+        write.wait(ws);
+        if (mode == "split"_kj) body.write("bc"_kj.asBytes()).wait(ws);
+        body.end().wait(ws);
+        KJ_EXPECT(seen.whole == 0 && seen.starts == 1 && seen.writes == (mode == "split"_kj ? 2 : 1));
+      }
+    }
+    kj::Promise<void> idle = kj::NEVER_DONE;
+    KJ_EXPECT(!idle.poll(ws) && seen.pending == kj::none && seen.cancels == uint(mode == "cancel"_kj));
+    KJ_EXPECT(transport->writeCredits().senders == 0);
+  }
+}
+
+KJ_TEST("native WebSocket delivery unlinks the old receipt and disconnect releases partial messages") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto start = [&](uint64_t sequence, uint32_t bytes) {
+    auto req = socket.startMessageRequest();
+    req.setSequence(sequence);
+    req.setBytes(bytes);
+    return req.send();
+  };
+  auto read = inbox->read(10);
+  auto first = start(1, 0).wait(ws);
+  first.getBody().endRequest().send().wait(ws);
+  read.wait(ws);
+  KJ_EXPECT(reserved == 0);
+  auto second = start(2, 8192).wait(ws);
+  auto charge = reserved;
+  KJ_EXPECT(charge >= 8192);
+  first.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved == charge);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", start(3, 1).wait(ws));
+  inbox->end();
+  KJ_EXPECT(reserved == 0);
+  KJ_EXPECT_THROW_MESSAGE("disconnected", start(3, 1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("incomplete", second.getBody().endRequest().send().wait(ws));
+  second.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved == 0);
+}
+
+KJ_TEST("direct WebSocket reservations have one owner unless they wait for the wire") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t charged = 0, owners = 0;
+  BulkTransport transport(kj::none, [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(outgoing);
+    charged += bytes;
+    ++owners;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] {
+      charged -= bytes;
+      --owners;
+    }));
+  });
+  constexpr size_t size = BulkTransport::FRAGMENT_BYTES;
+  {
+    auto small = transport.tryReserveSmallMessage(size);
+    KJ_ASSERT(small != kj::none);
+    KJ_EXPECT(owners == 1);
+    KJ_EXPECT(charged == 2 * size + (16 << 10) + 4096);
+    KJ_EXPECT(transport.writeCredits().bytes == size + 4096);
+  }
+  KJ_EXPECT(charged == 0 && owners == 0 && transport.writeCredits().senders == 0);
+  kj::Vector<kj::Own<void>> busy;
+  for (;;) {
+    auto write = transport.tryReserveSmallMessage(size);
+    if (write == kj::none) break;
+    busy.add(kj::mv(KJ_ASSERT_NONNULL(write)));
+  }
+  KJ_ASSERT(busy.size() != 0);
+  auto before = charged;
+  {
+    auto waiting = transport.reserveOutgoingMessage(size);
+    KJ_EXPECT(!waiting.poll(ws));
+    KJ_EXPECT(owners == busy.size() + 1 && charged == before + size + (16 << 10));
+  }
+  KJ_EXPECT(charged == before && owners == busy.size());
+  auto waiting = transport.reserveOutgoingMessage(size);
+  KJ_EXPECT(!waiting.poll(ws));
+  busy.clear();
+  auto released = waiting.wait(ws);
+  KJ_EXPECT(charged == 2 * size + (16 << 10) + 4096);
+  released = nullptr;
+  KJ_EXPECT(charged == 0 && owners == 0 && transport.writeCredits().senders == 0);
+}
+
+KJ_TEST("accepted WebSocket data keeps its receiver charge until dispatch or cancellation") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  for (bool cancel: {false, true}) {
+    SocketInbox inbox;
+    bool held = true;
+    bool called = false;
+    auto terminal = inbox.subscribe(8, [&](kj::WebSocket::Message) -> kj::Promise<bool> {
+      KJ_EXPECT(!held);
+      called = true;
+      return false;
+    });
+    auto received = inbox.deliver(kj::str("data"),
+        kj::heap<int>(0).attach(kj::defer([&] { held = false; })));
+    KJ_EXPECT(held && !called);
+    if (cancel) terminal = nullptr;
+    else terminal.wait(ws);
+    received.wait(ws);
+    KJ_EXPECT(!held && called == !cancel);
+  }
+}
+
+KJ_TEST("a subscribed socket acknowledges acceptance and cancels only an unaccepted frame") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t charged = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    charged += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { charged -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  uint calls = 0;
+  auto terminal = inbox->subscribe(8, [&](kj::WebSocket::Message message) -> kj::Promise<bool> {
+    if (++calls == 1) {
+      KJ_EXPECT(message.get<kj::String>() == "one");
+      return kj::mv(gate.promise);
+    }
+    KJ_EXPECT(message.is<kj::WebSocket::Close>());
+    return false;
+  });
+  auto send = [&](uint64_t sequence) {
+    auto request = socket.deliverRequest();
+    request.setSequence(sequence);
+    request.setText(true);
+    request.setData("one"_kj.asBytes());
+    return request.sendIgnoringResult();
+  };
+  auto cancel = [&](uint64_t sequence) {
+    auto request = socket.cancelDeliveryRequest();
+    request.setSequence(sequence);
+    request.sendIgnoringResult().wait(ws);
+  };
+  send(1).wait(ws);
+  KJ_EXPECT(!terminal.poll(ws) && calls == 1 && charged == 0);
+  auto next = send(2);
+  KJ_EXPECT(!next.poll(ws) && charged > 0);
+  cancel(1);
+  KJ_EXPECT(!next.poll(ws) && calls == 1);
+  cancel(2);
+  KJ_EXPECT_THROW_MESSAGE("canceled", next.wait(ws));
+  KJ_EXPECT(charged == 0);
+  auto close = socket.closeRequest().sendIgnoringResult();
+  KJ_EXPECT(!close.poll(ws));
+  gate.fulfiller->fulfill(true);
+  close.wait(ws);
+  terminal.wait(ws);
+  KJ_EXPECT(calls == 2 && charged == 0);
+}
+
+KJ_TEST("direct native WebSocket delivery shares ordering with fragmented messages") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto direct = [&](uint64_t seq, uint32_t size, bool text = false) {
+    auto req = socket.deliverRequest();
+    req.setSequence(seq);
+    req.setText(text);
+    auto data = req.initData(size);
+    if (size) data[size - 1] = 42;
+    return req.send();
+  };
+  auto cancel = [&](uint64_t seq) {
+    auto req = socket.cancelDeliveryRequest();
+    req.setSequence(seq);
+    req.send().wait(ws);
+  };
+  KJ_EXPECT_THROW_MESSAGE("oversized", direct(1, 8193).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("sequence", direct(2, 1).wait(ws));
+  auto pending = direct(1, 8192);
+  KJ_EXPECT(!pending.poll(ws) && reserved > 0);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", direct(2, 1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("overtook", socket.closeRequest().send().wait(ws));
+  auto value = inbox->read(8192).wait(ws);
+  KJ_EXPECT(value.get<kj::Array<kj::byte>>()[8191] == 42);
+  pending.wait(ws);
+  KJ_EXPECT(reserved == 0);
+  auto large = socket.startMessageRequest();
+  large.setSequence(2);
+  large.setBytes(0);
+  auto body = large.send().wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("did not finish", direct(3, 0).wait(ws));
+  auto read = inbox->read(1);
+  body.getBody().endRequest().send().wait(ws);
+  read.wait(ws);
+  auto zero = direct(3, 0, true);
+  cancel(1);
+  KJ_EXPECT(!zero.poll(ws));
+  KJ_EXPECT(inbox->read(0).wait(ws).get<kj::String>().size() == 0);
+  zero.wait(ws);
+  auto blocked = direct(4, 7);
+  KJ_EXPECT(!blocked.poll(ws));
+  cancel(3);
+  KJ_EXPECT(!blocked.poll(ws) && reserved > 0);
+  cancel(4);
+  KJ_EXPECT_THROW_MESSAGE("canceled", blocked.wait(ws));
+  KJ_EXPECT(reserved == 0);
+  inbox->end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", direct(5, 0).wait(ws));
+}
+
+KJ_TEST("complete native WebSocket messages are ordered, bounded and abortable while blocked") {
+  using namespace coworkerd::native;
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  size_t reserved = 0;
+  auto inbox = std::make_shared<SocketInbox>();
+  auto transport = std::make_shared<BulkTransport>(kj::none,
+      [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+    KJ_ASSERT(!outgoing);
+    reserved += bytes;
+    return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { reserved -= bytes; }));
+  });
+  WireSocket::Client socket = kj::heap<SocketReceiver>(inbox, transport);
+  auto send = [&](uint64_t seq, uint32_t count, uint32_t declared, bool text = false) {
+    auto req = socket.startMessageRequest();
+    req.setSequence(seq);
+    req.setBytes(declared);
+    req.setText(text);
+    auto data = req.initComplete(count);
+    if (count) data[count - 1] = 42;
+    return req.send();
+  };
+  KJ_EXPECT_THROW_MESSAGE("invalid complete", send(1, 1, 3).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("invalid complete", send(1, 8193, 8193).wait(ws));
+  KJ_EXPECT(reserved == 0);
+  auto slow = send(1, 8192, 8192);
+  KJ_EXPECT(!slow.poll(ws) && reserved >= 8192);
+  auto stale = slow.getReceipt();
+  KJ_EXPECT_THROW_MESSAGE("did not finish", send(2, 1, 1).wait(ws));
+  auto first = inbox->read(8192).wait(ws);
+  auto result = slow.wait(ws);
+  KJ_EXPECT(result.getDelivered() && !result.hasBody() && result.hasReceipt() &&
+      first.get<kj::Array<kj::byte>>()[8191] == 42 && reserved == 0);
+  KJ_EXPECT_THROW_MESSAGE("sequence", send(1, 1, 1).wait(ws));
+  auto empty = send(2, 0, 0, true);
+  KJ_EXPECT(!empty.poll(ws) && reserved > 0);
+  stale.abortRequest().send().wait(ws);
+  KJ_EXPECT(reserved > 0);
+  KJ_EXPECT(inbox->read(1).wait(ws).get<kj::String>().size() == 0);
+  KJ_EXPECT(empty.wait(ws).getDelivered() && reserved == 0);
+  auto blocked = send(3, 1, 1);
+  KJ_EXPECT(!blocked.poll(ws) && reserved > 0);
+  blocked.getReceipt().abortRequest().send().wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("canceled", blocked.wait(ws));
+  KJ_EXPECT(reserved == 0);
+}
+
+KJ_TEST("native WebSocket rendezvous preserves ordering, backpressure and cancellation") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  coworkerd::native::SocketInbox input;
+  {
+    auto cancelled = input.read(1);
+    KJ_EXPECT(!cancelled.poll(ws));
+  }
+  auto early = input.deliver(kj::str("first"));
+  KJ_EXPECT(!early.poll(ws));
+  KJ_EXPECT(input.read(5).wait(ws).get<kj::String>() == "first");
+  early.wait(ws);
+  {
+    auto cancelled = input.deliver(kj::str("dropped"));
+    KJ_EXPECT(!cancelled.poll(ws));
+  }
+  auto pending = input.read(3);
+  KJ_EXPECT(!pending.poll(ws));
+  auto bytes = kj::heapArray<kj::byte>(3);
+  bytes[0] = 4;
+  bytes[1] = 0;
+  bytes[2] = 255;
+  input.deliver(kj::mv(bytes)).wait(ws);
+  auto frame = pending.wait(ws);
+  auto& data = frame.get<kj::Array<kj::byte>>();
+  KJ_ASSERT(data.size() == 3);
+  KJ_EXPECT(data[0] == 4 && data[1] == 0 && data[2] == 255);
+  KJ_EXPECT(input.received == 8);
+  auto rejected = input.read(1);
+  KJ_EXPECT_THROW_MESSAGE("message too large", input.deliver(kj::str("no")).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("message too large", rejected.wait(ws));
+  auto close = input.deliver(kj::WebSocket::Close{1001, kj::str("bye")});
+  auto end = input.read(4).wait(ws);
+  KJ_EXPECT(end.get<kj::WebSocket::Close>().code == 1001);
+  close.wait(ws);
+  auto last = input.read(1);
+  input.end();
+  input.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", last.wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("disconnected", input.read(1).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("disconnected", input.deliver(kj::str("late")).wait(ws));
+  coworkerd::native::SocketInbox blocked;
+  auto write = blocked.deliver(kj::str("waiting"));
+  blocked.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", write.wait(ws));
+}
+
+KJ_TEST("an ordinary WebSocket subscribes once and schedules only complete messages") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  coworkerd::native::SocketInbox inbox;
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  uint calls = 0;
+  auto early = inbox.deliver(kj::str("first"));
+  KJ_EXPECT(!early.poll(ws));
+  auto terminal = inbox.subscribe(5, [&](Message message) -> kj::Promise<bool> {
+    if (++calls == 1) {
+      KJ_EXPECT(message.get<kj::String>() == "first");
+      return kj::mv(gate.promise);
+    }
+    KJ_EXPECT(calls == 2);
+    KJ_EXPECT(message.get<kj::WebSocket::Close>().code == 1000);
+    return false;
+  });
+  KJ_EXPECT(calls == 0);
+  early.wait(ws);
+  KJ_EXPECT(!terminal.poll(ws));
+  KJ_EXPECT(calls == 1);
+  auto close = inbox.deliver(kj::WebSocket::Close{1000, kj::str("ok")});
+  KJ_EXPECT(!close.poll(ws));
+  KJ_EXPECT(calls == 1);
+  gate.fulfiller->fulfill(true);
+  close.wait(ws);
+  inbox.end();
+  terminal.wait(ws);
+  KJ_EXPECT(calls == 2);
+  KJ_EXPECT_THROW_MESSAGE("disconnected", inbox.deliver(kj::str("late")).wait(ws));
+}
+
+KJ_TEST("canceling event delivery unlinks the listener and any blocked sender") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  coworkerd::native::SocketInbox inbox;
+  auto gate = kj::newPromiseAndFulfiller<bool>();
+  kj::Promise<void> queued = nullptr;
+  uint calls = 0;
+  {
+    auto subscription = inbox.subscribe(5, [&](Message message) {
+      ++calls;
+      return kj::mv(gate.promise);
+    });
+    KJ_EXPECT_THROW_MESSAGE("overlapping", inbox.read(1).wait(ws));
+    inbox.deliver(kj::str("A")).wait(ws);
+    queued = inbox.deliver(kj::str("B"));
+    KJ_EXPECT(!queued.poll(ws));
+    KJ_EXPECT(calls == 1);
+  }
+  KJ_EXPECT(!gate.fulfiller->isWaiting());
+  KJ_EXPECT_THROW_MESSAGE("disconnected", queued.wait(ws));
+  KJ_EXPECT(calls == 1);
+}
+
+KJ_TEST("event listener failure and message limits retire a native subscription once") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  using Message = kj::WebSocket::Message;
+  auto fail = [](Message) -> kj::Promise<bool> {
+    return KJ_EXCEPTION(FAILED, "listener failed");
+  };
+  coworkerd::native::SocketInbox first;
+  auto terminal = first.subscribe(0, fail);
+  first.deliver(kj::str("")).wait(ws);
+  KJ_EXPECT_THROW_MESSAGE("listener failed", terminal.wait(ws));
+  coworkerd::native::SocketInbox second;
+  auto limited = second.subscribe(1, fail);
+  KJ_EXPECT_THROW_MESSAGE("message too large", second.deliver(kj::str("no")).wait(ws));
+  KJ_EXPECT_THROW_MESSAGE("message too large", limited.wait(ws));
+  coworkerd::native::SocketInbox third;
+  auto idle = third.subscribe(1, fail);
+  third.end();
+  third.end();
+  KJ_EXPECT_THROW_MESSAGE("disconnected", idle.wait(ws));
+}
+
 KJ_TEST("execution cancellation follows the first owner, attempt or session to disconnect") {
   kj::EventLoop loop;
   kj::WaitScope ws(loop);
@@ -858,12 +1553,54 @@ KJ_TEST("execution cancellation follows the first owner, attempt or session to d
   KJ_EXPECT_THROW_MESSAGE("attempt gone", a->whenRevoked().wait(ws));
   KJ_EXPECT(!neighbor.poll(ws));
   b = nullptr;
+  std::weak_ptr<ExecutionAbort> retired = next;
   next.reset();
+  KJ_EXPECT(retired.expired());
+  KJ_EXPECT(!neighbor.poll(ws) && !second.poll(ws));
   session->cancel(KJ_EXCEPTION(DISCONNECTED, "session gone"));
   KJ_EXPECT_THROW_MESSAGE("session gone", neighbor.wait(ws));
   KJ_EXPECT_THROW_MESSAGE("session gone", second.wait(ws));
   KJ_EXPECT_THROW_MESSAGE("session gone",
       ExecutionAbort::watch(std::make_shared<ExecutionAbort>(), session).wait(ws));
+}
+
+KJ_TEST("ordinary attempts reuse an earlier linger check without delaying forced wakeups") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadedServer::OrdinaryOwner owner("route/1");
+  int pair[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair));
+  owner.notify = kj::AutoCloseFd(pair[0]);
+  owner.mailbox = kj::AutoCloseFd(pair[1]);
+  owner.loaded = true;
+  std::lock_guard lock(owner.mailboxMutex);
+  auto settle = [&](uint64_t now, bool expectWake) {
+    server.claimOrdinaryAttemptLocked(owner);
+    server.settleOrdinaryAttemptLocked(owner, now);
+    KJ_EXPECT(owner.quietLocked() && owner.idleSince == now);
+    char byte;
+    if (expectWake) KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == 1);
+    KJ_EXPECT(recv(owner.mailbox.get(), &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  };
+  settle(100, true);  // No timer during the preceding busy wait.
+  owner.lingerCheckAt = 200;
+  settle(101, false);
+  settle(199, false);
+  KJ_EXPECT(owner.lingerCheckAt == 200);
+  settle(200, true);  // The old timer is due but the loop hasn't rechecked.
+  settle(201, true);
+  owner.lingerCheckAt = 300;
+  owner.pendingLogFlushes = 1;
+  settle(202, true);
+  owner.pendingLogFlushes = 0;
+  owner.shrinking = true;
+  settle(203, true);
+  owner.shrinking = false;
+  owner.detaching = true;
+  settle(204, true);
+  owner.detaching = false;
+  owner.loaded = false;
+  settle(205, true);
+  KJ_EXPECT(owner.detaching);
 }
 
 KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket and execution") {
@@ -892,6 +1629,38 @@ KJ_TEST("an ordinary WebSocket releases its copy after the last of the socket an
   }
 }
 
+KJ_TEST("passive accounting token is released once by its last reference or either cancellation") {
+  class Token final: public threaded::rpc::NativeLeaseControl::Server {
+  public:
+    explicit Token(uint& count): count(count) {}
+    ~Token() noexcept(false) { ++count; }
+  private:
+    uint& count;
+  };
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  enum Scenario { DROP, SESSION, ATTEMPT, BEFORE };
+  for (auto scenario: {DROP, SESSION, ATTEMPT, BEFORE}) {
+    uint count = 0;
+    auto session = std::make_shared<ExecutionAbort>();
+    auto attempt = std::make_shared<ExecutionAbort>();
+    if (scenario == BEFORE) attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "already canceled"));
+    BudgetLifetime owner = std::make_shared<PassiveBudget>(
+        state, capnp::Capability::Client(kj::heap<Token>(count)), attempt, session);
+    auto background = owner;
+    owner.reset();
+    KJ_EXPECT(count == 0);
+    if (scenario == DROP) background.reset();
+    if (scenario == SESSION) session->cancel(KJ_EXCEPTION(DISCONNECTED, "session dropped"));
+    attempt->cancel(KJ_EXCEPTION(DISCONNECTED, "canceled"));
+    session->cancel(KJ_EXCEPTION(DISCONNECTED, "closed"));
+    if (!state.tasks.isEmpty()) state.tasks.onEmpty().wait(wait);
+    KJ_EXPECT(count == 1);
+    background.reset();
+    KJ_EXPECT(count == 1);
+  }
+}
+
 KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and session loss") {
   using Lease = threaded::rpc::NativeLeaseControl;
   using End = Lease::SocketEnd;
@@ -902,7 +1671,6 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     kj::PromiseFulfillerPair<void> ack = kj::newPromiseAndFulfiller<void>();
     kj::PromiseFulfillerPair<void> settled = kj::newPromiseAndFulfiller<void>();
     uint offers = 0, ends = 0, releases = 0;
-    bool accepted = true;
     End result = End::FAILED;
   };
   struct Receiver final: Lease::Server {
@@ -911,7 +1679,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       ++record.offers;
       record.owner = context.getParams().getOwner();
       context.releaseParams();
-      context.getResults().setAccepted(record.accepted);
+      context.getResults().setAccepted(true);
       co_await kj::mv(record.receipt.promise);
     }
     kj::Promise<void> finishWebSocket(FinishWebSocketContext context) override {
@@ -922,13 +1690,12 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     }
     Record& record;
   };
-  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, REFUSED, OLD_PEER, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
+  enum Scenario { CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
     CANCELED_BEFORE_REPLY, PEER_RELEASE, DELAYED_DRAIN, NORMAL };
   for (auto scenario:
-      {CLOSED_BEFORE_REPLY, REPLY_LOST, REFUSED, OLD_PEER, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
+      {CLOSED_BEFORE_REPLY, REPLY_LOST, SESSION_LOST, ATTEMPT_LOST, ENDPOINT_FAILED,
           CANCELED_BEFORE_REPLY, PEER_RELEASE, DELAYED_DRAIN, NORMAL}) {
     Record record;
-    record.accepted = scenario != REFUSED;
     ThreadState state;
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
@@ -947,7 +1714,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     auto& completion = *work->completion;
     ResourceBudget resources(128 * ResourceBudget::MiB, 1, 1);
     const auto base = resources.memoryReserved.load();
-    const auto held = ExecutionStart::ORDINARY_EXECUTION_BYTES + 34000;
+    const auto held = sizeof(ExecutionStart) + 34000;
     completion.ordinaryBytes = held;
     KJ_REQUIRE(resources.change(0, held, 0, 0));
     completion.ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
@@ -957,7 +1724,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       ++record.releases;
       record.settled.fulfiller->fulfill();
     };
-    auto retention = kj::refcounted<ExecutionRetention>(kj::mv(work));
+    auto retention = kj::refcounted<DispatchExports>(kj::mv(work));
     auto endpoint = kj::newPromiseAndFulfiller<void>();
     auto background = kj::newPromiseAndFulfiller<void>();
     if (scenario == DELAYED_DRAIN) {
@@ -970,20 +1737,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     KJ_ASSERT(!transfer.poll(wait) && record.offers == 1 && record.owner != kj::none);
     KJ_EXPECT(record.releases == 0 && record.ends == 0);
     KJ_EXPECT(resources.memoryReserved.load() == base + held);
-    const bool fallback = scenario == REFUSED || scenario == OLD_PEER;
-    if (fallback) {
-      // Neither a negative receipt nor a peer without the extension can
-      // dispatch the same upgrade twice. The existing HTTP call waits.
-      record.owner = kj::none;
-      if (scenario == REFUSED) record.receipt.fulfiller->fulfill();
-      else record.receipt.fulfiller->reject(KJ_EXCEPTION(UNIMPLEMENTED, "legacy peer"));
-      KJ_EXPECT(!transfer.poll(wait) && endpoint.fulfiller->isWaiting());
-      KJ_EXPECT(resources.memoryReserved.load() == base + held && attempts->size() == 1);
-      endpoint.fulfiller->fulfill();
-      timer.timeoutAfter(2 * kj::SECONDS, kj::mv(transfer)).wait(wait);
-      KJ_EXPECT(record.ends == 0 && record.releases == 0);
-      retention = nullptr;
-    } else if (scenario == REPLY_LOST) {
+    if (scenario == REPLY_LOST) {
       record.receipt.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "receipt lost"));
       KJ_EXPECT_THROW_MESSAGE("receipt lost", transfer.wait(wait));
       KJ_EXPECT(resources.memoryReserved.load() == base + held);
@@ -997,7 +1751,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       KJ_EXPECT(resources.memoryReserved.load() == base + held - 32768);
       // An actual RPC export can outlive both the HTTP owner and the terminal
       // receipt. Other cases must settle without a surviving membrane.
-      kj::Own<ExecutionRetention> exported;
+      kj::Own<DispatchExports> exported;
       if (scenario == NORMAL) exported = kj::addRef(*retention);
       KJ_EXPECT(!start.expired() && !registered.expired() && attempts->size() == 1);
       retention = nullptr;
@@ -1045,7 +1799,7 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     KJ_EXPECT(record.releases == 1 && record.offers == 1);
     KJ_EXPECT(start.expired() && registered.expired() && attempts->empty());
     KJ_EXPECT(resources.memoryReserved.load() == base);
-    KJ_EXPECT(record.ends == (fallback || scenario == REPLY_LOST ? 0 : 1));
+    KJ_EXPECT(record.ends == (scenario == REPLY_LOST ? 0 : 1));
     KJ_EXPECT(!endpoint.fulfiller->isWaiting());
   }
 }
@@ -1123,16 +1877,46 @@ KJ_TEST("native cancellation fences a prepared attempt before HTTP entry") {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(released.promise)).wait(wait);
   KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
 
+  // A typed grant is subject to the same fence before the first HTTP byte.
+  // An earlier receipt on this session must not revoke the newer attempt.
+  {
+    auto dropped = kj::newPromiseAndFulfiller<void>();
+    auto direct = session.openRequest();
+    makeAttempt(direct.initAttempt(), "cancel-before");
+    direct.getAttempt().setSequence(2);
+    direct.setIngressHttp(true);
+    direct.setCfBlobJson(descriptor.original);
+    direct.setLease(kj::heap<Lease>(kj::mv(dropped.fulfiller)));
+    auto response = timer.timeoutAfter(5 * kj::SECONDS, direct.send()).wait(wait);
+    auto grant = response.getResult().getPrepared();
+    KJ_REQUIRE(grant.hasHttp() && !grant.hasDispatcher());
+    KJ_EXPECT(cancel("cancel-before") == Disposition::UNKNOWN);
+    KJ_EXPECT(owner.inFlight == 1 && !dropped.promise.poll(wait));
+    auto stop = session.cancelRequest();
+    makeAttempt(stop.initAttempt(), "cancel-before");
+    stop.getAttempt().setSequence(2);
+    KJ_EXPECT(stop.send().wait(wait).getDisposition() == Disposition::BEFORE_EXECUTION);
+    try {
+      (void)timer.timeoutAfter(5 * kj::SECONDS, grant.getHttp().requestRequest().send()).wait(wait);
+      KJ_FAIL_REQUIRE("a revoked HTTP grant still accepted a request");
+    } catch (const kj::Exception& error) {
+      KJ_EXPECT(error.getType() == kj::Exception::Type::DISCONNECTED, error);
+    }
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(dropped.promise)).wait(wait);
+    KJ_EXPECT(owner.inFlight == 0 && owner.served == 2);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+
   server.beginExecutionDrain();
   auto retiredOpen = session.openRequest();
   auto retiredAttempt = retiredOpen.initAttempt();
   makeAttempt(retiredAttempt, "cancel-before");
-  retiredAttempt.setSequence(2);
+  retiredAttempt.setSequence(3);
   retiredOpen.setCfBlobJson(descriptor.original);
   auto retiredReceipt = timer.timeoutAfter(5 * kj::SECONDS, retiredOpen.send()).wait(wait);
   auto refused = retiredReceipt.getResult();
   KJ_REQUIRE(refused.isRefused());
-  KJ_EXPECT(refused.getAttempt().getSequence() == 2);
+  KJ_EXPECT(refused.getAttempt().getSequence() == 3);
   KJ_EXPECT(refused.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::RETIRING);
   KJ_EXPECT(owner.inFlight == 0 && server.resources->memoryReserved.load() == before);
 }
@@ -1856,9 +2640,10 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     auto* current = replacement.get();
     std::unique_ptr<ThreadedServer::OrdinaryOwner> retired;
     uint failures = 0;
+    const auto beforeLaunch = server.resources->memoryReserved.load();
     server.ordinaryLaunchFailureForTest = [&]() {
       ++failures;
-      KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == server.ordinaryOwnerBytes);
+      KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
       std::unique_lock directory(server.registryMutex, std::try_to_lock);
       KJ_REQUIRE(directory.owns_lock(), "launch runs outside the directory lock");
       if (transition == Transition::FENCE || transition == Transition::REPLACE) {
@@ -1878,7 +2663,7 @@ KJ_TEST("a failed ordinary grow reselects a live owner before acknowledging") {
     const auto* refusal = server.routeOrdinary(child, "route");
     KJ_EXPECT(failures == 1);
     KJ_EXPECT(server.ordinaryOwners.size() == 1);
-    KJ_EXPECT(server.resources->snapshotMemory().ordinaryOwners == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == beforeLaunch);
     char receipt = 0;
     const auto received = recv(node.get(), &receipt, 1, MSG_DONTWAIT);
     if (transition == Transition::FENCE || transition == Transition::EXITED) {
@@ -2004,7 +2789,6 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   kj::AutoCloseFd node(pair[0]), child(pair[1]);
   const auto memory = server.resources->memoryReserved.load();
   const auto descriptors = server.ordinaryDescriptorsReserved.load();
-  const auto bytes = server.executionSocketBytes(child.get());
   std::optional<PendingOrdinaryRegistration> pending;
   KJ_EXPECT(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_REQUIRE(pending.has_value());
@@ -2012,7 +2796,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_EXPECT(child.get() == -1 && pending->socket.get() == pair[1] && pending->route == route);
   KJ_EXPECT(ordinaryPeerCanWait(pending->socket.get()));
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
   KJ_EXPECT(server.ordinaryOwnerStarts.load() == 0 && server.ordinaryOwners.size() == 1);
 
   const auto start = nowNs();
@@ -2053,7 +2837,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_REQUIRE(!server.registerExecutionSocket(child, preface.asArray(), nullptr, &pending));
   KJ_EXPECT(pending->socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
 
   int mailboxes[2];
   KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, mailboxes));
@@ -2068,7 +2852,7 @@ KJ_TEST("native ordinary registration can park its one socket behind an owner jo
   KJ_REQUIRE(owner.executionSockets.size() == 1 && child.get() < 0);
   KJ_EXPECT(owner.executionSockets.front().socket.get() == pair[1]);
   KJ_EXPECT(server.ordinaryDescriptorsReserved.load() == descriptors + 1);
-  KJ_EXPECT(server.resources->memoryReserved.load() == memory + bytes);
+  KJ_EXPECT(server.resources->memoryReserved.load() == memory);
   // The run loop takes this batch before checking the idle owner. Until the
   // first matching Open or disconnect, neither reclaimer can retire it.
   std::vector<IncomingExecutionSocket> handedOff;
@@ -3231,7 +4015,7 @@ KJ_TEST("durable open receipts distinguish refused loads and unavailable homes")
   for (auto scenario: {Case::COMPILER_MEMORY, Case::EVALUATION, Case::PACKAGE, Case::CPU,
            Case::WAL, Case::ROUTE, Case::CLASS, Case::COPY_WAIT, Case::COPY_TIMEOUT}) {
     KJ_CONTEXT(static_cast<int>(scenario));
-    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
     kj::AutoCloseFd walPeer;
     kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
@@ -4873,10 +5657,51 @@ KJ_TEST("another Worker's call never lends its identity to this Worker's entry")
 }
 
 // A minimal jsg isolate, for the server's own startup entry on a real jsg::Lock.
-struct StartupEntryGlobal: public jsg::Object, public jsg::ContextGlobal {
-  JSG_RESOURCE_TYPE(StartupEntryGlobal) {}
+struct WrapperForAccounting: public jsg::Object {
+  static jsg::Ref<WrapperForAccounting> constructor(jsg::Lock& js) {
+    return js.alloc<WrapperForAccounting>();
+  }
+  JSG_RESOURCE_TYPE(WrapperForAccounting) {}
 };
-JSG_DECLARE_ISOLATE_TYPE(StartupEntryIsolate, StartupEntryGlobal);
+struct StartupEntryGlobal: public jsg::Object, public jsg::ContextGlobal {
+  JSG_RESOURCE_TYPE(StartupEntryGlobal) {
+    JSG_NESTED_TYPE(WrapperForAccounting);
+  }
+};
+JSG_DECLARE_ISOLATE_TYPE(StartupEntryIsolate, StartupEntryGlobal, WrapperForAccounting);
+
+KJ_TEST("JSG wrapper pressure reaches V8 without a second charge to a Worker") {
+  auto& system = initializeV8();
+  initializeServerAutogates();
+  KJ_DEFER(util::Autogate::deinitAutogate());
+  auto limitsOwner = kj::refcounted<IsolateLimits>(
+      10000, 128, kj::str("\"workerId\":\"a/wrappers\","), nullptr, newGroup());
+  auto& limits = *limitsOwner;
+  StartupEntryIsolate isolate(system, limits.group, nullptr, kj::heap<jsg::IsolateObserver>(),
+      jsg::defaultExternalStringAllocator(), limits.getCreateParams());
+  isolate.runInLockScope([&](StartupEntryIsolate::Lock& lock) {
+    auto* v8Isolate = lock.v8Isolate;
+    limits.customizeIsolate(v8Isolate);
+    v8::HandleScope handles(v8Isolate);
+    auto context = lock.newContext<StartupEntryGlobal>().getHandle(lock);
+    v8::Context::Scope inContext(context);
+    auto before = limits.memory->otherExternal();
+    auto source = v8::String::NewFromUtf8Literal(v8Isolate,
+        "globalThis.keep = Array.from({length:4096}, () => new WrapperForAccounting());");
+    KJ_ASSERT(!v8::Script::Compile(context, source).ToLocalChecked()->Run(context).IsEmpty());
+    auto& tracer = jsg::HeapTracer::getTracer(v8Isolate);
+    tracer.flushExternalMemory();
+    KJ_EXPECT(tracer.getReportedWrappableBytes() >= jsg::HeapTracer::kExternalMemoryFlushBytes);
+    KJ_EXPECT(v8Isolate->GetExternalMemory() >= tracer.getReportedWrappableBytes());
+    KJ_EXPECT(limits.memory->otherExternal() == before);
+    // A still-unreported wrapper must not mask an unrelated adjustment.
+    auto extra = v8::String::NewFromUtf8Literal(v8Isolate, "keep.push(new WrapperForAccounting())");
+    KJ_ASSERT(!v8::Script::Compile(context, extra).ToLocalChecked()->Run(context).IsEmpty());
+    KJ_EXPECT(tracer.getChargedWrappableBytes() > tracer.getReportedWrappableBytes());
+    auto adjustment = lock.getExternalMemoryAdjustment(1ull << 20);
+    KJ_EXPECT(limits.memory->otherExternal() == before + (1ull << 20));
+  });
+}
 
 KJ_TEST("a startup entry opens the fatal scope of its Worker and closes it") {
   auto& system = initializeV8();
@@ -4935,15 +5760,16 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
     auto reservation = std::make_shared<ResourceReservation>(budget, 128);
     KJ_ASSERT(reservation->registerPreparation());
     auto seed = budget->memoryReserved.load();
-    KJ_EXPECT(seed > baseline && budget->residents.load() == 1);
+    KJ_EXPECT(baseline == 0 && seed == ResourceBudget::PREPARATION_HEAP &&
+        budget->residents.load() == 1);
     KJ_EXPECT(reservation->retainSource(100));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
     KJ_EXPECT(reservation->allocateExternal(4096));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
     KJ_EXPECT(!reservation->allocateExternal(2ull << 30));
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500 + 4096);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100 + 4096);
     reservation->freeExternal(4096);
-    KJ_EXPECT(budget->memoryReserved.load() == seed + 500);
+    KJ_EXPECT(budget->memoryReserved.load() == seed + 100);
     {
       ResourcePreparation preparation(reservation);
       KJ_EXPECT(reservation->preparing == 1);
@@ -4952,11 +5778,15 @@ KJ_TEST("actual reservation arithmetic, both watermarks and RAII release") {
   }
   KJ_EXPECT(budget->memoryReserved.load() == baseline && budget->residents.load() == 0);
   auto memory = budget->memoryReserved.load();
-  KJ_EXPECT(!budget->change(0, budget->admissionMaximum, 0, 0, true));
+  KJ_EXPECT(budget->change(0, budget->admissionMaximum, 0, 0, true));
+  KJ_EXPECT(!budget->change(0, 1, 0, 0, true));
+  KJ_EXPECT(budget->change(budget->admissionMaximum, 0, 0, 0));
   KJ_EXPECT(budget->memoryReserved.load() == memory);
-  KJ_EXPECT(!budget->change(0, budget->memoryMaximum, 0, 0, false, true));
+  KJ_EXPECT(budget->change(0, budget->memoryMaximum, 0, 0, false, true));
+  KJ_EXPECT(budget->withinMaximum());
+  KJ_EXPECT(!budget->change(0, 1, 0, 0, false, true));
   KJ_EXPECT(!budget->withinMaximum() && budget->reclaimRequested.load());
-  KJ_EXPECT(budget->change(budget->memoryMaximum, 0, 0, 0, false, true));
+  KJ_EXPECT(budget->change(budget->memoryMaximum + 1, 0, 0, 0, false, true));
   KJ_EXPECT(budget->memoryReserved.load() == baseline);
 }
 
@@ -5085,8 +5915,7 @@ KJ_TEST("child subrequest memory and descriptors admit recursive calls and retur
     }
     SubrequestPermit nestedEgress(server, bytes);
     KJ_EXPECT(budget.active.load() == 34 && budget.rejected.load() == 0);
-    const auto reserved = server.resources->snapshotMemory();
-    KJ_EXPECT(reserved.total == baseline + 34 * bytes && reserved.ordinaryOwners == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == baseline + 34 * bytes);
     KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
   }
   KJ_EXPECT(budget.active.load() == 0);
@@ -5160,10 +5989,7 @@ KJ_TEST("log quotas and a failed flush reset pending and in-flight buffers") {
   KJ_EXPECT(buffer.lines.size() == 1);
 }
 
-// A call's JavaScript entries point at the OOM report its RequestLimits
-// formatted once (the row, the pid and the identity), instead of formatting
-// it again at every entry; the watchdog entry points at the owner's identity.
-KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
+KJ_TEST("OOM attribution borrows only the active JavaScript turn") {
   initializeV8();
   auto limitsOwner = kj::refcounted<IsolateLimits>(100, 32, kj::str("\"workerId\":\"a/oom-report\","), nullptr, newGroup());
   auto& limits = *limitsOwner;
@@ -5174,14 +6000,37 @@ KJ_TEST("JavaScript entries reuse the call's OOM report and identity") {
   v8::Isolate::Scope entered(isolate);
   v8::HandleScope handles(isolate);
   auto identity = kj::str("\"workerId\":\"a/oom-report\",\"invocationId\":\"i1\",");
-  auto report = oomReportText(identity, 32);
-  KJ_EXPECT(report == kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(), ",", identity,
-      "\"memoryLimitMiB\":32}\n"));
+  char row[PIPE_BUF];
+  auto prefix = kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(), ",", identity,
+      "\"memoryLimitMiB\":32");
   for (int turn = 0; turn < 2; ++turn) {
     std::atomic<LimitCause> cause{LimitCause::NONE};
     CpuExecution execution(
-        isolate, cause, limits.memoryState, limits.memory, 0, 100, 32, identity, &report);
-    KJ_EXPECT(currentOomReport == report.cStr());
+        isolate, cause, limits.memoryState, limits.memory, 0, 100, 32, identity);
+    KJ_REQUIRE(currentOomReport == &execution.oom);
+    KJ_EXPECT(currentOomReport->identity.begin() == identity.begin());
+    {
+      OomReportScope nested(identity, 32);
+      auto n = currentOomReport->format(row, false);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str(prefix, "}\n"));
+      std::atomic<uint64_t> heap{199};
+      OomReportScope measured(identity, 32, &heap);
+      n = currentOomReport->format(row, true);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str(prefix,
+          ",\"oomIsolateHeapReported\":true,\"oomIsolateHeapBytes\":199,\"oomIsolateLocal\":true}\n"));
+      auto event = kj::str("\"invocationId\":\"other\",");
+      measured.identity = event;
+      n = currentOomReport->format(row, false);
+      KJ_EXPECT(kj::heapString(row, n) == kj::str("{\"event\":\"memory-culprit\",\"pid\":", getpid(),
+          ",", event, "\"memoryLimitMiB\":32,\"oomIsolateHeapReported\":true,"
+          "\"oomIsolateHeapBytes\":199,\"oomIsolateLocal\":false}\n"));
+      auto oversize = kj::heapString(PIPE_BUF);
+      memset(oversize.begin(), 'x', oversize.size());
+      measured.identity = oversize;
+      KJ_EXPECT(measured.format(row, false) == 0);
+      measured.identity = identity;
+    }
+    KJ_EXPECT(currentOomReport == &execution.oom);
     KJ_EXPECT(execution.entry.identity.begin() == identity.begin());
     execution.finish();
   }
@@ -5390,7 +6239,7 @@ void allocationComponent(kj::StringPtr code,
   execution.finish();
   KJ_EXPECT(limits.memoryState->load() == LimitCause::MEMORY);
   KJ_EXPECT(!isolate->IsExecutionTerminating());
-  auto metrics = reservation->metrics();
+  auto metrics = reservation->observe().json();
   KJ_EXPECT(reservation->heapPhysical > 0);
   KJ_EXPECT(threaded::rawField(metrics, "heapPhysicalBytes") ==
       std::to_string(reservation->heapPhysical));
@@ -6337,6 +7186,7 @@ KJ_TEST("with WORKERD_ALL_AUTOGATES set, the server's autogates leave the startu
       before == nullptr ? std::nullopt : std::optional<std::string>(before);
   KJ_ASSERT(setenv("WORKERD_ALL_AUTOGATES", "1", 1) == 0);
   initializeServerAutogates();
+  KJ_EXPECT(util::Autogate::isEnabled(util::AutogateKey::WRAPPABLE_EXTERNAL_MEMORY));
   KJ_EXPECT(!util::Autogate::isEnabled(util::AutogateKey::STARTUP_SNAPSHOT));
   if (previous) {
     setenv("WORKERD_ALL_AUTOGATES", previous->c_str(), 1);
@@ -7089,6 +7939,110 @@ kj::Maybe<kj::Exception> loadModule(ThreadedServer& server, Slot& slot, kj::Stri
   KJ_REQUIRE(slot.reservation->registerPreparation());
   return kj::runCatchingExceptions(
       [&] { slot.worker = server.compile(slot, descriptor.get(), source); });
+}
+
+KJ_TEST("empty stateless drains release the event asynchronously without observing a lease") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  auto slot = std::make_shared<Slot>();
+  KJ_REQUIRE(loadModule(server, *slot, "export default {};"_kj) == kj::none);
+  auto& wait = state.io.waitScope;
+
+  enum class Case { EMPTY, SOCKET, LATE, BUSY, ABORT, ABORT_EARLY };
+  for (auto kind: {Case::EMPTY, Case::SOCKET, Case::LATE, Case::BUSY, Case::ABORT, Case::ABORT_EARLY}) {
+    uint subscriptions = 0;
+    bool released = false;
+    bool canceled = false;
+    Measurement measurement;
+    OpenResponse response(measurement);
+    measurement.requestLeaseEnded = [&]() -> kj::Promise<void> {
+      ++subscriptions;
+      return kj::NEVER_DONE;
+    };
+    kj::TaskSet background(state.errors);
+    auto context = kj::refcounted<IoContext>(state.context,
+        kj::atomicAddRef(*KJ_REQUIRE_NONNULL(slot->worker)), kj::none,
+        kj::heap<RequestLimits>(*slot, measurement, state.timer, kj::str("\"workerId\":\"test/source\",")));
+    auto request = kj::heap<IoContext::IncomingRequest>(kj::mv(context),
+        kj::rc<Channels>(state, server, slot, "{}"_kj),
+        kj::refcounted<RequestObserver>().attachToThisReference(kj::defer([&] { released = true; })),
+        kj::none, kj::none);
+    request->delivered();
+    auto& active = request->getContext();
+    auto work = kj::newPromiseAndFulfiller<void>();
+    if (kind == Case::BUSY || kind == Case::ABORT) {
+      active.addWaitUntil(kj::mv(work.promise).attach(kj::defer([&] { canceled = true; })));
+    }
+    if (kind == Case::ABORT_EARLY) active.abort(KJ_EXCEPTION(DISCONNECTED, "early abort"));
+    if (kind == Case::SOCKET) {
+      auto socket = request->detachWebSocket();
+      request = nullptr;
+      active.finishWebSocketHandshake();
+      socket->drainSocket(background, kj::mv(socket));
+    } else {
+      request->drain(background, kj::mv(request));
+    }
+    KJ_REQUIRE(!released && !background.isEmpty());
+    const bool normalDrain = kind == Case::BUSY || kind == Case::ABORT || kind == Case::ABORT_EARLY;
+    KJ_EXPECT(subscriptions == (normalDrain ? 1u : 0u));
+    if (kind == Case::LATE) {
+      // The empty snapshot has already resolved. Adding work cannot restart a completed drain.
+      active.addWaitUntil(kj::mv(work.promise).attach(kj::defer([&] { canceled = true; })));
+    }
+    auto done = background.onEmpty();
+    if (kind == Case::BUSY || kind == Case::ABORT) {
+      KJ_REQUIRE(!done.poll(wait) && !released);
+      if (kind == Case::ABORT) active.abort(KJ_EXCEPTION(DISCONNECTED, "aborted during drain"));
+      else work.fulfiller->fulfill();
+    }
+    KJ_REQUIRE(done.poll(wait), "an empty or completed drain must not wait for response EOF");
+    done.wait(wait);
+    KJ_EXPECT(released && measurement.openResponse != kj::none);
+    if (kind == Case::ABORT || kind == Case::LATE) KJ_EXPECT(canceled);
+  }
+}
+
+KJ_TEST("stateless limits abort directly and explicit subscribers observe the first failure") {
+  ThreadedServer server{1, "", "", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  Slot slot;
+  KJ_REQUIRE(loadModule(server, slot, "export default {};"_kj) == kj::none);
+  auto& wait = state.io.waitScope;
+  for (auto cause: {LimitCause::CPU, LimitCause::MEMORY, LimitCause::PROCESS_MEMORY}) {
+    Measurement measurement;
+    auto enforcer = kj::heap<RequestLimits>(slot, measurement, state.timer,
+        kj::str("\"workerId\":\"test/source\","));
+    auto& limits = *enforcer;
+    auto context = kj::refcounted<IoContext>(state.context,
+        kj::atomicAddRef(*KJ_REQUIRE_NONNULL(slot.worker)), kj::none, kj::mv(enforcer));
+    KJ_EXPECT(limits.limitWatch == kj::none);
+    auto aborted = context->onAbort();
+    KJ_EXPECT(!aborted.poll(wait));
+    kj::Maybe<kj::Promise<void>> early;
+    if (cause == LimitCause::MEMORY) {
+      early = limits.onLimitsExceeded();
+      KJ_EXPECT(!KJ_ASSERT_NONNULL(early).poll(wait));
+    }
+    measurement.limitCause.store(cause);
+    limits.publish(*context);
+    KJ_EXPECT(context->getAbortReason() != kj::none);
+    measurement.limitCause.store(cause == LimitCause::CPU ? LimitCause::MEMORY : LimitCause::CPU);
+    limits.publish(*context);
+    auto checkFailure = [&](kj::Promise<void> signal) {
+      KJ_REQUIRE(signal.poll(wait));
+      auto error = kj::runCatchingExceptions([&] { signal.wait(wait); });
+      auto& reason = KJ_REQUIRE_NONNULL(error);
+      KJ_EXPECT(reason.getType() == kj::Exception::Type::OVERLOADED);
+      KJ_EXPECT(reason.getDescription() == limitException(cause).getDescription());
+    };
+    checkFailure(kj::mv(aborted));
+    KJ_IF_SOME(signal, early) {
+      checkFailure(kj::mv(signal));
+    } else {
+      KJ_EXPECT(limits.limitWatch == kj::none);
+    }
+    checkFailure(limits.onLimitsExceeded());
+  }
 }
 
 // A Worker's isolate copies strings into its own memory through the budget's string allocator
@@ -10033,6 +10987,33 @@ KJ_TEST("waitUntil drain outlives child-call authority and ends 30 seconds after
   if (ended) drain.wait(waitScope);
 }
 
+KJ_TEST("canceling a response unlinks its drain waiters before the next event") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  Measurement measurement;
+  auto signal = kj::newPromiseAndFulfiller<void>();
+  auto serve = [&]() -> kj::Promise<void> {
+    OpenResponse response(measurement);
+    co_await signal.promise;
+  };
+  auto running = serve();
+  KJ_ASSERT(!running.poll(wait));
+  auto& open = KJ_ASSERT_NONNULL(measurement.openResponse);
+  auto first = open.whenEnded();
+  auto second = open.whenEnded();
+  KJ_EXPECT(!first.poll(wait) && !second.poll(wait));
+  first = nullptr;
+  running = nullptr;
+  KJ_EXPECT(measurement.openResponse == kj::none);
+  KJ_ASSERT(second.poll(wait));
+  second.wait(wait);
+  {
+    OpenResponse noWaiters(measurement);
+    KJ_EXPECT(measurement.openResponse != kj::none);
+  }
+  KJ_EXPECT(measurement.openResponse == kj::none);
+}
+
 // A streamed body keeps the call's response open: the 30 seconds of waitUntil
 // work start when it ends (or the client goes away), not when the handler
 // returned.
@@ -10047,14 +11028,14 @@ KJ_TEST("waitUntil's 30 seconds start when the response ends, not when the handl
   Slot slot;
   slot.limits = isolateLimits.get();
   Measurement measurement;
-  auto responseEnd = kj::newPromiseAndFulfiller<void>();
-  measurement.responseEnded = responseEnd.promise.fork();
+  auto response = kj::heap<OpenResponse>(measurement);
   RequestLimits limits(slot, measurement, timer, kj::str("\"workerId\":\"a/stream\","));
   auto drain = limits.limitDrain();  // the handler returned; the body streams for 40 s
   clock.advanceTo(start + 35 * kj::SECONDS);
   KJ_EXPECT(!drain.poll(waitScope), "a 35 s waitUntil task must outlive the handler while the body streams");
   clock.advanceTo(start + 40 * kj::SECONDS);
-  responseEnd.fulfiller->fulfill();
+  response = nullptr;
+  KJ_EXPECT(measurement.openResponse == kj::none);
   KJ_EXPECT(!drain.poll(waitScope));
   clock.advanceTo(start + 70 * kj::SECONDS - 1 * kj::MILLISECONDS);
   KJ_EXPECT(!drain.poll(waitScope), "the 30 s start at the response's end");
@@ -10076,7 +11057,9 @@ KJ_TEST("a nested Worker drain ends when the ingress lease ends") {
   slot.limits = isolateLimits.get();
   Measurement measurement;
   auto caller = kj::newPromiseAndFulfiller<void>();
-  measurement.requestLeaseEnded = caller.promise.fork();
+  measurement.requestLeaseEnded = [ended = caller.promise.fork()]() mutable {
+    return ended.addBranch();
+  };
   RequestLimits limits(slot, measurement, timer, kj::str("\"workerId\":\"a/nested\","));
   auto drain = limits.limitDrain();
   clock.advanceTo(start + 5 * kj::SECONDS);
@@ -12161,6 +13144,15 @@ KJ_TEST("the startup CPU limit ends a statically imported top level on both regi
   }
 }
 
+KJ_TEST("a late startup memory failure cannot publish an ordinary Worker") {
+  Reporter reporter;
+  reporter.requireValid();
+  KJ_EXPECT_THROW_MESSAGE("Error: MEMORY_LIMIT_EXCEEDED", reporter.requireValid(LimitCause::MEMORY));
+  Reporter earlier;
+  earlier.addError(kj::str("first evaluation error"));
+  KJ_EXPECT_THROW_MESSAGE("first evaluation error", earlier.requireValid(LimitCause::MEMORY));
+}
+
 // A package whose module source cannot fit in the Worker's whole memory limit fails its trial load
 // with a named load error.
 KJ_TEST("a module source larger than the Worker's memory limit fails the trial load by name") {
@@ -12249,7 +13241,10 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       "import { label } from './label.js';\n",
       "export class Store extends DurableObject {\n",
       "  deliveries = 0;\n",
-      "  fetch() { return new Response(registry + ':' + label + ':' + ++this.deliveries); }\n",
+      "  fetch(request) {\n",
+      "    return new Response([registry, label, this.env.LABEL, request.cf.invocationId,\n",
+      "        ++this.deliveries].join(':'));\n",
+      "  }\n",
       "}\n",
       "export default { fetch() { return new Response('unused'); } };\n");
   PackageModule modules[] = {packageModule("index.js", "esm", index),
@@ -12257,7 +13252,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
   auto package = makePackage(modules);
   for (auto& selection: REGISTRY_SELECTIONS) {
     KJ_CONTEXT(selection.date, selection.flag);
-    // ExecutionRetention can settle on ThreadState's event loop during teardown. Keep the
+    // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
@@ -12287,17 +13282,20 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     const ExecutionEndpoint endpoint{0, "fixture-epoch", 1, 1, 1, 1};
     threaded::rpc::NativeExecutionSession::Client session = kj::heap<RegisteredExecutionBootstrap>(
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
-    auto compatibility = compatibilityFields(selection);
-    auto open = [&](uint64_t sequence) {
+    auto loadFields = kj::str(R"("mainModule":"index.js",)", compatibilityFields(selection),
+        R"("variables":[{"name":"LABEL","type":"text","value":"loaded"}],)");
+    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
       auto invocation = kj::str("registry-", sequence);
       auto request = session.openRequest();
       auto attempt = request.initAttempt();
       endpoint.write(attempt.initEndpoint());
       attempt.setInvocationId(invocation);
       attempt.setSequence(sequence);
+      request.setResidentInstance(instance);
       request.setCfBlobJson(kj::str(R"({"invocationId":")", invocation,
-          R"(","workerId":"test/registry-durable","versionId":"v1","format":"v2","mainModule":"index.js",)",
-          compatibility, R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
+          R"(","workerId":"test/registry-durable","versionId":)", jsonText(version), R"(,"format":"v2",)",
+          instance == 0 ? loadFields.asPtr() : ""_kj,
+          R"("memoryLimitMiB":128,"lease":{},"definitionHash":")",
           package.contentHash, R"(","processId":"d0","processGeneration":1,"contentHash":")",
           package.contentHash, R"(","rootPlan":{"kind":"tenant","versionFingerprint":"definition"},
           "rootSelection":{"dispatchChecked":true,"namespaceId":")", namespaceId.c_str(),
@@ -12309,11 +13307,14 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
           R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
       return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
     };
-    for (uint64_t sequence: {1, 2}) {
+    auto deliver = [&](uint64_t sequence, uint64_t instance, uint64_t deliveries) {
+      uint64_t confirmed;
       {
-        auto reply = open(sequence);
+        auto reply = open(sequence, instance, "v1");
         const auto result = reply.getResult();
         KJ_REQUIRE(result.isPrepared());
+        confirmed = result.getPrepared().getResidentInstance();
+        KJ_REQUIRE(confirmed != 0 && state.durableSlot != nullptr && confirmed == state.durableSlot->instance);
         auto dispatcher = result.getPrepared().getDispatcher();
         auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
         auto http = state.http.capnpToKj(kj::mv(service));
@@ -12323,10 +13324,29 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
         KJ_EXPECT(response.statusCode == 200);
         KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) ==
-            kj::str(registryName(selection), ":store:", sequence));
+            kj::str(registryName(selection), ":store:loaded:registry-", sequence, ":", deliveries));
       }
       wait.poll();
-    }
+      return confirmed;
+    };
+
+    auto fenced = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+      auto reply = open(sequence, instance, version);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isRefused());
+      KJ_EXPECT(result.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+      KJ_EXPECT(result.getAttempt().getInvocationId() == kj::str("registry-", sequence));
+    };
+    const auto instance = deliver(1, 0, 1);
+    KJ_EXPECT(deliver(2, instance, 2) == instance);
+    fenced(3, instance + 1, "v1");
+    fenced(4, instance, "v2");
+    wait.poll();
+    const auto idle = server.durableAdmission->state();
+    KJ_EXPECT(idle.active == 0 && idle.waiting == 0);
+    // A legacy sender can still supply the complete environment. Neither rejected open ran
+    // the handler, replaced its actor, or changed which environment the copy sees.
+    KJ_EXPECT(deliver(5, 0, 3) == instance);
     KJ_EXPECT(sourceService.fetches == 1);
   }
 }
@@ -12799,6 +13819,55 @@ KJ_TEST("a console line written as an ordinary invocation's lease ends still flu
       KJ_EXPECT(owner->resident->reservation->logs == 0);
     }
   }
+
+  // The HTTP reply has gone away while JS background work is still running.
+  // The registered attempt alone must stop the drain. Never ask the caller
+  // to park a second whenEnded request, even for this long-running task.
+  {
+    class CountLease final: public threaded::rpc::NativeLeaseControl::Server {
+    public:
+      explicit CountLease(uint& calls): calls(calls) {}
+      kj::Promise<void> whenEnded(WhenEndedContext) override {
+        ++calls;
+        return kj::NEVER_DONE;
+      }
+    private:
+      uint& calls;
+    };
+    uint calls = 0;
+    auto identify = [&](auto builder) {
+      endpoint.write(builder.initEndpoint());
+      builder.setSequence(7);
+      builder.setInvocationId("direct-drain-7");
+    };
+    {
+      auto request = session.openRequest();
+      identify(request.initAttempt());
+      request.setIngressHttp(true);
+      request.setLease(kj::heap<CountLease>(calls));
+      request.setCfBlobJson(describe("direct-drain-7"));
+      auto reply = timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+      auto grant = reply.getResult().getPrepared();
+      KJ_REQUIRE(grant.hasHttp() && !grant.hasDispatcher());
+      auto http = state.http.capnpToKj(grant.getHttp());
+      auto client = kj::newHttpClient(*http);
+      auto call = client->request(kj::HttpMethod::GET, "http://test/wait-until-and-log",
+          kj::HttpHeaders(*state.headers));
+      auto response = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+      KJ_REQUIRE(response.statusCode == 200);
+      KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, response.body->readAllText()).wait(wait) == "ok");
+    }
+    wait.poll();
+    KJ_EXPECT(owner->inFlight == 1 && calls == 0);
+    auto cancel = session.cancelRequest();
+    identify(cancel.initAttempt());
+    using Disposition = threaded::rpc::NativeExecutionCancelDisposition;
+    KJ_EXPECT(cancel.send().wait(wait).getDisposition() == Disposition::EXECUTED);
+    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(owner->inFlight == 0 && calls == 0);
+    KJ_EXPECT(sourceService.hasMessage("direct-drain-7", "before-hanging-wait-until"));
+    KJ_EXPECT(sourceService.hasMessage("direct-drain-7", "waitUntil() tasks did not complete"));
+  }
 }
 
 KJ_TEST("ThreadState teardown cancels queued and in-flight log flushes and releases reservations") {
@@ -13122,7 +14191,7 @@ struct LogFlushReviewFixture {
   kj::String packageHash;
   kj::String packageText;
   kj::String workerIdCopy;
-  kj::String extraDescriptorField;
+  kj::String extraSelectionField;
   // Destruction order (reverse of declaration):
   // session -> listening -> sourceServer -> listener -> sourceService -> stateStorage -> serverStorage
   std::unique_ptr<ThreadedServer> serverStorage;
@@ -13138,7 +14207,7 @@ struct LogFlushReviewFixture {
   explicit LogFlushReviewFixture(kj::StringPtr workerId, kj::String extraField = kj::str(""),
       kj::Own<const kj::Directory> durableDirectory = {}, kj::String src = workerSource())
       : workerIdCopy(kj::str(workerId)),
-        extraDescriptorField(kj::mv(extraField)) {
+        extraSelectionField(kj::mv(extraField)) {
     PackageModule modules[] = {packageModule("index.js", "esm", src)};
     auto package = makePackage(modules);
     packageHash = kj::mv(package.contentHash);
@@ -13193,9 +14262,10 @@ struct LogFlushReviewFixture {
         R"("dispatchReceipt":"0123456789abcdef0123456789abcdef",)",
         R"("definitionHash":")", packageHash, R"(","contentHash":")", packageHash,
         R"(","processId":"p0","processGeneration":1,"invocationId":")", invocationId,
-        R"(",)", extraDescriptorField,
+        R"(",)",
         R"("rootPlan":{"kind":"tenant","namespaces":[],"versionFingerprint":"definition"},)",
-        R"("rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
+        R"("rootSelection":{)", extraSelectionField,
+        R"("kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)",
         R"("nativeNamespaces":[]})");
   }
 
@@ -13296,6 +14366,197 @@ struct LogFlushReviewFixture {
     return owner->resident->reservation->logs;
   }
 };
+
+KJ_TEST("ordinary channels drop configuration and keep the exact invocation and selected target") {
+  auto raw = kj::str(R"({"workerId":"a/app","versionId":"v1","treeId":"tree","invocationId":"id",)"
+      R"("orderSequence":"18446744073709551614","lease":{"expiresAtMonotonicMs":123.450000},)"
+      R"("rootPlan":{"serviceBindings":[]},"rootSelection":{"serviceVersions":{"B":"v2"}},)"
+      R"("variables":[{"value":"load-value"}],"secrets":[{"value":"load-secret"}],)"
+      R"("outboundPolicy":{"paramsJson":"caller-private"}})");
+  JsonDoc full(raw);
+  auto kept = ordinaryRoutes(full.get(), true);
+  JsonDoc reduced(kept);
+  KJ_EXPECT(!kept.contains("load-value") && !kept.contains("load-secret") &&
+      !kept.contains("caller-private") && !kept.contains("rootPlan"));
+  auto origin = ChannelParent::project(full.get(), raw,
+      threaded::rawField({raw.begin(), raw.size()}, "lease"),
+      encode(field(full.get(), "treeId")), encode(field(full.get(), "invocationId")));
+  KJ_EXPECT(origin.deadline == "123.450000" && origin.order == "\"18446744073709551614\"");
+  KJ_EXPECT(origin.invocationId == "\"id\"" && origin.treeId == "\"tree\"");
+  KJ_EXPECT(field(reduced.get(), "invocationId").isNull() && field(reduced.get(), "lease").isNull());
+  KJ_EXPECT(text(field(field(reduced.get(), "rootSelection"), "serviceVersions"), "B") == "v2");
+}
+
+KJ_TEST("a socket can build exact child calls without an HTTP descriptor or a JSON reader") {
+  PackageModule modules[] = {
+    packageModule("index.js", "esm", "export default {fetch() {return new Response('OK')}}")};
+  PackageServer worker(modules, kj::str(""));
+  auto slot = std::make_shared<Slot>();
+  auto channels = kj::refcounted<Channels>(worker.state, worker.server, slot, "");
+  {
+    JsonDoc input(R"({"treeId":"t","invocationId":"i\"d","requiresChildSequence":true,)"
+        R"("lease":{"expiresAtMonotonicMs":100.005000},"orderSequence":"18446744073709551614"})");
+    auto raw = input.original.asPtr();
+    KJ_EXPECT(ordinaryRoutes(input.get(), true).size() == 0);
+    channels->document.origin = kj::heap<OrdinaryOrigin>(OrdinaryOrigin{
+      ChannelParent::project(input.get(), raw, threaded::rawField({raw.begin(), raw.size()}, "lease"),
+          encode(field(input.get(), "treeId")), encode(field(input.get(), "invocationId"))),
+      kj::str("p"), kj::str("5")});
+  }
+  JsonDoc target(R"({"workerId":"a/w","versionId":"v1","contentHash":"h","definitionHash":"d"})");
+  auto first = channels->envelope(target.get(), "say", false);
+  KJ_EXPECT(first == R"({"workerId":"a/w","versionId":"v1","contentHash":"h","definitionHash":"d",)"
+      R"("treeId":"t","parentInvocationId":"i\"d","callSequence":1,"orderSequence":"18446744073709551614",)"
+      R"("sequenceMapSize":1,"expiresAtMonotonicMs":100.005000,"entrypoint":"say"})");
+  auto asset = channels->envelope(target.get(), "", true);
+  KJ_EXPECT(asset.contains("\"callSequence\":0,\"orderSequence\":0,\"sequenceMapSize\":0"));
+  KJ_EXPECT(asset.contains("\"assets\":true"));
+  auto second = channels->envelope(target.get(), "", false, kj::str("{\"objectId\":\"id\"}"));
+  KJ_EXPECT(second.contains("\"callSequence\":2") && second.contains("\"durableObject\":{\"objectId\":\"id\"}"));
+  KJ_EXPECT(channels->document.arena.get() == nullptr && channels->document.original.size() == 0);
+}
+
+KJ_TEST("an ordinary target belongs to its copy and service pins remain per invocation") {
+  auto describe = [](kj::StringPtr hash, kj::StringPtr version, kj::StringPtr space) {
+    return kj::str(R"({"workerId":"a/w","versionId":"v1","contentHash":")", hash,
+        R"(","definitionHash":"definition","processId":"p","processGeneration":"251",)"
+        R"("treeId":"t","invocationId":"request","requiresChildSequence":true,)"
+        R"("orderSequence":"18446744073709551614","lease":{"expiresAtMonotonicMs":90.450000,)"
+        R"("remainingSubrequests":50},"rootSelection":{"serviceVersions":{"svc":{"versionId":")",
+        version, R"("}},"durableObjectBindings":{"obj":{"namespaceId":")",
+        space, R"("}}},"rootPlan":{"versionFingerprint":"base"}})");
+  };
+  JsonDoc first(describe("abc", "one", "same-space"));
+  JsonDoc second(describe("abc", "two", "same-space"));
+  JsonDoc other(describe("abc", "one", "other-space"));
+  JsonDoc partial(describe("different", "one", "same-space"));
+  capnp::MallocMessageBuilder storage;
+  auto target = ordinaryTarget(storage.getOrphanage(), first.get());
+  KJ_EXPECT(matchesTarget(second.get(), target.getReader()));
+  KJ_EXPECT(!matchesTarget(partial.get(), target.getReader()));
+  KJ_EXPECT(ordinaryRouteKey(first.get()) == ordinaryRouteKey(second.get()));
+  KJ_EXPECT(ordinaryRouteKey(first.get()) != ordinaryRouteKey(other.get()));
+  auto dynamic = ordinaryRoutes(second.get(), true);
+  KJ_EXPECT(!dynamic.contains("same-space") && !dynamic.contains("definition") &&
+      !dynamic.contains("abc") && !dynamic.contains("a/w") && !dynamic.contains("remainingSubrequests"));
+  JsonDoc projected(dynamic);
+  KJ_EXPECT(text(field(field(field(projected.get(), "rootSelection"), "serviceVersions"), "svc"),
+      "versionId") == "two");
+  KJ_EXPECT(!dynamic.contains("processGeneration") && !dynamic.contains("requiresChildSequence"));
+  KJ_EXPECT(!dynamic.contains("90.450000") && !dynamic.contains("18446744073709551614"));
+  JsonDoc fallback(ordinaryRoutes(partial.get(), false));
+  KJ_EXPECT(text(fallback.get(), "contentHash") == "different");
+}
+
+KJ_TEST("a warm registered HTTP open proceeds while maintenance holds the ordinary directory") {
+  LogFlushReviewFixture f("test/local-open");
+  auto& server = *f.serverStorage;
+  auto& state = *f.stateStorage;
+  f.runSync(1, "load", "load");
+  KJ_REQUIRE(f.owner->resident != nullptr);
+  const auto instance = f.owner->resident->instance;
+  const auto previous = f.owner->assigned;
+  f.owner->busyPermille = ThreadedServer::ORDINARY_GROW_PERMILLE - 1;
+  auto open = [&](uint64_t sequence, kj::StringPtr id) {
+    auto request = KJ_ASSERT_NONNULL(f.session).openRequest();
+    auto attempt = request.initAttempt();
+    f.endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId(id);
+    request.setCfBlobJson(f.describe(id));
+    request.setResidentInstance(instance);
+    request.setIngressHttp(true);
+    request.setLease(kj::heap<LogFlushReviewFixture::ControllableLease>(
+        kj::Promise<void>(kj::NEVER_DONE).fork()));
+    server.ordinaryRssSampledAt = nowNs();
+    return state.io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, request.send())
+        .wait(state.io.waitScope);
+  };
+
+  std::promise<void> locked, release;
+  auto holder = std::async(std::launch::async, [&, done = release.get_future()] {
+    std::lock_guard lock(server.registryMutex);
+    locked.set_value();
+    // Bound a regression that would otherwise deadlock the test's event loop.
+    return done.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  });
+  {
+    KJ_DEFER(release.set_value());
+    locked.get_future().get();
+    auto reply = open(2, "warm");
+    KJ_REQUIRE(reply.getResult().isPrepared());
+    auto grant = reply.getResult().getPrepared();
+    KJ_EXPECT(grant.hasHttp() && grant.getResidentInstance() == instance);
+    KJ_EXPECT(f.owner->assigned > previous);
+  }
+  KJ_REQUIRE(holder.get());
+  const auto last = f.owner->assigned;
+  f.owner->detaching = true;
+  auto refused = open(3, "retired");
+  KJ_REQUIRE(refused.getResult().isRefused());
+  KJ_EXPECT(refused.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+  KJ_EXPECT(f.owner->assigned == last);
+}
+
+KJ_TEST("a confirmed ordinary copy accepts a reference and fences retired and different versions") {
+  LogFlushReviewFixture f("test/resident");
+  auto& state = *f.stateStorage;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  auto send = [&](uint64_t sequence, kj::StringPtr id, kj::StringPtr body, uint64_t instance) {
+    auto request = KJ_ASSERT_NONNULL(f.session).openRequest();
+    auto attempt = request.initAttempt();
+    f.endpoint.write(attempt.initEndpoint());
+    attempt.setSequence(sequence);
+    attempt.setInvocationId(id);
+    request.setCfBlobJson(body);
+    request.setResidentInstance(instance);
+    return timer.timeoutAfter(5 * kj::SECONDS, request.send()).wait(wait);
+  };
+  auto compact = [&](kj::StringPtr id, kj::StringPtr revision) {
+    return kj::str(R"({"workerId":"test/resident","versionId":"v1","format":"v2",)"
+        R"("definitionHash":")", f.packageHash, R"(","contentHash":")", f.packageHash,
+        R"(","processId":"p0","processGeneration":1,"invocationId":")", id,
+        R"(","treeId":"new-tree","orderSequence":4,"lease":{"expiresAtMonotonicMs":)",
+        nowNs() / 1'000'000 + 30'000, R"(},"rootPlan":{"versionFingerprint":")", revision,
+        R"("},"rootSelection":{"kind":"plain","dispatchChecked":true,"durableObjectBindings":[]},)"
+        R"("nativeNamespaces":[]})");
+  };
+  auto fenced = [&](uint64_t sequence, uint64_t instance, kj::StringPtr revision) {
+    auto reply = send(sequence, "miss", compact("miss", revision), instance);
+    KJ_REQUIRE(reply.getResult().isRefused());
+    KJ_EXPECT(reply.getResult().getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+  };
+  fenced(1, 1, "definition");
+  KJ_REQUIRE(f.owner->resident == nullptr);
+  f.runSync(2, "full", "load");
+  auto instance = f.owner->resident->instance;
+  KJ_REQUIRE(instance != 0);
+  {
+    auto reply = send(3, "confirm", f.describe("confirm"), 0);
+    KJ_EXPECT(reply.getResult().getPrepared().getResidentInstance() == instance);
+  }
+  fenced(4, instance + 1, "definition");
+  fenced(5, instance, "changed-environment");
+  {
+    auto reply = send(6, "warm", compact("warm", "definition"), instance);
+    auto prepared = reply.getResult().getPrepared();
+    KJ_REQUIRE(prepared.getResidentInstance() == instance);
+    auto dispatcher = prepared.getDispatcher();
+    auto svc = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
+    auto http = state.http.capnpToKj(kj::mv(svc));
+    auto client = kj::newHttpClient(*http);
+    auto req = client->request(kj::HttpMethod::GET, "http://test/sync?msg=resident",
+        kj::HttpHeaders(*state.headers));
+    auto resp = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(req.response)).wait(wait);
+    KJ_REQUIRE(resp.statusCode == 200 && resp.body->readAllText().wait(wait) == "done");
+    KJ_EXPECT(f.owner->resident->instance == instance);
+  }
+  timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
+  KJ_EXPECT(f.sourceService->hasMessage("warm", "resident"));
+  f.owner->resident.reset();
+  fenced(7, instance, "definition");
+}
 
 // Point 1: A stalled first POST must not expire a healthy neighbor queued alongside it,
 // even when both invocations settle and the ordinary owner's idle linger + handoff window elapse.
@@ -13664,6 +14925,56 @@ KJ_TEST("canceledLogFlushWaitersUnlinkBeforeIdle") {
   KJ_EXPECT(!state.hasPendingLogFlushes() && !state.hasLogFlushWaiters());
 }
 
+KJ_TEST("ordinary lifecycle reuses only unchanged values and forgets an evicted row") {
+  LifecycleRows<ResidentObservation> rows;
+  ResidentObservation row{1, 1, false, true, {}};
+  unsigned renders = 0;
+  auto present = [&]() {
+    std::string json;
+    rows.append(json, 0, row, [&] {
+      ++renders;
+      return std::to_string(row.instance) + ":" + row.memory.json();
+    });
+    rows.finish(1);
+    return json;
+  };
+  auto loading = present();
+  KJ_EXPECT(present() == loading);
+  KJ_EXPECT(renders == 1);
+  row.complete = true;
+  present();
+  row.hasBackground = false;
+  present();
+  row.contexts = 0;
+  present();
+  KJ_EXPECT(renders == 4);
+  row.memory.heapPhysical = 333;
+  KJ_EXPECT(present().find("\"heapPhysicalBytes\":333") != std::string::npos);
+  row.instance = 2;
+  KJ_EXPECT(present().starts_with("2:"));
+  KJ_EXPECT(renders == 6);
+  rows.finish(0);
+  present();
+  KJ_EXPECT(renders == 7);
+
+  LifecycleRows<OwnerObservation> copies;
+  OwnerObservation first{1, 0, 0, 0, 1, 2, true, false};
+  OwnerObservation second{2, 0, 0, 0, 0, 0, false, true};
+  auto publish = [&] {
+    std::string json;
+    copies.append(json, 0, first, [&] { return first.json(); });
+    copies.append(json, 1, second, [&] { return second.json(); });
+    copies.finish(2);
+    KJ_EXPECT(json == first.json() + "," + second.json());
+  };
+  publish();
+  std::swap(first, second);
+  publish();
+  ++first.settled;
+  ++second.retainedEndpoints;
+  publish();
+}
+
 // Point 4: Planned rotation lifecycle drain accounting waits while detached log flushes remain pending,
 // verifies distinct ordinary and durable publications, and never stamps a stale zero sample as fresh.
 KJ_TEST("rotationWaitsForPendingLogs") {
@@ -13903,99 +15214,33 @@ KJ_TEST("rotationWaitsForPendingLogs") {
   KJ_EXPECT(f.sourceService->hasMessage("rot-background", "after-response"));
 }
 
-// Point 5: Settled log backlog retains charge for the full allocated Cap'n Proto segment capacity
-// (not merely occupied words) of retained Channels descriptors, for both small and large descriptors.
+// Once a log is queued, only its delivery envelope is retained. Enlarging an unrelated
+// service binding must change neither the reservation nor the lifetime of the log post.
 KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
-  constexpr uint64_t firstSegmentCapacityBytes =
-      uint64_t(capnp::SUGGESTED_FIRST_SEGMENT_WORDS) * sizeof(capnp::word);
-
-  // Subtest A: Small descriptor allocates a full 8 KiB first segment even though occupied words
-  // are much smaller. Charging only occupied words must fail this check.
-  {
-    LogFlushReviewFixture f("test/descriptor-charge-small");
-    auto& state = *f.stateStorage;
-    auto& wait = state.io.waitScope;
-    auto& timer = state.io.provider->getTimer();
-    TrackedJsonDoc probeDoc(f.describe("probe"));
-    uint64_t usedWordsBytes = 0;
-    for (auto segment: probeDoc.arena.getSegmentsForOutput()) {
-      usedWordsBytes += segment.asBytes().size();
-    }
-    KJ_REQUIRE(usedWordsBytes < firstSegmentCapacityBytes,
-        "small descriptor should occupy strictly less than the 8 KiB first segment",
-        usedWordsBytes, firstSegmentCapacityBytes);
-    KJ_REQUIRE(probeDoc.arena.allocatedBytes >= firstSegmentCapacityBytes);
-
-    f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
-    f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
-
-    auto post1Arrived = f.sourceService->waitForNextPost();
-    f.runSync(1, "small-1", "a");
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
-    f.runSync(2, "small-2", "b");
-    wait.poll();
-
-    KJ_REQUIRE(f.owner->inFlight == 0);
-    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-    const uint64_t retainedLogsCharge = f.reservedLogBytes();
-    const uint64_t minExpectedAllocated =
-        2 * (sizeof(Channels) + probeDoc.original.size() + firstSegmentCapacityBytes);
-    KJ_EXPECT(retainedLogsCharge >= minExpectedAllocated,
-        "small settled descriptors must charge full allocated segment capacity, not just used words",
-        retainedLogsCharge, minExpectedAllocated, usedWordsBytes);
-
-    f.sourceService->releaseNextPost();
-    timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
-    timer.timeoutAfter(5 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
-    KJ_EXPECT(f.sourceService->hasMessage("small-1", "a"));
-    KJ_EXPECT(f.sourceService->hasMessage("small-2", "b"));
-    KJ_EXPECT(f.reservedLogBytes() == 0);
-  }
-
-  // Subtest B: Large descriptor (64 KiB pad) grows across multiple segments; allocated segment
-  // capacity exceeds occupied words and is charged against both reservation->logs and memoryReserved.
-  {
-    std::string pad(64 * 1024, 'x');
-    auto extra = kj::str("\"descriptorPad\":\"", pad.c_str(), "\",");
-    LogFlushReviewFixture f("test/descriptor-charge-large", kj::mv(extra));
+  auto measure = [](kj::String extra) {
+    LogFlushReviewFixture f("test/log-identity", kj::mv(extra));
     auto& state = *f.stateStorage;
     auto& wait = state.io.waitScope;
     auto& timer = state.io.provider->getTimer();
     auto& server = *f.serverStorage;
-    // Observe the allocations of a plain Cap'n Proto builder independently of Channels.
-    struct SegmentProbe final: capnp::MallocMessageBuilder {
-      kj::Vector<size_t> capacities;
-      kj::ArrayPtr<capnp::word> allocateSegment(uint minimumSize) override {
-        auto segment = capnp::MallocMessageBuilder::allocateSegment(minimumSize);
-        capacities.add(segment.size() * sizeof(capnp::word));
-        return segment;
-      }
-    } probe;
-    auto descriptor = f.describe("desc-1");
-    decodeJson(descriptor, probe);
-    uint64_t capacity = 0, usedWordsBytes = 0;
-    for (auto bytes: probe.capacities) capacity += bytes;
-    for (auto segment: probe.getSegmentsForOutput()) usedWordsBytes += segment.asBytes().size();
-    KJ_REQUIRE(descriptor.size() > 64 * 1024 && probe.capacities.size() > 1);
-    KJ_REQUIRE(capacity > usedWordsBytes && capacity > firstSegmentCapacityBytes);
-    const uint64_t allocatedBytes = descriptor.size() + capacity;
-
     f.sourceService->postBehaviors.push_back(LogFlushReviewFixture::PostBehavior::HOLD_OK);
     f.sourceService->defaultBehavior = LogFlushReviewFixture::PostBehavior::OK;
 
-    auto post1Arrived = f.sourceService->waitForNextPost();
+    auto arrived = f.sourceService->waitForNextPost();
     f.runSync(1, "desc-1", "a");
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
+    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(arrived)).wait(wait);
     f.runSync(2, "desc-2", "b");
     wait.poll();
-
-    KJ_REQUIRE(f.owner->inFlight == 0);
-    KJ_REQUIRE(f.owner->resident != nullptr && f.owner->resident->contexts.load() == 0);
-    const uint64_t retainedLogsCharge = f.reservedLogBytes();
-    const uint64_t reservedWhileQueued = server.resources->memoryReserved.load();
-    KJ_EXPECT(retainedLogsCharge >= 2 * (sizeof(Channels) + allocatedBytes),
-        "settled backlog must charge full allocated segment capacity and original descriptor bytes",
-        retainedLogsCharge, allocatedBytes, usedWordsBytes);
+    KJ_REQUIRE(f.owner->inFlight == 0 && f.owner->resident->contexts.load() == 0);
+    KJ_EXPECT(server.pendingLogFlushes.load() == 2);
+    const auto retained = f.reservedLogBytes();
+    const auto before = server.resources->memoryReserved.load();
+    auto url = "/v1/log?processId=p0&processGeneration=1"_kj;
+    auto prefix = R"({"workerId":"test/log-identity","versionId":"v1","invocationId":"desc-1","lines":[)"_kj;
+    auto row = consoleLogRow("log", "a");
+    const auto perQueue = sizeof(InvocationLogFlush) + url.size() + prefix.size() + 2 +
+        sizeof(kj::String) + row.size();
+    KJ_EXPECT(retained == 2 * perQueue, retained, perQueue);
 
     f.sourceService->releaseNextPost();
     timer.timeoutAfter(5 * kj::SECONDS, state.whenLogFlushesIdle()).wait(wait);
@@ -14003,9 +15248,13 @@ KJ_TEST("settledLogBacklogRetainsDescriptorCharge") {
     KJ_EXPECT(f.sourceService->hasMessage("desc-1", "a"));
     KJ_EXPECT(f.sourceService->hasMessage("desc-2", "b"));
     KJ_EXPECT(f.reservedLogBytes() == 0);
-    KJ_EXPECT(reservedWhileQueued >= server.resources->memoryReserved.load() + 2 * allocatedBytes,
-        "process ResourceBudget memoryReserved must account for retained allocated descriptor capacity");
-  }
+    KJ_EXPECT(before >= server.resources->memoryReserved.load() + retained);
+    return retained;
+  };
+  auto small = measure(kj::str(""));
+  auto large = measure(kj::str(R"("serviceVersions":{"binding":{"versionId":")",
+      kj::repeat('x', 64 * 1024), R"("}},)"));
+  KJ_EXPECT(small == large);
 }
 
 // Point 6: Serialized round-robin asserts max 1 active POST and exact sequence A1, B1, A2.
@@ -14088,14 +15337,15 @@ KJ_TEST("releaseWhileChannelsAlive") {
     return f.reservedLogBytes();
   };
 
-  // Batch 1 (~2 KiB message -> ~6.4 KiB row charge) held in flight as POST #1 (HOLD_OK).
+  // Batch 1 (serialized row plus its shared descriptor) held in flight as POST #1 (HOLD_OK).
   std::string big1(2048, 'A');
   auto post1Arrived = f.sourceService->waitForNextPost();
   writeLine(big1.c_str());
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(post1Arrived)).wait(wait);
   KJ_REQUIRE(f.owner->inFlight == 1 && f.owner->resident->contexts.load() == 1);
   const uint64_t chargeBatch1Only = f.reservedLogBytes();
-  KJ_REQUIRE(chargeBatch1Only > 6000);
+  const auto rowBytes = consoleLogRow("log", big1.c_str()).size() + sizeof(kj::String);
+  KJ_REQUIRE(chargeBatch1Only > rowBytes);
 
   // Queue overlapping Batch 2 (~2 KiB message) on the SAME live Channels while POST #1 is in flight.
   std::string big2(2048, 'B');
@@ -14103,7 +15353,7 @@ KJ_TEST("releaseWhileChannelsAlive") {
   const uint64_t chargeBatch1And2 = waitChargeAbove(chargeBatch1Only);
   // The first two lines have equal serialized sizes and share one descriptor.
   const auto bigRowCharge = chargeBatch1And2 - chargeBatch1Only;
-  KJ_REQUIRE(bigRowCharge > 6000);
+  KJ_REQUIRE(bigRowCharge == rowBytes);
 
   // Complete POST #1 (200) while Batch 2 immediately starts POST #2 (HOLD_503).
   // Batch 1's flushed charge must be released immediately even though flushing stays true.
