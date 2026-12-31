@@ -341,16 +341,19 @@ struct DatabaseReservationReturn {
   std::atomic<uint64_t> releasedMemory{0};
 };
 
-// The node owns page zero (RSS outside the ordinary processes) and clears
-// each ordinary process's page after waitpid. Only one usage number lives on
-// each page. No pointers, application data or cross-process locks.
+// Protocol 11. Page zero holds a monotonic timestamp with two decision bits
+// and one sample bank bit. Fields 2 and 3 hold the remaining physical space
+// in the two banks. Each owner page holds its proposal, committed charge and
+// the two banks of bytes already covered by the sample. The node writes the
+// banks, switches them in one store and clears a generation after waitpid.
 class ExecutionUsage {
  public:
+  enum Level : uint64_t { NORMAL, NO_EXPANSION, NO_ORDINARY, NO_OBJECTS };
   ExecutionUsage(int fd, size_t page): stride(sysconf(_SC_PAGESIZE)), page(page) {
     kj::AutoCloseFd input(fd);
     struct stat facts;
     KJ_REQUIRE(fd > 2 && fstat(fd, &facts) == 0 && facts.st_size > 0 &&
-            facts.st_size % stride == 0 && page > 0 && page < size_t(facts.st_size) / stride,
+            facts.st_size % stride == 0 && page > 1 && page < size_t(facts.st_size) / stride,
         "invalid execution usage channel");
     pages = size_t(facts.st_size) / stride;
     auto mapping = mmap(nullptr, pages * stride, PROT_READ, MAP_SHARED, fd, 0);
@@ -366,52 +369,57 @@ class ExecutionUsage {
     munmap(bytes, pages * stride);
   }
 
-  // Called under the local budget mutex. RSS already contains resident
-  // buffers. Count only net growth since the sample, never the entire
-  // backing store a second time. A free can roll back an unsampled growth.
-  void sample(uint64_t resident, uint64_t tracked) {
-    if (!resident) return;
-    rss = resident;
-    native = resident - kj::min(resident, tracked);
-    publish(estimate(tracked));
+  Level pressure(bool reclaim = false) const {
+    const auto stamp = read(0, 0);
+    const auto level = Level(stamp & 3);
+    const auto at = stamp & ~uint64_t(7);
+    // Stop new ordinary work on sample loss. A stale reading alone
+    // must never cause eviction of the warm cache.
+    if (at && nowNs() - at <= 1500000000) return level;
+    return reclaim ? NORMAL : kj::max(level, NO_ORDINARY);
   }
 
-  bool fits(uint64_t ceiling) const {
-    for (size_t i = 0; i < pages; ++i) {
-      const auto value = __atomic_load_n(cell(i), __ATOMIC_SEQ_CST);
-      if (value > ceiling) return false;
-      ceiling -= value;
+  bool fits(uint64_t extra = 0) const {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      const auto sequence = read(0, 0);
+      const auto bank = 2 + ((sequence >> 2) & 1);
+      auto room = read(0, bank);
+      bool ok = extra <= room;
+      if (ok) room -= extra;
+      for (size_t i = 1; ok && i < pages; ++i) {
+        auto value = read(i, 0);
+        auto growth = value - kj::min(value, read(i, bank));
+        ok = growth <= room;
+        if (ok) room -= growth;
+      }
+      if (sequence == read(0, 0)) return ok;
     }
-    return true;
+    return false;
   }
 
-  bool change(uint64_t before, uint64_t after, uint64_t ceiling, bool observe) {
-    auto next = estimate(after);
-    const auto previous = estimate(before);
-    if (next == previous) return true;
-    // Store before reading peers. With a single total order on these
-    // operations, two growing processes cannot both miss the other's
-    // proposal. A refused allocation does not keep its proposal.
-    publish(next);
-    if (next < previous || fits(ceiling)) return true;
-    if (!observe) publish(previous);
-    return false;
+  // Called under the local budget mutex. Publish before checking other
+  // proposals. The sampler can only credit committed, previously seen bytes.
+  bool change(uint64_t before, uint64_t after, bool observe) {
+    if (before == after) return true;
+    __atomic_store_n(cell(page), after, __ATOMIC_SEQ_CST);
+    bool accepted = after < before || fits();
+    if (accepted || observe) {
+      __atomic_store_n(cell(page) + 1, after, __ATOMIC_SEQ_CST);
+    } else {
+      __atomic_store_n(cell(page), before, __ATOMIC_SEQ_CST);
+    }
+    return accepted;
   }
 
  private:
   const size_t stride, page;
   size_t pages;
   char *bytes;
-  uint64_t rss = 0, native = 0;
-
+  uint64_t read(size_t index, size_t field) const {
+    return __atomic_load_n(cell(index) + field, __ATOMIC_SEQ_CST);
+  }
   uint64_t *cell(size_t index) const {
     return reinterpret_cast<uint64_t *>(bytes + stride * index);
-  }
-  uint64_t estimate(uint64_t tracked) const {
-    return kj::max(rss, native + kj::min(tracked, UINT64_MAX - native));
-  }
-  void publish(uint64_t value) {
-    __atomic_store_n(cell(page), value, __ATOMIC_SEQ_CST);
   }
 };
 
@@ -425,16 +433,16 @@ struct ResourceBudget {
   ResourceBudget(uint64_t maximum,
       uint32_t residents,
       uint32_t callThreads,
-      ReclaimMode reclaimMode = ReclaimMode::BACKGROUND)
+      ReclaimMode reclaimMode = ReclaimMode::BACKGROUND,
+      bool nodeManaged = false)
       : reclaimMode(reclaimMode),
         memoryMaximum(maximum),
-        admissionMaximum(maximum - kj::min<uint64_t>(maximum / 10, 512 * MiB)),
+        admissionMaximum(nodeManaged ? maximum : maximum - maximum / 10),
         addressMaximum(v8::IsolateGroup::CanCreateNewGroups()
                 ? UINT64_MAX
                 : (4ull << 30) - MAX_SINGLE_HEAP_OBJECT - (256ull << 20)),
-        // Ordinary admission already samples process RSS, including the runtime.
-        // The durable process has no RSS sampler and still uses its startup floor.
-        baselineMemory(reclaimMode == ReclaimMode::NONE
+        // A paired node accounts for the runtime in its physical sample.
+        baselineMemory(!nodeManaged && reclaimMode == ReclaimMode::NONE
                 ? 64 * MiB + uint64_t(callThreads + 16) * (256ull << 10) : 0),
         configuredResidentMaximum(residents),
         residentMaximum(residents),
@@ -449,11 +457,6 @@ struct ResourceBudget {
   }
   const ReclaimMode reclaimMode;
   std::unique_ptr<ExecutionUsage> usage;
-  void sampleUsage(uint64_t rss) {
-    if (!usage) return;
-    std::lock_guard lock(mutex);
-    usage->sample(rss, memoryReserved.load());
-  }
   const uint64_t memoryMaximum, admissionMaximum, addressMaximum, baselineMemory;
   // The node's per-process limit, and the one in force: the first time the address space has no
   // room for another isolate's V8 sandbox, the limit is lowered to the residents it does hold
@@ -509,7 +512,7 @@ struct ResourceBudget {
     // held by a different process after local maintenance has finished.
     return !noIdleAtLastReclaim &&
         (!usage ||
-            (additionalMemory <= memoryMaximum && usage->fits(memoryMaximum - additionalMemory)));
+            usage->fits(additionalMemory));
   }
   bool needsReclaim() {
     std::lock_guard lock(mutex);
@@ -517,7 +520,7 @@ struct ResourceBudget {
   }
   bool withinMaximum() const {
     return memoryReserved.load() <= memoryMaximum && addressReserved.load() <= addressMaximum &&
-        (!usage || usage->fits(memoryMaximum));
+        (!usage || usage->fits());
   }
   void finishReclaim(bool noIdle) {
     std::lock_guard lock(mutex);
@@ -595,7 +598,7 @@ struct ResourceBudget {
       if (refusal != nullptr) *refusal = reason;
       return false;
     }
-    if (usage && !usage->change(memory, memory + PREPARATION_MEMORY, admissionMaximum, false)) {
+    if (usage && !usage->change(memory, memory + PREPARATION_MEMORY, false)) {
       if (refusal != nullptr) *refusal = "copy-memory";
       return false;
     }
@@ -639,9 +642,7 @@ struct ResourceBudget {
     bool accepted = (!admission && newMemory <= oldMemory && newAddress <= oldAddress) ||
         fits(memory, newMemory, address, newAddress, ceiling);
     if (usage && newMemory != oldMemory && (accepted || observe)) {
-      // Calls and WebSockets already in flight may use the space between
-      // the admission watermark and the hard ceiling.
-      if (!usage->change(reserved, memory + newMemory, memoryMaximum, observe)) accepted = false;
+      if (!usage->change(reserved, memory + newMemory, observe)) accepted = false;
     }
     if (!accepted && !observe) {
       if (refusal != nullptr) {
@@ -3503,16 +3504,12 @@ class LifecycleChannel {
  public:
   static constexpr uint32_t CAPACITY = 8 << 20;
   static constexpr size_t SIZE = 64 + 2 * (16 + size_t(CAPACITY));
-  // A newer node can append a pressure sample after the existing buffers.
-  // Older nodes and explicitly capped processes retain the slot limit.
-  static constexpr size_t POOL_SIZE = SIZE + 3 * sizeof(uint64_t);
   LifecycleChannel() {
     auto fd = configuredCount("COWORKERD_LIFECYCLE_FD", 0);
     if (fd == 0) return;
     struct stat facts;
     KJ_REQUIRE(fd > 2 && fstat(fd, &facts) == 0 && facts.st_size >= off_t(SIZE),
         "invalid lifecycle descriptor");
-    if (facts.st_size == off_t(POOL_SIZE)) mapped = POOL_SIZE;
     auto mapping = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     KJ_REQUIRE(mapping != MAP_FAILED, "cannot map lifecycle channel");
     close(fd);
@@ -3520,32 +3517,9 @@ class LifecycleChannel {
     KJ_REQUIRE(*reinterpret_cast<uint32_t *>(base + 8) == 0x434c5743 &&
             *reinterpret_cast<uint32_t *>(base + 12) == CAPACITY,
         "invalid lifecycle channel header");
-    if (mapped == POOL_SIZE) {
-      pool = reinterpret_cast<const uint64_t*>(base + SIZE);
-      poolBytes = __atomic_load_n(pool, __ATOMIC_ACQUIRE);
-      KJ_REQUIRE(poolBytes > 0, "missing execution pool size");
-    }
   }
   ~LifecycleChannel() {
     if (base) munmap(base, mapped);
-  }
-  bool usesPool() const { return pool != nullptr; }
-  uint64_t memoryMaximum(uint64_t slotBytes) const {
-    return pool ? poolBytes : slotBytes;
-  }
-
-  // The node invalidates the timestamp before replacing this value. Local
-  // RSS is always measured separately so reclamation sees its own progress.
-  std::optional<uint64_t> peerRss(uint64_t now, uint64_t maxAge) const {
-    if (!pool) return 0;
-    for (unsigned i = 0; i < 3; ++i) {
-      const auto at = __atomic_load_n(pool + 1, __ATOMIC_ACQUIRE);
-      const auto peers = __atomic_load_n(pool + 2, __ATOMIC_RELAXED);
-      __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      if (at != __atomic_load_n(pool + 1, __ATOMIC_RELAXED)) continue;
-      if (at && at <= now && now - at <= maxAge) return peers;
-    }
-    return std::nullopt;
   }
   void publish(const std::string &json, uint64_t active, uint64_t background, uint64_t unknown,
       uint64_t observedAt = nowNs()) {
@@ -3575,9 +3549,7 @@ class LifecycleChannel {
   }
 
  private:
-  size_t mapped = SIZE;
-  const uint64_t* pool = nullptr;
-  uint64_t poolBytes = 0;
+  static constexpr size_t mapped = SIZE;
   char *base = nullptr;
   std::mutex writer;
 };
@@ -4198,6 +4170,8 @@ struct ThreadedServer {
   LifecycleChannel lifecycle;
   LifecycleRows<ResidentObservation> residentRows;
   LifecycleRows<OwnerObservation> ownerRows;
+  const uint64_t usageFd = configuredCount("COWORKERD_EXECUTION_USAGE_FD", 0);
+  const bool nodeManaged = usageFd && configuredCount("COWORKERD_EXPLICIT_PROCESS_LIMIT", 0) == 0;
   const uint64_t slotMemory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30);
   std::shared_ptr<ResourceBudget> resources;
   std::shared_ptr<TenantBudget> tenantBudget;
@@ -4457,22 +4431,19 @@ struct ThreadedServer {
                 16384))
             : 0),
         resources(std::make_shared<ResourceBudget>(
-            this->durableStorage ? slotMemory - slotMemory / 8 : lifecycle.memoryMaximum(slotMemory),
+            this->durableStorage && !nodeManaged ? slotMemory - slotMemory / 8 : slotMemory,
             configuredCount("COWORKERD_THREADED_RESIDENT_LIMIT", 1840),
             0,
             this->durableStorage ? ResourceBudget::ReclaimMode::NONE
-                                 : ResourceBudget::ReclaimMode::BACKGROUND)),
+                                 : ResourceBudget::ReclaimMode::BACKGROUND, nodeManaged)),
         tenantBudget(std::make_shared<TenantBudget>(
             configuredCount("COWORKERD_THREADED_TENANT_IN_FLIGHT_LIMIT", 0))),
         parent(parent),
         subrequestBudget() {
     KJ_REQUIRE(limit > 0);
-    if (lifecycle.usesPool()) {
-      auto usageFd = configuredCount("COWORKERD_EXECUTION_USAGE_FD", 0);
-      if (usageFd > 0) {
-        resources->usage = std::make_unique<ExecutionUsage>(
-            int(usageFd), configuredCount("COWORKERD_EXECUTION_USAGE_PAGE", 0));
-      }
+    if (usageFd) {
+      resources->usage = std::make_unique<ExecutionUsage>(
+          int(usageFd), configuredCount("COWORKERD_EXECUTION_USAGE_PAGE", 0));
     }
     KJ_REQUIRE(ordinaryStartLimit >= 2 && ordinaryStartLimit <= ORDINARY_START_LIMIT);
     if (!this->durableStorage) {
@@ -4502,7 +4473,7 @@ struct ThreadedServer {
       durableDescriptorBudget = files.rlim_cur - fdHeadroom;
       constexpr uint32_t defaultRawMailboxDepth = 512;
       constexpr uint64_t defaultMailboxBytes = 2ull << 20;
-      const auto admissionMemory = configuredCount("COWORKERD_THREADED_MEMORY_BYTES", 2ull << 30) / 8;
+      const auto admissionMemory = nodeManaged ? slotMemory : slotMemory / 8;
       durableAdmission.emplace(
           server::DurableAdmission::Limits{
             .capacity = {.threads = maxDurableHomes,
@@ -4569,8 +4540,15 @@ struct ThreadedServer {
       }
     }
     if (ordinaryRssReclaim.exchange(false)) {
-      // Recheck RSS after each idle eviction. GC callbacks run under the maintenance marker.
-      while (ordinaryRssPressure() && evictOne()) sampleOrdinaryRss(nowNs());
+      // A node sample does not change synchronously after an eviction.
+      // Bound each pass to avoid discarding the cache on a single stale reading.
+      if (resources->usage) {
+        const auto level = resources->usage->pressure(true);
+        unsigned count = level >= ExecutionUsage::NO_ORDINARY ? 8 : 1;
+        while (count-- && ordinaryRssPressure() && evictOne()) {}
+      } else {
+        while (ordinaryRssPressure() && evictOne()) sampleOrdinaryRss(nowNs());
+      }
     }
     // Publish only after waking growers; a publisher must never wait on a
     // reservation whose owner is itself waiting for this maintenance pass.
@@ -4635,8 +4613,8 @@ struct ThreadedServer {
         (ordinaryOwnerStarts.load() >= ordinaryRotateAt ? "true" : "false") +
         ",\"resourceBudget\":{\"memoryBytes\":" + std::to_string(resources->memoryReserved.load()) +
         ",\"processRssBytes\":" + std::to_string(residentBytes) +
-        ",\"peerRssBytes\":" +
-        std::to_string(lifecycle.peerRss(nowNs(), ORDINARY_RSS_MAX_AGE_NS).value_or(0)) +
+        ",\"nodePressure\":" +
+        std::to_string(resources->usage ? uint64_t(resources->usage->pressure()) : 0) +
         ",\"claimHeadroomBytes\":" + std::to_string(resources->memoryMaximum - resources->admissionMaximum) +
         ",\"descriptors\":" + std::to_string(descriptors) +
         ",\"descriptorMaximum\":" + std::to_string(ordinaryDescriptorBudget) +
@@ -6651,22 +6629,22 @@ struct ThreadedServer {
     if (at >= ordinaryRssSampledAt) {
       ordinaryRssBytes = pages * pageBytes;
       ordinaryRssSampledAt = at;
-      resources->sampleUsage(ordinaryRssBytes);
     }
     return ordinaryRssBytes;
   }
 
-  bool exceedsRssLine(uint64_t peers) const {
-    const auto line = resources->admissionMaximum;
-    return peers > line || ordinaryRssBytes > line - peers;
+  bool expansionPaused() const {
+    return resources->usage && resources->usage->pressure() >= ExecutionUsage::NO_EXPANSION;
   }
-
   bool ordinaryRssPressure() {
+    if (resources->usage && resources->usage->pressure(true) >= ExecutionUsage::NO_EXPANSION)
+      return true;
+    // An explicit local cap can require reclamation on a healthy node.
+    // Automatic sizing never consults the process RSS for this decision.
+    if (nodeManaged) return false;
     std::lock_guard lock(ordinaryRssMutex);
-    const auto now = nowNs();
-    if (ordinaryRssBytes == 0 || now - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS) return false;
-    auto peers = lifecycle.peerRss(now, ORDINARY_RSS_MAX_AGE_NS);
-    return peers && exceedsRssLine(*peers);
+    return ordinaryRssBytes > resources->admissionMaximum &&
+        nowNs() - ordinaryRssSampledAt <= ORDINARY_RSS_MAX_AGE_NS;
   }
 
   static constexpr uint64_t ORDINARY_GROW_PERMILLE = 700;
@@ -6680,10 +6658,8 @@ struct ThreadedServer {
 
   void refreshOrdinaryRss(uint64_t at) {
     sampleOrdinaryRss(at);
-    // The process receiving new traffic may have no idle isolates left. Every ordinary
-    // member of the pool already samples RSS. Let the holder wake its own manager,
-    // even without another Open. The manager rechecks pressure between evictions.
-    if (lifecycle.usesPool() && ordinaryRssPressure()) requestOrdinaryRssReclaim();
+    // An idle owner may have no requests to wake it for reclamation.
+    if (resources->usage && ordinaryRssPressure()) requestOrdinaryRssReclaim();
   }
 
   void sampleOrdinaryUsage() {
@@ -6842,21 +6818,21 @@ struct ThreadedServer {
 #endif
 
   const char* ordinaryRssRefusal() {
-    std::lock_guard lock(ordinaryRssMutex);
-    const auto now = nowNs();
-    const auto peers = lifecycle.peerRss(now, ORDINARY_RSS_MAX_AGE_NS);
-    if (!peers || ordinaryRssBytes == 0 || now - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
-      return "memory-sample-unavailable";
-    if (exceedsRssLine(*peers)
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
-        || (ordinaryJoinGateForTest != nullptr &&
-            access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0)
+    if (ordinaryJoinGateForTest != nullptr &&
+        access(kj::str(ordinaryJoinGateForTest, ".memory").cStr(), F_OK) == 0) return "memory";
 #endif
-    ) {
-      requestOrdinaryRssReclaim();
+    if (resources->usage && resources->usage->pressure() >= ExecutionUsage::NO_ORDINARY)
       return "memory";
-    }
-    return nullptr;
+    if (nodeManaged) return nullptr;
+    // Only a standalone runtime or an operator-specified process limit
+    // owns a local RSS boundary.
+    std::lock_guard lock(ordinaryRssMutex);
+    if (ordinaryRssBytes == 0 || nowNs() - ordinaryRssSampledAt > ORDINARY_RSS_MAX_AGE_NS)
+      return "memory-sample-unavailable";
+    if (ordinaryRssBytes <= resources->admissionMaximum) return nullptr;
+    requestOrdinaryRssReclaim();
+    return "memory";
   }
 
   static RegistrationResource registrationResource(std::string_view reason) {
@@ -7110,7 +7086,7 @@ struct ThreadedServer {
         bestScore = score;
       }
     }
-    if (cold != nullptr && (target == nullptr || bestScore >= ORDINARY_GROW_PERMILLE))
+    if (cold != nullptr && !expansionPaused() && (target == nullptr || bestScore >= ORDINARY_GROW_PERMILLE))
       target = cold;
     if (target == nullptr) {
       // The accept-loop adapter owns the deadline and wakes the original
@@ -7171,7 +7147,7 @@ struct ThreadedServer {
       return serving.accepting() && !serving.shrinking && serving.loaded.load(std::memory_order_acquire) &&
           serving.busyPermille >= ORDINARY_GROW_PERMILLE;
     };
-    if (!saturated()) return false;
+    if (!saturated() || expansionPaused()) return false;
     // Never wait for the directory with a mailbox locked. Sampling or
     // retirement may change the decision while we wait for the directory.
     std::unique_lock directory(registryMutex);
@@ -7263,7 +7239,7 @@ struct ThreadedServer {
           bestAssignment = owner.assigned;
         }
       }
-      const bool grow = target != nullptr && saturated && !starting && nodeCpuHeadroom &&
+      const bool grow = target != nullptr && saturated && !starting && nodeCpuHeadroom && !expansionPaused() &&
           ordinaryCpuUsedPermille.load() + ORDINARY_GROW_PERMILLE <= ordinaryCpuPermille;
       if ((target == nullptr || grow) && shrinking != nullptr) {
         std::lock_guard ownerLock(shrinking->mailboxMutex);
@@ -7271,7 +7247,7 @@ struct ThreadedServer {
         shrinking->shrinking = false;
         target = shrinking;
       }
-      if ((target == nullptr || (grow && target != shrinking)) && bootstrap != nullptr)
+      if ((target == nullptr || (grow && target != shrinking)) && bootstrap != nullptr && !expansionPaused())
         target = bootstrap;
       if (target == nullptr && starting) return ORDINARY_LOAD_PENDING;
       if (target == nullptr && joining) return ORDINARY_HANDOFF_PENDING;
@@ -7336,6 +7312,11 @@ struct ThreadedServer {
         resident = slot;
         break;
       }
+    }
+    // A new thread can reattach an existing isolate even when expansion is off.
+    if (key.empty() && expansionPaused()) {
+      refusal = "memory";
+      return nullptr;
     }
     if (key.empty()) key = prefix + std::to_string(++nextOrdinaryCopy);
     auto reserved = std::make_unique<OrdinaryOwner>(key);
@@ -8370,6 +8351,8 @@ struct ThreadedServer {
             slot = at->second;
           else if (tenantIsGoneLocked(str(descriptor, "workerId")))
             gone = true;
+          else if (expansionPaused())
+            kj::throwRecoverableException(capacityError());
           else {
             auto reservation = std::make_shared<ResourceReservation>(
                 resources, workerLimit(descriptor, "memoryLimitMiB", "COWORKERD_MEMORY_LIMIT_MIB"));
