@@ -368,6 +368,62 @@ KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample interv
   KJ_EXPECT(!server.ordinaryRssReclaim.load());
 }
 
+KJ_TEST("pooled memory growth is visible between RSS samples and counted once after sampling") {
+  constexpr uint64_t MiB = 1ull << 20;
+  char path[] = "/tmp/coworkerd-usage-XXXXXX";
+  kj::AutoCloseFd fd(mkstemp(path));
+  KJ_REQUIRE(fd.get() >= 0);
+  KJ_SYSCALL(unlink(path));
+  const auto stride = sysconf(_SC_PAGESIZE);
+  KJ_SYSCALL(ftruncate(fd.get(), 3 * stride));
+  uint64_t other = 10 * MiB;
+  KJ_REQUIRE(pwrite(fd.get(), &other, sizeof(other), 0) == sizeof(other));
+
+  ResourceBudget a(400 * MiB, 128, 0), b(400 * MiB, 128, 0);
+  a.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 1);
+  b.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 2);
+  a.sampleUsage(50 * MiB);
+  b.sampleUsage(40 * MiB);
+  KJ_REQUIRE(a.change(0, 210 * MiB, 0, 0));
+  KJ_EXPECT(!b.change(0, 90 * MiB + 1, 0, 0));
+  KJ_EXPECT(b.memoryReserved.load() == 0);
+  KJ_EXPECT(a.usage->fits(310 * MiB));
+  a.sampleUsage(260 * MiB);
+  KJ_EXPECT(b.usage->fits(310 * MiB));
+  KJ_EXPECT(!b.usage->fits(310 * MiB - 1));
+  KJ_REQUIRE(b.change(0, 90 * MiB, 0, 0));
+  KJ_EXPECT(!a.change(0, 1, 0, 0));
+  KJ_REQUIRE(b.change(90 * MiB, 0, 0, 0));
+  KJ_EXPECT(a.usage->fits(310 * MiB));
+  // An already observed change cannot be refused or forgotten.
+  KJ_EXPECT(!b.change(0, 91 * MiB, 0, 0, false, true));
+  KJ_EXPECT(!a.withinMaximum());
+  KJ_REQUIRE(b.change(91 * MiB, 0, 0, 0));
+  KJ_EXPECT(a.withinMaximum());
+  KJ_REQUIRE(a.change(210 * MiB, 0, 0, 0));
+  // Physical pages still held by the process count until RSS falls.
+  KJ_EXPECT(!b.change(0, 91 * MiB, 0, 0));
+  a.sampleUsage(50 * MiB);
+  KJ_EXPECT(b.usage->fits(100 * MiB));
+
+  // Both processes can use the spare capacity. They cannot both take it.
+  for (size_t i = 0; i < 32; ++i) {
+    std::atomic<bool> ready = false;
+    bool accepted = false;
+    std::thread otherThread([&]() {
+      while (!ready.load()) std::this_thread::yield();
+      accepted = a.change(0, 151 * MiB, 0, 0);
+    });
+    ready.store(true);
+    bool local = b.change(0, 151 * MiB, 0, 0);
+    otherThread.join();
+    KJ_EXPECT(!accepted || !local);
+    if (accepted) KJ_REQUIRE(a.change(151 * MiB, 0, 0, 0));
+    if (local) KJ_REQUIRE(b.change(151 * MiB, 0, 0, 0));
+    KJ_EXPECT(a.usage->fits(100 * MiB));
+  }
+}
+
 KJ_TEST("ordinary admission uses a fresh sample of the other execution processes exactly once") {
   char path[] = "/tmp/coworkerd-peer-rss-XXXXXX";
   kj::AutoCloseFd fd(mkstemp(path));

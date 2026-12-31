@@ -341,6 +341,80 @@ struct DatabaseReservationReturn {
   std::atomic<uint64_t> releasedMemory{0};
 };
 
+// The node owns page zero (RSS outside the ordinary processes) and clears
+// each ordinary process's page after waitpid. Only one usage number lives on
+// each page. No pointers, application data or cross-process locks.
+class ExecutionUsage {
+ public:
+  ExecutionUsage(int fd, size_t page): stride(sysconf(_SC_PAGESIZE)), page(page) {
+    kj::AutoCloseFd input(fd);
+    struct stat facts;
+    KJ_REQUIRE(fd > 2 && fstat(fd, &facts) == 0 && facts.st_size > 0 &&
+            facts.st_size % stride == 0 && page > 0 && page < size_t(facts.st_size) / stride,
+        "invalid execution usage channel");
+    pages = size_t(facts.st_size) / stride;
+    auto mapping = mmap(nullptr, pages * stride, PROT_READ, MAP_SHARED, fd, 0);
+    KJ_REQUIRE(mapping != MAP_FAILED, "cannot map execution usage");
+    bytes = static_cast<char *>(mapping);
+    if (mprotect(cell(page), stride, PROT_READ | PROT_WRITE) != 0) {
+      munmap(bytes, pages * stride);
+      KJ_FAIL_REQUIRE("cannot publish execution usage");
+    }
+  }
+  ExecutionUsage(const ExecutionUsage &) = delete;
+  ~ExecutionUsage() {
+    munmap(bytes, pages * stride);
+  }
+
+  // Called under the local budget mutex. RSS already contains resident
+  // buffers. Count only net growth since the sample, never the entire
+  // backing store a second time. A free can roll back an unsampled growth.
+  void sample(uint64_t resident, uint64_t tracked) {
+    if (!resident) return;
+    rss = resident;
+    native = resident - kj::min(resident, tracked);
+    publish(estimate(tracked));
+  }
+
+  bool fits(uint64_t ceiling) const {
+    for (size_t i = 0; i < pages; ++i) {
+      const auto value = __atomic_load_n(cell(i), __ATOMIC_SEQ_CST);
+      if (value > ceiling) return false;
+      ceiling -= value;
+    }
+    return true;
+  }
+
+  bool change(uint64_t before, uint64_t after, uint64_t ceiling, bool observe) {
+    auto next = estimate(after);
+    const auto previous = estimate(before);
+    if (next == previous) return true;
+    // Store before reading peers. With a single total order on these
+    // operations, two growing processes cannot both miss the other's
+    // proposal. A refused allocation does not keep its proposal.
+    publish(next);
+    if (next < previous || fits(ceiling)) return true;
+    if (!observe) publish(previous);
+    return false;
+  }
+
+ private:
+  const size_t stride, page;
+  size_t pages;
+  char *bytes;
+  uint64_t rss = 0, native = 0;
+
+  uint64_t *cell(size_t index) const {
+    return reinterpret_cast<uint64_t *>(bytes + stride * index);
+  }
+  uint64_t estimate(uint64_t tracked) const {
+    return kj::max(rss, native + kj::min(tracked, UINT64_MAX - native));
+  }
+  void publish(uint64_t value) {
+    __atomic_store_n(cell(page), value, __ATOMIC_SEQ_CST);
+  }
+};
+
 struct ResourceBudget {
   enum class ReclaimMode { BACKGROUND, NONE };
   static constexpr uint64_t MiB = 1ull << 20;
@@ -374,6 +448,12 @@ struct ResourceBudget {
         "invalid resident budget for this build");
   }
   const ReclaimMode reclaimMode;
+  std::unique_ptr<ExecutionUsage> usage;
+  void sampleUsage(uint64_t rss) {
+    if (!usage) return;
+    std::lock_guard lock(mutex);
+    usage->sample(rss, memoryReserved.load());
+  }
   const uint64_t memoryMaximum, admissionMaximum, addressMaximum, baselineMemory;
   // The node's per-process limit, and the one in force: the first time the address space has no
   // room for another isolate's V8 sandbox, the limit is lowered to the residents it does hold
@@ -425,14 +505,19 @@ struct ResourceBudget {
     // pending for the next pass and this caller sees no idle Worker.
     if (maintaining || endingOrdinaryOwner) return false;
     reclaimed.wait(lock, [&] { return reclaimEpoch != epoch; });
-    return !noIdleAtLastReclaim;
+    // Reclaim only changes this process. Do not spin waiting for space
+    // held by a different process after local maintenance has finished.
+    return !noIdleAtLastReclaim &&
+        (!usage ||
+            (additionalMemory <= memoryMaximum && usage->fits(memoryMaximum - additionalMemory)));
   }
   bool needsReclaim() {
     std::lock_guard lock(mutex);
     return memoryReserved.load() > targetMemory || addressReserved.load() > targetAddress;
   }
   bool withinMaximum() const {
-    return memoryReserved.load() <= memoryMaximum && addressReserved.load() <= addressMaximum;
+    return memoryReserved.load() <= memoryMaximum && addressReserved.load() <= addressMaximum &&
+        (!usage || usage->fits(memoryMaximum));
   }
   void finishReclaim(bool noIdle) {
     std::lock_guard lock(mutex);
@@ -510,6 +595,10 @@ struct ResourceBudget {
       if (refusal != nullptr) *refusal = reason;
       return false;
     }
+    if (usage && !usage->change(memory, memory + PREPARATION_MEMORY, admissionMaximum, false)) {
+      if (refusal != nullptr) *refusal = "copy-memory";
+      return false;
+    }
     memoryReserved.store(memory + PREPARATION_MEMORY);
     addressReserved.store(address + PREPARATION_HEAP);
     residents.fetch_add(1);
@@ -547,8 +636,13 @@ struct ResourceBudget {
     auto memory = reserved - oldMemory;
     auto address = addressReserved.load() - oldAddress;
     auto ceiling = admission ? admissionMaximum : memoryMaximum;
-    const bool accepted = (!admission && newMemory <= oldMemory && newAddress <= oldAddress) ||
+    bool accepted = (!admission && newMemory <= oldMemory && newAddress <= oldAddress) ||
         fits(memory, newMemory, address, newAddress, ceiling);
+    if (usage && newMemory != oldMemory && (accepted || observe)) {
+      // Calls and WebSockets already in flight may use the space between
+      // the admission watermark and the hard ceiling.
+      if (!usage->change(reserved, memory + newMemory, memoryMaximum, observe)) accepted = false;
+    }
     if (!accepted && !observe) {
       if (refusal != nullptr) {
         *refusal = newAddress > addressMaximum - kj::min(address, addressMaximum)
@@ -4373,6 +4467,13 @@ struct ThreadedServer {
         parent(parent),
         subrequestBudget() {
     KJ_REQUIRE(limit > 0);
+    if (lifecycle.usesPool()) {
+      auto usageFd = configuredCount("COWORKERD_EXECUTION_USAGE_FD", 0);
+      if (usageFd > 0) {
+        resources->usage = std::make_unique<ExecutionUsage>(
+            int(usageFd), configuredCount("COWORKERD_EXECUTION_USAGE_PAGE", 0));
+      }
+    }
     KJ_REQUIRE(ordinaryStartLimit >= 2 && ordinaryStartLimit <= ORDINARY_START_LIMIT);
     if (!this->durableStorage) {
       rlimit files;
@@ -6530,7 +6631,7 @@ struct ThreadedServer {
   }
 
   uint64_t sampleOrdinaryRss(uint64_t at) {
-    // The node reads the same statm resident field for process rotation.
+    // The node reads the same resident field when sampling the execution pool.
     char statm[128];
     ssize_t size;
     do {
@@ -6550,6 +6651,7 @@ struct ThreadedServer {
     if (at >= ordinaryRssSampledAt) {
       ordinaryRssBytes = pages * pageBytes;
       ordinaryRssSampledAt = at;
+      resources->sampleUsage(ordinaryRssBytes);
     }
     return ordinaryRssBytes;
   }
