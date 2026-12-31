@@ -888,6 +888,7 @@ class DirectWebSocketRequest {
             flags.setNodeJsAls(scenario.startsWith("frames"));
             flags.setWebSocketAutoReplyToClose(true);
             flags.setHandleCrossRequestPromiseResolution(scenario == "wake");
+            flags.setSpecCompliantDispatchExceptions(scenario == "report-disconnect");
             return flags.asReader();
           }(),
           .mainModuleSource = scenario.startsWith("frames") ? FRAME_SOCKET_SOURCE : R"JS(
@@ -936,8 +937,13 @@ class DirectWebSocketRequest {
                     server.send(event.data);
                   });
                 });
+                let firstClose = true;
                 server.addEventListener("close", event => {
                   globalThis.events += "close:" + event.code + ";";
+                  if (scenario.endsWith("-disconnect") && firstClose) {
+                    firstClose = false;
+                    throw new Error("disconnect listener failed");
+                  }
                   if (scenario === "async") {
                     Promise.resolve().then(() => server.close(event.code, event.reason));
                   }
@@ -2034,6 +2040,23 @@ KJ_TEST("ordinary WebSocket reports a disconnected client separately from a fail
   KJ_EXPECT(test.observer->failureCount == 1);
   KJ_EXPECT(KJ_ASSERT_NONNULL(test.observer->outcome) == EventOutcome::RESPONSE_STREAM_DISCONNECTED);
   KJ_EXPECT(getJsEvents(test.fixture) == "close:1006;");
+}
+
+KJ_TEST("a throwing close listener sees an unclean direct disconnect exactly once") {
+  for (auto scenario: {"throw-disconnect"_kj, "report-disconnect"_kj}) {
+    auto pipe = kj::newTwoWayPipe();
+    DirectWebSocketRequest test(kj::newWebSocket(kj::mv(pipe.ends[0]), kj::none), scenario);
+    pipe.ends[1] = nullptr;
+    auto failure = test.settle();
+    if (scenario == "throw-disconnect") {
+      KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getDescription().contains("disconnect listener failed"));
+    } else {
+      KJ_EXPECT(KJ_ASSERT_NONNULL(failure).getType() == kj::Exception::Type::DISCONNECTED);
+    }
+    test.fixture.pollEventLoop();
+    KJ_EXPECT(test.observer->failureCount == 1);
+    KJ_EXPECT(getJsEvents(test.fixture) == "close:1006;");
+  }
 }
 
 KJ_TEST("a failed ordinary WebSocket close interrupts a pending read") {

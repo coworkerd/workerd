@@ -1268,10 +1268,15 @@ void LegacyWebSocketAdapter::startReadLoop(
 void LegacyWebSocketAdapter::reportReadFailure(jsg::Lock& js, kj::Exception&& error) {
   auto& native = *farNative;
   if (!native.closedIncoming && error.getType() == kj::Exception::Type::DISCONNECTED) {
-    dispatchReportOnly(js, shell,
-        js.alloc<CloseEvent>(
-            1006, kj::str("WebSocket disconnected without sending Close frame."), false));
-    native.closedIncoming = true;
+    auto event = js.alloc<CloseEvent>(
+        1006, kj::str("WebSocket disconnected without sending Close frame."), false);
+    {
+      // Old compatibility dates propagate listener exceptions. Preserve the
+      // readyState seen by the listener, but on either exit mark the event
+      // delivered before direct endpoint cleanup can schedule another 1006.
+      KJ_DEFER(native.closedIncoming = true);
+      dispatchReportOnly(js, shell, kj::mv(event));
+    }
     if (native.state.is<Accepted>()) tryReleaseNative(js);
   } else {
     native.closedIncoming = true;
