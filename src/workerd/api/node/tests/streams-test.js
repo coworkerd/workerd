@@ -1524,6 +1524,24 @@ export const error_once = {
   },
 };
 
+export const finishedPromiseNullOptions = {
+  async test() {
+    // Like Node, finished() from node:stream/promises treats null options
+    // as no options.
+    const duplex = new Duplex({
+      read() {},
+      write(chunk, encoding, cb) {
+        cb();
+      },
+    });
+    const done = promises.finished(duplex, null);
+    duplex.push(null);
+    duplex.end();
+    duplex.resume();
+    await done;
+  },
+};
+
 export const finishedTest = {
   async test(ctrl, env, ctx) {
     const promisify = (await import('node:util')).promisify;
@@ -11305,5 +11323,41 @@ export const toWebReportsZlibFailuresAsTypeError = {
         strictEqual(error, cause, code);
       }
     }
+  },
+};
+
+// Readable.toWeb() and Duplex.toWeb() make a byte stream, which supports a
+// BYOB reader, when asked for one: `type` for Readable, and `readableType` or
+// its older name `type` for Duplex.
+export const toWebBytesOption = {
+  async test() {
+    const source = () =>
+      new Duplex({
+        read() {
+          this.push(Buffer.from('hello'));
+          this.push(null);
+        },
+        write(chunk, encoding, callback) {
+          callback();
+        },
+      });
+    const readBYOB = async (readable) => {
+      const reader = readable.getReader({ mode: 'byob' });
+      const { value, done } = await reader.read(new Uint8Array(16));
+      strictEqual(done, false);
+      strictEqual(Buffer.from(value).toString(), 'hello');
+    };
+
+    await readBYOB(Readable.toWeb(source(), { type: 'bytes' }));
+    await readBYOB(Duplex.toWeb(source(), { readableType: 'bytes' }).readable);
+    await readBYOB(Duplex.toWeb(source(), { type: 'bytes' }).readable);
+
+    // Without the option the streams stay default streams.
+    throws(() => Readable.toWeb(source()).getReader({ mode: 'byob' }), {
+      name: 'TypeError',
+    });
+    throws(() => Duplex.toWeb(source()).readable.getReader({ mode: 'byob' }), {
+      name: 'TypeError',
+    });
   },
 };

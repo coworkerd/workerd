@@ -5,6 +5,113 @@ fn read(config: &Config) -> capnp::message::Reader<capnp::serialize::OwnedSegmen
         .unwrap()
 }
 
+#[test]
+fn isolate_memory_default_preserves_explicit_limits() {
+    let mut message = capnp::message::Builder::new_default();
+    let mut services = message.init_root::<config::Builder>().init_services(3);
+    services.reborrow().get(0).init_worker();
+    for (index, mb) in [(1, 0), (2, 64)] {
+        let worker = services.reborrow().get(index).init_worker();
+        worker.init_limits().set_memory_mb(mb);
+    }
+    let bytes = capnp::serialize::write_message_to_words(&message);
+    for (value, default) in [(None, 0), (Some("0"), 0), (Some("3584"), 3584)] {
+        let config = Config::from_message_bytes(&bytes)
+            .unwrap()
+            .with_environment(setting("WORKERD_ISOLATE_MEMORY_MB", value))
+            .unwrap();
+        let message = read(&config);
+        let root = message.get_root::<config::Reader>().unwrap();
+        let services = root.get_services().unwrap();
+        for (service, expected) in services.iter().zip([default, 0, 64]) {
+            let service::Which::Worker(worker) = service.which().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                worker.unwrap().get_limits().unwrap().get_memory_mb(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn excessive_isolate_memory_default_fails_even_with_explicit_limits() {
+    let mut message = capnp::message::Builder::new_default();
+    let mut worker = message
+        .init_root::<config::Builder>()
+        .init_services(1)
+        .get(0)
+        .init_worker();
+    worker.reborrow().init_limits().set_memory_mb(64);
+    worker
+        .init_bindings(1)
+        .get(0)
+        .init_worker_loader()
+        .init_limits()
+        .set_memory_mb(0);
+    let config =
+        Config::from_message_bytes(&capnp::serialize::write_message_to_words(&message)).unwrap();
+    let Err(error) = config.with_environment(setting("WORKERD_ISOLATE_MEMORY_MB", Some("3585")))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        error,
+        "WORKERD_ISOLATE_MEMORY_MB=3585: cannot exceed 3584 MiB."
+    );
+}
+
+#[test]
+fn loaders_use_the_process_default_not_the_host_limit() {
+    use workerd_capnp::worker::binding::Which;
+
+    let mut message = capnp::message::Builder::new_default();
+    let mut host = message
+        .init_root::<config::Builder>()
+        .init_services(1)
+        .get(0)
+        .init_worker();
+    host.reborrow().init_limits().set_memory_mb(512);
+    let mut bindings = host.init_bindings(3);
+    bindings.reborrow().get(0).init_worker_loader();
+    bindings
+        .reborrow()
+        .get(1)
+        .init_worker_loader()
+        .init_limits()
+        .set_memory_mb(0);
+    bindings
+        .get(2)
+        .init_wrapped()
+        .init_inner_bindings(1)
+        .get(0)
+        .init_worker_loader();
+
+    let config = Config::from_message_bytes(&capnp::serialize::write_message_to_words(&message))
+        .unwrap()
+        .with_environment(setting("WORKERD_ISOLATE_MEMORY_MB", Some("256")))
+        .unwrap();
+    let message = read(&config);
+    let root = message.get_root::<config::Reader>().unwrap();
+    let service::Which::Worker(host) = root.get_services().unwrap().get(0).which().unwrap() else {
+        panic!()
+    };
+    let host = host.unwrap();
+    assert_eq!(host.get_limits().unwrap().get_memory_mb(), 512);
+    let bindings = host.get_bindings().unwrap();
+    let Which::Wrapped(wrapped) = bindings.get(2).which().unwrap() else {
+        panic!()
+    };
+    let inner = wrapped.unwrap().get_inner_bindings().unwrap().get(0);
+    for (binding, expected) in [(bindings.get(0), 256), (bindings.get(1), 0), (inner, 256)] {
+        let Which::WorkerLoader(loader) = binding.which().unwrap() else {
+            panic!()
+        };
+        assert_eq!(loader.get_limits().unwrap().get_memory_mb(), expected);
+    }
+}
+
 /// A config with one service named "main".
 fn one_service_config() -> Config {
     let mut message = capnp::message::Builder::new_default();
@@ -576,8 +683,8 @@ fn cluster_stop_timeout_applies_to_a_joined_cluster_only_with_a_cluster() {
 fn a_config_without_cluster_storage_cannot_join_a_cluster() {
     let expected = "--cluster-addr: the config has no writable disk service named `do-storage`, \
                     which holds the Durable Objects of the cluster's deployments on each \
-                    instance, so it cannot join a cluster. Add one, or serve the wrangler config \
-                    itself, which defines it when joined.";
+                    instance, so it cannot join a cluster. Add one, or serve a project, which \
+                    defines it when joined.";
     // None at all, as in `cluster_config`, or one by that name that is not a disk or is read-only.
     let storage = |disk: bool| {
         let mut message = capnp::message::Builder::new_default();
@@ -650,12 +757,8 @@ fn shutdown_delay_of(config: &Config) -> u32 {
     root.get_shutdown_delay_ms()
 }
 
-/// An environment where `SHUTDOWN_DELAY_MS` is `value`, if any.
-fn shutdown_delay_env(value: Option<&str>) -> impl Fn(&str) -> Option<OsString> + '_ {
-    move |name| {
-        assert_eq!(name, SHUTDOWN_DELAY_MS);
-        value.map(OsString::from)
-    }
+fn setting<'a>(name: &'a str, value: Option<&'a str>) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |key| value.filter(|_| key == name).map(OsString::from)
 }
 
 #[test]
@@ -663,7 +766,7 @@ fn shutdown_delay_unset_or_blank_in_environment_keeps_the_config_delay() {
     for configured in [0, 5000] {
         for value in [None, Some(""), Some(" \n")] {
             let config = shutdown_delay_config(configured)
-                .with_shutdown_delay_environment(shutdown_delay_env(value))
+                .with_environment(setting(SHUTDOWN_DELAY_MS, value))
                 .unwrap();
             assert_eq!(shutdown_delay_of(&config), configured, "{value:?}");
         }
@@ -681,7 +784,7 @@ fn shutdown_delay_comes_from_environment() {
         ("20000 \t", 20_000),
     ] {
         let config = shutdown_delay_config(0)
-            .with_shutdown_delay_environment(shutdown_delay_env(Some(value)))
+            .with_environment(setting(SHUTDOWN_DELAY_MS, Some(value)))
             .unwrap();
         assert_eq!(shutdown_delay_of(&config), delay, "{value:?}");
     }
@@ -697,7 +800,7 @@ fn shutdown_delay_in_environment_overrides_config() {
         (20_000_000, "5000", 5000),
     ] {
         let config = shutdown_delay_config(configured)
-            .with_shutdown_delay_environment(shutdown_delay_env(Some(value)))
+            .with_environment(setting(SHUTDOWN_DELAY_MS, Some(value)))
             .unwrap();
         assert_eq!(shutdown_delay_of(&config), delay, "{configured} {value:?}");
     }
@@ -719,7 +822,7 @@ fn unusable_shutdown_delay_in_environment_is_an_error() {
         // Even where the config sets a delay, which the variable would override.
         for configured in [0, 5000] {
             let Err(error) = shutdown_delay_config(configured)
-                .with_shutdown_delay_environment(shutdown_delay_env(Some(value)))
+                .with_environment(setting(SHUTDOWN_DELAY_MS, Some(value)))
             else {
                 panic!("{value:?} accepted over {configured}");
             };
@@ -743,7 +846,7 @@ fn shutdown_delay_in_environment_that_is_not_utf8_is_an_error() {
         assert_eq!(name, SHUTDOWN_DELAY_MS);
         Some(OsString::from_vec(b"20\xff".to_vec()))
     };
-    let Err(error) = shutdown_delay_config(0).with_shutdown_delay_environment(var) else {
+    let Err(error) = shutdown_delay_config(0).with_environment(var) else {
         panic!("accepted");
     };
     assert_eq!(
@@ -755,12 +858,12 @@ fn shutdown_delay_in_environment_that_is_not_utf8_is_an_error() {
 #[test]
 fn shutdown_delay_above_an_hour_in_config_is_an_error() {
     let config = shutdown_delay_config(3_600_000)
-        .with_shutdown_delay_environment(shutdown_delay_env(None))
+        .with_environment(setting(SHUTDOWN_DELAY_MS, None))
         .unwrap();
     assert_eq!(shutdown_delay_of(&config), 3_600_000);
 
     let Err(error) =
-        shutdown_delay_config(20_000_000).with_shutdown_delay_environment(shutdown_delay_env(None))
+        shutdown_delay_config(20_000_000).with_environment(setting(SHUTDOWN_DELAY_MS, None))
     else {
         panic!("accepted");
     };
@@ -1008,7 +1111,59 @@ fn workerd_otel_needs_experimental_and_a_state_directory() {
     };
     assert_eq!(
         e,
-        "WORKERD_OTEL=1 without a cluster keeps telemetry in a wrangler config's state \
-         directory. Use a wrangler config, or a cluster."
+        "WORKERD_OTEL=1 without a cluster keeps telemetry in a project's state directory. Serve a \
+         project or join a cluster."
     );
+}
+
+#[test]
+fn proxy_environment_leaves_explicit_settings_alone() {
+    let config = one_service_config()
+        .with_environment(|key| match key {
+            SHUTDOWN_DELAY_MS => Some("250".into()),
+            "https_proxy" => Some("http://proxy:8080".into()),
+            "NO_PROXY" => Some("example.org".into()),
+            _ => None,
+        })
+        .unwrap()
+        .with_environment(setting("HTTPS_PROXY", Some("http://other")))
+        .unwrap();
+    let message = read(&config);
+    let root = message.get_root::<config::Reader>().unwrap();
+    assert_eq!(root.get_shutdown_delay_ms(), 250);
+    let proxy = root.get_internet_proxy().unwrap();
+    assert_eq!(proxy.get_http().unwrap(), "");
+    assert_eq!(proxy.get_https().unwrap(), "http://proxy:8080");
+    assert_eq!(proxy.get_no_proxy().unwrap(), "example.org");
+}
+
+#[test]
+fn proxy_errors_name_the_variable_without_printing_its_value() {
+    let Err(error) =
+        one_service_config().with_environment(setting("https_proxy", Some("http://secret@proxy")))
+    else {
+        panic!()
+    };
+    assert!(error.contains("https_proxy:"));
+    assert!(error.contains("internetProxy = ()"));
+    assert!(!error.contains("secret"));
+}
+
+#[test]
+fn explicit_internet_settings_ignore_invalid_proxy_variables() {
+    for explicit_service in [true, false] {
+        let mut message = capnp::message::Builder::new_default();
+        let root = message.init_root::<config::Builder>();
+        if explicit_service {
+            root.init_services(1).get(0).set_name("internet");
+        } else {
+            root.init_internet_proxy();
+        }
+        let bytes = capnp::serialize::write_message_to_words(&message);
+        let config = Config::from_message_bytes(&bytes)
+            .unwrap()
+            .with_environment(setting("HTTP_PROXY", Some("invalid")))
+            .unwrap();
+        assert_eq!(config.to_bytes(), bytes);
+    }
 }

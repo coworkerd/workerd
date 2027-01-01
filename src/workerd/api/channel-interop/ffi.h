@@ -6,13 +6,16 @@
 
 // The per-type and per-method shims through which Rust takes, returns and uses `Fetcher` and
 // `DurableObjectClass` (ffi.rs), and the channels behind them. They are C++ API code, which uses
-// C++ JSG as the classes do; see src/rust/jsg/README.md, "Safety rules", rule 3.
+// C++ JSG as the classes do; see src/rust/jsg/safety.md, rule 3.
 //
 // Every function that takes an isolate takes the isolate of the caller's lock, locked by this
 // thread with a context entered and a HandleScope open, and handles in that scope. Each per-method
 // shim runs its C++ in jsg_cpp::callCpp() and returns false, with an exception pending, if it
 // threw. A shim that takes an `ioContextId` finds the IoContext with io_context::currentWithId(),
 // so it fails unless that IoContext is the current one.
+//
+// TODO(cleanup): remove once Fetcher, DurableObjectClass, SubrequestChannel and
+// ActorClassChannel are ported to Rust.
 
 #include <workerd/api/actor.h>
 #include <workerd/api/http.h>
@@ -64,6 +67,14 @@ bool fetcher_new_for_channel_number(v8::Isolate* isolate,
     InHouse inHouse,
     kj::Maybe<kj::Own<jsg_cpp::CppRef>>& result);
 
+// fetcher.callRpcMethodInternal(js, name, args), with `result` set to the JsRpcPromise it
+// returns.
+bool fetcher_call_rpc_method(v8::Isolate* isolate,
+    const Fetcher& fetcher,
+    ::rust::Str name,
+    ::rust::Slice<const jsg_cpp::Local> args,
+    jsg_cpp::MaybeLocal& result);
+
 // fetcher.mapVirtualHost(js, port).
 bool fetcher_map_virtual_host(
     v8::Isolate* isolate, const Fetcher& fetcher, uint16_t port, ::rust::String& result);
@@ -71,6 +82,11 @@ bool fetcher_map_virtual_host(
 // channel->requireAllowsTransfer().
 bool subrequest_channel_require_allows_transfer(
     v8::Isolate* isolate, const SubrequestChannel& channel);
+
+// channel->evictForTest(webSocketMode), which holds the channel until it settles. What it
+// throws rejects the promise.
+kj::Promise<void> subrequest_channel_evict_for_test(
+    kj::Rc<SubrequestChannel> channel, IoChannelFactory::EvictWebSocketMode webSocketMode);
 
 // durableObjectClass.getChannel(ioctx).
 bool durable_object_class_channel(v8::Isolate* isolate,

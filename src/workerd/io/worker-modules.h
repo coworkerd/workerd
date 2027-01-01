@@ -118,14 +118,16 @@ kj::Arc<jsg::modules::ModuleRegistry> newWorkerModuleRegistry(
 
   // This callback is used when a module is being loaded to arrange evaluating the
   // module outside of the current IoContext.
-  builder.setEvalCallback(
-      [](jsg::Lock& js, const auto& module, auto v8Module, const auto& observer) -> jsg::JsPromise {
+  builder.setEvalCallback([](jsg::Lock& js, const auto& module, auto v8Module, const auto& observer,
+                              v8::ModuleImportPhase phase) -> jsg::JsPromise {
     // Creating the SuppressIoContextScope here ensures that the current IoContext,
     // if any, is moved out of the way while we are evaluating.
     SuppressIoContextScope suppressIoContextScope;
     KJ_DASSERT(!IoContext::hasCurrent(), "Module evaluation must not be in an IoContext");
     JSG_TRY(js) {
-      auto ret = jsg::check(v8Module->Evaluate(js.v8Context()));
+      auto ret = jsg::check(phase == v8::ModuleImportPhase::kDefer
+              ? v8Module->EvaluateForImportDefer(js.v8Context())
+              : v8Module->Evaluate(js.v8Context()));
       KJ_ASSERT(ret->IsPromise());
       return jsg::JsPromise(ret.template As<v8::Promise>());
     }
@@ -165,12 +167,13 @@ kj::Arc<jsg::modules::ModuleRegistry> newWorkerModuleRegistry(
           if (def.name == source.mainModule) {
             flags = flags | jsg::modules::Module::Flags::MAIN;
           }
-          // Worker bundle storage is not necessarily static: transpiled source
-          // can be backed by a temporary rust::String, and edgeworker source is
-          // backed by a script-fetcher response. Copy it once into shared storage
-          // so V8 external strings can safely outlive the registry.
+          // Worker bundle storage is not necessarily static: an embedder's source may be
+          // backed by a fetched response. Copy it once into shared storage so V8 external
+          // strings can safely outlive the registry.
           bundleBuilder.addEsmModule(def.name, jsg::copyToArc(content.body), flags,
-              builder.newCodeCacheKey(content.body), content.compileHints);
+              builder.newCodeCacheKey(content.body),
+              jsg::ConsumedCompileHints{
+                .positions = content.compileHints, .spans = content.functionSpans});
           break;
         }
         KJ_CASE_ONEOF(content, Worker::Script::TextModule) {
@@ -367,7 +370,7 @@ kj::Maybe<jsg::ModuleRegistry::ModuleInfo> tryCompileLegacyModule(jsg::Lock& js,
         // The module was already compiled in another isolate; share the compiled code rather
         // than recompiling the wire bytes.
         auto metrics = observer.onWasmCompilationFromCacheStart(js.v8Isolate);
-        wasmModule = jsg::check(v8::WasmModuleObject::FromCompiledModule(js.v8Isolate, compiled));
+        wasmModule = jsg::wasmModuleFromCompiled(js, compiled);
       } else {
         wasmModule = modules::legacy::compileWasmGlobal<JsgIsolate>(
             lock, content.body, observer, name.asArray());
@@ -383,8 +386,9 @@ kj::Maybe<jsg::ModuleRegistry::ModuleInfo> tryCompileLegacyModule(jsg::Lock& js,
               js, modules::legacy::compileJsonGlobal<JsgIsolate>(lock, content.body)));
     }
     KJ_CASE_ONEOF(content, Worker::Script::EsModule) {
-      return jsg::ModuleRegistry::ModuleInfo(
-          js, name, content.body, observer, content.compileHints);
+      return jsg::ModuleRegistry::ModuleInfo(js, name, content.body, observer,
+          jsg::ConsumedCompileHints{
+            .positions = content.compileHints, .spans = content.functionSpans});
     }
     KJ_CASE_ONEOF(content, Worker::Script::CommonJsModule) {
       return jsg::ModuleRegistry::ModuleInfo(js, name, content.namedExports,
@@ -486,12 +490,12 @@ kj::Own<api::pyodide::PyodideMetadataReader::State> createPyodideMetadataState(
 jsg::Bundle::Reader retrievePyodideBundle(
     const api::pyodide::PythonConfig& pyConfig, kj::StringPtr version);
 
-// Registers all the modules that are common to both workerd and edgeworker.
-// Specialised modules like the Jaeger tracing module are registered in edgeworker only, if they
-// are not specified in the arguments to this function then they get injected as "disabled"
-// variants.
+// Registers all the modules that are common to workerd and its embedders.
+// Specialised modules like the Jaeger tracing module are registered only by embedders that
+// implement them; if they are not specified in the arguments to this function then they get
+// injected as "disabled" variants.
 //
-// This function is used by both workerd and edgeworker.
+// This function is used by both workerd and its embedders.
 //
 // `pyodideWasmModuleHolder`, if given, must outlive the registry. Pyodide's pyodide.asm.wasm is
 // then instantiated from it: once a Python isolate has stored a compilation there, later Python
@@ -560,7 +564,7 @@ void registerPythonCommonModules(jsg::Lock& lock,
       kj::mv(diskCache).orDefault([&lock]() { return lock.alloc<DiskCache>(); }),
       jsg::ModuleRegistry::Type::INTERNAL);
 
-  // Inject the internal jaeger tracer (only implemented in Edgeworker)
+  // Inject the internal jaeger tracer (only implemented by embedders)
   KJ_IF_SOME(tracer, internalJaeger) {
     modules.addBuiltinModule(
         "pyodide-internal:internalJaeger", kj::mv(tracer), jsg::ModuleRegistry::Type::INTERNAL);
@@ -600,7 +604,7 @@ void registerPythonWorkerdModules(jsg::Lock& lockParam,
   auto version = getPythonBundleName(pythonRelease);
   auto bundle = retrievePyodideBundle(pythonConfig, version);
   auto& wasmModuleHolder =
-      KJ_ASSERT_NONNULL(pythonConfig.pyodideBundleManager.getPyodideWasmModuleHolder(version));
+      KJ_ASSERT_NONNULL(pythonConfig.bundleManager().getPyodideWasmModuleHolder(version));
 
   // Inject pyodide bootstrap module (TODO: load this from the capnproto bundle?)
   {

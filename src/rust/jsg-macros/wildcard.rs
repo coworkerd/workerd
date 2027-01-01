@@ -6,11 +6,12 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
+use quote::quote_spanned;
 use syn::FnArg;
 use syn::ItemFn;
+use syn::spanned::Spanned;
 
 use crate::utils::is_lock_ref;
-use crate::utils::is_result_type;
 
 /// The name of the getter callback that `#[jsg_wildcard_property]` generates for `fn_name`.
 pub fn getter_callback_name(fn_name: &syn::Ident) -> syn::Ident {
@@ -29,8 +30,8 @@ pub fn query_callback_name(fn_name: &syn::Ident) -> syn::Ident {
 }
 
 /// Expands `#[jsg_wildcard_property]` on `item`, a method taking `&self`, optionally a
-/// `&mut jsg::Lock`, and the property name as a `String` or `&str`, and returning `Option<T>`
-/// or `Result<Option<T>, E>`.
+/// `&mut jsg::Lock`, and the property name as a `String`, `&str`, `jsg::Wtf8String` or
+/// `&jsg::Wtf8String`, and returning `Option<T>` or `Result<Option<T>, E>`.
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = syn::parse_macro_input!(item as ItemFn);
     let fn_name = &input_fn.sig.ident;
@@ -120,8 +121,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The parts of a `#[jsg_wildcard_property]` method's signature that its callbacks depend on.
 struct Signature {
     has_lock_param: bool,
+    /// The type the property name converts to: `String` for a `String` or `&str` parameter,
+    /// and the parameter's `Wtf8String` type for a `Wtf8String` or `&Wtf8String` one.
+    name_type: syn::Type,
+    /// Whether the method borrows the name, as a `&str` or `&Wtf8String`.
     name_is_ref: bool,
-    returns_result: bool,
+    /// Where a name type that `jsg::WildcardName` rejects, such as `v8::String`, is reported.
+    name_span: proc_macro2::Span,
+    /// Where a return type that is not `Option<T>` or `Result<Option<T>, E>` is reported.
+    return_span: proc_macro2::Span,
 }
 
 impl Signature {
@@ -153,24 +161,36 @@ impl Signature {
             })
             .collect();
         let has_lock_param = params.first().is_some_and(|ty| is_lock_ref(ty));
-        let name_is_ref = match &params[usize::from(has_lock_param)..] {
-            [name] if is_string(name) => false,
-            [syn::Type::Reference(r)] if r.mutability.is_none() && is_str(&r.elem) => true,
+        // Like C++ JSG, which takes the name as a `kj::String`, only string types are accepted.
+        // The type is checked by name here, and then by `jsg::WildcardName`, which rejects a type
+        // that merely ends in `String`, such as `v8::String`.
+        let (name_type, name_is_ref, name_span) = match &params[usize::from(has_lock_param)..] {
+            [name] if is_string(name) || is_wtf8_string(name) => {
+                ((*name).clone(), false, name.span())
+            }
+            [syn::Type::Reference(r)] if r.mutability.is_none() && is_str(&r.elem) => {
+                (syn::parse_quote! { String }, true, r.span())
+            }
+            [syn::Type::Reference(r)] if r.mutability.is_none() && is_wtf8_string(&r.elem) => {
+                ((*r.elem).clone(), true, r.span())
+            }
             _ => {
                 return Err(syn::Error::new_spanned(
                     &sig.inputs,
                     "a #[jsg_wildcard_property] method takes `&self`, optionally \
-                     `lock: &mut jsg::Lock`, and the property name as a `String` or `&str`",
+                     `lock: &mut jsg::Lock`, and the property name as a `String`, `&str`, \
+                     `jsg::Wtf8String` or `&jsg::Wtf8String`",
                 ));
             }
         };
 
-        let returns_result = match &sig.output {
-            syn::ReturnType::Type(_, ty) if is_result_type(ty) => true,
-            syn::ReturnType::Type(_, ty) if last_segment_is(ty, "Option") => false,
-            _ => {
+        // The callbacks check the return type with `jsg::WildcardLookup`, so an alias of
+        // `Option<T>` or `Result<Option<T>, E>` is accepted.
+        let return_span = match &sig.output {
+            syn::ReturnType::Type(_, ty) => ty.span(),
+            syn::ReturnType::Default => {
                 return Err(syn::Error::new_spanned(
-                    &sig.output,
+                    sig,
                     "a #[jsg_wildcard_property] method returns `Option<T>` or \
                      `Result<Option<T>, E>`: `None` if there is no such property",
                 ));
@@ -179,28 +199,35 @@ impl Signature {
 
         Ok(Self {
             has_lock_param,
+            name_type,
             name_is_ref,
-            returns_result,
+            name_span,
+            return_span,
         })
     }
 
     /// Statements that resolve the resource from `this`, convert `name`, call the method and
-    /// bind `result: Result<Option<T>, jsg::Error>`, or throw and return `Intercepted::Yes`.
+    /// bind `result: Result<Option<T>, jsg::Error>` through `jsg::WildcardLookup`, or throw and
+    /// return `Intercepted::Yes`.
     fn lookup(&self, fn_name: &syn::Ident) -> proc_macro2::TokenStream {
         let lock_arg = if self.has_lock_param {
             quote! { &mut *lock, }
         } else {
             quote! {}
         };
+        let name_type = &self.name_type;
+        // Spanned at the name's type, so that a type `WildcardName` rejects is reported there.
+        let from_name = quote_spanned! {self.name_span=>
+            <#name_type as jsg::WildcardName>::from_name(lock, name)
+        };
         let name_arg = if self.name_is_ref {
             quote! { &name }
         } else {
             quote! { name }
         };
-        let to_result = if self.returns_result {
-            quote! { result.map_err(Into::into) }
-        } else {
-            quote! { Ok(result) }
+        // Spanned at the return type, so that a type `WildcardLookup` rejects is reported there.
+        let into_lookup = quote_spanned! {self.return_span=>
+            jsg::WildcardLookup::into_lookup(result)
         };
         quote! {
             // V8 calls an interceptor only on objects made from the resource's instance
@@ -212,8 +239,8 @@ impl Signature {
                 return jsg::Intercepted::Yes;
             };
             // V8 calls the interceptor only for string names (`kOnlyInterceptStrings`), whose
-            // conversion runs no JavaScript.
-            let name = match <String as jsg::FromJS<'_>>::from_js(lock, name.into()) {
+            // conversion runs no JavaScript. The name ends at its first NUL, as in C++ JSG.
+            let name = match #from_name {
                 Ok(name) => name,
                 Err(err) => {
                     lock.throw_exception(&err);
@@ -225,18 +252,19 @@ impl Signature {
             // Resources are only ever borrowed shared.
             let self_: &Self = unsafe { jsg::v8::borrow_receiver(resource, &this) };
             let result = self_.#fn_name(#lock_arg #name_arg);
-            let result: Result<_, jsg::Error> = #to_result;
+            let result = #into_lookup;
         }
     }
 }
 
-fn last_segment_is(ty: &syn::Type, name: &str) -> bool {
+fn is_string(ty: &syn::Type) -> bool {
     matches!(ty, syn::Type::Path(p)
-        if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == name))
+        if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "String"))
 }
 
-fn is_string(ty: &syn::Type) -> bool {
-    last_segment_is(ty, "String")
+fn is_wtf8_string(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(p)
+        if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "Wtf8String"))
 }
 
 fn is_str(ty: &syn::Type) -> bool {

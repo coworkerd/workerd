@@ -55,46 +55,9 @@ wd_cc_library(
     ],
 )
 
-wd_cc_library(
-    name = "otlp-export-queue",
-    srcs = ["otlp-export-queue.c++"],
-    hdrs = ["otlp-export-queue.h"],
-    deps = [
-        "//src/workerd/util:ring-buffer",
-        "//src/workerd/util:sentry",
-        "@capnp-cpp//src/kj:kj-async-core",
-    ],
-)
-
 kj_test(
     src = "coworkerd-durable-test-storage-test.c++",
     deps = [":coworkerd-durable-test-storage"],
-)
-
-kj_test(
-    src = "otlp-export-queue-test.c++",
-    deps = [
-        ":otlp-export-queue",
-        "@capnp-cpp//src/kj:kj-async-core",
-    ],
-)
-
-# The declarations the server crate's bridge header needs. Header-only: the bridge library depends
-# on it, and :worker-factory depends on the bridge library, so the two cannot be one target.
-wd_cc_library(
-    name = "worker-factory-hdrs",
-    hdrs = ["worker-factory.h"],
-    deps = [
-        "//src/rust/cxx/kj-rs",
-        "//src/rust/worker:bridge",
-        "//src/workerd/api:pyodide",
-        "//src/workerd/io",
-        "//src/workerd/io:otlp-span-submitter",
-        "//src/workerd/server:channel-token",
-        "@capnp-cpp//src/capnp:capnp-rpc",
-        "@capnp-cpp//src/kj:kj-async-io",
-        "@capnp-cpp//src/kj/compat:kj-http",
-    ],
 )
 
 wd_cc_library(
@@ -209,8 +172,31 @@ wd_cc_library(
     deps = ["@capnp-cpp//src/kj"],
 )
 
-# The policy objects of a single-tenant runtime: no limits, and the clock JavaScript sees. Shared by
-# the factory and `workerd repl`.
+# The declarations the server crate's bridge header needs. Header-only: the bridge library depends
+# on it, and :worker-factory depends on the bridge library, so the two cannot be one target.
+wd_cc_library(
+    name = "worker-factory-hdrs",
+    hdrs = [
+        "worker-factory.h",
+        "worker-factory-otlp.h",
+    ],
+    deps = [
+        "//src/rust/cxx/kj-rs",
+        "//src/rust/worker:bridge",
+        "//src/workerd/api:pyodide",
+        "//src/workerd/io",
+        "//src/workerd/io:otlp-span-submitter",
+        "//src/workerd/server:channel-token",
+        "//src/workerd/util:sqlite",
+        "//src/workerd/util:strong-bool",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/kj:kj-async-io",
+        "@capnp-cpp//src/kj/compat:kj-http",
+    ],
+)
+
+# The policy objects of a single-tenant runtime: optional memory limits, and the clock JavaScript
+# sees. Shared by the factory and `workerd repl`.
 wd_cc_library(
     name = "single-tenant-policy",
     hdrs = ["single-tenant-policy.h"],
@@ -225,8 +211,10 @@ wd_cc_library(
 wd_cc_library(
     name = "worker-factory",
     srcs = [
+        "lazy-compiler.c++",
         "worker-factory.c++",
         "worker-factory-actor.c++",
+        "worker-factory-container.c++",
         "worker-factory-impl.h",
         "worker-factory-listen.c++",
         "worker-factory-otlp.c++",
@@ -237,7 +225,6 @@ wd_cc_library(
     ],
     linkstatic = CC_LIBRARY_LINKSTATIC,
     deps = [
-        ":otlp-export-queue",
         ":single-tenant-policy",
         ":worker-factory-hdrs",
         "//src/rust/worker:bridge",
@@ -250,22 +237,21 @@ wd_cc_library(
         "//src/workerd/io:worker-entrypoint",
         "//src/workerd/jsg",
         "//src/workerd/server:actor-id-impl",
-        "//src/workerd/server:alarm-scheduler",
+        "//src/workerd/server:bundled-process",
         "//src/workerd/server:channel-token",
         "//src/workerd/server:compiled-bindings_capnp",
-        "//src/workerd/server:container-client",
         "//src/workerd/server:facet-tree-index",
-        "//src/workerd/server:fallback-service",
         "//src/workerd/server:workerd-api",
         "//src/workerd/server:workerd_capnp",
+        "//src/workerd/server/fallback-client:fallback-service-client",
         "//src/workerd/server/server:bridge.rs@cxx",
         "//src/workerd/util",
         "//src/workerd/util:autogate",
         "//src/workerd/util:http-util",
         "//src/workerd/util:perfetto",
-        "//src/workerd/util:ring-buffer",
-        "//src/workerd/util:sentry",
         "//src/workerd/util:sqlite",
+        "//src/workerd/util:strong-bool",
+        "//src/workerd/util:wal-reporting-directory",
         "//src/workerd/util:websocket-error-handler",
         "@capnp-cpp//src/capnp:capnp-rpc",
         "@capnp-cpp//src/capnp/compat:json",
@@ -331,11 +317,15 @@ wd_cc_library(
         ":loop-io",
         ":per-process-hdrs",
         ":worker-factory",
+        "//src/workerd/api:memory-cache",
+        "//src/workerd/api:pyodide",
         "//src/workerd/io",
         "//src/workerd/io:async-trace",
         "//src/workerd/jsg",
+        "//src/workerd/server:bundled-process",
         "//src/workerd/server:v8-platform-impl",
         "//src/workerd/util:autogate",
+        "//src/workerd/util:entropy",
         "//src/workerd/util:perfetto",
         "//src/workerd/util:thread-scopes",
         "@capnp-cpp//src/kj",
@@ -362,8 +352,9 @@ wd_cc_library(
         "//src/rust/cxx/kj-rs-tokio:kj-rs-tokio-lib",
         "//src/workerd/server:json-logger",
         "//src/workerd/server/server:bridge.rs@cxx",
+        "//src/workerd/util:autogate",
         # :bootstrap exists only for the workerd binary, so it links the binary's kj::setupAsyncIo()
-        # (the inspector and fallback-service threads' loops).
+        # (the inspector thread's loop).
         "//src/workerd/util:setup-async-io",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -376,6 +367,17 @@ wd_cc_library(
     # keeps when two libraries carry different ones: V8 is built without exceptions, and its copy
     # of libc++'s std::regex parser aborts where workerd's throws.
     alwayslink = True,
+)
+
+kj_test(
+    src = "worker-factory-actor-test.c++",
+    deps = [
+        ":worker-factory",
+        "//src/workerd/server:facet-tree-index",
+        # The Rust half of the bridge that :worker-factory links against.
+        "//src/workerd/server/server:workerd-server",
+        "@capnp-cpp//src/kj",
+    ],
 )
 
 # Standalone C++ servers use the same process-level narrowing, without the Rust factory.
@@ -416,12 +418,15 @@ kj_test(
 
 # Links the Rust server, whose bridge the factory calls, as server-test does.
 kj_test(
+    size = "large",
     src = "worker-factory-rpc-test.c++",
     deps = [
         ":worker-factory",
         "//src/rust/cxx/kj-rs",
         "//src/rust/cxx/kj-rs-io:kj-rs-io-lib",
         "//src/workerd/jsg",
+        "//src/workerd/server:bundled-process",
+        "//src/workerd/server:compiled-bindings_capnp",
         "//src/workerd/server:workerd_capnp",
         "//src/workerd/server/server:workerd-server",
         "@capnp-cpp//src/capnp:capnp-rpc",

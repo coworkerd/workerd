@@ -36,10 +36,10 @@ checks remain after the reducer runs. The mjsunit tests run each loop form
 in a worker, terminate the worker once the optimized loop has run a while,
 and check that the loop did not go on to its last iteration.
 diff --git a/src/compiler/turboshaft/graph.h b/src/compiler/turboshaft/graph.h
-index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..b1bef9c853f9086b73fcd2b94ee8ac2d5933e829 100644
+index faefa53..396fe58 100644
 --- a/src/compiler/turboshaft/graph.h
 +++ b/src/compiler/turboshaft/graph.h
-@@ -1281,8 +1281,14 @@ class Graph {
+@@ -1276,8 +1276,14 @@ class Graph {
  
    LoopUnrollingAnalyzer* loop_unrolling_analyzer_ = nullptr;
  
@@ -57,7 +57,7 @@ index 5b4eb60b2f807a412176b4e2379394ec5aa22a98..b1bef9c853f9086b73fcd2b94ee8ac2d
    // (because it tends to waste memory), but using a newed/malloced structure in
    // the Graph means that we have to remember to delete/free it, which isn't
 diff --git a/src/compiler/turboshaft/loop-unrolling-reducer.cc b/src/compiler/turboshaft/loop-unrolling-reducer.cc
-index 2eb3dac156562041444a298cc5ca1e3543a46a8e..0cccd915bd005851fda6bdcb7d13a990463cc161 100644
+index 2eb3dac..0cccd91 100644
 --- a/src/compiler/turboshaft/loop-unrolling-reducer.cc
 +++ b/src/compiler/turboshaft/loop-unrolling-reducer.cc
 @@ -37,9 +37,29 @@ void LoopUnrollingAnalyzer::DetectUnrollableLoops() {
@@ -93,7 +93,7 @@ index 2eb3dac156562041444a298cc5ca1e3543a46a8e..0cccd915bd005851fda6bdcb7d13a990
    }
  }
 diff --git a/src/compiler/turboshaft/loop-unrolling-reducer.h b/src/compiler/turboshaft/loop-unrolling-reducer.h
-index 3cd0212aa381ac0725e7310c35283ceaed346b67..021467c12f7728fbc3b443f1cf819253ffd21c52 100644
+index 19cd2d5..32069ee 100644
 --- a/src/compiler/turboshaft/loop-unrolling-reducer.h
 +++ b/src/compiler/turboshaft/loop-unrolling-reducer.h
 @@ -212,6 +212,24 @@ class V8_EXPORT_PRIVATE LoopUnrollingAnalyzer {
@@ -183,7 +183,7 @@ index 3cd0212aa381ac0725e7310c35283ceaed346b67..021467c12f7728fbc3b443f1cf819253
        __ input_graph().stack_checks_to_remove();
 -  bool remove_stack_checks_ = !stack_checks_to_remove_.empty();
  
-   JSHeapBroker* broker_ = __ data() -> broker();
+   JSHeapBroker* broker_ = __ data()->broker();
  };
 @@ -506,8 +511,6 @@ class LoopUnrollingReducer : public Next {
    // {unrolling_} is true if a loop is currently being unrolled.
@@ -193,7 +193,7 @@ index 3cd0212aa381ac0725e7310c35283ceaed346b67..021467c12f7728fbc3b443f1cf819253
 -      __ input_graph().stack_checks_to_remove();
  
    const Block* current_loop_header_ = nullptr;
-   JSHeapBroker* broker_ = __ data() -> broker();
+   JSHeapBroker* broker_ = __ data()->broker();
 @@ -557,7 +560,7 @@ bool LoopUnrollingReducer<Next>::PartiallyUnrollLoop(const Block* header) {
      bool is_last_iteration = i == unroll_count - 2;
      bool skip_stack_check =
@@ -205,7 +205,7 @@ index 3cd0212aa381ac0725e7310c35283ceaed346b67..021467c12f7728fbc3b443f1cf819253
  
 diff --git a/test/mjsunit/compiler/loop-stack-check-around-small-loop.js b/test/mjsunit/compiler/loop-stack-check-around-small-loop.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..64a56eef90f3c62985764e94faf62362c2ff8a17
+index 0000000..64a56ee
 --- /dev/null
 +++ b/test/mjsunit/compiler/loop-stack-check-around-small-loop.js
 @@ -0,0 +1,115 @@
@@ -326,7 +326,7 @@ index 0000000000000000000000000000000000000000..64a56eef90f3c62985764e94faf62362
 +}
 diff --git a/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js b/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2a47a7af46c32849f456912e515d8fbcab6a063
+index 0000000..e2a47a7
 --- /dev/null
 +++ b/test/mjsunit/wasm/loop-stack-check-nest-of-small-loops.js
 @@ -0,0 +1,91 @@
@@ -422,7 +422,7 @@ index 0000000000000000000000000000000000000000..e2a47a7af46c32849f456912e515d8fb
 +worker.terminateAndWait();
 +assertTrue(Atomics.load(progress, 0) < 2000 * 5000 + 2000);
 diff --git a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
-index 122d542d797c27f76109737281615d541d2533a1..45357eb136bcded70469ccfc2a5e262f7319abc9 100644
+index 122d542..45357eb 100644
 --- a/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
 +++ b/test/unittests/compiler/turboshaft/loop-unrolling-analyzer-unittest.cc
 @@ -34,6 +34,31 @@ const Block& GetFirstLoop(const Graph& graph) {

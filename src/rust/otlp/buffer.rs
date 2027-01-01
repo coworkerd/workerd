@@ -46,6 +46,23 @@ pub struct Batch {
     pub span_count: usize,
 }
 
+/// A link from a span to another, as the worker added it.
+pub struct Link {
+    /// The linked span's 16-byte trace id and its span id. Either may be zero when the link's
+    /// attributes carry the relationship.
+    pub trace_id: Vec<u8>,
+    pub span_id: u64,
+    /// The linked span's W3C trace flags.
+    pub trace_flags: u32,
+    pub attributes: Attributes,
+    /// Attributes the worker gave that are not in `attributes`.
+    pub dropped_attributes_count: u32,
+}
+
+/// The W3C trace flags in OTLP's `flags`. Bits 8 and 9, whether the linked span is remote, are
+/// left clear, which OTLP reads as unknown: the runtime does not know where a linked span ran.
+const W3C_TRACE_FLAGS: u32 = 0xff;
+
 struct OpenSpan {
     parent_span_id: u64,
     name: String,
@@ -53,7 +70,7 @@ struct OpenSpan {
     sequence_number: i64,
     status: Option<proto::Status>,
     events: Vec<proto::Event>,
-    last_exception_message: Option<String>,
+    links: Vec<proto::Link>,
 }
 
 /// One invocation's spans on their way to an OTLP collector.
@@ -120,7 +137,7 @@ impl SpanBuffer {
                 sequence_number: self.last_sequence_number,
                 status: None,
                 events: Vec::new(),
-                last_exception_message: None,
+                links: Vec::new(),
             },
         );
         true
@@ -164,11 +181,14 @@ impl SpanBuffer {
         let Some(span) = self.open.get_mut(&span_id) else {
             return;
         };
-        let mut attributes = vec![
-            key_value("exception.type", name),
-            key_value("exception.message", message.clone()),
-        ];
-        if let Some(stack) = stack {
+        let mut attributes = Vec::new();
+        if !name.is_empty() {
+            attributes.push(key_value("exception.type", name));
+        }
+        if !message.is_empty() {
+            attributes.push(key_value("exception.message", message));
+        }
+        if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
             attributes.push(key_value("exception.stacktrace", stack));
         }
         span.events.push(proto::Event {
@@ -176,7 +196,20 @@ impl SpanBuffer {
             name: "exception".to_owned(),
             attributes,
         });
-        span.last_exception_message = Some(message);
+    }
+
+    /// Adds a link to an open span, after the links it already has. Duplicates are kept.
+    pub fn add_link(&mut self, span_id: u64, link: Link) {
+        let Some(span) = self.open.get_mut(&span_id) else {
+            return;
+        };
+        span.links.push(proto::Link {
+            trace_id: link.trace_id,
+            span_id: link.span_id.to_be_bytes().to_vec(),
+            attributes: link.attributes.into_proto(),
+            dropped_attributes_count: link.dropped_attributes_count,
+            flags: link.trace_flags & W3C_TRACE_FLAGS,
+        });
     }
 
     /// Closes a span with the attributes it ended up with. Returns a batch when one is due.
@@ -209,7 +242,9 @@ impl SpanBuffer {
     /// Adds a closed span to the batch in its OTLP form.
     fn write(&mut self, span_id: u64, span: OpenSpan, end: i64, mut attributes: Attributes) {
         let is_root = span_id == self.options.root_span_id;
-        rules::add_url_attributes(&mut attributes, self.options.redact_query_string);
+        if self.options.redact_query_string {
+            rules::redact_url_query(&mut attributes);
+        }
         attributes.set_defaults(&self.default_attributes);
         attributes.set(
             "cloudflare.invocation.sequence.number",
@@ -217,12 +252,7 @@ impl SpanBuffer {
         );
 
         let kind = rules::span_kind(&span.name, &attributes, is_root);
-        let (status, error_type) = resolve_status(
-            span.status,
-            span.last_exception_message,
-            &attributes,
-            is_root,
-        );
+        let (status, error_type) = resolve_status(span.status, &attributes, is_root);
         let mut attributes = attributes.into_proto();
         if let Some(error_type) = error_type {
             attributes.push(key_value("error.type", error_type));
@@ -243,6 +273,7 @@ impl SpanBuffer {
             end_time_unix_nano: self.timestamp(end.max(span.start)),
             attributes,
             events: span.events,
+            links: span.links,
             status,
             flags: self.options.trace_flags,
         };
@@ -298,36 +329,24 @@ impl SpanBuffer {
 
 /// The status a span is exported with, and the `error.type` attribute that goes with it.
 ///
-/// A status the worker set to OK or ERROR stands. Otherwise an exception makes the span an error
-/// with the last exception's message, and failing that the span's attributes may (see
-/// [`rules::derived_error_type`]), which is the only case that adds `error.type`.
+/// A status the worker set to OK or ERROR stands. Otherwise the span's attributes may make it an
+/// error (see [`rules::derived_error_type`]), which is the only case that adds `error.type`.
 fn resolve_status(
     status: Option<proto::Status>,
-    last_exception_message: Option<String>,
     attributes: &Attributes,
     is_root: bool,
 ) -> (Option<proto::Status>, Option<String>) {
-    let error = i32::from(proto::StatusCode::Error);
     if status
         .as_ref()
         .is_some_and(|status| status.code != i32::from(proto::StatusCode::Unset))
     {
         return (status, None);
     }
-    let error_type = rules::derived_error_type(attributes, is_root);
-    if let Some(message) = last_exception_message {
-        // The exception describes the error; error.type, when derivable, still classifies it.
-        let status = proto::Status {
-            message,
-            code: error,
-        };
-        return (Some(status), error_type);
-    }
-    let Some(error_type) = error_type else {
+    let Some(error_type) = rules::derived_error_type(attributes, is_root) else {
         return (status, None);
     };
     let status = proto::Status {
-        code: error,
+        code: proto::StatusCode::Error.into(),
         ..status.unwrap_or_default()
     };
     (Some(status), Some(error_type))

@@ -3,8 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! A pending termination reaches the caller that started the JavaScript: nothing Rust throws
-//! after it replaces it, and JavaScript cannot catch it. See `src/rust/jsg/README.md` §Safety
-//! rules, rule 1.
+//! after it replaces it, and JavaScript cannot catch it. See `src/rust/jsg/safety.md`, rule 1.
 //!
 //! Most methods first have the harness deliver a termination, as a call into JavaScript that ran
 //! out of CPU time would, so that the termination exception is pending when the method goes on.
@@ -443,6 +442,23 @@ impl Guarded {
         self.record(&result);
         result
     }
+
+    /// Is terminated and then takes the bytes of `view`, which takes nothing and leaves its
+    /// buffer attached.
+    #[jsg_method]
+    fn terminate_then_detach_and_take<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+        view: jsg::v8::Local<'s, jsg::v8::Value>,
+    ) -> Result<(), jsg::Error> {
+        let view = jsg::v8::Local::<jsg::v8::ArrayBufferView>::try_from(view).unwrap();
+        let buffer = view.buffer(lock);
+        crate::Harness::terminate_and_deliver(lock);
+        let result = view.detach_and_take(lock);
+        assert!(!buffer.was_detached());
+        self.record(&result);
+        result.map(drop)
+    }
 }
 
 /// Runs `call` on a `Guarded` as `termination_survives_call` does, and checks that the operation
@@ -484,6 +500,11 @@ fn detaching_while_terminating_keeps_the_termination() {
 #[test]
 fn creating_a_too_long_array_buffer_while_terminating_keeps_the_termination() {
     guarded_termination_survives("terminateThenCreateTooLongArrayBuffer()", |_, _| {});
+}
+
+#[test]
+fn taking_a_views_bytes_while_terminating_keeps_the_termination() {
+    guarded_termination_survives("terminateThenDetachAndTake(new Uint8Array([1]))", |_, _| {});
 }
 
 #[test]

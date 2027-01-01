@@ -281,3 +281,69 @@ export const hkdf_secret_key = {
     assert.strictEqual(await promise, check);
   },
 };
+
+function toSharedArrayBuffer(bytes) {
+  const sab = new SharedArrayBuffer(bytes.length);
+  new Uint8Array(sab).set(bytes);
+  return sab;
+}
+
+export const hkdf_shared_array_buffer = {
+  async test() {
+    // Node accepts a SharedArrayBuffer ikm, salt and info, like an ArrayBuffer.
+    const ikm = toSharedArrayBuffer(Buffer.from('key'));
+    const salt = toSharedArrayBuffer(Buffer.from('salt'));
+    const info = toSharedArrayBuffer(Buffer.from('info'));
+    const expected = Buffer.from(
+      hkdfSync('sha256', 'key', 'salt', 'info', 20)
+    ).toString('hex');
+
+    for (const args of [
+      [ikm, salt, info],
+      [ikm, 'salt', 'info'],
+      ['key', salt, 'info'],
+      ['key', 'salt', info],
+    ]) {
+      assert.strictEqual(
+        Buffer.from(hkdfSync('sha256', ...args, 20)).toString('hex'),
+        expected
+      );
+    }
+
+    const { promise, resolve, reject } = Promise.withResolvers();
+    hkdf('sha256', ikm, salt, info, 20, (err, result) => {
+      if (err) return reject(err);
+      resolve(Buffer.from(result).toString('hex'));
+    });
+    assert.strictEqual(await promise, expected);
+  },
+};
+
+export const hkdfOpenSslShaAliases = {
+  test() {
+    // Node (OpenSSL 3) accepts these names for the same digests.
+    const cases = {
+      sha1: ['SHA-1', 'ssl3-sha1'],
+      sha256: ['sha-256', 'SHA2-256', '2.16.840.1.101.3.4.2.1'],
+      sha512: ['SHA-512', 'sha2-512'],
+      'sha512-256': ['sha-512/256'],
+    };
+    for (const [canonical, aliases] of Object.entries(cases)) {
+      const expected = Buffer.from(
+        hkdfSync(canonical, 'key', 'salt', 'info', 32)
+      ).toString('hex');
+      for (const name of aliases) {
+        assert.strictEqual(
+          Buffer.from(hkdfSync(name, 'key', 'salt', 'info', 32)).toString(
+            'hex'
+          ),
+          expected,
+          name
+        );
+      }
+    }
+    assert.throws(() => hkdfSync('SHA512/256', 'key', 'salt', 'info', 32), {
+      message: /Invalid Hkdf digest/,
+    });
+  },
+};

@@ -2,11 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-#include "fatal-attribution.h"
-#include "execution-deadline.h"
-#include "egress-connect.h"
-#include "durable-reply.h"
 #include "durable-object-id.h"
+#include "durable-reply.h"
+#include "egress-connect.h"
+#include "execution-deadline.h"
+#include "fatal-attribution.h"
 #include "protocol.h"
 #include "session-read-boundary.h"
 
@@ -18,10 +18,10 @@
 #include <workerd/io/bundle-fs.h>
 #include <workerd/io/compatibility-date.h>
 #include <workerd/io/features.h>
+#include <workerd/io/hibernation-manager.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/io-thread-context.h>
-#include <workerd/io/legacy-hibernation-manager.h>
 #include <workerd/io/limit-enforcer.h>
 #include <workerd/io/observer.h>
 #include <workerd/io/tracer.h>
@@ -43,13 +43,11 @@
 #include <workerd/server/factory/coworkerd-threaded-wal.h>
 #include <workerd/server/v8-platform-impl.h>
 #include <workerd/server/workerd-api.h>
-#include <workerd/threaded/protocol.capnp.h>
 #include <workerd/threaded/native-js-value.h>
+#include <workerd/threaded/protocol.capnp.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/sqlite-metering.h>
-
-#include <capnp/serialize.h>
 
 #include <absl/time/time.h>
 #include <arpa/inet.h>
@@ -75,16 +73,17 @@
 #include <unistd.h>
 
 #include <capnp/compat/json.h>
-#include <capnp/message.h>
 #include <capnp/membrane.h>
+#include <capnp/message.h>
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize-async.h>
+#include <capnp/serialize.h>
 #include <kj/async-io.h>
 #include <kj/async-unix.h>
 #include <kj/compat/http.h>
 #include <kj/debug.h>
-#include <kj/list.h>
 #include <kj/encoding.h>
+#include <kj/list.h>
 #include <kj/mutex.h>
 #include <kj/thread.h>
 #include <kj/vector.h>
@@ -7953,7 +7952,7 @@ struct ThreadedServer {
     auto api = kj::heap<server::WorkerdApi>(v8, flags.asReader(),
         capnp::List<server::config::Extension>::Reader(), limits->getCreateParams(), group,
         kj::atomicRefcounted<JsgIsolateObserver>(), slot.cache, python, nullptr, kj::none, kj::none,
-        limits->newExternalStringAllocator());
+        kj::none, limits->newExternalStringAllocator());
     auto name = kj::str(text(descriptor, "workerId"), "@", text(descriptor, "versionId"));
     // Declared before the isolate so that a load that fails tears its Worker down in this scope.
     kj::Maybe<FatalInvocation> fatal;
@@ -7963,7 +7962,7 @@ struct ThreadedServer {
             Worker::LoggingOptions(Worker::ConsoleMode::STDOUT));
     fatal.emplace(slot.limits->durableEvents ? nullptr : slot.limits->isolate, slot.limits->identity);
     slot.loadStage = threaded::LoadStage::EVALUATION;
-    auto extracted = server::WorkerdApi::extractSource(name, config, flags.asReader(), reporter);
+    auto extracted = server::WorkerdApi::extractSource(name, config, reporter);
     reporter.requireValid();
     // Module names and bodies live in slot.configArena, which outlives slot.worker (the same
     // invariant buildModuleRegistry() relies on); transpiled ownBody entries are copied by
@@ -8538,7 +8537,7 @@ struct DurableSocketStart {
 
 struct StagedDurableUpgrade {
   uint facet;
-  kj::Rc<LegacyHibernationManagerImpl> manager;
+  kj::Rc<HibernationManagerImpl> manager;
 };
 void beginDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation);
 void finishDurableUpgrade(DurableTreeContext &tree, kj::StringPtr invocation);
@@ -8613,7 +8612,7 @@ class DurableHttp final: public kj::HttpService {
               return inner.send(status, text, headers, size);
             }
             kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
-              constexpr auto marker = LegacyHibernationManagerImpl::NODE_SOCKET_HEADER;
+              constexpr auto marker = HibernationManagerImpl::NODE_SOCKET_HEADER;
               kj::HttpHeaders outgoing(start.headers);
               kj::Maybe<kj::StringPtr> pending;
               headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
@@ -8881,7 +8880,7 @@ class DurableSocketHttp final: public kj::HttpService {
       }
     }
     auto managerRef = KJ_REQUIRE_NONNULL(event.actor->getHibernationManager());
-    auto& manager = kj::downcast<LegacyHibernationManagerImpl>(*managerRef);
+    auto &manager = kj::downcast<HibernationManagerImpl>(*managerRef);
     if (execution) execution->begin();
     co_await manager.dispatchNodeSocket(*entry, kj::mv(event.socketId), event.position,
         event.lastAutoResponse, kj::mv(KJ_ASSERT_NONNULL(params)));
@@ -9127,7 +9126,7 @@ kj::Promise<kj::Own<WorkerInterface>> openBinding(
 
 struct DurableSocketSnapshot {
   uint facet;
-  LegacyHibernationManagerImpl::SocketSnapshot socket;
+  HibernationManagerImpl::SocketSnapshot socket;
 };
 
 using DurableFacetStarts = capnp::List<threaded::rpc::ThreadedSocketFacet>;
@@ -9334,7 +9333,7 @@ class DurableNodeSockets final {
   threaded::rpc::ThreadedSocketControl::Client control{nullptr};
 };
 
-class DurableNodeWebSocket final: public LegacyHibernationManagerImpl::NodeSocket {
+class DurableNodeWebSocket final: public HibernationManagerImpl::NodeSocket {
  public:
   explicit DurableNodeWebSocket(std::shared_ptr<DurableNodeSockets> control)
       : control(std::move(control)),
@@ -10531,7 +10530,7 @@ void startBoundRpcSession(rpc::EventDispatcher::JsRpcSessionResults::Builder res
     kj::Own<WorkerInterface> entry,
     std::shared_ptr<Slot> slot,
     kj::String identity) {
-  auto event = kj::heap<api::JsRpcSessionCustomEvent>(
+  auto event = kj::refcounted<api::JsRpcSessionCustomEvent>(
       api::JsRpcSessionCustomEvent::WORKER_RPC_EVENT_TYPE, kj::none);
   auto target = event->getCap();
   auto completed = entry->customEvent(kj::mv(event));
@@ -10737,7 +10736,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
 struct DurableTreeContext {
   struct SocketManager {
     Worker::Actor* actor;
-    LegacyHibernationManagerImpl* manager;
+    HibernationManagerImpl *manager;
   };
 
   ThreadState &state;
@@ -10823,10 +10822,10 @@ kj::Maybe<StagedDurableUpgrade> findDurableUpgrade(
       auto manager = KJ_ASSERT_NONNULL(socket.actor->getHibernationManager());
       KJ_ASSERT(manager.get() == socket.manager);
       return StagedDurableUpgrade{facet,
-        kj::mv(manager).project([](Worker::Actor::HibernationManager& value)
-                -> LegacyHibernationManagerImpl& {
-          return kj::downcast<LegacyHibernationManagerImpl>(value);
-        })};
+        kj::mv(manager).project(
+            [](Worker::Actor::HibernationManager &value) -> HibernationManagerImpl & {
+        return kj::downcast<HibernationManagerImpl>(value);
+      })};
     }
   }
   return kj::none;
@@ -10837,9 +10836,9 @@ kj::StringPtr currentUpgradeInvocation() {
   return field(channels.input(), "invocationId").getString();
 }
 
-LegacyHibernationManagerImpl::SocketSnapshot readSocketSnapshot(
+HibernationManagerImpl::SocketSnapshot readSocketSnapshot(
     threaded::rpc::ThreadedSocketSnapshot::Reader entry) {
-  LegacyHibernationManagerImpl::SocketSnapshot snapshot{
+  HibernationManagerImpl::SocketSnapshot snapshot{
     .id = kj::str(entry.getAuthority().getSocketId()),
     .tags = KJ_MAP(tag, entry.getTags()) { return kj::str(tag); },
     .lastFrame = entry.getLastFrame(),
@@ -10859,8 +10858,8 @@ LegacyHibernationManagerImpl::SocketSnapshot readSocketSnapshot(
 
 void DurableTreeContext::installSocketManager(Worker::Actor &actor, uint facet) {
   if (!nodeSockets) return;
-  auto manager = kj::rc<LegacyHibernationManagerImpl>(actor.getLoopback(), 8,
-      LegacyHibernationManagerImpl::SocketFactory(
+  auto manager = kj::rc<HibernationManagerImpl>(actor.getLoopback(), 8,
+      HibernationManagerImpl::SocketFactory(
           [sockets = nodeSockets] { return kj::heap<DurableNodeWebSocket>(sockets); }));
   // The manager's loopback owns this tree even when a request releases its actor.
   manager->setNodeUpgradeHooks([this, facet] {
@@ -11131,7 +11130,7 @@ class DurableActorObserver final: public ActorObserver {
   void startRequest() override {
     record("delivered");
   }
-  void constructorCompleted() override {
+  void constructorCompleted(HasOnHibernateHandler) override {
     record("executed");
   }
 
@@ -11386,7 +11385,7 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
     if (!at->second->busy()) children.erase(at);
   }
 
-  void deleteFacet(kj::StringPtr name) override {
+  kj::Promise<void> deleteFacet(kj::StringPtr name) override {
     tree->requireFacetStart(facet);
     requireIdle(name);
     stopFacet(name, KJ_EXCEPTION(DISCONNECTED, "Facet was deleted."));
@@ -11397,19 +11396,21 @@ class DurableActorHooks final: public Worker::Actor::Loopback,
     index.forEachChild(facet, [&](uint target, kj::StringPtr stored) {
       if (stored == name) deleteStoredFacet(index, target);
     });
+    return kj::READY_NOW;
   }
 
-  void cloneFacet(kj::StringPtr source, kj::StringPtr destination) override {
+  kj::Promise<void> cloneFacet(kj::StringPtr source, kj::StringPtr destination) override {
     if (tree->state.wal) unsupported("cloning a persistent Durable Object facet");
     requireIdle(source);
     requireIdle(destination);
     abortFacet(destination, KJ_EXCEPTION(DISCONNECTED, "Facet was cloned over."));
-    if (source == destination) return;
+    if (source == destination) return kj::READY_NOW;
     auto &index = tree->facetIndex();
     const auto from = index.getId(facet, source);
     const auto to = index.getId(facet, destination);
     deleteStoredFacet(index, to);
     tree->storage().cloneFacet(tree->uniqueKey, tree->storageId, index, from, to);
+    return kj::READY_NOW;
   }
 
   bool busy(bool includeBackground = true) {
@@ -11511,7 +11512,7 @@ bool LocalFacet::hasOrdinaryWebSocket() {
   KJ_IF_SOME(opened, actor) {
     KJ_IF_SOME(manager, opened.value->getHibernationManager()) {
       if (tree->nodeSockets) {
-        if (kj::downcast<LegacyHibernationManagerImpl>(*manager).hasLocalSockets()) return true;
+        if (kj::downcast<HibernationManagerImpl>(*manager).hasLocalSockets()) return true;
       } else if (manager->getWebSocketCount() != 0) {
         return true;
       }
@@ -12287,8 +12288,8 @@ private:
   ExecutionAbort::Link onAttempt, onSession;
 };
 
-class ExecutionRevocation final: public capnp::MembranePolicy, public kj::Refcounted {
-public:
+class ExecutionRevocation final: public capnp::MembranePolicy {
+ public:
   ExecutionRevocation(std::shared_ptr<ExecutionAbort> session, std::shared_ptr<ExecutionAbort> attempt)
       : session(std::move(session)), attempt(std::move(attempt)) {}
   kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
@@ -12297,7 +12298,6 @@ public:
   kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
     return kj::none;
   }
-  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
   kj::Maybe<kj::Promise<void>> onRevoked() override {
     return whenRevoked();
   }
@@ -12353,7 +12353,7 @@ struct ExecutionAttemptResources {
   }
   kj::Own<ExecutionCompletion> completion;
   BackgroundLifetime backgroundLifetime = BackgroundLifetime::REQUEST;
-  kj::Own<ExecutionRevocation> endpointRevocation;
+  kj::Rc<ExecutionRevocation> endpointRevocation;
   std::shared_ptr<ExecutionAttemptRegistry> registry;
   std::shared_ptr<ExecutionStart> start;
   uint64_t sequence = 0;
@@ -12384,8 +12384,8 @@ public:
   kj::Own<ExecutionCompletion> completion;
 };
 
-class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted {
-public:
+class DispatchExports final: public capnp::MembranePolicy {
+ public:
   explicit DispatchExports(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
     this->work->start->exports = this;
   }
@@ -12395,7 +12395,6 @@ public:
   kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
     return kj::none;
   }
-  kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
   capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
 
   ~DispatchExports() noexcept(false) {
@@ -12583,29 +12582,30 @@ public:
     auto record = std::make_shared<ExecutionAttemptRecord>(attempt.getInvocationId());
     record->start->nodeOwner = endpoint.nodeOwner;
     record->start->bulk = bulk;
-    auto revocation = kj::refcounted<ExecutionRevocation>(session, record->abort);
+    auto revocation = kj::rc<ExecutionRevocation>(session, record->abort);
     auto work = kj::heap<ExecutionAttemptResources>(state);
     work->registry = attempts;
     work->start = record->start;
     work->sequence = lastSequence;
     KJ_ASSERT(attempts->emplace(work->sequence, record).second);
     capnp::MallocMessageBuilder imported;
-    kj::Own<capnp::MembranePolicy> values;
+    kj::Rc<capnp::MembranePolicy> values;
     // A typed HTTP service carries headers, bytes and sockets. No JS values
     // can cross this interface. Only props and dispatchers need the JS codec.
     const bool typedHttp = owner && params.getIngressHttp() && params.hasLease();
     if (bulk && (!typedHttp || params.hasCoworkerdProps()))
-      values = kj::refcounted<coworkerd::native::ValueMembrane>(bulk);
+      values = kj::rc<coworkerd::native::ValueMembrane>(bulk);
     Frankenvalue props;
     if (params.hasCoworkerdProps()) {
       auto remote = params.getCoworkerdProps();
       capnp::Orphan<rpc::Frankenvalue> linked;
       if (values.get() != nullptr) {
-        linked = capnp::copyIntoMembrane(remote, imported.getOrphanage(), values->addRef());
+        linked = capnp::copyIntoMembrane(remote, imported.getOrphanage(), values.addRef());
         remote = linked.getReader();
       }
-      props = readNativeProps(state, capnp::copyIntoMembrane(
-          remote, imported.getOrphanage(), revocation->addRef()).getReader());
+      props = readNativeProps(state,
+          capnp::copyIntoMembrane(remote, imported.getOrphanage(), revocation.addRef())
+              .getReader());
     }
     rpc::EventDispatcher::Client dispatcher = nullptr;
     kj::Maybe<capnp::HttpService::Client> directHttp;
@@ -12693,8 +12693,8 @@ public:
           record->start->upgrade.client = params.getSocketUpgrade();
           record->start->upgrade.directMessages = ingressHttp && params.getDirectMessages();
         }
-        work->endpointRevocation = kj::addRef(*revocation);
-        if (!ingressHttp) lease = capnp::reverseMembrane(params.getLease(), revocation->addRef());
+        work->endpointRevocation = revocation.addRef();
+        if (!ingressHttp) lease = capnp::reverseMembrane(params.getLease(), revocation.addRef());
       }
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
       if (server.ordinaryTestGate(".receipt") || server.ordinaryTestGate(".peer-receipt")) {
@@ -12716,7 +12716,7 @@ public:
         // The node already sends a fenced cancel when the lease ends. A lost
         // session wakes the same local subscriber. Keep the lease grant alive
         // through settlement for adoption and release, not a second live RPC.
-        http->attemptEnd = [source = kj::addRef(*revocation)]() mutable {
+        http->attemptEnd = [source = revocation.addRef()]() mutable {
           return source->whenRevoked().catch_([](kj::Exception&&) {});
         };
         directHttp = Invocation::serve(kj::mv(http));
@@ -13071,8 +13071,7 @@ public:
     auto prepared = result.initPrepared();
     // Either grant has the same lifetime, cancellation and value boundaries.
     auto publish = [&](auto client) {
-      auto retained = capnp::membrane(kj::mv(client),
-          kj::refcounted<DispatchExports>(kj::mv(work)));
+      auto retained = capnp::membrane(kj::mv(client), kj::rc<DispatchExports>(kj::mv(work)));
       client = capnp::membrane(kj::mv(retained), kj::mv(revocation));
       if (values.get() != nullptr) client = capnp::membrane(kj::mv(client), kj::mv(values));
       return client;
@@ -13473,7 +13472,7 @@ class LimitedResponse final: public kj::HttpService::Response {
     inner = kj::none;
     if (candidate) {
       bool managed = false;
-      constexpr auto marker = LegacyHibernationManagerImpl::NODE_SOCKET_HEADER;
+      constexpr auto marker = HibernationManagerImpl::NODE_SOCKET_HEADER;
       headers.forEach([&](kj::StringPtr name, kj::StringPtr) {
         if (strcasecmp(name.cStr(), marker.cStr()) == 0) managed = true;
       });

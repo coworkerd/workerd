@@ -72,6 +72,7 @@ class FakeStore final: public CodeCacheStore {
     kj::Maybe<kj::Function<Bytes(kj::ArrayPtr<const kj::byte>)>> mangle;
     // Stores every entry under the same key, to hand V8 a cache made for other source.
     bool singleSlot = false;
+    bool cachesBuiltins = true;
   };
 
   kj::MutexGuarded<State> state;
@@ -100,6 +101,10 @@ class FakeStore final: public CodeCacheStore {
     }
     if (!mayElect) return kj::none;
     return tryClaim(*lock, slot);
+  }
+
+  bool cachesBuiltins() const override {
+    return state.lockShared()->cachesBuiltins;
   }
 
   uint claimCount() const {
@@ -211,7 +216,9 @@ v8::Local<v8::Module> compileLegacyModule(jsg::Lock& js,
     kj::ArrayPtr<const int> compileHints = nullptr) {
   auto modules = ModuleRegistryImpl<CodeCacheIsolate_TypeWrapper>::from(js);
   auto path = kj::Path::parse(name);
-  modules->add(path, ModuleRegistry::ModuleInfo(js, name, code, observer, compileHints));
+  modules->add(path,
+      ModuleRegistry::ModuleInfo(
+          js, name, code, observer, ConsumedCompileHints{.positions = compileHints}));
   return KJ_REQUIRE_NONNULL(modules->resolve(js, path)).module.getHandle(js);
 }
 
@@ -369,6 +376,47 @@ KJ_TEST("New registry builtins share the store across separate registries") {
     KJ_EXPECT(lock->rejects.size() == 0);
   }
   KJ_EXPECT(observer.found == 2);
+}
+
+KJ_TEST("Builtins do not use a store that does not cache them, in either registry") {
+  auto store = newStore();
+  store->state.lockExclusive()->cachesBuiltins = false;
+  CountingObserver observer;
+  constexpr auto code = "export const value = 'caf\xe9';"_kj;
+  for (auto owned: {false, true}) {
+    withIsolate(kj::atomicAddRef(*store), observer, Defer::YES, [&](jsg::Lock& js) {
+      auto info = owned
+          ? ModuleRegistry::ModuleInfo(js, "builtin", copyToArc(code), nullptr, observer)
+          : ModuleRegistry::ModuleInfo(
+                js, "builtin", StaticExternalStringSource(code.asArray()), nullptr, observer);
+      auto module = info.module.getHandle(js);
+      instantiateModule(js, module);
+      auto ns = JsObject(check(module->GetModuleNamespace()->ToObject(js.v8Context())));
+      KJ_EXPECT(ns.get(js, "value").toString(js) == "café");
+    });
+    withIsolate(kj::atomicAddRef(*store), observer, Defer::YES, [&](jsg::Lock& js) {
+      const auto base = "file:///"_url;
+      modules::ModuleRegistry::Builder builder(base);
+      modules::ModuleBundle::BuiltinBuilder builtins;
+      constexpr auto defaultCode = "export default 'π🚀';"_kj;
+      if (owned) {
+        builtins.addEsm("test:builtin"_url, copyToArc(defaultCode));
+      } else {
+        builtins.addEsm("test:builtin"_url, defaultCode.asArray());
+      }
+      auto registry = builder.add(builtins.finish()).finish();
+      auto attached = registry->attachToIsolate(js, observer);
+      KJ_EXPECT(modules::ModuleRegistry::resolve(js, "test:builtin").toString(js) == "π🚀");
+    }, UseNewModuleRegistry::YES);
+  }
+  KJ_EXPECT(store->state.lockShared()->lookups == 0);
+
+  // The script's own modules still use it.
+  withIsolate(kj::atomicAddRef(*store), observer, Defer::YES,
+      [&](jsg::Lock& js) { KJ_EXPECT(evalLegacyModule(js, LAZY_MODULE, observer) == "6"); });
+  auto lock = store->state.lockShared();
+  KJ_EXPECT(lock->lookups == 1);
+  KJ_EXPECT(lock->inserts == 1);
 }
 
 KJ_TEST("Builtin misses outside startup do not produce code caches") {
@@ -705,7 +753,7 @@ KJ_TEST("Function caches distinguish context extensions") {
   KJ_EXPECT(lock->inserts == 2);
 }
 
-KJ_TEST("An installed code cache takes precedence over hints on a miss and a hit") {
+KJ_TEST("A miss of an installed code cache consumes hints, and a hit ignores them") {
   auto store = newStore();
   CountingObserver observer;
   // The opening parenthesis of `compute` in LAZY_MODULE.
@@ -720,10 +768,55 @@ KJ_TEST("An installed code cache takes precedence over hints on a miss and a hit
     KJ_EXPECT(lock->lookups == i + 1);
     KJ_EXPECT(lock->hits == i);
     KJ_EXPECT(lock->inserts == 1);
-    KJ_EXPECT(observer.hintsConsumed == 0);
+    KJ_EXPECT(observer.hintsConsumed == 1);
   }
   KJ_EXPECT(observer.generated == 1);
   KJ_EXPECT(observer.found == 1);
+}
+
+KJ_TEST("A store miss compiled with hints produces their code") {
+  // The opening parenthesis of `compute` in LAZY_MODULE.
+  const int hints[] = {16};
+  CountingObserver observer;
+  // Produces before the module runs, so that the cache holds only what its compile compiled.
+  auto produceUnrun = [&](kj::ArrayPtr<const int> compileHints) {
+    auto store = newStore();
+    withIsolate(kj::atomicAddRef(*store), observer, Defer::NO, [&](jsg::Lock& js) {
+      auto& codeCache = KJ_ASSERT_NONNULL(IsolateBase::from(js.v8Isolate).tryGetCodeCache());
+      codeCache.deferProduction();
+      compileLegacyModule(js, LAZY_MODULE, observer, "main", compileHints);
+      codeCache.produceDeferred(js.v8Isolate, observer);
+    });
+    auto lock = store->state.lockShared();
+    KJ_ASSERT(lock->insertedSizes.size() == 1);
+    return lock->insertedSizes[0];
+  };
+  auto plainSize = produceUnrun(nullptr);
+  KJ_EXPECT(observer.hintsConsumed == 0);
+  auto hintedSize = produceUnrun(hints);
+  KJ_EXPECT(observer.hintsConsumed == 1);
+  // Only the hints compiled `compute` before it ran.
+  KJ_EXPECT(hintedSize > plainSize, hintedSize, plainSize);
+}
+
+KJ_TEST("A hit rejected before compilation compiles with hints") {
+  auto store = newStore();
+  CountingObserver observer;
+  // The opening parenthesis of `compute` in LAZY_MODULE.
+  const int hints[] = {16};
+  store->state.lockExclusive()->mangle = [](kj::ArrayPtr<const kj::byte> bytes) {
+    auto copy = kj::heapArray(bytes);
+    copy[FLAGS_HASH_OFFSET] ^= 1;
+    return CodeCacheStore::Bytes(kj::mv(copy));
+  };
+  for (auto i: kj::zeroTo(2)) {
+    withIsolate(kj::atomicAddRef(*store), observer, Defer::YES, [&](jsg::Lock& js) {
+      auto module = compileLegacyModule(js, LAZY_MODULE, observer, "main", hints);
+      instantiateModule(js, module);
+    });
+    KJ_EXPECT(observer.rejected == i);
+    KJ_EXPECT(observer.hintsConsumed == i + 1);
+  }
 }
 
 KJ_TEST("A cache produced after evaluation includes the functions that ran") {
@@ -962,7 +1055,7 @@ kj::Arc<modules::ModuleRegistry> newLazyModuleRegistry(
   modules::ModuleBundle::BundleBuilder bundle(base);
   auto flags = modules::Module::Flags::ESM;
   bundle.addEsmModule("main", jsg::copyToArc(LAZY_MODULE), flags,
-      builder.newCodeCacheKey(LAZY_MODULE), compileHints);
+      builder.newCodeCacheKey(LAZY_MODULE), ConsumedCompileHints{.positions = compileHints});
   return builder.add(bundle.finish()).finish();
 }
 
@@ -986,8 +1079,7 @@ void evalNewRegistry(jsg::Lock& js,
   }
 }
 
-KJ_TEST(
-    "New registry: a keyed module prefers the installed code cache over hints on a miss and hit") {
+KJ_TEST("New registry: a keyed module consumes hints on a store miss, and ignores them on a hit") {
   auto store = newStore();
   CountingObserver observer;
   int hints[] = {16};
@@ -1001,7 +1093,7 @@ KJ_TEST(
     KJ_EXPECT(lock->lookups == i + 1);
     KJ_EXPECT(lock->hits == i);
     KJ_EXPECT(lock->inserts == 1);
-    KJ_EXPECT(observer.hintsConsumed == 0);
+    KJ_EXPECT(observer.hintsConsumed == 1);
   }
   KJ_EXPECT(observer.generated == 1);
   KJ_EXPECT(observer.found == 1);

@@ -1,6 +1,6 @@
-RUST_STABLE_VERSION = "1.97.1"  # LLVM 22
+RUST_STABLE_VERSION = "1.100.1"  # LLVM 23
 
-RUST_NIGHTLY_VERSION = "nightly/2026-07-16"
+RUST_NIGHTLY_VERSION = "nightly/2026-11-12"
 
 RUST_TARGET_TRIPLES = [
     "x86_64-apple-darwin",
@@ -35,9 +35,15 @@ rust.toolchain(
 use_repo(
     rust,
     "rust_toolchains",
-    rust_nightly_linux_aarch64 = "rust_linux_aarch64__aarch64-unknown-linux-gnu__nightly_tools",
-    rust_nightly_linux_x86_64 = "rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
-    rust_nightly_macos_aarch64 = "rust_macos_aarch64__aarch64-apple-darwin__nightly_tools",
+    rust_nightly_linux_aarch64_cargo = "rust_linux_aarch64__nightly__cargo",
+    rust_nightly_linux_aarch64_rustc = "rust_linux_aarch64__nightly__rustc",
+    rust_nightly_linux_aarch64_std = "rust_linux_aarch64__aarch64-unknown-linux-gnu__nightly_std",
+    rust_nightly_linux_x86_64_cargo = "rust_linux_x86_64__nightly__cargo",
+    rust_nightly_linux_x86_64_rustc = "rust_linux_x86_64__nightly__rustc",
+    rust_nightly_linux_x86_64_std = "rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_std",
+    rust_nightly_macos_aarch64_cargo = "rust_macos_aarch64__nightly__cargo",
+    rust_nightly_macos_aarch64_rustc = "rust_macos_aarch64__nightly__rustc",
+    rust_nightly_macos_aarch64_std = "rust_macos_aarch64__aarch64-apple-darwin__nightly_std",
 )
 
 register_toolchains("@rust_toolchains//:all")
@@ -129,6 +135,82 @@ crate.annotation(
     ]),
     crate = "temporal_capi",
     extra_aliased_targets = {"temporal_capi_cpp_bindings": "cpp_bindings"},
+)
+
+# Bind against the headers of the same @ssl that workerd links.
+# Upstream boringssl's Bazel build prefixes all symbols with bssl_bzl
+# (`defines = ["BORINGSSL_PREFIX=bssl_bzl"]` on @ssl//:crypto), so each
+# platform's BINDGEN_EXTRA_CLANG_ARGS below passes -DBORINGSSL_PREFIX=bssl_bzl
+# so bindgen emits `#[link_name = "..."]` matching libcrypto.
+crate.annotation(
+    build_script_data = ["@ssl//:include"],
+    build_script_env = {
+        "BORING_BSSL_INCLUDE_PATH": "$(execpath @ssl//:include)",
+        "BORING_BSSL_NO_LINK": "1",
+    },
+    build_script_rundir = ".",
+    crate = "boring-sys",
+    # Bindgen leaves a space before the colon in ERR_LIB_SSL when rustfmt is absent.
+    # Drop this patch when boring-sys includes https://github.com/cloudflare/boring/pull/643
+    patch_args = ["-p1"],
+    patches = ["//:patches/rust/crates/boring-sys/err-lib.patch"],
+)
+
+# Give libclang its built-in headers explicitly. CLANG_PATH points bindgen's clang lookup at the
+# hermetic clang: bindgen adds the include paths of the clang it finds, and a clang on the runner's
+# PATH (GitHub's arm64 runners have one) brings built-in headers that shadow ours.
+# Keep the include paths in sync with the LLVM version in llvm.MODULE.bazel.
+inject_repo(
+    crate,
+    "llvm_linux_aarch64_llvm",
+    "llvm_linux_x86_64_llvm",
+    "ssl",
+    "sysroot_linux_aarch64",
+    "sysroot_linux_x86_64",
+)
+
+crate.annotation_select(
+    build_script_data = [
+        "@llvm_linux_aarch64_llvm//:bin/clang",
+        "@llvm_linux_aarch64_llvm//:lib/clang/23/include",
+        "@llvm_linux_aarch64_llvm//:libclang",
+        "@sysroot_linux_aarch64//sysroot",
+    ],
+    build_script_env = {
+        "BINDGEN_EXTRA_CLANG_ARGS": "-DBORINGSSL_PREFIX=bssl_bzl -isystem $(execpath @llvm_linux_aarch64_llvm//:lib/clang/23/include)",
+        "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_aarch64//sysroot)",
+        "CLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:bin/clang)",
+        "LIBCLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:libclang)",
+    },
+    crate = "boring-sys",
+    triples = ["aarch64-unknown-linux-gnu"],
+)
+crate.annotation_select(
+    build_script_data = [
+        "@llvm_linux_x86_64_llvm//:bin/clang",
+        "@llvm_linux_x86_64_llvm//:lib/clang/23/include",
+        "@llvm_linux_x86_64_llvm//:libclang",
+        "@sysroot_linux_x86_64//sysroot",
+    ],
+    build_script_env = {
+        "BINDGEN_EXTRA_CLANG_ARGS": "-DBORINGSSL_PREFIX=bssl_bzl -isystem $(execpath @llvm_linux_x86_64_llvm//:lib/clang/23/include)",
+        "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_x86_64//sysroot)",
+        "CLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:bin/clang)",
+        "LIBCLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:libclang)",
+    },
+    crate = "boring-sys",
+    triples = ["x86_64-unknown-linux-gnu"],
+)
+crate.annotation_select(
+    build_script_env = {
+        "BINDGEN_EXTRA_CLANG_ARGS": "-DBORINGSSL_PREFIX=bssl_bzl",
+    },
+    crate = "boring-sys",
+    triples = [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ],
 )
 crate.from_cargo(
     # TODO(cleanup): This name is a bit misleading now that we don't vendor. We can clean it up as a

@@ -24,10 +24,10 @@ while the request is pending ends the call with the termination.
  2 files changed, 101 insertions(+), 11 deletions(-)
 
 diff --git a/src/execution/isolate.cc b/src/execution/isolate.cc
-index 97c0eb0..576ce5e 100644
+index 29b49cb..6c459cc 100644
 --- a/src/execution/isolate.cc
 +++ b/src/execution/isolate.cc
-@@ -2911,6 +2911,18 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
+@@ -2938,6 +2938,18 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
  
    Tagged<Object> exception = this->exception();
  
@@ -46,7 +46,7 @@ index 97c0eb0..576ce5e 100644
    auto FoundHandler = [&](StackFrameIterator& iter, Tagged<Context> context,
                            Address instruction_start, intptr_t handler_offset,
                            Address constant_pool_address, Address handler_sp,
-@@ -5518,6 +5530,10 @@ void Isolate::SetTerminationOnExternalTryCatch() {
+@@ -5486,6 +5498,10 @@ void Isolate::SetTerminationOnExternalTryCatch() {
    try_catch_handler()->set_can_continue(false);
    try_catch_handler()->exception_ = reinterpret_cast<void*>(
        ReadOnlyRoots(heap()).termination_exception().ptr());
@@ -58,10 +58,10 @@ index 97c0eb0..576ce5e 100644
  
  bool Isolate::PropagateExceptionToExternalTryCatch(
 diff --git a/test/unittests/execution/thread-termination-unittest.cc b/test/unittests/execution/thread-termination-unittest.cc
-index f9591e6..19a3521 100644
+index 563e107..3236136 100644
 --- a/test/unittests/execution/thread-termination-unittest.cc
 +++ b/test/unittests/execution/thread-termination-unittest.cc
-@@ -714,6 +714,87 @@ TEST_F(ThreadTerminationTest, TerminationInInnerTryCall) {
+@@ -723,6 +723,87 @@ TEST_F(ThreadTerminationTest, TerminationInInnerTryCall) {
    CHECK(!isolate()->IsExecutionTerminating());
  }
  
@@ -149,7 +149,7 @@ index f9591e6..19a3521 100644
  TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
    i::v8_flags.allow_natives_syntax.Set(true);
    HandleScope scope(isolate());
-@@ -725,19 +806,12 @@ TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
+@@ -734,19 +815,12 @@ TEST_F(ThreadTerminationTest, TerminateAndTryCall) {
    {
      TryCatch try_catch(isolate());
      CHECK(!isolate()->IsExecutionTerminating());
@@ -171,5 +171,5 @@ index f9591e6..19a3521 100644
 -    CHECK(TryRunJS("1 + 1").IsEmpty());
 +    CHECK(try_catch.HasTerminated());
      CHECK(isolate()->IsExecutionTerminating());
+     isolate()->CancelTerminateExecution();
    }
-   // Leaving the TryCatch cleared the termination exception.

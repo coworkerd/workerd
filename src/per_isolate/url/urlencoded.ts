@@ -7,25 +7,32 @@
 // Both take USVStrings, so encoding to UTF-8 never meets a lone surrogate.
 
 import type { SearchParamsEntry } from './backend';
-import type { InternalArrayHelpers } from './internal-array';
+import type { InternalArrayHelpers } from '../internal-array';
 
 const {
   StringPrototypeCharCodeAt,
   StringPrototypeIndexOf,
   StringPrototypeSlice,
-  TextDecoder,
-  TextDecoderDecode,
-  TextEncoder,
-  TextEncoderEncode,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteOffset,
   TypedArrayPrototypeGetLength,
   Uint8Array,
+  uncurryThis,
 } = primordials;
 
-const { internalArray } = require('url/internal-array') as InternalArrayHelpers;
+const { encode: encodeUtf8 } = nativeOps('encoding').TextEncoderUtil;
 
-const kEncoder = new TextEncoder();
+// Whichever TextDecoder main-post.ts installed before loading url/url.ts,
+// captured before any user code can patch it.
+const TextDecoder = globalThis.TextDecoder;
+const TextDecoderDecode: (
+  decoder: TextDecoder,
+  input?: AllowSharedBufferSource,
+  options?: TextDecodeOptions
+) => string = uncurryThis(TextDecoder.prototype.decode);
+
+const { internalArray } = require('internal-array') as InternalArrayHelpers;
+
 // UTF-8 decode without BOM: a leading U+FEFF is kept.
 const kDecoder = new TextDecoder('utf-8', {
   __proto__: null,
@@ -66,7 +73,7 @@ function decodeComponent(input: string): string {
       ? input
       : replacePlus(input);
   }
-  const bytes = TextEncoderEncode(kEncoder, input);
+  const bytes = encodeUtf8(input);
   const length = TypedArrayPrototypeGetLength(bytes);
   let out = 0;
   for (let i = 0; i < length; i++) {
@@ -181,7 +188,7 @@ function serializeComponent(input: string): string {
     i++;
   }
   if (i === length) return result;
-  const bytes = TextEncoderEncode(kEncoder, StringPrototypeSlice(input, i));
+  const bytes = encodeUtf8(StringPrototypeSlice(input, i));
   const byteLength = TypedArrayPrototypeGetLength(bytes);
   for (let b = 0; b < byteLength; b++) {
     result += kByteEncodings[bytes[b] as number] as string;

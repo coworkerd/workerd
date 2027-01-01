@@ -3,8 +3,8 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! Trace spans of the current request, from
-//! [`IoContext::make_trace_span`](crate::IoContext::make_trace_span) and
-//! [`IoContext::make_user_trace_span`](crate::IoContext::make_user_trace_span).
+//! [`IoContextRef::make_trace_span`](crate::IoContextRef::make_trace_span) and
+//! [`IoContextRef::make_user_trace_span`](crate::IoContextRef::make_user_trace_span).
 //!
 //! Span names and tag keys are `&'static CStr`s, written as `c"..."` literals, which C++ uses
 //! without copying, as it does its own string literals.
@@ -92,6 +92,12 @@ impl From<&'static CStr> for TagValue<'_> {
 /// and dropping it off its loop logs an error and leaks the span, which is then never reported.
 pub struct SpanBuilder(ManuallyDrop<LoopChecked<KjOwn<bridge::SpanBuilder>>>);
 
+// A span holds no JavaScript handles. It is not `Traced`: GC may drop a resource or a reaction's
+// data off the span's event loop, which would leak the span, so it reaches them only through the
+// `IoOwned` that `IoContextRef::add_object` returns, as any other value that holds no GC references
+// does.
+impl jsg::NoGcReferences for SpanBuilder {}
+
 impl Drop for SpanBuilder {
     fn drop(&mut self) {
         // SAFETY: `self.0` is not used again.
@@ -100,7 +106,7 @@ impl Drop for SpanBuilder {
 }
 
 impl SpanBuilder {
-    /// [`IoContext::make_trace_span`](crate::IoContext::make_trace_span), for the `IoContext`
+    /// [`IoContextRef::make_trace_span`](crate::IoContextRef::make_trace_span), for the `IoContext`
     /// with id `context_id`.
     pub(crate) fn start(context_id: u64, name: &'static CStr) -> jsg::Result<Self> {
         // SAFETY: `name` is `'static`.
@@ -179,6 +185,9 @@ impl SpanBuilder {
 /// spans, and their async trace operation, without touching them.
 pub struct TraceContext(ManuallyDrop<LoopChecked<KjOwn<bridge::TraceContext>>>);
 
+// Holds no JavaScript handles, and is not `Traced`, as for a `SpanBuilder`.
+impl jsg::NoGcReferences for TraceContext {}
+
 impl Drop for TraceContext {
     fn drop(&mut self) {
         // SAFETY: `self.0` is not used again.
@@ -187,7 +196,7 @@ impl Drop for TraceContext {
 }
 
 impl TraceContext {
-    /// [`IoContext::make_user_trace_span`](crate::IoContext::make_user_trace_span), for the
+    /// [`IoContextRef::make_user_trace_span`](crate::IoContextRef::make_user_trace_span), for the
     /// `IoContext` with id `context_id`.
     pub(crate) fn start(context_id: u64, name: &'static CStr) -> jsg::Result<Self> {
         // SAFETY: `name` is `'static`.
@@ -241,8 +250,8 @@ impl TraceContext {
         });
     }
 
-    /// Stops the next [`IoContext::await_io_and_run`](crate::IoContext::await_io_and_run) in this
-    /// turn from reporting its wait under the span's operation, as C++
+    /// Stops the next [`IoContextRef::await_io_and_run`](crate::IoContextRef::await_io_and_run) in
+    /// this turn from reporting its wait under the span's operation, as C++
     /// `TraceContext::detachAsync()` does. Call it when this outlives the current call without
     /// being moved into the callback of the next `await_io_and_run()`, such as when it is stored
     /// for later; otherwise an unrelated wait later in the turn could take over the operation.

@@ -16,10 +16,13 @@ use workerd_capnp::config;
 use workerd_capnp::external_server;
 use workerd_capnp::service;
 use workerd_capnp::tracing_options;
+use workerd_capnp::worker::binding;
+use workerd_server::MAX_ISOLATE_MEMORY_MB;
+use workerd_server::services::proxy_endpoint;
 use workerd_server::telemetry;
 
 use crate::bridge::ffi;
-use crate::wrangler::CLUSTER_STORAGE;
+use crate::project::CLUSTER_STORAGE;
 
 /// A `Config` message, checked: encoded as a Cap'n Proto stream (segment table, then segments),
 /// in 8-byte words.
@@ -129,7 +132,7 @@ impl Config {
                         "--cluster-addr: the config has no writable disk service named \
                          `{CLUSTER_STORAGE}`, which holds the Durable Objects of the cluster's \
                          deployments on each instance, so it cannot join a cluster. Add one, or \
-                         serve the wrangler config itself, which defines it when joined."
+                         serve a project, which defines it when joined."
                     )));
                 }
                 (Some(address), _) => Some(address),
@@ -196,15 +199,8 @@ impl Config {
         )))
     }
 
-    /// Takes `shutdownDelayMs` from `SHUTDOWN_DELAY_MS` where that is set, over the config's, then
-    /// checks it. See `Config` in workerd.capnp. `var` reads an environment variable. A variable
-    /// that is unset, or empty once trailing whitespace is trimmed, leaves the config's delay. One
-    /// that is not UTF-8 or not a whole number of milliseconds, and a delay above
-    /// `MAX_SHUTDOWN_DELAY_MS` from either source, is an error.
-    pub fn with_shutdown_delay_environment(
-        self,
-        var: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Self, String> {
+    /// Apply serve-time defaults in one copy of the config, which can include large bundles.
+    pub fn with_environment(self, var: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let bytes = self.to_bytes();
         let message = capnp::serialize::read_message(bytes.as_slice(), reader_options())
             .map_err(|error| error.to_string())?;
@@ -212,29 +208,37 @@ impl Config {
             .get_root::<config::Reader>()
             .map_err(|error| error.to_string())?;
         let configured = root.get_shutdown_delay_ms();
-        let Some(delay) = milliseconds(
+        let delay = milliseconds(
             SHUTDOWN_DELAY_MS,
             var(SHUTDOWN_DELAY_MS),
             MAX_SHUTDOWN_DELAY_MS,
         )?
-        else {
-            if configured > MAX_SHUTDOWN_DELAY_MS {
-                return Err(format!(
-                    "Config.shutdownDelayMs = {configured}: more than {MAX_SHUTDOWN_DELAY_MS} \
-                     (an hour)."
-                ));
-            }
-            return Ok(self);
-        };
-        if delay == configured {
+        .unwrap_or(configured);
+        if delay > MAX_SHUTDOWN_DELAY_MS {
+            return Err(format!(
+                "Config.shutdownDelayMs = {delay}: more than {MAX_SHUTDOWN_DELAY_MS} (an hour)."
+            ));
+        }
+        let mb = isolate_memory(&var)?;
+        let proxy = proxy_environment(root, &var)?;
+        if delay == configured && mb.is_none() && proxy.is_none() {
             return Ok(self);
         }
         let mut message = capnp::message::Builder::new_default();
         message.set_root(root).map_err(|error| error.to_string())?;
-        message
+        let mut root = message
             .get_root::<config::Builder>()
-            .map_err(|error| error.to_string())?
-            .set_shutdown_delay_ms(delay);
+            .map_err(|error| error.to_string())?;
+        root.set_shutdown_delay_ms(delay);
+        if let Some(mb) = mb {
+            set_isolate_memory(root.reborrow(), mb).map_err(|error| error.to_string())?;
+        }
+        if let Some([http, https, no_proxy]) = proxy {
+            let mut proxy = root.init_internet_proxy();
+            proxy.set_http(http.as_str());
+            proxy.set_https(https.as_str());
+            proxy.set_no_proxy(no_proxy.as_str());
+        }
         Ok(Self(words_from_bytes(
             &capnp::serialize::write_message_to_words(&message),
         )))
@@ -245,7 +249,7 @@ impl Config {
     /// (see `TracingOptions` in workerd.capnp). `WORKERD_OTEL=1` adds the telemetry Worker,
     /// `workerd-telemetry` (`/workerd/telemetry.js`), and its store, `workerd-telemetry-store`:
     /// in a cluster, its bucket at `telemetry`; otherwise the writable disk `telemetry` in
-    /// `state`, a wrangler config's state directory, as the bucket of its R2 bindings is `r2`
+    /// `state`, a project's state directory, as the bucket of its R2 bindings is `r2`
     /// there. It requires `experimental`. The endpoint adds the external server
     /// `workerd-telemetry-collector`. `var` reads an environment variable. Invalid values are
     /// errors; a config that sets `tracing` keeps it, with a warning.
@@ -306,8 +310,8 @@ impl Config {
             (false, _) => None,
             (true, None) => {
                 return Err(format!(
-                    "{otel}=1 without a cluster keeps telemetry in a wrangler config's state \
-                     directory. Use a wrangler config, or a cluster."
+                    "{otel}=1 without a cluster keeps telemetry in a project's state directory. \
+                     Serve a project or join a cluster."
                 ));
             }
             (true, Some(state)) => Some(state.join("telemetry")),
@@ -358,6 +362,104 @@ impl Config {
         }
         out.flush()
     }
+}
+
+fn isolate_memory(var: impl Fn(&str) -> Option<OsString>) -> Result<Option<u32>, String> {
+    let name = "WORKERD_ISOLATE_MEMORY_MB";
+    let Some(value) = var(name).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mb = value
+        .to_str()
+        .ok_or_else(|| format!("{name}: not UTF-8 text."))?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{name}: expected a nonnegative integer"))?;
+    if mb > MAX_ISOLATE_MEMORY_MB {
+        return Err(format!(
+            "{name}={mb}: cannot exceed {MAX_ISOLATE_MEMORY_MB} MiB."
+        ));
+    }
+    Ok(Some(mb))
+}
+
+fn set_isolate_memory(root: config::Builder<'_>, mb: u32) -> capnp::Result<()> {
+    let mut services = root.get_services()?;
+    for index in 0..services.len() {
+        if let service::Which::Worker(worker) = services.reborrow().get(index).which()? {
+            let mut worker = worker?;
+            set_loader_defaults(worker.reborrow().get_bindings()?, mb)?;
+            if !worker.has_limits() {
+                worker.init_limits().set_memory_mb(mb);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn proxy_environment(
+    root: config::Reader<'_>,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<[String; 3]>, String> {
+    if root.has_internet_proxy() {
+        return Ok(None);
+    }
+    let read = |name: &str| {
+        let get = |key: &str| {
+            var(key)
+                .filter(|s| !s.is_empty())
+                .map(|s| (key.to_owned(), s))
+        };
+        get(name).or_else(|| get(&name.to_ascii_lowercase()))
+    };
+    let http = read("HTTP_PROXY");
+    let https = read("HTTPS_PROXY");
+    if http.is_none() && https.is_none() {
+        return Ok(None);
+    }
+    for service in root.get_services().map_err(|error| error.to_string())? {
+        if service.get_name().is_ok_and(|name| name == "internet") {
+            return Ok(None);
+        }
+    }
+    // Validate while we still know which variable supplied each endpoint. Never echo its value.
+    let value = |var: Option<(String, OsString)>| -> Result<String, String> {
+        let Some((name, raw)) = var else {
+            return Ok(String::new());
+        };
+        let hint = || format!("Unset {name} or set internetProxy = () to ignore proxy variables.");
+        let value = raw
+            .into_string()
+            .map_err(|_| format!("{name}: not UTF-8 text. {}", hint()))?;
+        if !name.eq_ignore_ascii_case("NO_PROXY") {
+            proxy_endpoint(&name, &value)
+                .map_err(|error| format!("{}. {}", error.description(), hint()))?;
+        }
+        Ok(value)
+    };
+    Ok(Some([
+        value(http)?,
+        value(https)?,
+        value(read("NO_PROXY"))?,
+    ]))
+}
+
+fn set_loader_defaults(
+    mut bindings: capnp::struct_list::Builder<'_, binding::Owned>,
+    mb: u32,
+) -> capnp::Result<()> {
+    for index in 0..bindings.len() {
+        match bindings.reborrow().get(index).which()? {
+            binding::Which::WorkerLoader(loader) if !loader.has_limits() => {
+                loader.init_limits().set_memory_mb(mb);
+            }
+            binding::Which::Wrapped(wrapped) => {
+                set_loader_defaults(wrapped?.get_inner_bindings()?, mb)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The telemetry Worker that `WORKERD_OTEL=1` adds, and the prefix of its services' names.
@@ -428,7 +530,7 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct ClusterFlags<'a> {
     pub address: Option<&'a str>,
     pub advertise: Option<&'a str>,
-    /// False for the config compiled into an executable: `compile` translates a wrangler config
+    /// False for the config compiled into an executable: `compile` translates a project's config
     /// for a server that joins no cluster, so the binary has no way to become a node of one.
     pub can_join: bool,
 }
@@ -626,12 +728,10 @@ impl fmt::Display for ffi::ConfigParseError {
 /// Converts bytes to native-endian words, ignoring a trailing partial word.
 pub fn words_from_bytes(bytes: &[u8]) -> Vec<u64> {
     bytes
-        .chunks_exact(8)
-        .map(|chunk| {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(chunk);
-            u64::from_ne_bytes(word)
-        })
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&word| u64::from_ne_bytes(word))
         .collect()
 }
 

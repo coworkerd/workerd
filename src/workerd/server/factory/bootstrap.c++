@@ -13,6 +13,7 @@
 #include <workerd/io/release-version.embed.h>
 #include <workerd/server/json-logger.h>
 #include <workerd/server/server/bridge.rs.h>
+#include <workerd/util/autogate.h>
 
 #include <kj-rs/kj-rs.h>
 #include <v8-initialization.h>
@@ -119,6 +120,9 @@ void applyFactoryOptions(
   KJ_IF_SOME(frames, from.async_trace_stacks) {
     options.asyncTraceStackDepth = frames;
   }
+  options.loggingOptions.consoleMode = from.console_mode == ConsoleMode::STDOUT
+      ? Worker::ConsoleMode::STDOUT
+      : Worker::ConsoleMode::INSPECTOR_ONLY;
   options.asyncTracePromises = from.async_trace_promises;
   options.experimental = from.experimental;
   auto& python = options.pythonConfig;
@@ -142,6 +146,10 @@ void applyFactoryOptions(
   options.defaultCompatibilityDate = toKj(from.default_compat_date);
   options.syncStorage = from.sync_storage;
   options.tailWorkers = from.tail_workers;
+  options.forceNewModuleRegistry = from.force_new_module_registry;
+  options.startupSnapshots = from.startup_snapshots;
+  options.pythonPreload = from.python_preload;
+  options.multithreaded = from.multithreaded;
 }
 
 }  // namespace
@@ -158,6 +166,20 @@ bool perfetto_supported() {
 #endif
 }
 
+bool thread_sanitizer_build() {
+#ifdef __SANITIZE_THREAD__
+  return true;
+#elifdef __has_feature
+#if __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
 bool fuzzilli_supported() {
 #if defined(WORKERD_FUZZILLI) && defined(__linux__)
   return true;
@@ -166,19 +188,28 @@ bool fuzzilli_supported() {
 #endif
 }
 
-int32_t with_process_context(bool verbose, bool structured, ::rust::Box<PendingCommand> command) {
+int32_t with_process_context(const ProcessLogging& logging, ::rust::Box<PendingCommand> command) {
   kj::printStackTraceOnCrash();
 #if defined(WORKERD_FUZZILLI) && defined(__linux__)
   initSignalHandlers();
 #endif
-  if (verbose) {
+  if (logging.verbose) {
     kj::_::Debug::setLogLevel(kj::LogSeverity::INFO);
   }
   kj::Maybe<JsonLogger> jsonLogger;
-  if (structured) {
+  if (logging.structured) {
     jsonLogger.emplace();
   }
   return run_pending_command(kj::mv(command));
+}
+
+::rust::Vec<::rust::String> autogate_keys() {
+  ::rust::Vec<::rust::String> result;
+  for (auto key: util::getAutogateKeys()) {
+    auto name = kj::str(key);
+    result.push_back(name.asPtr().as<RustCopyUncheckedUtf8>());
+  }
+  return result;
 }
 
 kj::Arc<ProcessState> process_start(const ProcessOptions& options) {
@@ -198,6 +229,7 @@ kj::Arc<ProcessState> process_start(const ProcessOptions& options) {
     .predictable = options.predictable,
     .gcStress = options.gc_stress,
     .benchMode = options.bench_mode,
+    .v8BackgroundThreads = options.v8_background_threads,
   });
 }
 
@@ -205,14 +237,37 @@ kj::Rc<LoopIo> loop_io_new(kj_rs_tokio::TokioAsyncIoContext& loop) {
   return LoopIo::start(loop);
 }
 
+::rust::Vec<MultithreadObstacle> config_refusals_for_multithreaded(
+    ::rust::Slice<const uint64_t> config, bool experimental) {
+  return configRefusalsForMultithreaded(asWords(config.as<Kj>()), AllowExperimental(experimental));
+}
+
 kj::Own<WorkerFactory> factory_new(const ProcessState& process,
     kj::Rc<LoopIo> io,
-    ::rust::Vec<uint64_t> config,
+    kj::Arc<EncodedConfig> config,
     const FactoryOptions& factoryOptions) {
   auto options = kj::heap<WorkerFactory::Options>();
-  options->loggingOptions = Worker::LoggingOptions(Worker::ConsoleMode::STDOUT);
   applyFactoryOptions(*options, factoryOptions, io->get().fs);
+  if (factoryOptions.share_process_state) {
+    options->channelTokenKey = process.getChannelTokenKey();
+    options->memoryCacheProvider = process.getMemoryCacheProvider();
+    options->bundledProcessState = process.getBundledProcessState();
+    options->pythonConfig.sharedPyodideBundleManager = process.getPyodideBundleManager();
+  }
   return newWorkerFactory(process, kj::mv(io), kj::mv(options), kj::mv(config));
+}
+
+kj::Own<WorkerFactory> factory_new_hosted(const ProcessState& process,
+    kj::Rc<LoopIo> io,
+    kj::Arc<EncodedConfig> config,
+    const FactoryOptions& factoryOptions,
+    ::rust::Box<HostFactory> host) {
+  auto options = kj::heap<WorkerFactory::Options>();
+  applyFactoryOptions(*options, factoryOptions, io->get().fs);
+  options->hostHeaderTable = host_factory_header_table(*host);
+  // The factory refers to the host's header table, so the host is destroyed after it.
+  return newWorkerFactory(process, kj::mv(io), kj::mv(options), kj::mv(config))
+      .attach(kj::mv(host));
 }
 
 BuildInfo build_info() {

@@ -26,6 +26,7 @@
 import { default as timersUtil } from 'node-internal:timers';
 import processImpl from 'node-internal:process';
 import type * as Validators from 'node-internal:validators';
+import type * as InternalProcess from 'node-internal:internal_process';
 
 // This module is loaded for every worker with enable_nodejs_global_timers, so it avoids a
 // static import of node-internal:validators, whose module graph is large. The validators are
@@ -35,12 +36,32 @@ function validateCallback(
   value: unknown
 ): asserts value is (...args: unknown[]) => unknown {
   if (typeof value !== 'function') {
+    // Allowed specifiers are allowlisted in src/workerd/api/node/process.c++.
     validators ??= processImpl.getInternalModule(
       'node-internal:validators'
     ) as typeof Validators;
     const loaded: typeof Validators = validators;
     loaded.validateFunction(value, 'callback');
   }
+}
+
+// The largest delay Node.js honours; a larger one, or Infinity, fires after 1 ms.
+const TIMEOUT_MAX = 2 ** 31 - 1;
+
+let internalProcess: typeof InternalProcess | undefined;
+function emitTimeoutOverflowWarning(after: number): void {
+  // Only the newer process version compat adds process.emitWarning support. The module is
+  // loaded here rather than imported for the same reason as validators above.
+  if (!Cloudflare.compatibilityFlags['enable_nodejs_process_v2']) return;
+  // Allowed specifiers are allowlisted in src/workerd/api/node/process.c++.
+  internalProcess ??= processImpl.getInternalModule(
+    'node-internal:internal_process'
+  ) as typeof InternalProcess;
+  internalProcess.emitWarning(
+    `${after} does not fit into a 32-bit signed integer.\n` +
+      'Timeout duration was set to 1.',
+    'TimeoutOverflowWarning'
+  );
 }
 
 // Capture original global timer functions at module load time, before they might be
@@ -86,6 +107,10 @@ export class Timeout {
     // Left it as multiply by 1 due to make the behavior as similar to Node.js
     // as possible.
     this.#after = after * 1;
+    if (this.#after > TIMEOUT_MAX) {
+      emitTimeoutOverflowWarning(this.#after);
+      this.#after = 1;
+    }
     this.#args = args;
     this.#isRepeat = isRepeat;
     this.#isRefed = isRefed;
@@ -175,9 +200,17 @@ export function clearTimeout(
   }
 }
 
-export const setImmediate = timersUtil.setImmediate.bind(timersUtil);
+export function setImmediate(
+  ...args: Parameters<typeof timersUtil.setImmediate>
+): ReturnType<typeof timersUtil.setImmediate> {
+  return timersUtil.setImmediate(...args);
+}
 
-export const clearImmediate = timersUtil.clearImmediate.bind(timersUtil);
+export function clearImmediate(
+  ...args: Parameters<typeof timersUtil.clearImmediate>
+): void {
+  timersUtil.clearImmediate(...args);
+}
 
 export function setInterval<TArgs extends unknown[]>(
   callback: (...args: TArgs) => void,

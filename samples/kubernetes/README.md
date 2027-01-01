@@ -10,8 +10,8 @@ can provision Services of type `LoadBalancer`. The app is served at the load bal
 
 The pods store the cluster's state in an S3-compatible bucket. The sample doesn't use a hosted
 object storage service: a single [RustFS](https://rustfs.com/) instance in the cluster emulates an
-S3 bucket. For production use, use a real bucket, such as R2, S3, or Cloud Storage. For more
-information, see [Use a real bucket](#use-a-real-bucket).
+S3 bucket. For production use, use a real bucket, such as R2, S3, Cloud Storage, or a container of
+Azure Blob Storage. For more information, see [Use a real bucket](#use-a-real-bucket).
 
 Each Durable Object runs on one pod at a time. Any pod can accept a request for any object, and it
 sends the request to the pod that runs the object. When Kubernetes stops a pod for a rollout, a
@@ -32,11 +32,13 @@ The sample contains the following files:
   that creates the bucket, and a NetworkPolicy.
 
 > **Caution:** The demo bucket has no redundancy. If you lose its volume, you lose the cluster's
-> state. The bucket's objects survive a restart of the RustFS pod, but while the pod is down,
-> requests for Durable Objects fail, and the workerd pods exit and restart until RustFS responds
-> again. After that, the workerd pods recover without intervention. A restart that takes a few
-> seconds causes few or no failed requests. An outage of a minute fails every request until RustFS
-> is back.
+> state. The bucket's objects survive a restart of the RustFS pod. While the pod is down, requests
+> that start or write to a Durable Object can stall for a few seconds or fail with a 500 error,
+> and a request that fails can still have changed the object. A workerd pod renews its lease in
+> the bucket every 3 seconds, and it exits about 12 seconds after its last successful renewal. An
+> outage of about 8 seconds or less stops no workerd pod. An outage of more than about 12 seconds
+> stops all of them, and they restart until RustFS responds. They then recover without
+> intervention, though Kubernetes's restart back-off can delay them by up to 5 minutes.
 
 ## Before you begin
 
@@ -53,6 +55,11 @@ Managed Kubernetes services and k3s provide a default StorageClass and a load ba
 [cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind) for the load balancer.
 
 ## Run the sample
+
+The commands use the current namespace of `kubectl`. The manifest names no namespace, so to run the
+sample in another one, run
+<code>kubectl config set-context --current --namespace=<var>NAMESPACE</var></code> first, or add
+<code>-n <var>NAMESPACE</var></code> to each `kubectl` command that lacks one.
 
 To run the sample, do the following from the repository root:
 
@@ -96,9 +103,9 @@ To run the sample, do the following from the repository root:
    kubectl rollout status deployment/workerd
    ```
 
-   After RustFS responds, the Job creates the bucket `cluster`. A workerd pod exits if it can't read
-   the bucket when it starts, so a pod that starts before the bucket exists restarts until the
-   bucket is there.
+   After RustFS responds, the Job creates the bucket `cluster`. A workerd pod exits if it can't
+   reach the bucket when it starts, so the pods restart until the `rustfs` Service's name resolves
+   and the bucket exists.
 
 1. Wait for the load balancer's address, and save it in the `lb` shell variable:
 
@@ -210,16 +217,20 @@ requirements:
   directory or a subdirectory. Every `.js`, `.mjs`, `.cjs`, `.wasm`, `.txt`, `.html`, `.sql`, and
   `.bin` file in that directory tree becomes a module.
 - Use only the Wrangler fields that workerd supports in a cluster: `$schema`, `name`, `main`,
-  `compatibility_date`, `compatibility_flags`, `vars`, `durable_objects`, `exports`, `migrations`,
-  `kv_namespaces`, `r2_buckets`, `d1_databases`, `queues`, `workflows`, `triggers` (`crons`),
-  `secrets_store_secrets`, `ratelimits`, `assets`, and `no_bundle`. Some of these fields require
-  the `--experimental` flag, which the manifest passes. Any other field is an error. The objects
-  of an R2 bucket are stored in the cluster's bucket. KV stores values over 64 KiB in the cluster's
-  bucket and caches them on each pod. After a KV write on one pod, a pod that read the key before
-  can return the old value for up to that read's `cacheTtl`, 60 seconds by default. Each pod
-  counts `ratelimits` separately.
+  `compatibility_date`, `compatibility_flags`, `vars`, `secrets`, `durable_objects`, `exports`,
+  `migrations`, `kv_namespaces`, `r2_buckets`, `d1_databases`, `queues`, `workflows`, `triggers`
+  (`crons`), `secrets_store_secrets`, `ratelimits`, `assets`, and `no_bundle`. Some of these fields
+  require the `--experimental` flag, which the manifest passes. Any other field is an error. The
+  objects of an R2 bucket are stored in the cluster's bucket. KV stores values over 64 KiB in the
+  cluster's bucket and caches them on each pod. After a KV write on one pod, a pod that read the
+  key before can return the old value for up to that read's `cacheTtl`, 60 seconds by default. Each
+  pod counts `ratelimits` separately.
 - Convert a `wrangler.toml` file to `wrangler.jsonc`. The image doesn't read `wrangler.toml`.
-- Keep the `.wrangler` directory out of the image, as `app/.dockerignore` does.
+- Keep the `.wrangler` and `.cloudflare/state` directories out of the image, as `app/.dockerignore`
+  does.
+
+Only run projects you trust with the pod's bucket credentials. Both `secrets.required` and
+`secrets_store_secrets` can give the Worker access to the pod's `AWS_SECRET_ACCESS_KEY`.
 
 To deploy a new version of the same project to a running cluster, see
 [Roll out a new version](#roll-out-a-new-version). To run a different project, start a new cluster,
@@ -271,7 +282,8 @@ The sample uses the following parts of workerd and Kubernetes:
   objects. The scheduler prefers to spread the pods across nodes, so each node holds few of them.
   Scaling down by more than one pod stops several pods at the same time. If you drain the node that
   runs the RustFS pod, the bucket is unavailable until the pod runs again on a node that its volume
-  can attach to.
+  can attach to. If that takes more than about 8 seconds, the workerd pods can exit and restart,
+  as the caution in [What's in the sample](#whats-in-the-sample) describes.
 - **Calls to objects.** When an object moves, a `fetch()` call to it goes to its new pod. A
   JavaScript RPC call through a stub that reaches a stopping pod can fail once with a retryable
   error, and the stub's next call finds the object. `app/src/index.js` uses `fetch()`.
@@ -293,6 +305,12 @@ To store the cluster's state in a replicated bucket instead of RustFS, do the fo
      and `secret-key` entries of the `bucket-credentials` Secret. All pods in a cluster must use the
      same region.
 
+     Requests to an endpoint that you set use path-style URLs:
+     <code><var>ENDPOINT</var>/<var>BUCKET</var>/<var>KEY</var></code>. If your provider accepts
+     only virtual-hosted-style requests, such as Volcengine TOS, also set
+     `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` to `true`. The pods then prepend the bucket's name to the
+     endpoint's host unless it already starts with <code><var>BUCKET</var>.</code>
+
      Alternatively, mount a credentials file and set `AWS_CREDENTIALS_FILE` to its path. The file
      contains `AWS_ACCESS_KEY_ID=`, `AWS_SECRET_ACCESS_KEY=`, and, optionally,
      `AWS_SESSION_TOKEN=` lines. It doesn't use the `[default]` format of the AWS CLI. The pods
@@ -311,13 +329,88 @@ To store the cluster's state in a replicated bucket instead of RustFS, do the fo
      pods then get tokens from GKE Workload Identity, or from the service account key file that
      `GOOGLE_APPLICATION_CREDENTIALS` names.
 
+   - For Azure Blob Storage, set `WORKERD_CLUSTER_BUCKET` to
+     <code>az://<var>CONTAINER</var>/<var>PREFIX</var></code>, set `AZURE_STORAGE_ACCOUNT` to the
+     storage account's name, and remove the `AWS_*` variables. On AKS, the pods can get tokens
+     from AKS Workload Identity, as [Use Azure Blob Storage on AKS](#use-azure-blob-storage-on-aks)
+     describes. Elsewhere, put the account's key in `AZURE_STORAGE_KEY`, which takes precedence.
+     workerd doesn't use the managed identity of a VM or an AKS node. An R2 multipart upload keeps
+     its parts on the object's own blob until it completes, so a write or delete of the same key
+     meanwhile discards it, and its completion fails with `InvalidPart`. Give the container a
+     lifecycle management rule that deletes blobs under <code><var>PREFIX</var>/uploads/</code>,
+     the records of uploads, some days after they were last modified.
+
    Replace the following:
    - <code><var>BUCKET</var></code>: the bucket's name
+   - <code><var>CONTAINER</var></code>: the Azure container's name
    - <code><var>PREFIX</var></code>: the prefix of the cluster's objects in the bucket
 
 > **Warning:** Anyone who can write to the bucket can publish code that every pod runs. Protect
 > write access to the bucket as you protect the cluster key, and give write credentials only to the
 > pods and to the people and systems that deploy the app.
+
+### Use Azure Blob Storage on AKS
+
+With AKS Workload Identity, the pods use a user-assigned managed identity, without a key. To set it
+up, do the following:
+
+1. Enable the OIDC issuer and Workload Identity on the AKS cluster, and save the issuer's URL:
+
+   ```sh
+   az aks update -g RESOURCE_GROUP -n AKS_CLUSTER --enable-oidc-issuer --enable-workload-identity
+   issuer=$(az aks show -g RESOURCE_GROUP -n AKS_CLUSTER --query oidcIssuerProfile.issuerUrl -o tsv)
+   ```
+
+1. Create a user-assigned managed identity:
+
+   ```sh
+   az identity create -g RESOURCE_GROUP -n workerd
+   client_id=$(az identity show -g RESOURCE_GROUP -n workerd --query clientId -o tsv)
+   principal_id=$(az identity show -g RESOURCE_GROUP -n workerd --query principalId -o tsv)
+   ```
+
+1. Federate the identity with a Kubernetes service account named `workerd`, in the namespace that
+   you deploy the sample to:
+
+   ```sh
+   az identity federated-credential create -g RESOURCE_GROUP --identity-name workerd -n workerd \
+     --issuer "$issuer" --subject system:serviceaccount:NAMESPACE:workerd \
+     --audiences api://AzureADTokenExchange
+   ```
+
+1. Give the identity the role Storage Blob Data Contributor on the container. The role assignment
+   can take a few minutes to apply. Until then, the pods exit with a 403 when they start, and
+   Kubernetes restarts them.
+
+   ```sh
+   account_id=$(az storage account show -g RESOURCE_GROUP -n ACCOUNT --query id -o tsv)
+   az role assignment create --assignee-object-id "$principal_id" \
+     --assignee-principal-type ServicePrincipal --role "Storage Blob Data Contributor" \
+     --scope "$account_id/blobServices/default/containers/CONTAINER"
+   ```
+
+1. Create the service account, with the identity's client ID in its
+   `azure.workload.identity/client-id` annotation:
+
+   ```sh
+   kubectl create serviceaccount workerd -n NAMESPACE
+   kubectl annotate serviceaccount workerd -n NAMESPACE \
+     azure.workload.identity/client-id="$client_id"
+   ```
+
+1. In the Deployment in `kubernetes.yaml`, set `serviceAccountName: workerd` in the pod spec, and
+   add the label `azure.workload.identity/use: "true"` to the pod template's labels. The Workload
+   Identity webhook then gives each pod the service account token file and the
+   `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`, and `AZURE_AUTHORITY_HOST`
+   variables, from which workerd requests a token for the container and replaces it before it
+   expires.
+
+Replace the following:
+- `RESOURCE_GROUP`: the resource group of the AKS cluster, the identity, and the storage account
+- `AKS_CLUSTER`: the AKS cluster's name
+- `NAMESPACE`: the namespace of the sample's pods, such as `default`
+- `ACCOUNT`: the storage account's name
+- `CONTAINER`: the container's name
 
 ## Roll out a new version
 
@@ -348,6 +441,45 @@ therefore work with the previous version in the following ways:
   code reads data that old code wrote. Old code can also read data that new code wrote: an object
   can move from a new pod back to an old pod during the rollout, for example when a new pod fails,
   and a rollback moves every object back.
+
+## Resource sizing
+
+The sample manifest sets `requests.cpu: 250m`, `requests.memory: 256Mi`, and
+`limits.memory: 512Mi` so three pods fit on a small cluster. For production workloads, size pods to
+your traffic and node shape:
+
+- **How workerd sizes itself on Linux.** In all modes, workerd derives effective parallelism from
+  `min(cgroup CPU limit, cgroup memory limit / 256 MiB)` (clamped to `1..=64`) and sets V8's
+  background thread pool to `(effective - 1).clamp(1, 16)` rather than sizing from host CPUs. In
+  cluster mode, multithreading is enabled automatically (`--multithreaded=auto`, the default; pass
+  `--multithreaded=off` to opt out): workerd uses that same effective count for its worker thread
+  pool and scales its per-loop isolate cache to the cgroup memory limit (up to 1,024 isolates per
+  process). On pods with less than 2 CPUs or less than `512Mi` of memory limit, workerd runs
+  single-threaded so small pods do not thrash CFS CPU quotas or exhaust memory.
+- **CPU limits.** Container CPU parallelism uses the integer floor of `limits.cpu` (for example,
+  `1500m` resolves to 1 and `2500m` to 2). Use whole CPU counts (`2`, `4`, `7`, ...) when setting
+  `limits.cpu`.
+- **Small pods** (`<= 1` CPU, `256Mi`–`512Mi` memory): run single-threaded; suitable for
+  low-traffic apps or fine-grained isolation. Set `limits.memory` to at least `256Mi` (`512Mi`
+  recommended for headroom).
+- **Medium pods** (`2`–`4` CPUs, `1Gi`–`4Gi` memory, `requests == limits` for Guaranteed QoS):
+  good default for dense multi-pod packing with predictable tail latency.
+- **Large pods (~45% or ~90% of a node):**
+  - **~45% of a node** (2 pods per node, for example `7` CPUs / `26Gi` on a 16-core / 64 GiB node):
+    preferred on large nodes because blast radius is half a node and each node gets two independent
+    V8 pointer-compression cages. Rolling updates with `maxSurge: 1` need unallocated capacity for
+    one full replacement pod somewhere in the cluster (or use `maxUnavailable: 1` where acceptable).
+  - **~90% of a node** (1 pod per node, for example `14` CPUs / `52Gi` on a 16-core / 64 GiB node):
+    maximizes single-pod capacity and leaves ~10% of the node for system daemons, but requires
+    spare node capacity (or `maxUnavailable: 1`) for rolling updates.
+  - **V8 shared heap cage:** V8's pointer-compression cage is capped at 4 GiB of JavaScript heap
+    per process regardless of `limits.memory`. Memory beyond a few gigabytes serves native buffers,
+    SQLite caches, and connections; to use more total JS heap per node, run multiple pods per node.
+- **Horizontal Pod Autoscaler (HPA):** Set `requests.cpu` close to the pod's steady-state CPU
+  budget so CPU utilization targets (such as 60–70%) trigger scale-out. A single-threaded pod can
+  saturate at most ~1 core even if `requests.cpu` is higher; in cluster mode with at least 2 CPUs
+  and `512Mi` memory limit, automatic multithreading saturates the pod's requested cores and hands
+  off Durable Objects on scale-down.
 
 ## Limitations
 

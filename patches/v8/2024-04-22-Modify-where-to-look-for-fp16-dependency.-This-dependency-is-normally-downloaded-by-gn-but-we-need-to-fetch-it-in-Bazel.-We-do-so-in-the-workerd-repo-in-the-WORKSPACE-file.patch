@@ -8,10 +8,10 @@ Subject: Modify where to look for fp16 dependency. This dependency is normally
 Signed-off-by: James M Snell <jsnell@cloudflare.com>
 
 diff --git a/BUILD.bazel b/BUILD.bazel
-index 5ff81f153fc2fbd5a7f290d019121ea238443ee2..ddde1f9e0c8ba7effd48934becaa99305fe449cd 100644
+index 8a0375ba275f546a39199f07dab81f9896901f71..263ab7203065b99f3c84ea42f76e236e56a97faa 100644
 --- a/BUILD.bazel
 +++ b/BUILD.bazel
-@@ -4238,17 +4238,23 @@ v8_library(
+@@ -4257,17 +4257,23 @@ v8_library(
      ],
  )
  
@@ -42,7 +42,7 @@ index 5ff81f153fc2fbd5a7f290d019121ea238443ee2..ddde1f9e0c8ba7effd48934becaa9930
  )
  
  filegroup(
-@@ -4575,7 +4581,6 @@ filegroup(
+@@ -4592,7 +4598,6 @@ filegroup(
          "third_party/utf8-decoder/**/*.h",
          "third_party/simdutf/**/*.h",
          "third_party/rapidhash-v8/**/*.h",

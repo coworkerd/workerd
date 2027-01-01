@@ -110,6 +110,37 @@ class TimerChannel {
 class WorkerStubChannel;
 struct DynamicWorkerSource;
 
+// TLS metadata associated with a logical socket. Presence of this object means the transport
+// reported TLS, even when none of the optional properties are present.
+struct SocketTlsInfo {
+  // Unverified server name offered in the client's TLS ClientHello. Absent when the ClientHello
+  // did not carry SNI.
+  jsg::Optional<kj::String> sni;
+
+  JSG_STRUCT(sni);
+  JSG_STRUCT_TS_OVERRIDE(SocketTlsInfo);
+
+  SocketTlsInfo clone() const {
+    return SocketTlsInfo{
+      .sni = sni.clone(),
+    };
+  }
+
+  static SocketTlsInfo fromCapnp(rpc::SocketTlsInfo::Reader reader) {
+    SocketTlsInfo info;
+    if (reader.hasSni()) {
+      info.sni = kj::str(reader.getSni());
+    }
+    return info;
+  }
+
+  void toCapnp(rpc::SocketTlsInfo::Builder builder) const {
+    KJ_IF_SOME(value, sni) {
+      builder.setSni(value);
+    }
+  }
+};
+
 // Each IoContext has a set of "channels" on which outgoing I/O can be initiated. All outgoing
 // I/O occurs through these channels. Think of these kind of like file descriptors. They are
 // often associated with bindings.
@@ -193,6 +224,12 @@ class IoChannelFactory: public virtual kj::Refcounted {
     // Present when the caller classified this as a retry-eligible actor request and selected its
     // logical-call token.
     kj::Maybe<ActorRetryRequestMetadata> actorRetryRequestMetadata;
+
+    // Set on an attempt of an actor call whose caller sends it again if it fails before it reaches
+    // the actor (`REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID`), and the caller can still do so: a
+    // failure the caller sees at a time `t` before this one, by `kj::systemPreciseMonotonicClock()`,
+    // is sent again, and the retry has at least the time from `t` to this one to finish.
+    kj::Maybe<kj::TimePoint> actorRetryBy;
 
     // A hibernatable WebSocket event wakes an actor over a loopback that outlives it. With no live
     // actor owning the manager, the pipeline that loopback holds can name a version that is no

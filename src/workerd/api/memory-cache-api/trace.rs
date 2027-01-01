@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-//! The trace spans of a read or a delete, with the names and tags memory-cache.c++ records.
+//! The trace spans of a read or a delete: their names and tags.
 
-use io_context::IoContext;
+use io_context::IoContextRef;
 use io_context::SpanBuilder;
 use io_context::TraceContext;
 use memory_cache::EvictionReason;
@@ -23,7 +23,7 @@ pub struct ReadSpans {
 }
 
 impl ReadSpans {
-    pub fn start(io_context: &IoContext<'_>) -> jsg::Result<Self> {
+    pub fn start(io_context: &IoContextRef<'_>) -> jsg::Result<Self> {
         Ok(Self {
             read: io_context.make_trace_span(c"memory_cache_read")?,
             user: io_context.make_user_trace_span(c"memory_cache_read")?,
@@ -82,7 +82,11 @@ fn tag_cache_size(span: &mut SpanBuilder, trace: &ReadTrace) {
 
 /// Records the write of what a fallback produced, and the evictions it caused, as spans of
 /// their own.
-pub fn record_write(io_context: &IoContext<'_>, key: &str, trace: &WriteTrace) -> jsg::Result<()> {
+pub fn record_write(
+    io_context: &IoContextRef<'_>,
+    key: &str,
+    trace: &WriteTrace,
+) -> jsg::Result<()> {
     let mut span = io_context.make_trace_span(c"memory_cache_write")?;
     span.set_tag(c"key", key);
     span.set_tag(c"value_size", count(trace.value_size));
@@ -126,7 +130,7 @@ pub fn record_write(io_context: &IoContext<'_>, key: &str, trace: &WriteTrace) -
 }
 
 /// Starts the span of a delete of `key`, which ends when the returned span is dropped.
-pub fn start_delete(io_context: &IoContext<'_>, key: &[u8]) -> jsg::Result<SpanBuilder> {
+pub fn start_delete(io_context: &IoContextRef<'_>, key: &[u8]) -> jsg::Result<SpanBuilder> {
     let mut span = io_context.make_trace_span(c"memory_cache_delete")?;
     span.set_tag(c"key", &*String::from_utf8_lossy(key));
     Ok(span)
@@ -141,10 +145,10 @@ fn lock_wait_ns(ns: u64) -> i64 {
     i64::try_from(ns).unwrap_or(i64::MAX)
 }
 
-/// A size or count as a tag, which memory-cache.c++ records as a float.
+/// A size or count as a tag, which is a float, as the C++ `MemoryCache` this replaced recorded it.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "as in memory-cache.c++; sizes and counts of a memory cache are far below 2^53"
+    reason = "sizes and counts of a memory cache are far below 2^53"
 )]
 pub fn count(n: usize) -> f64 {
     n as f64

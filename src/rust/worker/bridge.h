@@ -80,6 +80,15 @@ inline EventOutcome toRustOutcome(workerd::EventOutcome outcome) {
   KJ_UNREACHABLE;
 }
 
+// Converts a C++ AlarmOutcome to the bridge's shared AlarmOutcome struct.
+inline AlarmOutcome toRustAlarmOutcome(const workerd::WorkerInterface::AlarmOutcome& outcome) {
+  return AlarmOutcome{
+    .retry = outcome.retry,
+    .retry_counts_against_limit = outcome.retryCountsAgainstLimit,
+    .outcome = toRustOutcome(outcome.outcome),
+  };
+}
+
 inline workerd::WorkerInterface::ScheduledResult asImpl(
     kj_rs::Kj*, workerd::rust::worker::ScheduledResult result) {
   return workerd::WorkerInterface::ScheduledResult{
@@ -96,6 +105,16 @@ inline workerd::WorkerInterface::AlarmResult asImpl(
     .outcome = toKjOutcome(result.outcome),
     .errorDescription =
         result.error_description.map([](const ::rust::String& desc) { return kj::str(desc); }),
+    .deduplicated = result.deduplicated,
+  };
+}
+
+inline workerd::WorkerInterface::AlarmOutcome asImpl(
+    kj_rs::Kj*, workerd::rust::worker::AlarmOutcome outcome) {
+  return workerd::WorkerInterface::AlarmOutcome{
+    .retry = outcome.retry,
+    .retryCountsAgainstLimit = outcome.retry_counts_against_limit,
+    .outcome = toKjOutcome(outcome.outcome),
   };
 }
 
@@ -116,10 +135,8 @@ class RustWorkerInterface final: public workerd::WorkerInterface {
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       Response& response) override {
-    // The Rust bridge carries only the methods kj lists.
-    KJ_REQUIRE(method.known() != kj::HttpMethod::Known::OTHER, "unknown method", method);
-    return impl->request(
-        method.known(), url.asBytes().as<kj_rs::Rust>(), headers, requestBody, response);
+    return impl->request(kj::rust::httpMethodToRust(method), url.asBytes().as<kj_rs::Rust>(),
+        headers, requestBody, response);
   }
 
   kj::Promise<void> connect(kj::StringPtr host,

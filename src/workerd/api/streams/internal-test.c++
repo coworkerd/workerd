@@ -12,6 +12,7 @@
 #include <workerd/api/system-streams.h>
 #include <workerd/jsg/jsg-test.h>
 #include <workerd/jsg/jsg.h>
+#include <workerd/jsg/script.h>
 #include <workerd/tests/test-fixture.h>
 #include <workerd/util/autogate.h>
 
@@ -144,6 +145,73 @@ KJ_TEST("IdentityTransformStream releases a partially-consumed write buffer on c
   // The first two bytes completed the pending read, leaving the rest as a pending WriteRequest.
   // Canceling that write must release the remaining view before its owner is destroyed.
   buffer = nullptr;
+}
+
+KJ_TEST("memory reads share the unread suffix across synchronous and asynchronous consumers") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto source = newMemorySource("abcdef"_kj.asBytes());
+  kj::byte buf[3]{};
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryReadSync(kj::arrayPtr(buf), 1)) == 3);
+  KJ_EXPECT(kj::arrayPtr(buf).asChars() == "abc"_kj.asArray());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryGetBufferedBody()).asChars() == "def"_kj.asArray());
+  KJ_EXPECT(source->tryRead(buf, 1, 1).wait(ws) == 1);
+  KJ_EXPECT(buf[0] == 'd');
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryReadSync(kj::arrayPtr(buf), 3)) == 2);
+  KJ_EXPECT(kj::arrayPtr(buf).first(2).asChars() == "ef"_kj.asArray());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryReadSync(kj::arrayPtr(buf), 1)) == 0);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryGetBufferedBody()).size() == 0);
+}
+
+KJ_TEST("memory tees share the unread bytes but have independent positions and lifetimes") {
+  auto source = newMemorySource("abcdef"_kj.asBytes());
+  kj::byte buf[2]{};
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(source->tryReadSync(kj::arrayPtr(buf), 1)) == 2);
+  auto tee = KJ_ASSERT_NONNULL(source->tryTee(0));
+  source = nullptr;
+
+  auto& left = tee.branches[0];
+  auto& right = tee.branches[1];
+  KJ_EXPECT(KJ_ASSERT_NONNULL(left->tryGetBufferedBody()).begin() ==
+      KJ_ASSERT_NONNULL(right->tryGetBufferedBody()).begin());
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(left->tryReadSync(kj::arrayPtr(buf), 1)) == 2);
+  KJ_EXPECT(kj::arrayPtr(buf).asChars() == "cd"_kj.asArray());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(right->tryGetBufferedBody()).asChars() == "cdef"_kj.asArray());
+
+  auto nested = KJ_ASSERT_NONNULL(left->tryTee(5));
+  left = nullptr;
+  right->cancel(KJ_EXCEPTION(FAILED, "cancel sibling"));
+  right = nullptr;
+  nested.branches[0] = nullptr;
+  KJ_EXPECT(
+      KJ_ASSERT_NONNULL(nested.branches[1]->tryGetBufferedBody()).asChars() == "ef"_kj.asArray());
+}
+
+KJ_TEST("declining a large buffered body leaves the source intact") {
+  auto data = kj::heapArray<kj::byte>(kMaxSyncBytes + 1);
+  data.asPtr().fill(42);
+  auto source = newMemorySource(data);
+  KJ_EXPECT(source->tryGetBufferedBody() == kj::none);
+  kj::byte first;
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryReadSync(kj::arrayPtr(first), 1)) == 1);
+  KJ_EXPECT(first == 42);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryGetBufferedBody()) == data.slice(1));
+}
+
+KJ_TEST("memory reads yield between sync budgets but not before EOF") {
+  kj::EventLoop loop;
+  kj::WaitScope ws(loop);
+  auto data = kj::heapArray<kj::byte>(2 * kMaxSyncBytes + 1);
+  data.asPtr().fill(42);
+  data[kMaxSyncBytes] = 17;
+  auto source = newMemorySource(data);
+  auto buf = kj::heapArray<kj::byte>(kMaxSyncBytes);
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(source->tryReadSync(buf, 1)) == kMaxSyncBytes);
+  KJ_EXPECT(source->tryReadSync(buf, 1) == kj::none);
+  KJ_REQUIRE(source->tryRead(buf.begin(), 1, 1).wait(ws) == 1);
+  KJ_EXPECT(buf[0] == 17);
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(source->tryReadSync(buf, 1)) == kMaxSyncBytes);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(source->tryReadSync(buf, 1)) == 0);
 }
 
 KJ_TEST("IdentityTransformStream declines tryReadSync/tryWriteSync") {
@@ -1491,6 +1559,113 @@ KJ_TEST("pipeTo() between system streams ends the destination stream once") {
     });
     KJ_EXPECT(endCount == (preventClose ? 0 : 1), preventClose, endCount);
   }
+}
+
+class SyncThrowingAbortCountingSink final: public WritableStreamSink {
+ public:
+  explicit SyncThrowingAbortCountingSink(uint& abortCount): abortCount(abortCount) {}
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte>) override {
+    return KJ_EXCEPTION(FAILED, "jsg.Error: async write failed");
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>>) override {
+    return KJ_EXCEPTION(FAILED, "jsg.Error: async write failed");
+  }
+  bool tryWriteSync(kj::ArrayPtr<const byte>) override {
+    kj::throwException(KJ_EXCEPTION(FAILED, "jsg.Error: sync write failed"));
+  }
+  kj::Promise<void> end() override {
+    return kj::READY_NOW;
+  }
+  void abort(kj::Exception) override {
+    ++abortCount;
+  }
+
+ private:
+  uint& abortCount;
+};
+
+KJ_TEST("WritableStreamInternalController handles reentrant abort during error conversion") {
+  TestFixture testFixture({.excludedFromAllAutogates = kj::arr(util::AutogateKey::TS_WEB_STREAMS)});
+  for (bool queuedPath: {false, true}) {
+    uint abortCount = 0;
+    testFixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
+      auto& js = env.js;
+      kj::Maybe<uint64_t> hwm;
+      if (queuedPath) hwm = 16;
+      auto stream = js.alloc<WritableStream>(
+          env.context, kj::heap<SyncThrowingAbortCountingSink>(abortCount), kj::none, hwm);
+      auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<WritableStream>>());
+      auto streamVal = jsg::JsValue(handler.wrap(js, stream.addRef()));
+      auto script = jsg::NonModuleScript::compile(js, R"js(
+        (async (stream) => {
+          const writer = stream.getWriter();
+          let reentered = false;
+          Object.defineProperty(Error.prototype, 'overloaded', {
+            configurable: true,
+            get() {
+              if (!reentered) {
+                reentered = true;
+                writer.abort('inner abort');
+              }
+              return false;
+            },
+          });
+          try {
+            let rejected = false;
+            try {
+              await writer.write(new Uint8Array([1, 2]));
+            } catch {
+              rejected = true;
+            }
+            if (!rejected || !reentered) {
+              throw new Error('expected write rejection after reentrant abort');
+            }
+          } finally {
+            delete Error.prototype.overloaded;
+          }
+        })
+      )js"_kj,
+          "writable-sync-error-reentry.js"_kj);
+      auto fn = KJ_ASSERT_NONNULL(script.runAndReturn(js).tryCast<jsg::JsFunction>());
+      return env.context.awaitJs(js, js.toPromise(fn.call(js, js.undefined(), streamVal)))
+          .ignoreResult();
+    });
+    KJ_EXPECT(abortCount == 1, queuedPath, abortCount);
+  }
+}
+
+KJ_TEST("WritableStreamInternalController doAbort handles reentrant abort") {
+  TestFixture testFixture({.excludedFromAllAutogates = kj::arr(util::AutogateKey::TS_WEB_STREAMS)});
+  uint abortCount = 0;
+  testFixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
+    auto& js = env.js;
+    auto stream = js.alloc<WritableStream>(
+        env.context, kj::heap<SyncThrowingAbortCountingSink>(abortCount), kj::none);
+    auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<WritableStream>>());
+    auto streamVal = jsg::JsValue(handler.wrap(js, stream.addRef()));
+    auto script = jsg::NonModuleScript::compile(js, R"js(
+      (async (stream) => {
+        const writer = stream.getWriter();
+        let reentered = false;
+        await writer.abort({
+          get overloaded() {
+            if (!reentered) {
+              reentered = true;
+              writer.abort('nested');
+            }
+            return false;
+          },
+        });
+        if (!reentered) throw new Error('expected getter reentry');
+      })
+    )js"_kj,
+        "writable-abort-reentry.js"_kj);
+    auto fn = KJ_ASSERT_NONNULL(script.runAndReturn(js).tryCast<jsg::JsFunction>());
+    return env.context.awaitJs(js, js.toPromise(fn.call(js, js.undefined(), streamVal)))
+        .ignoreResult();
+  });
+  KJ_EXPECT(abortCount == 1, abortCount);
 }
 
 }  // namespace

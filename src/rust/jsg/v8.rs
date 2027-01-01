@@ -50,7 +50,6 @@ use std::sync::Arc;
 
 use kj_rs::KjOwn;
 
-pub use self::ffi::ArrayIterateUntil;
 pub use self::ffi::JsErrorType;
 pub use self::ffi::PromiseState;
 use crate::Error;
@@ -65,6 +64,10 @@ pub use crate::promise::PromiseResolver;
 pub use crate::promise::VoidPromise;
 use crate::rtti::Context as RttiContext;
 use crate::rtti::new_rtti_context;
+// The serialization entry points C++ calls (see `ffi`).
+use crate::ser::AfterReadCallback;
+use crate::ser::after_read_callback_run;
+use crate::ser::deserialize_resource;
 #[expect(
     clippy::missing_safety_doc,
     reason = "bridge declarations of raw V8 FFI functions; their contracts are V8's own"
@@ -87,23 +90,6 @@ pub mod ffi {
     #[derive(Debug, Clone, Copy, Default)]
     struct MaybeLocal {
         ptr: usize,
-    }
-
-    /// An element that exists in an array, and its index.
-    #[derive(Debug, Clone, Copy)]
-    struct ArrayElement {
-        index: u32,
-        value: Local,
-    }
-
-    /// Where [`Local::<Array>::iterate`](super::Local::iterate) stops reading.
-    #[repr(u8)]
-    #[derive(Debug, PartialEq, Eq, Copy, Clone)]
-    pub enum ArrayIterateUntil {
-        /// After the last element.
-        End,
-        /// After the first element that is an object, or after the last.
-        Object,
     }
 
     #[derive(Debug)]
@@ -210,7 +196,61 @@ pub mod ffi {
         Rejected = 2,
     }
 
+    /// What `wrappable_invoke_serialize` did with a resource.
+    #[derive(Debug, PartialEq, Eq, Copy, Clone)]
+    pub enum SerializeOutcome {
+        /// The resource's type is not serializable.
+        NotSerializable,
+        /// The resource is written.
+        Written,
+        /// Writing it threw, leaving the exception pending.
+        Threw,
+    }
+
+    /// What `deserialize_resource` did with a tag.
+    #[derive(Debug, PartialEq, Eq, Copy, Clone)]
+    pub enum DeserializeOutcome {
+        /// No reader is registered for the tag.
+        UnknownTag,
+        /// The resource is read.
+        Read,
+        /// Reading it threw, leaving the exception pending.
+        Threw,
+    }
+
     extern "Rust" {
+        /// A closure that a serializable resource's reader gives `jsg::ser::Deserializer::
+        /// after_read`, which C++ runs once the whole value is read.
+        type AfterReadCallback;
+
+        /// Called from C++ `Wrappable::serializeForeign()`, under the isolate lock with a
+        /// context entered and a `HandleScope` open: writes the resource to `ser` if its type
+        /// implements `jsg::Serializable`.
+        unsafe fn wrappable_invoke_serialize(
+            wrappable: &Wrappable,
+            isolate: *mut Isolate,
+            ser: Pin<&mut ValueSerializer>,
+        ) -> SerializeOutcome;
+
+        /// Called from the `IsolateBase::DeserializeHook` that a Realm installs, under the
+        /// isolate lock with a context entered, a `HandleScope` open and JavaScript execution
+        /// disallowed: reads the resource that `tag` names with its registered reader, and
+        /// stores its wrapper in `result`.
+        unsafe fn deserialize_resource(
+            isolate: *mut Isolate,
+            tag: u32,
+            deser: Pin<&mut ValueDeserializer>,
+            after_read: Pin<&mut AfterReadSink>,
+            result: &mut MaybeLocal,
+        ) -> DeserializeOutcome;
+
+        /// Runs `callback`, under the isolate lock with a context entered and a `HandleScope`
+        /// open. Returns false if it fails, leaving the exception pending.
+        unsafe fn after_read_callback_run(
+            callback: Box<AfterReadCallback>,
+            isolate: *mut Isolate,
+        ) -> bool;
+
         /// Appends `data` to `vec` with one copy. `rust::Vec::push_back()` calls into Rust for
         /// every element, which is slow for large byte buffers.
         fn vec_u8_extend(vec: &mut Vec<u8>, data: &[u8]);
@@ -288,6 +328,13 @@ pub mod ffi {
         /// C++ `v8::CompiledWasmModule`, the compiled code of a `WebAssembly.Module`, which C++
         /// holds in a `kj::Own` (see `ffi.h`).
         type CompiledWasmModule;
+        /// C++ `v8::ValueSerializer`, which a serializable resource writes itself to.
+        type ValueSerializer;
+        /// C++ `v8::ValueDeserializer`, which a serializable resource is read from.
+        type ValueDeserializer;
+        /// What C++ JSG's `IsolateBase::DeserializeHook` passes each callback that a resource's
+        /// reader leaves until the whole value is read, as the reader adds it.
+        type AfterReadSink;
 
         // BackingStore
         pub unsafe fn backing_store_drop(store: usize);
@@ -296,6 +343,13 @@ pub mod ffi {
         pub unsafe fn backing_store_max_byte_length(store: usize) -> usize;
         pub unsafe fn backing_store_is_shared(store: usize) -> bool;
         pub unsafe fn backing_store_is_resizable_by_user_javascript(store: usize) -> bool;
+        #[nothrow]
+        pub unsafe fn backing_store_copy_to(
+            store: usize,
+            offset: usize,
+            length: usize,
+            out: &mut Vec<u8>,
+        ) -> usize;
         pub unsafe fn backing_store_new_resizable(
             byte_length: usize,
             max_byte_length: usize,
@@ -382,6 +436,12 @@ pub mod ffi {
         ) -> MaybeLocal;
         pub unsafe fn array_buffer_from_backing_store(isolate: *mut Isolate, store: usize)
         -> Local;
+        pub unsafe fn array_buffer_over_backing_store_range(
+            isolate: *mut Isolate,
+            store: usize,
+            offset: usize,
+            length: usize,
+        ) -> MaybeLocal;
         #[nothrow]
         pub unsafe fn local_array_buffer_byte_length(buffer: &Local) -> usize;
         #[nothrow]
@@ -390,14 +450,30 @@ pub mod ffi {
         pub unsafe fn local_array_buffer_contents(buffer: &Local, byte_length: &mut usize)
         -> usize;
         pub unsafe fn local_array_buffer_get_backing_store(buffer: &Local) -> usize;
+        #[nothrow]
+        pub unsafe fn local_array_buffer_copy_to(buffer: &Local, out: &mut Vec<u8>) -> usize;
 
         // Local<SharedArrayBuffer>
         pub unsafe fn local_shared_array_buffer_get_backing_store(buffer: &Local) -> usize;
+        #[nothrow]
+        pub unsafe fn local_shared_array_buffer_byte_length(buffer: &Local) -> usize;
+        #[nothrow]
+        pub unsafe fn local_shared_array_buffer_copy_to(buffer: &Local, out: &mut Vec<u8>)
+        -> usize;
 
         // Local<WasmModuleObject>
         pub unsafe fn local_wasm_module_object_get_compiled_module(
             module: &Local,
         ) -> KjOwn<CompiledWasmModule>;
+        // Leaves what is pending pending. An empty `imported_string_constants_module` or
+        // `source_url` is none.
+        pub unsafe fn wasm_module_object_compile(
+            isolate: *mut Isolate,
+            bytes: &[u8],
+            builtins: u32,
+            imported_string_constants_module: &str,
+            source_url: &str,
+        ) -> MaybeLocal;
 
         // CompiledWasmModule
         #[nothrow]
@@ -410,7 +486,13 @@ pub mod ffi {
         pub unsafe fn local_array_buffer_view_byte_offset(view: &Local) -> usize;
         pub unsafe fn local_array_buffer_view_byte_length(view: &Local) -> usize;
         pub unsafe fn local_array_buffer_view_buffer_data(view: &Local) -> *mut u8;
-        pub unsafe fn local_array_buffer_view_data(view: &Local, byte_length: &mut usize) -> usize;
+        pub unsafe fn local_array_buffer_view_data(
+            view: &Local,
+            byte_length: &mut usize,
+            is_shared: &mut bool,
+        ) -> usize;
+        #[nothrow]
+        pub unsafe fn local_array_buffer_view_copy_to(view: &Local, out: &mut Vec<u8>) -> usize;
         pub unsafe fn local_array_buffer_view_get_buffer(
             isolate: *mut Isolate,
             view: &Local,
@@ -484,6 +566,8 @@ pub mod ffi {
         #[nothrow]
         pub unsafe fn local_is_function(value: &Local) -> bool;
         #[nothrow]
+        pub unsafe fn local_is_async_function(value: &Local) -> bool;
+        #[nothrow]
         pub unsafe fn local_is_promise(value: &Local) -> bool;
         #[nothrow]
         pub unsafe fn local_is_symbol(value: &Local) -> bool;
@@ -520,6 +604,9 @@ pub mod ffi {
         // coercion threw, leaving the exception pending; see `call_into_js()`.
         #[nothrow]
         pub unsafe fn local_value_to_string(isolate: *mut Isolate, value: Local) -> MaybeLocal;
+        // Leaves what is pending pending; a TypeError for null or undefined.
+        #[nothrow]
+        pub unsafe fn local_value_to_object(isolate: *mut Isolate, value: &Local) -> MaybeLocal;
         pub unsafe fn local_to_detail_string(isolate: *mut Isolate, value: &Local) -> MaybeLocal;
 
         // Local<String>
@@ -651,6 +738,22 @@ pub mod ffi {
             data: &Local,
             behavior: ConstructorBehavior,
         ) -> MaybeLocal;
+        pub unsafe fn function_compile(
+            isolate: *mut Isolate,
+            source: &Local,
+            resource_name: &Local,
+            params: &[Local],
+        ) -> MaybeLocal;
+        #[nothrow]
+        pub unsafe fn local_function_set_name(function: &Local, name: &Local);
+
+        // Local<Script>
+        pub unsafe fn script_compile(
+            isolate: *mut Isolate,
+            source: &Local,
+            resource_name: &Local,
+        ) -> MaybeLocal;
+        pub unsafe fn local_script_run(isolate: *mut Isolate, script: &Local) -> MaybeLocal;
 
         // Struct shapes; see `structs.rs`.
         pub unsafe fn dictionary_template_new(isolate: *mut Isolate, keys: &[&str]) -> Global;
@@ -662,17 +765,26 @@ pub mod ffi {
         ) -> MaybeLocal;
 
         // Local<Object>
-        // Fallible: interning a key fails if it is longer than V8's string length limit or V8
-        // fails to create the string, and there must be as many keys as values.
+        // The `i`th key is `keys[key_ends[i - 1]..key_ends[i]]`, starting at 0. Fallible: there
+        // must be as many key ends as values, the ends must not decrease or pass `keys.len()`,
+        // and interning a key fails if it is longer than V8's string length limit.
         pub unsafe fn object_new_with_data_properties(
             isolate: *mut Isolate,
-            keys: &[&str],
+            keys: &[u8],
+            key_ends: &[usize],
             values: &[Local],
         ) -> Result<MaybeLocal>;
         // Leave what a setter, getter or Proxy trap throws pending; see `call_into_js()`.
         // Fallible: interning the key fails if it is longer than V8's string length limit or V8
         // fails to create the string.
         pub unsafe fn local_object_set_property(
+            isolate: *mut Isolate,
+            object: &mut Local,
+            key: &str,
+            value: Local,
+        ) -> Result<bool>;
+        // Fallible as `local_object_set_property` is.
+        pub unsafe fn local_object_set_read_only_property(
             isolate: *mut Isolate,
             object: &mut Local,
             key: &str,
@@ -709,6 +821,16 @@ pub mod ffi {
             name: &Global,
         ) -> MaybeLocal;
         pub unsafe fn local_object_get_own_property_names(
+            isolate: *mut Isolate,
+            object: &Local,
+            names: &mut Vec<Local>,
+        ) -> bool;
+        pub unsafe fn local_object_get_property_names_with_prototypes(
+            isolate: *mut Isolate,
+            object: &Local,
+            names: &mut Vec<Local>,
+        ) -> bool;
+        pub unsafe fn local_object_get_own_non_index_property_names(
             isolate: *mut Isolate,
             object: &Local,
             names: &mut Vec<Local>,
@@ -750,6 +872,7 @@ pub mod ffi {
             resolver: &Local,
             reason: &Local,
         ) -> bool;
+        pub unsafe fn promise_resolved(isolate: *mut Isolate, value: &Local) -> MaybeLocal;
 
         // Local<Array>
         pub unsafe fn local_array_length(array: &Local) -> u32;
@@ -767,15 +890,6 @@ pub mod ffi {
             array: &Local,
             index: u32,
         ) -> MaybeLocal;
-        // Leaves what a getter or Proxy trap on an element throws pending; see
-        // `call_into_js()`. Fallible: KJ_REQUIREs the value is an array.
-        pub unsafe fn local_array_iterate(
-            isolate: *mut Isolate,
-            value: Local,
-            until: ArrayIterateUntil,
-            result: &mut Vec<ArrayElement>,
-            length: &mut u32,
-        ) -> Result<bool>;
 
         // Local<TypedArray>
         // Fallible: KJ_REQUIREs the view is within the buffer's bounds.
@@ -929,6 +1043,15 @@ pub mod ffi {
             value: Local,
             result: &mut String,
         ) -> Result<bool>;
+        // Like unwrap_string, but writes the string as C++ JSG's kj::String holds it, as WTF-8,
+        // into the spare capacity of the empty `result`, and how many bytes it wrote to
+        // `written`. Fallible: `result` must be empty.
+        pub unsafe fn unwrap_string_wtf8(
+            isolate: *mut Isolate,
+            value: Local,
+            result: &mut Vec<u8>,
+            written: &mut usize,
+        ) -> Result<bool>;
         // Infallible: ToBoolean can't throw and builds no rust::String/Vec.
         #[nothrow]
         pub unsafe fn unwrap_boolean(isolate: *mut Isolate, value: Local) -> bool;
@@ -940,6 +1063,8 @@ pub mod ffi {
         pub unsafe fn local_array_buffer_detach(isolate: *mut Isolate, buffer: &Local) -> bool;
         pub unsafe fn local_array_buffer_was_detached(buffer: &Local) -> bool;
         pub unsafe fn local_array_buffer_is_detachable(buffer: &Local) -> bool;
+        pub unsafe fn local_array_buffer_is_resizable_by_user_javascript(buffer: &Local) -> bool;
+        pub unsafe fn local_array_buffer_is_immutable(buffer: &Local) -> bool;
 
         // Value-level shared check
         pub unsafe fn local_array_buffer_is_shared(value: &Local) -> bool;
@@ -1021,6 +1146,51 @@ pub mod ffi {
             preserve_stack_in_errors: bool,
         ) -> Result<MaybeLocal>;
 
+        // What a serializable resource writes and reads. The raw reads return false if the data
+        // ends too soon.
+        #[nothrow]
+        pub fn value_serializer_write_uint32(ser: Pin<&mut ValueSerializer>, value: u32);
+        #[nothrow]
+        pub fn value_serializer_write_uint64(ser: Pin<&mut ValueSerializer>, value: u64);
+        #[nothrow]
+        pub fn value_serializer_write_raw_bytes(ser: Pin<&mut ValueSerializer>, bytes: &[u8]);
+        // Leaves what writing the value throws pending.
+        #[nothrow]
+        pub unsafe fn value_serializer_write_value(
+            isolate: *mut Isolate,
+            ser: Pin<&mut ValueSerializer>,
+            value: &Local,
+        ) -> bool;
+        #[nothrow]
+        pub fn value_deserializer_read_uint32(
+            deser: Pin<&mut ValueDeserializer>,
+            value: &mut u32,
+        ) -> bool;
+        #[nothrow]
+        pub fn value_deserializer_read_uint64(
+            deser: Pin<&mut ValueDeserializer>,
+            value: &mut u64,
+        ) -> bool;
+        #[nothrow]
+        pub fn value_deserializer_read_raw_bytes(
+            deser: Pin<&mut ValueDeserializer>,
+            size: usize,
+            data: &mut usize,
+        ) -> bool;
+        // Leaves what reading the value throws pending.
+        #[nothrow]
+        pub unsafe fn value_deserializer_read_value(
+            isolate: *mut Isolate,
+            deser: Pin<&mut ValueDeserializer>,
+        ) -> MaybeLocal;
+        #[nothrow]
+        pub fn value_deserializer_wire_format_version(deser: &ValueDeserializer) -> u32;
+        // Fallible: allocates.
+        pub fn after_read_sink_add(
+            sink: Pin<&mut AfterReadSink>,
+            callback: Box<AfterReadCallback>,
+        ) -> Result<()>;
+
         // JSON
         // Leave what parsing and stringifying throw pending; see `call_into_js()`.
         // Infallible: JSON::Parse reports what it throws in its result.
@@ -1072,6 +1242,7 @@ pub mod ffi {
         pub fn tunneled_exception_serialization_version() -> u32;
         pub fn js_exception_metadata_max_field_size() -> usize;
         pub fn starts_with_tunneled_error_type(description: &str) -> bool;
+        pub fn durable_object_exception_metadata_detail_id() -> u64;
 
         // TryCatch
         pub unsafe fn isolate_try_catch(
@@ -1112,6 +1283,12 @@ pub mod ffi {
         #[nothrow]
         pub unsafe fn isolate_has_pending_exception(isolate: *mut Isolate) -> bool;
         pub unsafe fn isolate_captures_throws_as_rejections(isolate: *mut Isolate) -> bool;
+        #[nothrow]
+        pub unsafe fn isolate_is_eval_allowed(isolate: *mut Isolate) -> bool;
+        #[nothrow]
+        pub unsafe fn isolate_set_allow_eval(isolate: *mut Isolate, allow: bool);
+        #[nothrow]
+        pub unsafe fn isolate_is_starting_from_snapshot(isolate: *mut Isolate) -> bool;
         pub unsafe fn isolate_get_continuation_preserved_embedder_data(
             isolate: *mut Isolate,
         ) -> Local;
@@ -1317,17 +1494,20 @@ pub mod ffi {
             isolate: *mut Isolate,
             value: Local, /* v8::LocalValue */
         ) -> KjMaybe<KjRc<Wrappable>>;
+        // Like `unwrap_resource`, but for the first wrapper in `value`'s prototype chain of a
+        // resource whose `TypeId` `type_id_lo` and `type_id_hi` split; see
+        // `WrappableRc::from_js_in_prototype_chain`.
+        #[nothrow]
+        pub unsafe fn unwrap_resource_in_prototype_chain(
+            isolate: *mut Isolate,
+            value: Local, /* v8::LocalValue */
+            type_id_lo: usize,
+            type_id_hi: usize,
+        ) -> KjMaybe<KjRc<Wrappable>>;
         // Like `unwrap_resource`, but borrows: the pointer is into the Wrappable of `value`'s
         // wrapper, or null when `value` is not a Rust resource.
         #[nothrow]
         pub unsafe fn unwrap_resource_trait_object(
-            isolate: *mut Isolate,
-            value: Local, /* v8::LocalValue */
-        ) -> *const TraitObjectPtr;
-        // Like `unwrap_resource_trait_object`, without the marker check, for the receiver of a
-        // method registered with a `v8::Signature`.
-        #[nothrow]
-        pub unsafe fn unwrap_method_receiver(
             isolate: *mut Isolate,
             value: Local, /* v8::LocalValue */
         ) -> *const TraitObjectPtr;
@@ -1383,6 +1563,14 @@ pub mod ffi {
             callback: unsafe fn(*mut Isolate) -> MaybeLocal,
             describe: fn(&mut RttiContext, &str),
             module_type: ModuleType,
+        );
+
+        /// Registers a type that the RTTI export describes although no module exports it,
+        /// such as the type of an argument the runtime passes to a handler. A metadata registry
+        /// (the RTTI encoder) calls `describe`; other registries ignore it.
+        pub fn register_add_type(
+            registry: Pin<&mut ModuleRegistry>,
+            describe: fn(&mut RttiContext),
         );
     }
 }
@@ -1447,9 +1635,9 @@ impl ffi::ExceptionType {
 // Deliberately left unimplemented because we didn't need them yet:
 // - Primitive, Numeric
 // - NumberObject, BooleanObject, StringObject, SymbolObject, BigIntObject
-// - Map, Set, Proxy, RegExp, External, DataView, SharedArrayBuffer, Float16Array
+// - Map, Set, Proxy, RegExp, External, DataView, Float16Array
 // - WasmMemoryObject
-// - Context, Template, ObjectTemplate, Signature, Module, Script, Private, PrimitiveArray
+// - Context, Template, ObjectTemplate, Signature, Module, Private, PrimitiveArray
 //
 // `Promise` and `PromiseResolver` (`v8::Promise::Resolver`) are in `promise.rs`.
 #[derive(Debug)]
@@ -1748,9 +1936,12 @@ pub struct BigUint64Array;
 pub struct Uint8ClampedArray;
 pub struct ArrayBuffer;
 pub struct ArrayBufferView;
+/// Marker for `v8::SharedArrayBuffer` handles, which are not `ArrayBuffer`s.
 pub struct SharedArrayBuffer;
 /// Marker for `v8::WasmModuleObject` handles: a `WebAssembly.Module`.
 pub struct WasmModuleObject;
+/// Marker for `v8::Script` handles: a classic script, compiled and bound to a context.
+pub struct Script;
 
 // =============================================================================
 // `BackingStore` — owned handle to a heap-allocated `std::shared_ptr<v8::BackingStore>`
@@ -1851,6 +2042,78 @@ impl BackingStore {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.byte_length() == 0
+    }
+
+    /// Copies up to `length` bytes, from byte `offset`, into a new `Vec<u8>`; it copies none past
+    /// the store's end. C++ copies them, as [`Local<SharedArrayBuffer>::to_vec`] does, so Rust
+    /// never borrows memory that another agent may write. A `BackingStore` outlives its scope,
+    /// and the memory belongs to the isolate, which JavaScript may write and which may be
+    /// protected from threads without the lock, so it takes `_lock`. The store does not know its
+    /// isolate, so it cannot check that `_lock` is that isolate's, and it is for
+    /// [`Bytes`](crate::Bytes), which records the isolate and checks.
+    pub(crate) fn copy_range(
+        &self,
+        _lock: &crate::Lock<'_>,
+        offset: usize,
+        length: usize,
+    ) -> Vec<u8> {
+        copy_to_vec(|out| {
+            // SAFETY: ptr is valid and owned by self, and `out` is empty.
+            unsafe { ffi::backing_store_copy_to(self.ptr.get(), offset, length, out) }
+        })
+    }
+
+    /// Like [`copy_range`](Self::copy_range), but fails rather than aborting when the copy
+    /// cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError: Failed to allocate memory`.
+    pub(crate) fn try_copy_range(
+        &self,
+        _lock: &crate::Lock<'_>,
+        offset: usize,
+        length: usize,
+    ) -> crate::Result<Vec<u8>> {
+        try_copy_to_vec(length, |out| {
+            // SAFETY: ptr is valid and owned by self, and `out` is empty.
+            unsafe { ffi::backing_store_copy_to(self.ptr.get(), offset, length, out) }
+        })
+    }
+
+    /// A new `ArrayBuffer` over up to `length` bytes of the store, from byte `offset`, none past
+    /// its end, as C++ JSG wraps a `kj::Array<kj::byte>` that views a buffer's memory: the new
+    /// buffer shares the memory and keeps the store alive, so a write to either is in both. An
+    /// empty range is a new empty buffer, and the bytes of an immutable store, which JavaScript
+    /// must not be able to write, are copied into a new buffer, as are those of a store that
+    /// JavaScript can shrink, whose memory V8 may decommit. Like [`copy_range`](Self::copy_range),
+    /// it cannot check the isolate, and it is for [`Bytes`](crate::Bytes).
+    ///
+    /// # Errors
+    ///
+    /// As [`ArrayBuffer::new`] if the allocator refuses a copy.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "it creates a handle, which takes the lock mutably, as the public constructors do"
+    )]
+    pub(crate) fn array_buffer_over_range<'s>(
+        &self,
+        lock: &mut crate::Lock<'s>,
+        offset: usize,
+        length: usize,
+    ) -> crate::Result<Local<'s, ArrayBuffer>> {
+        let isolate = lock.isolate();
+        // SAFETY: Lock guarantees the isolate is locked and a HandleScope is active, and ptr is
+        // valid and owned by self; C++ copies the shared_ptr it points to.
+        unsafe {
+            Local::from_ffi_maybe(ffi::array_buffer_over_backing_store_range(
+                isolate.as_ffi(),
+                self.ptr.get(),
+                offset,
+                length,
+            ))
+        }
+        .ok_or_else(Error::pending)
     }
 
     /// Returns a shared byte slice into the backing store data.
@@ -2154,6 +2417,28 @@ impl<'s, T> Local<'s, T> {
         unsafe { ffi::local_is_null_or_undefined(self.raw()) }
     }
 
+    /// The value as an object, like JS `Object(value)` for anything but `null` and `undefined`:
+    /// an object is itself, and a primitive is wrapped, so that its prototype's properties can be
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// For `null` or `undefined`, a `TypeError` is pending, and the error is one for which
+    /// [`Error::is_pending`] is true, as it is if an exception or a termination is already
+    /// pending.
+    pub fn to_object(self, lock: &mut Lock<'s>) -> crate::Result<Local<'s, Object>> {
+        call_into_js(lock, |lock| {
+            // SAFETY: isolate is valid and locked (guaranteed by Lock); handle is valid. The
+            // result was created in the current HandleScope.
+            Ok(unsafe {
+                Local::from_ffi_maybe(ffi::local_value_to_object(
+                    lock.isolate().as_ffi(),
+                    self.raw(),
+                ))
+            })
+        })
+    }
+
     /// Returns true if the value is a JavaScript object.
     ///
     /// Note: Unlike JavaScript's `typeof` operator which returns "object" for `null`,
@@ -2283,6 +2568,12 @@ impl<'s, T> Local<'s, T> {
     pub fn is_function(&self) -> bool {
         // SAFETY: handle is valid within the current HandleScope.
         unsafe { ffi::local_is_function(self.raw()) }
+    }
+
+    /// Returns true if the value is an async function (`v8::Value::IsAsyncFunction`).
+    pub fn is_async_function(&self) -> bool {
+        // SAFETY: handle is valid within the current HandleScope.
+        unsafe { ffi::local_is_async_function(self.raw()) }
     }
 
     /// Returns true if the value is a JavaScript Promise.
@@ -2638,7 +2929,52 @@ where
     }
 }
 
+impl Function {
+    /// Compiles `source` as the body of a function whose parameters are named `params`, with
+    /// `resource_name` as the script origin that stack traces show. The function captures
+    /// nothing but the global scope.
+    ///
+    /// Corresponds to `v8::ScriptCompiler::CompileFunction()`, without the code cache.
+    ///
+    /// # Errors
+    ///
+    /// If `source` does not compile, or an exception or a termination is already pending (then
+    /// without compiling), the exception stays pending and this returns an error for which
+    /// [`Error::is_pending`] is true.
+    pub fn compile<'s>(
+        lock: &mut Lock<'s>,
+        source: Local<'s, String>,
+        resource_name: Local<'s, String>,
+        params: &[Local<'s, String>],
+    ) -> Result<Local<'s, Self>, Error> {
+        source.debug_assert_isolate(lock);
+        resource_name.debug_assert_isolate(lock);
+        for param in params {
+            param.debug_assert_isolate(lock);
+        }
+        call_into_js(lock, |lock| {
+            // SAFETY: lock guarantees the isolate is locked and a HandleScope is active; the
+            // handles are valid strings in its scope, and a non-empty result is a function in it.
+            Ok(unsafe {
+                Local::from_ffi_maybe(ffi::function_compile(
+                    lock.isolate().as_ffi(),
+                    source.raw(),
+                    resource_name.raw(),
+                    Local::raw_slice(params),
+                ))
+            })
+        })
+    }
+}
+
 impl<'s> Local<'s, Function> {
+    /// Sets the function's `name`, as `v8::Function::SetName()` does.
+    pub fn set_name(&self, name: Local<'s, String>) {
+        // SAFETY: both handles are valid within the current HandleScope; `self` is a function
+        // and `name` a string.
+        unsafe { ffi::local_function_set_name(self.raw(), name.raw()) }
+    }
+
     /// Calls this function and returns what it returns, as a handle.
     ///
     /// `receiver` is the `this` value; pass `None` for `undefined`.
@@ -2900,58 +3236,6 @@ impl<'s> Local<'s, Array> {
             })
         })
     }
-
-    /// Reads every element that exists, using V8's native `Array::Iterate()`, as a handle in the
-    /// current scope, up to `until`. Each index below [`ArrayElements::length`] without an element
-    /// is a hole, which reads as `undefined`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the value is not an array. If a getter or Proxy trap on an element throws, or an
-    /// exception or a termination is already pending, the exception stays pending and the error
-    /// is one for which [`Error::is_pending`] is true, as for [`Local::<Function>::call`].
-    pub fn iterate(
-        self,
-        lock: &mut Lock<'s>,
-        until: ArrayIterateUntil,
-    ) -> crate::Result<ArrayElements<'s>> {
-        call_into_js(lock, |lock| {
-            let mut elements = Vec::new();
-            let mut length = 0;
-            // SAFETY: lock guarantees the isolate is locked; handle is valid in scope 's.
-            let ok = unsafe {
-                ffi::local_array_iterate(
-                    lock.isolate().as_ffi(),
-                    self.into_ffi(),
-                    until,
-                    &mut elements,
-                    &mut length,
-                )
-            }?;
-            Ok(ok.then(|| ArrayElements {
-                length: length as usize,
-                elements: elements
-                    .into_iter()
-                    .map(|element| {
-                        // SAFETY: the shim opened the elements in the current HandleScope.
-                        let value = unsafe { Local::from_ffi(element.value) };
-                        (element.index as usize, value)
-                    })
-                    .collect(),
-            }))
-        })
-    }
-}
-
-/// The elements of an array, as [`Local::<Array>::iterate`] reads them.
-#[derive(Debug)]
-pub struct ArrayElements<'s> {
-    /// The number of elements the array converts to: its length, or more if a getter shortened
-    /// it after its element was read.
-    pub length: usize,
-    /// The elements that exist, with their indices, in index order. Each index below `length`
-    /// that isn't here is a hole.
-    pub elements: Vec<(usize, Local<'s, Value>)>,
 }
 
 // =============================================================================
@@ -2977,6 +3261,36 @@ impl ArrayBuffer {
             ))
         }
         .ok_or_else(Error::pending)
+    }
+
+    /// Creates a new `ArrayBuffer` by copying `data`, or fails with C++ JSG's `RangeError` if V8
+    /// cannot allocate its memory. This returns a Rust error for the caller to throw. With
+    /// [`new`](Self::new), the exception is already pending in V8.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError: Failed to allocate ArrayBuffer backing store`.
+    #[expect(unsafe_code, reason = "copies the bytes into the new buffer")]
+    pub fn try_new<'s>(lock: &mut crate::Lock<'s>, data: &[u8]) -> crate::Result<Local<'s, Self>> {
+        let buffer = Self::new_with_mode(
+            lock,
+            data.len(),
+            ffi::BackingStoreInitializationMode::Uninitialized,
+        )
+        .ok_or_else(|| {
+            crate::Error::new_range_error("Failed to allocate ArrayBuffer backing store")
+        })?;
+        let bytes = buffer.as_raw_slice();
+        if !data.is_empty() {
+            // SAFETY: the buffer is new, so nothing else refers to it, and holds `data.len()`
+            // bytes.
+            unsafe {
+                bytes
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping(data.as_ptr(), data.len());
+            }
+        }
+        Ok(buffer)
     }
 
     /// Attempts to create a new `ArrayBuffer` with `byte_length` bytes using
@@ -3081,7 +3395,72 @@ impl ArrayBuffer {
     }
 }
 
+/// Returns the bytes that `copy` copies, in one FFI call, into the spare capacity of the empty
+/// `Vec` it is given; `copy` returns how many it copied. Rust never borrows the source, which may
+/// be shared memory that another agent writes at any time. C++ reads the source's length once, so
+/// a `SharedArrayBuffer` that another agent grows meanwhile can't make the copy overrun.
+fn copy_to_vec(copy: impl FnOnce(&mut Vec<u8>) -> usize) -> Vec<u8> {
+    copy_into_vec(Vec::new(), copy)
+}
+
+/// Like `copy_to_vec()`, but reserves `length` bytes first, so that the copy into them does not
+/// allocate. When the allocator refuses them it returns an error rather than aborting.
+fn try_copy_to_vec(
+    length: usize,
+    copy: impl FnOnce(&mut Vec<u8>) -> usize,
+) -> crate::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| crate::Error::new_range_error("Failed to allocate memory"))?;
+    Ok(copy_into_vec(bytes, copy))
+}
+
+fn copy_into_vec(mut bytes: Vec<u8>, copy: impl FnOnce(&mut Vec<u8>) -> usize) -> Vec<u8> {
+    let copied = copy(&mut bytes);
+    assert!(copied <= bytes.capacity());
+    // SAFETY: `copy` reserved room for `copied` bytes and initialized them.
+    unsafe { bytes.set_len(copied) };
+    bytes
+}
+
 impl Local<'_, SharedArrayBuffer> {
+    /// Returns the byte length of this `SharedArrayBuffer`.
+    #[inline]
+    pub fn byte_length(&self) -> usize {
+        // SAFETY: handle is valid within the current HandleScope.
+        unsafe { ffi::local_shared_array_buffer_byte_length(self.raw()) }
+    }
+
+    /// Returns `true` if this `SharedArrayBuffer` has zero bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.byte_length() == 0
+    }
+
+    /// Copies the `SharedArrayBuffer`'s contents into a new `Vec<u8>`.
+    ///
+    /// Another agent may write to shared memory at any time, so Rust never borrows it: C++
+    /// copies the bytes, as C++ JSG reads them.
+    pub fn to_vec(&self) -> Vec<u8> {
+        copy_to_vec(|out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_shared_array_buffer_copy_to(self.raw(), out) }
+        })
+    }
+
+    /// Like [`Self::to_vec`], but fails rather than aborting when the copy cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError: Failed to allocate memory`.
+    pub fn try_to_vec(&self) -> crate::Result<Vec<u8>> {
+        try_copy_to_vec(self.byte_length(), |out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_shared_array_buffer_copy_to(self.raw(), out) }
+        })
+    }
+
     /// Returns the `BackingStore` of this `SharedArrayBuffer`, which keeps its memory alive
     /// independently of this handle. Its bytes are shared: see [`BackingStore::as_slice`].
     pub fn backing_store(&self) -> BackingStore {
@@ -3126,6 +3505,10 @@ impl<'s> Local<'s, ArrayBuffer> {
     /// resize or write to the buffer) needs `&mut Lock`, so none of it can happen while
     /// the slice is live.
     ///
+    /// A view's `buffer()` may return a `SharedArrayBuffer` as a `Local<ArrayBuffer>`, which
+    /// [`is_shared`](Self::is_shared) reports. Another agent may write a shared buffer's bytes
+    /// while the slice is live, so read one with [`to_vec`](Self::to_vec), which doesn't borrow.
+    ///
     /// TODO(soon): When there is a safe aliasing model for Rust mutable access,
     /// integrate this method with that somehow.
     #[inline]
@@ -3163,10 +3546,26 @@ impl<'s> Local<'s, ArrayBuffer> {
     }
 
     /// Copies the `ArrayBuffer` contents into a new `Vec<u8>`.
+    ///
+    /// The buffer may be a `SharedArrayBuffer` (see [`is_shared`](Self::is_shared)), which another
+    /// agent may write to at any time, so C++ copies the bytes and Rust never borrows them.
     pub fn to_vec(&self) -> Vec<u8> {
-        // SAFETY: the FFI returns this region's bytes, and no JavaScript runs
-        // before the copy completes.
-        unsafe { &*self.as_raw_slice() }.to_vec()
+        copy_to_vec(|out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_array_buffer_copy_to(self.raw(), out) }
+        })
+    }
+
+    /// Like [`Self::to_vec`], but fails rather than aborting when the copy cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError: Failed to allocate memory`.
+    pub fn try_to_vec(&self) -> crate::Result<Vec<u8>> {
+        try_copy_to_vec(self.byte_length(), |out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_array_buffer_copy_to(self.raw(), out) }
+        })
     }
 
     /// A raw pointer to the buffer's bytes, read from V8 in one call. It is dangling, with no
@@ -3201,10 +3600,27 @@ impl<'s> Local<'s, ArrayBuffer> {
     ///
     /// # Errors
     ///
-    /// If an exception or a termination is pending, detaches nothing and fails with an error for
-    /// which [`Error::is_pending`] is true, as [`Local::<Function>::call`] does: V8 does not allow
-    /// detaching then.
+    /// If an exception or a termination is pending, it detaches nothing and fails with an error
+    /// for which [`Error::is_pending`] is true, as [`Local::<Function>::call`] does: V8 does not
+    /// allow detaching then, and a new error must not take the pending exception's place.
+    ///
+    /// Otherwise it checks the buffer, as C++ `detachInPlace()` does, and fails with its
+    /// `TypeError` instead of letting V8 abort: `"ArrayBuffer is immutable"` for an immutable
+    /// buffer, and otherwise `"ArrayBuffer is not detachable"` for one that can't be detached,
+    /// such as WebAssembly memory. If V8 refuses to detach the buffer for its detach key, it
+    /// fails with the exception V8 throws, pending.
     pub fn detach(self, lock: &mut Lock<'_>) -> crate::Result<()> {
+        if lock.is_execution_terminating() || lock.has_pending_exception() {
+            return Err(crate::Error::pending());
+        }
+        if self.is_immutable() {
+            return Err(crate::Error::new_type_error("ArrayBuffer is immutable"));
+        }
+        if !self.is_detachable() {
+            return Err(crate::Error::new_type_error(
+                "ArrayBuffer is not detachable",
+            ));
+        }
         call_into_js(lock, |lock| {
             // SAFETY: lock guarantees the isolate is locked; handle is valid.
             let ok = unsafe { ffi::local_array_buffer_detach(lock.isolate().as_ffi(), self.raw()) };
@@ -3216,6 +3632,21 @@ impl<'s> Local<'s, ArrayBuffer> {
     pub fn was_detached(&self) -> bool {
         // SAFETY: handle is valid within the current HandleScope.
         unsafe { ffi::local_array_buffer_was_detached(self.raw()) }
+    }
+
+    /// Returns `true` if JavaScript can resize this buffer: a resizable `ArrayBuffer` or a
+    /// growable `SharedArrayBuffer`. It asks the buffer rather than its backing store, whose flag
+    /// is not set for a growable `SharedArrayBuffer` of shared WebAssembly memory.
+    pub fn is_resizable_by_user_javascript(&self) -> bool {
+        // SAFETY: handle is valid within the current HandleScope.
+        unsafe { ffi::local_array_buffer_is_resizable_by_user_javascript(self.raw()) }
+    }
+
+    /// Returns `true` if this `ArrayBuffer` is immutable, as `transferToImmutable()` makes one:
+    /// JavaScript can neither write, resize nor detach it.
+    pub fn is_immutable(&self) -> bool {
+        // SAFETY: handle is valid within the current HandleScope.
+        unsafe { ffi::local_array_buffer_is_immutable(self.raw()) }
     }
 
     /// Returns `true` if this `ArrayBuffer` can be detached.
@@ -3243,6 +3674,133 @@ impl<'s> Local<'s, ArrayBuffer> {
         let ptr = unsafe { ffi::local_array_buffer_get_backing_store(self.raw()) };
         // SAFETY: the FFI guarantees a non-null pointer on success.
         unsafe { BackingStore::from_raw(ptr) }
+    }
+}
+
+/// Builtin compile-time imports for [`WasmModuleObject::compile`].
+///
+/// Values combine with `|`. They are the `builtins` of the JS `WebAssembly.Module` constructor's
+/// options (`v8::WasmModuleObject::CompileOptions::Builtins`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WasmBuiltins(u32);
+
+impl WasmBuiltins {
+    /// No builtins.
+    pub const NONE: Self = Self(0);
+    /// `"js-string"`: the JS string builtins, imported from `wasm:js-string`.
+    pub const JS_STRING: Self = Self(1);
+}
+
+impl std::ops::BitOr for WasmBuiltins {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// How [`WasmModuleObject::compile`] compiles: `v8::WasmModuleObject::CompileOptions`.
+///
+/// C++ JSG's `compileWasmModule()` sets these from the `wasm_esm_integration_builtins` and
+/// `wasm_source_url_support` compatibility flags; the default sets none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WasmCompileOptions<'a> {
+    /// The builtins the module can import at compile time.
+    pub builtins: WasmBuiltins,
+    /// The module that imported string constants come from, such as
+    /// `"wasm:js/string-constants"`: a global the module imports from it is the string of the
+    /// import's name. `None`, or an empty name, imports none.
+    pub imported_string_constants_module: Option<&'a str>,
+    /// The URL that stack traces and developer tools show for the module's code. `None`, or an
+    /// empty URL, leaves V8's own `wasm://` URL.
+    pub source_url: Option<&'a str>,
+}
+
+impl WasmModuleObject {
+    /// Compiles `bytes`, a WebAssembly binary, into a `WebAssembly.Module`, as `options` say.
+    ///
+    /// Corresponds to `v8::WasmModuleObject::Compile()` with `CompileOptions`, which compiles
+    /// whether or not the isolate allows code generation from strings: unlike
+    /// `WebAssembly.compile()` called from JavaScript, it doesn't check.
+    ///
+    /// # Errors
+    ///
+    /// If `bytes` do not compile, or an exception or a termination is already pending (then
+    /// without compiling), the exception stays pending and this returns an error for which
+    /// [`Error::is_pending`] is true. So it does, without compiling, in a zygote: a startup
+    /// snapshot cannot hold a WebAssembly object, and the zygote then fails even if the error is
+    /// caught.
+    pub fn compile<'s>(
+        lock: &mut Lock<'s>,
+        bytes: &[u8],
+        options: &WasmCompileOptions<'_>,
+    ) -> Result<Local<'s, Self>, Error> {
+        call_into_js(lock, |lock| {
+            // SAFETY: lock guarantees the isolate is locked and a HandleScope is active; a
+            // non-empty result is a `WasmModuleObject` in the lock's scope.
+            Ok(unsafe {
+                Local::from_ffi_maybe(ffi::wasm_module_object_compile(
+                    lock.isolate().as_ffi(),
+                    bytes,
+                    options.builtins.0,
+                    options.imported_string_constants_module.unwrap_or_default(),
+                    options.source_url.unwrap_or_default(),
+                ))
+            })
+        })
+    }
+}
+
+impl Script {
+    /// Compiles `source` as a classic script bound to the current context, with
+    /// `resource_name` as the script origin that stack traces show.
+    ///
+    /// Corresponds to `v8::ScriptCompiler::Compile()`, without the code cache, as C++ JSG's
+    /// `NonModuleScript::compile()` compiles.
+    ///
+    /// # Errors
+    ///
+    /// If `source` does not compile, or an exception or a termination is already pending (then
+    /// without compiling), the exception stays pending and this returns an error for which
+    /// [`Error::is_pending`] is true.
+    pub fn compile<'s>(
+        lock: &mut Lock<'s>,
+        source: Local<'s, String>,
+        resource_name: Local<'s, String>,
+    ) -> Result<Local<'s, Self>, Error> {
+        source.debug_assert_isolate(lock);
+        resource_name.debug_assert_isolate(lock);
+        call_into_js(lock, |lock| {
+            // SAFETY: lock guarantees the isolate is locked and a HandleScope is active; the
+            // handles are valid strings in its scope, and a non-empty result is a script in it.
+            Ok(unsafe {
+                Local::from_ffi_maybe(ffi::script_compile(
+                    lock.isolate().as_ffi(),
+                    source.raw(),
+                    resource_name.raw(),
+                ))
+            })
+        })
+    }
+}
+
+impl<'s> Local<'s, Script> {
+    /// Runs the script and returns its completion value, as `v8::Script::Run()` does.
+    ///
+    /// # Errors
+    ///
+    /// If the script throws, or an exception or a termination is already pending (then without
+    /// running it), the exception stays pending and this returns an error for which
+    /// [`Error::is_pending`] is true.
+    pub fn run(&self, lock: &mut Lock<'s>) -> Result<Local<'s, Value>, Error> {
+        self.debug_assert_isolate(lock);
+        call_into_js(lock, |lock| {
+            // SAFETY: lock guarantees the isolate is locked and a HandleScope is active; `self`
+            // is a script in its scope, and a non-empty result is a value in it.
+            Ok(unsafe {
+                Local::from_ffi_maybe(ffi::local_script_run(lock.isolate().as_ffi(), self.raw()))
+            })
+        })
     }
 }
 
@@ -3317,6 +3875,10 @@ impl<'s> Local<'s, ArrayBufferView> {
     }
 
     /// Returns the backing `ArrayBuffer` of this view.
+    ///
+    /// As in V8, the buffer may be a `SharedArrayBuffer` returned as a `Local<ArrayBuffer>`.
+    /// `is_shared()` reports this. Read a shared buffer with `to_vec()`, which doesn't borrow,
+    /// not `as_slice()`.
     pub fn buffer(self, lock: &mut Lock<'s>) -> Local<'s, ArrayBuffer> {
         // SAFETY: lock guarantees the isolate is locked; the new handle is created in the
         // lock's scope.
@@ -3333,6 +3895,9 @@ impl<'s> Local<'s, ArrayBufferView> {
     /// Zero-copy: points directly into V8-managed memory. The slice borrows `lock`, so
     /// no JavaScript (which could detach, resize or write to the buffer) can run while
     /// it is live.
+    ///
+    /// For a view over a `SharedArrayBuffer`, another agent may write the bytes while the slice
+    /// is live; [`to_vec`](Self::to_vec) copies them without borrowing.
     ///
     /// TODO(soon): When there is a safe aliasing model for Rust mutable access,
     /// integrate this method with that somehow.
@@ -3371,9 +3936,63 @@ impl<'s> Local<'s, ArrayBufferView> {
     }
 
     /// Copies the view's visible byte range into a new `Vec<u8>`.
+    ///
+    /// The view's buffer may be a `SharedArrayBuffer`, which another agent may write to at any
+    /// time, so C++ copies the bytes and Rust never borrows them.
     pub fn to_vec(&self) -> Vec<u8> {
-        // SAFETY: the bytes are this view's, and no JavaScript runs before the copy completes.
-        unsafe { &*self.as_raw_slice() }.to_vec()
+        copy_to_vec(|out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_array_buffer_view_copy_to(self.raw(), out) }
+        })
+    }
+
+    /// Like [`Self::to_vec`], but fails rather than aborting when the copy cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError: Failed to allocate memory`.
+    pub fn try_to_vec(&self) -> crate::Result<Vec<u8>> {
+        try_copy_to_vec(self.byte_length(), |out| {
+            // SAFETY: handle is valid within the current HandleScope, and `out` is empty.
+            unsafe { ffi::local_array_buffer_view_copy_to(self.raw(), out) }
+        })
+    }
+
+    /// Takes the view's visible bytes as C++
+    /// `JsBufferSource(view.isDetachable() ? view.detachAndTake(js) : view).copy()` does, so that
+    /// JavaScript can neither see nor change them after the call.
+    ///
+    /// If the view's buffer is detachable, it copies the bytes and detaches the buffer. A view
+    /// over a buffer that is already detached, or that lies out of bounds of a resizable buffer
+    /// shrunk under it, detaches the buffer and gives no bytes, as C++ does (V8 reports both
+    /// offset and length as 0 for an out-of-bounds view).
+    ///
+    /// If the buffer can't be detached, it copies the bytes and leaves the buffer as it is, as C++
+    /// does for a `SharedArrayBuffer` or WebAssembly memory, but fails with C++'s `TypeError` for
+    /// an immutable buffer, which C++ refuses to copy.
+    ///
+    /// # Errors
+    ///
+    /// If an exception or a termination is pending, it takes nothing, whatever the buffer, and
+    /// fails with an error for which [`Error::is_pending`] is true, as
+    /// [`Local::<ArrayBuffer>::detach`] does, so that no new error takes the pending exception's
+    /// place. Otherwise it fails with the `TypeError` for an immutable buffer, or, if the detach
+    /// key doesn't match, with the exception V8 throws, pending. Either way the buffer is left as
+    /// it was.
+    pub fn detach_and_take(self, lock: &mut Lock<'s>) -> crate::Result<Vec<u8>> {
+        if lock.is_execution_terminating() || lock.has_pending_exception() {
+            return Err(crate::Error::pending());
+        }
+        let buffer = self.buffer(lock);
+        if !buffer.is_detachable() {
+            if buffer.is_immutable() {
+                return Err(crate::Error::new_type_error("BufferSource is immutable"));
+            }
+            return Ok(self.to_vec());
+        }
+        let bytes = self.to_vec();
+        buffer.detach(lock)?;
+        Ok(bytes)
     }
 
     /// A raw pointer to the view's visible bytes, read from V8 in one call. It is dangling, with
@@ -3391,6 +4010,28 @@ impl<'s> Local<'s, ArrayBufferView> {
         // SAFETY: handle is valid within the current HandleScope.
         unsafe { array_buffer_view_raw_slice::<u8>(self.raw()) }
     }
+
+    /// Like [`as_raw_slice`](Self::as_raw_slice), but returns `None` when the view is backed by a
+    /// `SharedArrayBuffer`. Another agent may write to shared memory concurrently, so callers
+    /// should copy with [`to_vec`](Self::to_vec) instead of borrowing shared bytes in Rust.
+    #[inline]
+    pub fn as_unshared_raw_slice(&self) -> Option<*mut [u8]> {
+        let mut byte_length = 0;
+        let mut is_shared = false;
+        // SAFETY: handle is valid within the current HandleScope.
+        let data = unsafe {
+            ffi::local_array_buffer_view_data(self.raw(), &mut byte_length, &mut is_shared)
+        };
+        if is_shared {
+            return None;
+        }
+        let ptr = if byte_length == 0 {
+            NonNull::<u8>::dangling().as_ptr()
+        } else {
+            data as *mut u8
+        };
+        Some(std::ptr::slice_from_raw_parts_mut(ptr, byte_length))
+    }
 }
 
 /// The elements of type `E` that the `ArrayBufferView` `view` covers, read from V8 in one call, as
@@ -3404,8 +4045,10 @@ impl<'s> Local<'s, ArrayBufferView> {
 #[inline]
 unsafe fn array_buffer_view_raw_slice<E>(view: &ffi::Local) -> *mut [E] {
     let mut byte_length = 0;
+    let mut is_shared = false;
     // SAFETY: the caller guarantees the handle.
-    let data = unsafe { ffi::local_array_buffer_view_data(view, &mut byte_length) } as *mut E;
+    let data = unsafe { ffi::local_array_buffer_view_data(view, &mut byte_length, &mut is_shared) }
+        as *mut E;
     let len = byte_length / size_of::<E>();
     if len == 0 {
         return std::ptr::slice_from_raw_parts_mut(NonNull::<E>::dangling().as_ptr(), 0);
@@ -3540,6 +4183,10 @@ macro_rules! impl_typed_array {
             /// Zero-copy: points directly into the V8 `ArrayBuffer`'s backing store.
             /// The slice borrows `lock`, so no JavaScript (which could detach, resize
             /// or write to the buffer) can run while it is live.
+            ///
+            /// For a typed array over a `SharedArrayBuffer`, another agent may write the
+            /// elements while the slice is live. To read one, convert it into a
+            /// `Local<ArrayBufferView>` and call `to_vec()`, which doesn't borrow.
             ///
             /// TODO(soon): When there is a safe aliasing model for Rust mutable access,
             /// integrate this method with that somehow.
@@ -3729,8 +4376,6 @@ macro_rules! impl_local_from_js {
     ($marker:ident, $check:ident, $name:expr) => {
         impl<'s> crate::FromJS<'s> for Local<'s, $marker> {
             type ResultType = Self;
-
-            const OBJECT_CONVERSION_MAY_RUN_SCRIPT: bool = false;
 
             fn type_name() -> std::string::String {
                 $name.to_owned()
@@ -4591,24 +5236,29 @@ impl Object {
     /// Runs no JavaScript: unlike [`Local::<Object>::set`], it calls no setter that a script
     /// defined on `Object.prototype`. Each property is defined as by
     /// `v8::Object::CreateDataProperty` (writable, enumerable and configurable); a later duplicate
-    /// key replaces the earlier value.
+    /// key replaces the earlier value. A key is UTF-8, as a `&str` or as bytes; V8 decodes bytes
+    /// that aren't, such as the WTF-8 of a [`crate::Wtf8String`], as it decodes a C++ JSG
+    /// `kj::String`, each such byte becoming U+FFFD.
     ///
     /// # Errors
     ///
-    /// If a key is longer than [`String::MAX_LENGTH`], or V8 fails to create it. While an
-    /// exception or a termination is pending, it creates nothing, and the error is one for which
-    /// [`Error::is_pending`] is true, as for [`Local::<Object>::set`].
-    pub fn with_data_properties<'s>(
+    /// If a key is longer than [`String::MAX_LENGTH`]. While an exception or a termination is
+    /// pending, it creates nothing, and the error is one for which [`Error::is_pending`] is true,
+    /// as for [`Local::<Object>::set`].
+    pub fn with_data_properties<'s, K: AsRef<[u8]>>(
         lock: &mut Lock<'s>,
-        properties: &[(&str, Local<'s, Value>)],
+        properties: &[(K, Local<'s, Value>)],
     ) -> crate::Result<Local<'s, Self>> {
-        let (keys, values): (Vec<&str>, Vec<Local<'s, Value>>) = properties
-            .iter()
-            .map(|(key, value)| {
-                value.debug_assert_isolate(lock);
-                (*key, *value)
-            })
-            .unzip();
+        // The keys cross as one buffer and the offset where each ends.
+        let mut keys = Vec::new();
+        let mut key_ends = Vec::with_capacity(properties.len());
+        let mut values = Vec::with_capacity(properties.len());
+        for (key, value) in properties {
+            value.debug_assert_isolate(lock);
+            keys.extend_from_slice(key.as_ref());
+            key_ends.push(keys.len());
+            values.push(*value);
+        }
         // No JavaScript runs, but V8 doesn't allow `CreateDataProperty` while an exception or a
         // termination is pending (a debug check fails), which the shim checks for.
         call_into_js(lock, |lock| {
@@ -4619,6 +5269,7 @@ impl Object {
                 ffi::object_new_with_data_properties(
                     lock.isolate().as_ffi(),
                     &keys,
+                    &key_ends,
                     Local::raw_slice(&values),
                 )
             }?;
@@ -4676,6 +5327,37 @@ impl<'s> Local<'s, Object> {
             // SAFETY: isolate is valid and locked (guaranteed by Lock); handles are valid in 's.
             let ok = unsafe {
                 ffi::local_object_set_property(
+                    lock.isolate().as_ffi(),
+                    &mut handle,
+                    key,
+                    value.into_ffi(),
+                )
+            }?;
+            Ok(ok.then_some(()))
+        })
+    }
+
+    /// Defines `key` as a read-only data property that can't be deleted, holding `value`, as C++
+    /// `JsObject::setReadOnly()` does. It defines the property on the object itself, so no
+    /// setter on the prototype chain runs.
+    ///
+    /// # Errors
+    ///
+    /// If a Proxy trap throws, or an exception or a termination is already pending, as for
+    /// [`set`](Self::set).
+    pub fn set_read_only(
+        self,
+        lock: &mut Lock<'s>,
+        key: &str,
+        value: Local<'s, Value>,
+    ) -> crate::Result<()> {
+        self.debug_assert_isolate(lock);
+        value.debug_assert_isolate(lock);
+        call_into_js(lock, |lock| {
+            let mut handle = *self.raw();
+            // SAFETY: isolate is valid and locked (guaranteed by Lock); handles are valid in 's.
+            let ok = unsafe {
+                ffi::local_object_set_read_only_property(
                     lock.isolate().as_ffi(),
                     &mut handle,
                     key,
@@ -4759,16 +5441,50 @@ impl<'s> Local<'s, Object> {
     /// termination is already pending, the exception stays pending and the error is one for
     /// which [`Error::is_pending`] is true, as for [`Local::<Function>::call`].
     pub fn keys(self, lock: &mut Lock<'s>) -> crate::Result<Vec<Local<'s, String>>> {
+        self.property_names(lock, ffi::local_object_get_own_property_names)
+    }
+
+    /// Returns the names of the object's string-keyed properties, own and inherited from its
+    /// prototype chain, enumerable or not, without integer indices: what completing a property
+    /// name after `obj.` offers, as Node's REPL does. A name inherited from more than one
+    /// prototype comes once.
+    ///
+    /// # Errors
+    ///
+    /// As for [`keys`](Self::keys).
+    pub fn property_names_with_prototypes(
+        self,
+        lock: &mut Lock<'s>,
+    ) -> crate::Result<Vec<Local<'s, String>>> {
+        self.property_names(lock, ffi::local_object_get_property_names_with_prototypes)
+    }
+
+    /// Returns the names of the object's own string-keyed properties, enumerable or not, without
+    /// integer indices, in property order, as C++ JSG's `JsObject::getPropertyNames()` with
+    /// `OWN_ONLY`, `SKIP_SYMBOLS` and `SKIP_INDICES` lists them: for an array, they include
+    /// `length`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`keys`](Self::keys).
+    pub fn own_non_index_property_names(
+        self,
+        lock: &mut Lock<'s>,
+    ) -> crate::Result<Vec<Local<'s, String>>> {
+        self.property_names(lock, ffi::local_object_get_own_non_index_property_names)
+    }
+
+    /// Lists the object's property names with `list`, one of the shims that store them in a
+    /// `Vec` and return false, leaving the exception pending, if listing threw.
+    fn property_names(
+        self,
+        lock: &mut Lock<'s>,
+        list: unsafe fn(*mut ffi::Isolate, &ffi::Local, &mut Vec<ffi::Local>) -> bool,
+    ) -> crate::Result<Vec<Local<'s, String>>> {
         let names = call_into_js(lock, |lock| {
             let mut names = Vec::new();
             // SAFETY: isolate is valid and locked (guaranteed by Lock); handle is valid.
-            let ok = unsafe {
-                ffi::local_object_get_own_property_names(
-                    lock.isolate().as_ffi(),
-                    self.raw(),
-                    &mut names,
-                )
-            };
+            let ok = unsafe { list(lock.isolate().as_ffi(), self.raw(), &mut names) };
             Ok(ok.then_some(names))
         })?;
         Ok(names
@@ -5573,11 +6289,31 @@ fn snapshot_transfer_of(wrappable: &ffi::Wrappable) -> Option<&dyn crate::Erased
     unsafe { trait_ptr.as_gc_ref() }.snapshot_transfer()
 }
 
+unsafe fn wrappable_invoke_serialize(
+    wrappable: &ffi::Wrappable,
+    isolate: *mut ffi::Isolate,
+    ser: Pin<&mut ffi::ValueSerializer>,
+) -> ffi::SerializeOutcome {
+    let Some(trait_ptr) = ffi::TraitObjectPtr::from_wrappable(wrappable) else {
+        return ffi::SerializeOutcome::NotSerializable;
+    };
+    // SAFETY: the resource is alive while its Wrappable holds it.
+    let Some(serializable) = unsafe { trait_ptr.as_gc_ref() }.serializable() else {
+        return ffi::SerializeOutcome::NotSerializable;
+    };
+    // SAFETY: forwarded from C++, which calls this under the isolate lock with a context entered
+    // and its own `HandleScope` innermost.
+    unsafe { crate::ser::serialize_resource(serializable, isolate, ser) }
+}
+
 unsafe fn wrappable_invoke_snapshot_clone(wrappable: &ffi::Wrappable, copy: &mut usize) -> bool {
     let Some(transfer) = snapshot_transfer_of(wrappable) else {
         return false;
     };
-    *copy = transfer.snapshot_copy().into_wrappable();
+    let Some(snapshot_copy) = transfer.snapshot_copy() else {
+        return false;
+    };
+    *copy = snapshot_copy.into_wrappable();
     true
 }
 
@@ -5818,7 +6554,7 @@ impl GcVisitor {
     /// The visit makes the handle strong if the parent has strong Rust references, and weak if
     /// only the parent's wrapper keeps it alive. If two owners visit the same `TracedGlobal`, the
     /// last visit wins, and the value can be collected while the other owner still uses it. So
-    /// a `TracedGlobal` must have exactly one GC owner; see `README.md` §Safety rules, rule 2.
+    /// a `TracedGlobal` must have exactly one GC owner; see `safety.md`, rule 2.
     ///
     /// # Panics
     /// Panics in a detaching visit (see [`GcVisitor::is_detaching`]) if `global` belongs to an
@@ -5950,11 +6686,12 @@ pub(crate) struct WrappableRc {
     handle: kj_rs::KjRc<ffi::Wrappable>,
 }
 
-/// Resolves the receiver `value` of a callback registered without a `v8::Signature`
-/// (an accessor, inspect property or wildcard interceptor) to the resource `R` without taking
-/// a reference.
+/// Resolves the receiver `value` of a callback to the resource `R` without taking a reference.
 ///
-/// Returns `None` when `value` is not a wrapper of an `R`. The pointer is only valid while
+/// Returns `None` when `value` is not a wrapper of an `R`. A callback registered without a
+/// `v8::Signature` (an accessor, inspect property, wildcard interceptor or call handler) gets
+/// any value as its receiver, and so does a method callback that safe code registers without
+/// one, which then throws rather than aborting the process. The pointer is only valid while
 /// `value` is reachable, which a callback's `this` is for the duration of the call.
 #[doc(hidden)]
 pub fn resolve_receiver<R: 'static>(
@@ -5969,25 +6706,8 @@ pub fn resolve_receiver<R: 'static>(
     ptr?.resolve::<R>()
 }
 
-/// Like [`resolve_receiver`], for the receiver of a method registered with a
-/// `v8::Signature`, which makes it a Rust resource wrapper, so it skips the marker check.
-///
-/// Any other value gives `None`, so a method callback that safe code registers without a
-/// signature throws rather than aborting the process.
-#[doc(hidden)]
-pub fn resolve_method_receiver<R: 'static>(
-    lock: &mut Lock<'_>,
-    value: Local<'_, Value>,
-) -> Option<NonNull<R>> {
-    // SAFETY: the isolate is locked and `value` is a valid handle. The returned pointer, when
-    // not null, points into the Wrappable of `value`'s wrapper, which `value` keeps alive.
-    let ptr =
-        unsafe { ffi::unwrap_method_receiver(lock.isolate().as_ffi(), value.into_ffi()).as_ref() };
-    ptr?.resolve::<R>()
-}
-
-/// Borrows the resource that [`resolve_receiver`] or [`resolve_method_receiver`] resolved from
-/// `this`, for no longer than `this` is borrowed.
+/// Borrows the resource that [`resolve_receiver`] resolved from `this`, for no longer than
+/// `this` is borrowed.
 ///
 /// A callback passes a borrow of its own `this` handle, a local, so the borrow of the resource
 /// ends with the call, whatever lifetime the method names for its receiver.
@@ -6056,6 +6776,30 @@ impl WrappableRc {
         // SAFETY: isolate is valid and locked (guaranteed by Lock); value handle is valid.
         let handle: Option<kj_rs::KjRc<ffi::Wrappable>> =
             unsafe { ffi::unwrap_resource(lock.isolate().as_ffi(), value.into_ffi()) }.into();
+        handle.map(|handle| Self { handle })
+    }
+
+    /// Like [`from_js`](Self::from_js), but for the first object in `value`'s prototype chain,
+    /// starting at `value` itself, that is the wrapper of a resource of type `R`, as C++ JSG's
+    /// unwrapping finds a wrapper with V8's `FindInstanceInPrototypeChain()`: an object that
+    /// inherits from one, such as `Object.create(wrapper)`, counts, and the search stops at a
+    /// non-object and at a `Proxy`, reading `[[Prototype]]` directly, so no `getPrototypeOf` trap
+    /// runs. The walk is one call into C++, whose handles don't outlive it.
+    pub(crate) fn from_js_in_prototype_chain<R: 'static>(
+        lock: &mut Lock<'_>,
+        value: Local<'_, Value>,
+    ) -> Option<Self> {
+        let [type_id_lo, type_id_hi] = split_type_id(std::any::TypeId::of::<R>());
+        // SAFETY: isolate is valid and locked (guaranteed by Lock); value handle is valid.
+        let handle: Option<kj_rs::KjRc<ffi::Wrappable>> = unsafe {
+            ffi::unwrap_resource_in_prototype_chain(
+                lock.isolate().as_ffi(),
+                value.into_ffi(),
+                type_id_lo,
+                type_id_hi,
+            )
+        }
+        .into();
         handle.map(|handle| Self { handle })
     }
 
@@ -6297,24 +7041,39 @@ impl WrappableRc {
         &self,
         lock: &Lock<'s>,
     ) -> crate::Result<Local<'s, Value>> {
+        Self::attach_opaque(lock, self.handle.clone())
+    }
+
+    /// Like [`attach_opaque_wrapper`](Self::attach_opaque_wrapper), for a Wrappable made with
+    /// [`new_unreferenced`](Self::new_unreferenced): passes the wrapper this reference, which
+    /// then owns the Wrappable, with no strong reference to drop.
+    pub(crate) fn into_unreferenced_opaque_wrapper<'s>(
+        self,
+        lock: &Lock<'s>,
+    ) -> crate::Result<Local<'s, Value>> {
+        Self::attach_opaque(lock, self.handle)
+    }
+
+    fn attach_opaque<'s>(
+        lock: &Lock<'s>,
+        handle: kj_rs::KjRc<ffi::Wrappable>,
+    ) -> crate::Result<Local<'s, Value>> {
         let isolate = lock.isolate().as_ffi();
         // SAFETY: isolate is valid and locked, with a context entered and a HandleScope open
         // (guaranteed by Lock); a non-empty result is a handle in the lock's scope.
         unsafe {
             Local::from_ffi_maybe(
-                ffi::wrappable_attach_opaque_wrapper(isolate, self.handle.clone()).map_err(
-                    |exception| {
-                        // `jsg::check` throws when creating the wrapper leaves an exception
-                        // pending; anything else, such as a failed `KJ_REQUIRE`, is passed on.
-                        if ffi::isolate_has_pending_exception(isolate)
-                            || ffi::isolate_is_execution_terminating(isolate)
-                        {
-                            Error::pending()
-                        } else {
-                            Error::from(exception)
-                        }
-                    },
-                )?,
+                ffi::wrappable_attach_opaque_wrapper(isolate, handle).map_err(|exception| {
+                    // `jsg::check` throws when creating the wrapper leaves an exception
+                    // pending; anything else, such as a failed `KJ_REQUIRE`, is passed on.
+                    if ffi::isolate_has_pending_exception(isolate)
+                        || ffi::isolate_is_execution_terminating(isolate)
+                    {
+                        Error::pending()
+                    } else {
+                        Error::from(exception)
+                    }
+                })?,
             )
         }
         .ok_or_else(Error::pending)

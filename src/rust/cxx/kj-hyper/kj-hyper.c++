@@ -5,12 +5,6 @@
 #include "kj-hyper.h"
 
 #include <kj-hyper/ffi.rs.h>
-#include <openssl/digest.h>
-#include <openssl/ec.h>
-#include <openssl/ec_key.h>
-#include <openssl/ecdsa.h>
-#include <openssl/err.h>
-#include <openssl/nid.h>
 
 #include <kj/debug.h>
 
@@ -172,8 +166,9 @@ struct Refusal {
   kj::StringPtr message;
 };
 
-kj::Maybe<Refusal> websocketRefusal(kj::HttpMethod method, const kj::HttpHeaders& headers) {
-  if (method != kj::HttpMethod::GET) {
+// Takes the method's id: kj can't make a kj::HttpMethod from OTHER without the method's name.
+kj::Maybe<Refusal> websocketRefusal(kj::HttpMethod::Known method, const kj::HttpHeaders& headers) {
+  if (method != kj::HttpMethod::Known::GET) {
     return Refusal{400, "Bad Request", "WebSocket must be initiated with a GET request."};
   }
   if (headers.get(kj::HttpHeaderId::SEC_WEBSOCKET_VERSION).orDefault(nullptr) != "13") {
@@ -282,16 +277,54 @@ class ConnectResponseImpl final: public kj::HttpService::ConnectResponse {
 
 }  // namespace
 
+namespace {
+
+// Matches body.rs's is_title_case() so the sizing pass reserves name bytes only for headers whose
+// spelling Head::append() will actually copy into its shared buffer.
+bool isTitleCase(kj::StringPtr name) {
+  bool afterDash = true;
+  for (char c: name) {
+    bool ok = afterDash ? !(c >= 'a' && c <= 'z') : !(c >= 'A' && c <= 'Z');
+    if (!ok) return false;
+    afterDash = (c == '-');
+  }
+  return true;
+}
+
+}  // namespace
+
 void for_each_header(const kj::HttpHeaders& headers, Head& head) {
+  // Sized first, so that the head copies values and non-title-case spellings into one buffer.
+  size_t count = 0;
+  size_t size = 0;
+  headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+    ++count;
+    size += value.size() + (isTitleCase(name) ? 0 : name.size());
+  });
+  head.reserve(count, size);
   headers.forEach(
       [&](kj::StringPtr name, kj::StringPtr value) { head.append(bytes(name), bytes(value)); });
 }
 
-kj::Own<kj::HttpHeaders> headers_from_block(const kj::HttpHeaderTable& table,
-    ::rust::Slice<const uint8_t> arena,
-    ::rust::Slice<const uint32_t> lens) {
+kj::Own<kj::HttpHeaders> empty_headers(const kj::HttpHeaderTable& table) {
+  return kj::heap<kj::HttpHeaders>(table);
+}
+
+kj::Own<HeaderArena> new_header_arena(const kj::HttpHeaderTable& table, size_t size) {
+  auto storage = kj::heapArray<char>(size);
+  storage.asPtr().fill(0);
+  return kj::heap<HeaderArena>(HeaderArena{table, kj::mv(storage)});
+}
+
+::rust::Slice<uint8_t> arena_bytes(HeaderArena& arena) {
+  return ::rust::Slice<uint8_t>(
+      reinterpret_cast<uint8_t*>(arena.storage.begin()), arena.storage.size());
+}
+
+kj::Own<kj::HttpHeaders> finish_header_arena(
+    kj::Own<HeaderArena> arena, ::rust::Slice<const uint32_t> lens) {
   KJ_REQUIRE(lens.size() % 2 == 0, "malformed header block");
-  auto owned = kj::heapArray<char>(reinterpret_cast<const char*>(arena.data()), arena.size());
+  kj::Array<char> owned = kj::mv(arena->storage);
   kj::ArrayPtr<const char> rest = owned;
   auto next = [&](uint32_t len) {
     KJ_REQUIRE(len < rest.size() && rest[len] == '\0', "malformed header block");
@@ -299,13 +332,15 @@ kj::Own<kj::HttpHeaders> headers_from_block(const kj::HttpHeaderTable& table,
     rest = rest.slice(len + 1);
     return text;
   };
-  auto headers = kj::heap<kj::HttpHeaders>(table);
+  auto headers = kj::heap<kj::HttpHeaders>(arena->table);
   for (size_t i = 0; i < lens.size(); i += 2) {
     auto name = next(lens[i]);
     auto value = next(lens[i + 1]);
     headers->addPtrPtr(name, value);
   }
-  headers->takeOwnership(kj::mv(owned));
+  if (owned.size() > 0) {
+    headers->takeOwnership(kj::mv(owned));
+  }
   return headers;
 }
 
@@ -325,7 +360,7 @@ kj::Own<kj::HttpService::Response> new_server_response(::rust::Box<ServerRespons
   kj::Maybe<WebSocketRequest> webSocketRequest;
   if (headers.isWebSocket()) {
     webSocketRequest = WebSocketRequest{
-      .refusal = websocketRefusal(kj::HttpMethod(method), headers),
+      .refusal = websocketRefusal(method, headers),
       .offers =
           headers.get(kj::HttpHeaderId::SEC_WEBSOCKET_EXTENSIONS).map([](kj::StringPtr offers) {
       return kj::str(offers);
@@ -358,8 +393,15 @@ kj::Promise<void> pump_websockets(kj::Own<kj::WebSocket> a, kj::Own<kj::WebSocke
 namespace {
 
 kj::Promise<void> pumpThenShutdownWrite(kj::AsyncIoStream& from, kj::AsyncIoStream& to) {
-  co_await from.pumpTo(to);
-  to.shutdownWrite();
+  auto promise = from.pumpTo(to).then([&to](uint64_t) { to.shutdownWrite(); });
+  return promise.catch_([](kj::Exception&& e) -> kj::Promise<void> {
+    // Yield one event-loop turn before propagating a failure to joinPromisesFailFast() so
+    // already-queued continuations on the opposite AsyncPipe pump (such as
+    // BlockedPumpTo::write releasing its canceler after a completed write) get a single turn to
+    // settle before teardown. This is a single-turn allowance, not a guarantee for deeper
+    // continuation chains.
+    return kj::evalLater([e = kj::mv(e)]() mutable -> kj::Promise<void> { return kj::mv(e); });
+  });
 }
 
 }  // namespace
@@ -433,52 +475,6 @@ WsCompression websocket_agreement(
     KJ_UNREACHABLE;
   }
   return toRust(kj::none);
-}
-
-bool ecdsa_verify(Ecdsa algorithm,
-    ::rust::Slice<const uint8_t> publicKey,
-    ::rust::Slice<const uint8_t> message,
-    ::rust::Slice<const uint8_t> signature) {
-  int curve = NID_undef;
-  const EVP_MD* digest = nullptr;
-  switch (algorithm) {
-    case Ecdsa::P256_SHA512:
-      curve = NID_X9_62_prime256v1;
-      digest = EVP_sha512();
-      break;
-    case Ecdsa::P384_SHA512:
-      curve = NID_secp384r1;
-      digest = EVP_sha512();
-      break;
-    case Ecdsa::P521_SHA256:
-      curve = NID_secp521r1;
-      digest = EVP_sha256();
-      break;
-    case Ecdsa::P521_SHA384:
-      curve = NID_secp521r1;
-      digest = EVP_sha384();
-      break;
-    case Ecdsa::P521_SHA512:
-      curve = NID_secp521r1;
-      digest = EVP_sha512();
-      break;
-  }
-  KJ_DEFER(ERR_clear_error());
-  bssl::UniquePtr<EC_KEY> key(EC_KEY_new_by_curve_name(curve));
-  if (key == nullptr) return false;
-  const EC_GROUP* group = EC_KEY_get0_group(key.get());
-  bssl::UniquePtr<EC_POINT> point(EC_POINT_new(group));
-  if (point == nullptr ||
-      !EC_POINT_oct2point(group, point.get(), publicKey.data(), publicKey.size(), nullptr) ||
-      !EC_KEY_set_public_key(key.get(), point.get())) {
-    return false;
-  }
-  uint8_t hash[EVP_MAX_MD_SIZE]{};
-  unsigned int hashSize = 0;
-  if (!EVP_Digest(message.data(), message.size(), hash, &hashSize, digest, nullptr)) {
-    return false;
-  }
-  return ECDSA_verify(0, hash, hashSize, signature.data(), signature.size(), key.get()) == 1;
 }
 
 }  // namespace workerd::rust::kj_hyper

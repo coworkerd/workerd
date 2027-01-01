@@ -32,10 +32,10 @@ changes, and Wasm memories keep V8's page allocator.
  4 files changed, 231 insertions(+), 7 deletions(-)
 
 diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
-index a945ffa..4a2ebf7 100644
+index 6f882bf..03213c1 100644
 --- a/include/v8-array-buffer.h
 +++ b/include/v8-array-buffer.h
-@@ -302,6 +302,15 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
+@@ -329,6 +329,15 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
       * When the sandbox used by Allocator it is expected that this returns
       * sandbox's page allocator.
       * Otherwise, it should return system page allocator.
@@ -52,7 +52,7 @@ index a945ffa..4a2ebf7 100644
      virtual PageAllocator* GetPageAllocator() { return nullptr; }
  
 diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
-index b732df8..e898bb0 100644
+index 4090d37..2f1f5e2 100644
 --- a/src/objects/backing-store.cc
 +++ b/src/objects/backing-store.cc
 @@ -172,6 +172,15 @@ BackingStore::~BackingStore() {
@@ -71,7 +71,7 @@ index b732df8..e898bb0 100644
  #ifdef V8_ENABLE_SANDBOX
      if (!region.is_empty() && !page_allocator_.expired()) {
        auto page_allocator = page_allocator_.lock();
-@@ -363,6 +372,21 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -365,6 +374,21 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
  #else
    PageAllocator* page_allocator = GetPlatformPageAllocator();
  #endif
@@ -93,7 +93,7 @@ index b732df8..e898bb0 100644
    auto allocate_pages = [&] {
      allocation_base = AllocatePages(page_allocator, reservation_size, page_size,
                                      PageAllocator::kNoAccess);
-@@ -376,6 +400,16 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -378,6 +402,16 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
      TRACE_BS("BSw:try   failed to allocate pages\n");
      return {};
    }
@@ -110,7 +110,7 @@ index b732df8..e898bb0 100644
  
    uint8_t* buffer_start = reinterpret_cast<uint8_t*>(allocation_base);
  
-@@ -414,6 +448,11 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -416,6 +450,11 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
      result->set_page_allocator(page_allocator_shared_ptr);
    }
  #endif
@@ -122,32 +122,36 @@ index b732df8..e898bb0 100644
  
    TRACE_BS(
        "BSw:alloc bs=%p mem=%p (length=%zu, capacity=%zu, reservation=%zu)\n",
-@@ -622,6 +661,10 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+@@ -628,7 +667,13 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
    // an in-sandbox corruption from bypassing bounds checks.
    SBXCHECK_LE(new_byte_length, max_byte_length_);
  
+-  std::shared_ptr<PageAllocator> page_allocator = get_page_allocator();
 +  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  // Keep the group's allocator alive while changing permissions on its pages.
++  auto owner = embedder_page_allocator == nullptr ? get_page_allocator()
++                                                 : std::shared_ptr<PageAllocator>{};
 +  PageAllocator* page_allocator = embedder_page_allocator != nullptr
 +                                      ? embedder_page_allocator
-+                                      : GetPlatformPageAllocator();
++                                      : owner.get();
+ 
    if (new_byte_length < byte_length_) {
      // Zero the memory so that in case the buffer is grown later, we have
-     // zeroed the contents already. This is especially needed for the portion of
-@@ -643,7 +686,7 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+@@ -651,7 +696,7 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
      if (new_committed_pages < old_committed_pages) {
        size_t old_committed_length = old_committed_pages * page_size;
        if (!i::SetPermissions(
--              GetPlatformPageAllocator(),
+-              page_allocator.get(),
 +              page_allocator,
                reinterpret_cast<uint8_t*>(buffer_start_) + new_committed_length,
                old_committed_length - new_committed_length,
                PageAllocator::kNoAccess)) {
-@@ -663,9 +706,18 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+@@ -671,9 +716,18 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
      return kSuccess;
    }
  
 -  // Try to adjust the permissions on the memory.
--  if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
+-  if (!i::SetPermissions(page_allocator.get(), buffer_start_,
 -                         new_committed_length, PageAllocator::kReadWrite)) {
 +  // Try to adjust the permissions on the memory. The embedder's page
 +  // allocator may refuse the commit while garbage holds what it allows:
@@ -164,14 +168,25 @@ index b732df8..e898bb0 100644
      return kFailure;
    }
  
-@@ -698,6 +750,14 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+@@ -700,7 +754,13 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+   // an in-sandbox corruption from bypassing bounds checks.
+   SBXCHECK_LE(new_byte_length, max_byte_length_);
+ 
+-  std::shared_ptr<PageAllocator> page_allocator = get_page_allocator();
++  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  // Keep the group's allocator alive while changing permissions on its pages.
++  auto owner = embedder_page_allocator == nullptr ? get_page_allocator()
++                                                 : std::shared_ptr<PageAllocator>{};
++  PageAllocator* page_allocator = embedder_page_allocator != nullptr
++                                      ? embedder_page_allocator
++                                      : owner.get();
+ 
+   // See comment in GrowWasmMemoryInPlace.
+   // GrowableSharedArrayBuffer.prototype.grow can be called from several
+@@ -709,6 +769,10 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
    // implementation below doesn't throw in that case - instead, it retries and
    // succeeds. If the larger grow finishes first though, the smaller grow must
    // throw.
-+  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
-+  PageAllocator* page_allocator = embedder_page_allocator != nullptr
-+                                      ? embedder_page_allocator
-+                                      : GetPlatformPageAllocator();
 +  auto commit = [&] {
 +    return i::SetPermissions(page_allocator, buffer_start_,
 +                             new_committed_length, PageAllocator::kReadWrite);
@@ -179,12 +194,12 @@ index b732df8..e898bb0 100644
    size_t old_byte_length = byte_length_.load(std::memory_order_seq_cst);
    while (true) {
      if (new_byte_length < old_byte_length) {
-@@ -712,9 +772,12 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+@@ -723,9 +787,12 @@ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
        return kSuccess;
      }
  
 -    // Try to adjust the permissions on the memory.
--    if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
+-    if (!i::SetPermissions(page_allocator.get(), buffer_start_,
 -                           new_committed_length, PageAllocator::kReadWrite)) {
 +    // Try to adjust the permissions on the memory (see ResizeInPlace()).
 +    if (!commit() &&
@@ -195,7 +210,7 @@ index b732df8..e898bb0 100644
        return kFailure;
      }
  
-@@ -771,6 +834,17 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
+@@ -782,6 +849,17 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
    return array_buffer_allocator;
  }
  
@@ -214,10 +229,10 @@ index b732df8..e898bb0 100644
    CHECK(is_wasm_memory() && is_shared());
    auto shared_wasm_memory_data = type_specific_data_.shared_wasm_memory_data;
 diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
-index 28655a1..dea553c 100644
+index 8365c00..37e3740 100644
 --- a/src/objects/backing-store.h
 +++ b/src/objects/backing-store.h
-@@ -259,6 +259,10 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+@@ -258,6 +258,10 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
  
    // Accessors for type-specific data.
    v8::ArrayBuffer::Allocator* get_v8_api_array_buffer_allocator();
@@ -229,12 +244,12 @@ index 28655a1..dea553c 100644
  
    bool has_flag(Flag flag) const {
 diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
-index 3cc0da1..6e22bc1 100644
+index 54e6f26..fb8055a 100644
 --- a/test/unittests/api/v8-array-buffer-unittest.cc
 +++ b/test/unittests/api/v8-array-buffer-unittest.cc
-@@ -9,7 +9,12 @@
- #include <limits>
+@@ -10,7 +10,12 @@
  #include <memory>
+ #include <optional>
  #include <span>
 +#include <string>
  
@@ -245,7 +260,7 @@ index 3cc0da1..6e22bc1 100644
  #include "src/objects/backing-store.h"
  #include "src/utils/allocation.h"
  #include "test/unittests/test-utils.h"
-@@ -74,5 +79,137 @@ TEST_F(ArrayBufferTest, TryAllocateAndPartiallyCommitMemoryNullIsolate) {
+@@ -253,5 +258,137 @@ TEST_F(ArrayBufferTest, TryAllocateAndPartiallyCommitMemoryNullIsolate) {
    EXPECT_EQ(backing_store, nullptr);
  }
  

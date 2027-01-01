@@ -162,7 +162,7 @@ void expectTerminated(kj::StringPtr call, Request request, int32_t threshold = 1
       js.setAllowEval(false);
       auto view = check(run(progressView)).As<v8::Int32Array>();
       auto* progress = reinterpret_cast<int32_t*>(
-          static_cast<kj::byte*>(view->Buffer()->Data()) + view->ByteOffset());
+          static_cast<kj::byte*>(view->GetBuffer()->Data()) + view->ByteOffset());
 
       struct Collections {
         v8::Isolate* isolate;

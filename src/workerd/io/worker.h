@@ -64,7 +64,6 @@ struct CryptoAlgorithm;
 struct QueueExportedHandler;
 class WebSocket;
 class WebSocketRequestResponsePair;
-class CacheContext;
 class ExecutionContext;
 namespace pyodide {
 struct ArtifactBundler_State;
@@ -95,6 +94,9 @@ class StoredExternalHandler;
 // can run after the actor is destroyed.
 struct NonHibernatableWebSocketCount: public kj::Refcounted {
   uint32_t count = 0;
+  // Replaces the limit in tests (see DurableObjectState::setMaxNonHibernatableWebSocketsForTest()),
+  // so they don't have to open tens of thousands of WebSockets to reach it.
+  kj::Maybe<uint32_t> limitForTest;
 };
 
 // Type signature of an entrypoint implementation class (Durable Object or stateless service).
@@ -803,12 +805,8 @@ class Worker::Api {
     return false;
   }
 
-  // Hook for the embedding application to provide a CacheContext for the ctx.cache property.
-  // The default implementation returns kj::none (undefined).
-  virtual jsg::Optional<jsg::Ref<api::CacheContext>> getCtxCacheProperty(jsg::Lock& js) const;
-
-  // A typed Rust JSG implementation of the same property. The legacy hook is used when this
-  // returns none; both return none in standalone workerd.
+  // Hook for the embedding application to provide its Rust implementation of the ctx.cache
+  // property. The default implementation returns none (undefined), as in standalone workerd.
   virtual jsg::Optional<api::RustCacheContext> getCtxCacheRustProperty(jsg::Lock& js) const;
   // Whether `value` is the wrapper of the resource getCtxCacheRustProperty() returns, or none if
   // the check left an exception pending.
@@ -1105,6 +1103,14 @@ class Worker::Actor final: public kj::Refcounted {
 
     virtual void setEventTimeout(kj::Maybe<uint32_t> timeoutMs) = 0;
     virtual kj::Maybe<uint32_t> getEventTimeout() = 0;
+
+    // Permanently stops reading inbound events from all hibernatable WebSockets without dropping
+    // them from the manager, so an actor preparing to run its final onHibernate handler can still
+    // access them via getWebSockets() and send/close them while no new inbound events can arrive.
+    //
+    // This is a one-way terminal stop: once called, the manager must be discarded after retirement
+    // and must not be transferred to or attached to a successor actor.
+    virtual void stopInboundEvents() = 0;
   };
 
   class FacetManager {
@@ -1135,8 +1141,12 @@ class Worker::Actor final: public kj::Refcounted {
     virtual kj::Rc<IoChannelFactory::ActorChannel> getFacet(
         kj::StringPtr name, kj::Function<kj::Promise<StartInfo>()> getStartInfo) = 0;
     virtual void abortFacet(kj::StringPtr name, kj::Exception reason) = 0;
-    virtual void deleteFacet(kj::StringPtr name) = 0;
-    virtual void cloneFacet(kj::StringPtr src, kj::StringPtr dst) = 0;
+
+    // These take effect at once. The returned promise resolves when the change is durable, and
+    // rejects if it can't be made so. The caller holds the actor's output gate until then, as for a
+    // write to storage. Dropping the promise doesn't undo the change.
+    virtual kj::Promise<void> deleteFacet(kj::StringPtr name) = 0;
+    virtual kj::Promise<void> cloneFacet(kj::StringPtr src, kj::StringPtr dst) = 0;
   };
 
   class WaitUntilTaskHandle {
@@ -1199,10 +1209,34 @@ class Worker::Actor final: public kj::Refcounted {
   // support publicly).
   void ensureConstructed(IoContext&, IoContext_IncomingRequest& request);
 
-  // Whether the actor's class instance has an onHibernate handler that can still run. Always false
-  // without the experimental compatibility flag, and once the actor has lost its IoContext, e.g. to
-  // an abort. Reads state that requests modify, so only call it while the actor is idle.
+  // Whether the actor's class instance has an onHibernate handler that can still run. False when
+  // the instance defines no handler, once runOnHibernate() has started, or once the actor has lost
+  // its IoContext, e.g. to an abort. Check between event-loop turns, outside any running handler.
   bool hasOnHibernateHandler();
+
+  // Stops all active work in the actor without destroying its IoContext or storage, leaving it
+  // ready to run its final onHibernate handler. Returns true if the actor is ready to run the
+  // handler, or false if it cannot (for example, because it has no handler, runOnHibernate() has
+  // already started, it had already aborted, or canceling existing work broke either gate or left
+  // the input gate locked).
+  //
+  // In-flight events are canceled with `error`, marked as MAY_HAVE_RUN_USER_CODE so callers do not
+  // retry them as undelivered. Background work is canceled. Subsequent non-onHibernate events are
+  // refused as DISCONNECTED and NOT_DELIVERED.
+  //
+  // Ordinary WebSockets held by the actor disconnect. Hibernatable WebSockets stop receiving
+  // events but remain usable for sends and closes. Coupled pass-through WebSockets keep relaying
+  // traffic until terminal abort().
+  //
+  // Canceling in-flight events stops their native I/O, not JavaScript promises already held on the
+  // actor instance. When `handle_cross_request_promise_resolution` is enabled, cross-context
+  // settlements of pre-retirement promises from other IoContexts are dropped, while onHibernate
+  // itself can still await or settle pre-retirement promises within the same IoContext (any
+  // reactions still attached to those promises will run if onHibernate settles them).
+  //
+  // Must not be called synchronously from within a running event of this actor (just like
+  // abort()). When this returns false, the caller should proceed directly to terminal teardown.
+  bool prepareForOnHibernate(const kj::Exception& error);
 
   // Runs the actor's onHibernate handler in `incomingRequest`, and returns its outcome.
   // OnHibernateCustomEvent calls this: deliver the hook before a planned shutdown(), and only if
@@ -1219,8 +1253,9 @@ class Worker::Actor final: public kj::Refcounted {
   kj::Promise<EventOutcome> runOnHibernate(
       kj::Own<IoContext_IncomingRequest> incomingRequest, HibernationReason reason);
 
-  // Waits for the storage writes that the onHibernate handler made to be flushed. Rejects if the
-  // actor is broken: its IoContext was aborted, its output gate is broken, or the flush failed.
+  // Waits for the storage writes that the onHibernate handler made to be flushed, then best-effort
+  // drains any queued outgoing WebSocket frames (bounded by a short timeout). Rejects if the actor
+  // is broken: its IoContext was aborted, its output gate is broken, or the storage flush failed.
   kj::Promise<void> flushAfterOnHibernate();
 
   // Forces cancellation of all "background work" this actor is executing, i.e. work that is not
@@ -1237,11 +1272,20 @@ class Worker::Actor final: public kj::Refcounted {
   void shutdownActorCache(kj::Maybe<const kj::Exception&> error);
 
   // Immediately, synchronously abort all work going on in the actor. All requests throw the
-  // given exception. All background work stops. Any async task that holds a strong reference on
-  // the Actor is canceled, so that there should be no more references floating around.
-  void abort(const kj::Exception& error);
+  // given exception, marked as delivered to the actor. All background work stops. Any async task
+  // that holds a strong reference on the Actor is canceled, so that there should be no more
+  // references floating around.
+  //
+  // `reasonCode` says why the actor stopped. It is passed to ActorObserver::shutdown(), so that
+  // the embedder's metrics can record it.
+  //
+  // If the actor's IoContext already aborted, abort() resolves onShutdown() and cancels any
+  // deferred proxies preserved by prepareForOnHibernate() with the original abort reason. Active
+  // events keep their own failures as they unwind. To report shutdown to the ActorObserver in
+  // this case, the embedder can call shutdown() too.
+  void abort(const kj::Exception& error, uint16_t reasonCode = 0);
 
-  // Get a promise that resolves when `shutdown()` has been called.
+  // Get a promise that resolves when `shutdown()` or `abort()` has been called.
   kj::Promise<void> onShutdown();
 
   // Get a promise that rejects when this actor becomes broken in some way. See doc comments for
@@ -1251,10 +1295,16 @@ class Worker::Actor final: public kj::Refcounted {
   // This method can only be called once.
   kj::Promise<void> onBroken();
 
-  // Get a canceler which will be canceled when `abort()` is called. All incoming requests to
-  // the actor and all background work should be wrapped in this canceler. (worker-entrypoint.c++
-  // takes care of this.)
+  // Get a canceler which will be canceled when `abort()` or `prepareForOnHibernate()` is called.
+  // All incoming requests to the actor and all background work should be wrapped in this canceler.
+  // (worker-entrypoint.c++ takes care of this.)
   kj::Canceler& getAbortCanceler();
+
+  // Get a canceler covering the whole HTTP request, including the deferred-proxy phase (such as
+  // hibernatable or coupled pass-through WebSocket pipes) that runs after the handler has released
+  // the actor's IoContext. Canceled by `abort()`, but preserved by `prepareForOnHibernate()` so
+  // hibernatable WebSockets stay connected while the onHibernate handler runs and flushes.
+  kj::Canceler& getDeferredProxyCanceler();
 
   const Id& getId();
   Id cloneId();
@@ -1282,6 +1332,21 @@ class Worker::Actor final: public kj::Refcounted {
   InputGate& getInputGate();
   OutputGate& getOutputGate();
   void setOutputGateTimeout(kj::Duration timeout);
+
+  // Throws if the actor aborted: abort() stopped it, or its IoContext aborted, as through
+  // ctx.abort(), a resource limit or a failed constructor. A request that got the actor before the
+  // abort then can't start or join it. The exception has the abort's description, is DISCONNECTED,
+  // and is marked as not delivered to the actor, so the caller can retry the request against a new
+  // instance.
+  void requireNotAborted();
+
+  // Throws the same DISCONNECTED / NOT_DELIVERED refusal if prepareForOnHibernate() has closed
+  // admission on this actor. WorkerEntrypoint checks this for all events except
+  // OnHibernateCustomEvent.
+  void requireNotRetiring();
+
+  // Returns the exception passed to prepareForOnHibernate(), if the actor is retiring.
+  kj::Maybe<kj::Exception> getRetireReason();
 
   // Get the IoContext which should be used for all activity in this Actor. Returns null if
   // setIoContext() hasn't been called yet.

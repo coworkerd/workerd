@@ -105,8 +105,8 @@ struct Config {
   #
   # A wrangler config joined this way defines the disk service `do-storage`, which holds its
   # Durable Objects and those of the cluster's deployments, even if it has none of its own (see
-  # `ClusterConfig`), in `do/` of its state directory: `.wrangler/state/workerd` next to it, or
-  # the one that `--data-dir` names.
+  # `ClusterConfig`), in `do/` of its state directory: `.cloudflare/state/workerd/v1` in its
+  # project, or the one that `--data-dir` names.
 
   tracing @8 :TracingOptions;
   # Where the spans of Worker invocations are exported.
@@ -129,6 +129,22 @@ struct Config {
   # while `GET /ready` on its cluster port answers 503. `ClusterConfig.stopTimeoutMs` runs from the
   # end of the delay, so the supervisor's grace period (Kubernetes' `terminationGracePeriodSeconds`)
   # must cover the delay plus the stop timeout.
+
+  internetProxy @10 :InternetProxy;
+  # Forward proxy for fetch() on the implicit "internet" service. If omitted, serve and
+  # compiled binaries read HTTP_PROXY, HTTPS_PROXY and NO_PROXY. Set to () to ignore them.
+  # An explicit "internet" service always takes precedence. Raw sockets are unaffected.
+}
+
+struct InternetProxy {
+  # Both proxies take an http://host[:port] URL without credentials. The proxy resolves
+  # destination names and must enforce the destination IP policy for those names.
+  http @0 :Text;   # HTTP_PROXY. Send the full HTTP URL.
+  https @1 :Text;  # HTTPS_PROXY. Use CONNECT and negotiate TLS with the origin.
+  noProxy @2 :Text;
+  # NO_PROXY. Comma-separated domains or IP addresses with optional ports, CIDR ranges
+  # or * for all. A domain includes subdomains. Use *.example.com for subdomains only.
+  # Direct connections keep the public address filter.
 }
 
 struct ClusterConfig {
@@ -136,10 +152,10 @@ struct ClusterConfig {
   # Each Durable Object runs on one instance at a time, its leader; any instance routes requests
   # for it there.
   #
-  # The cluster's shared state lives in a bucket, S3-compatible or Google Cloud Storage (`bucket`):
-  # each instance renews a lease record naming its address, and each Durable Object's leader is a
-  # record claimed by a conditional write. Taking an object over from a leader whose lease expired
-  # bumps its leadership epoch. Instances need no shared filesystem:
+  # The cluster's shared state lives in a bucket, S3-compatible, Google Cloud Storage or Azure Blob
+  # Storage (`bucket`): each instance renews a lease record naming its address, and each Durable
+  # Object's leader is a record claimed by a conditional write. Taking an object over from a
+  # leader whose lease expired bumps its leadership epoch. Instances need no shared filesystem:
   # `durableObjectStorage.localDisk` is each instance's own disk. Durable Objects stored in memory
   # stay local to each instance. The bucket's copy of an object replaces the instance's, so a
   # `localDisk` already holding Durable Objects from before cluster mode is refused at startup; they
@@ -185,7 +201,7 @@ struct ClusterConfig {
   #
   # A tail whose service is missing or cannot handle requests is not started; the request it would
   # tail proceeds. A broken deployment service's Durable Object namespace fails requests before
-  # the instance claims an object in the bucket and does not adopt dead peers' alarms.
+  # the instance claims an object in the bucket and is not advertised as serving alarms.
   #
   # `--external-addr` and `--directory-path` overrides apply only to services in the instance's
   # own config. An override that names only a deployment's service is unmatched and is an error in
@@ -224,10 +240,13 @@ struct ClusterConfig {
 
   bucket @0 :Text;
   # The bucket that holds the cluster's shared state: `s3://bucket/prefix` for S3 or an
-  # S3-compatible store (R2, MinIO), or `gs://bucket/prefix` for Google Cloud Storage. Give the
+  # S3-compatible store (R2, MinIO), `gs://bucket/prefix` for Google Cloud Storage, or
+  # `az://container/prefix` for a container of Azure Blob Storage. Give an S3 or Cloud Storage
   # bucket a lifecycle rule that aborts incomplete multipart uploads: a `bucket` service's upload
   # that is never completed or aborted, such as an R2 put cut off mid-stream, otherwise keeps its
-  # parts, and their storage, forever.
+  # parts, and their storage, forever. Azure drops such an upload's parts after a week, but not its
+  # record (see below): give an Azure container a lifecycle management rule that deletes blobs
+  # under `<prefix>/uploads/` some days after they were last modified.
   #
   # `serve` takes it from the environment variable `WORKERD_CLUSTER_BUCKET` instead when that is
   # set, ignoring trailing whitespace; a blank variable counts as unset. A bucket set nowhere is an
@@ -259,15 +278,68 @@ struct ClusterConfig {
   # For tests, `STORAGE_EMULATOR_HOST` (`host:port` or a URL) sends the requests to an emulator
   # instead, without a token unless `GOOGLE_APPLICATION_CREDENTIALS` or `GCE_METADATA_HOST` is
   # set.
+  #
+  # An `az://` container is reached through Blob Storage's REST API, whose writes are conditional
+  # on ETags. Requests are signed with the storage account's key when one is set; else they carry
+  # a Microsoft Entra ID token from AKS Workload Identity, which the instance requests with the
+  # pod's service account token (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+  # `AZURE_FEDERATED_TOKEN_FILE`, and `AZURE_AUTHORITY_HOST`, which defaults to
+  # `https://login.microsoftonline.com/`), rereading the token file for each request. Without
+  # either, the instance stops with an error. The managed identity of a VM, through its instance
+  # metadata service, is not a source. The identity needs the role Storage Blob Data Contributor
+  # on the container or its account.
+  #
+  # Blob Storage has no S3 multipart uploads. A `bucket` service's multipart upload keeps each part
+  # as an uncommitted block of the object's own blob, and a small record of the upload, with the
+  # object's content headers and metadata, under `<prefix>/uploads/`, beside the cluster's state,
+  # which no listing shows. Its completion commits the blocks in one request, and deletes the
+  # record; an abort deletes the record, and Azure drops the blocks at the blob's next write, or
+  # after a week. It differs from S3's as follows. Any write or delete of the key, and the
+  # completion of another upload of it, discards an upload in progress, whose completion then fails
+  # with 400 `InvalidPart`. A `PUT` of over 8 MiB is such an upload, so it fails that way too when
+  # the key is written or deleted while it streams, where S3 keeps the last write. A part uploaded
+  # again with other bytes is kept beside the first, and listed beside it, and a completion may
+  # name either. The object's etag, S3's `<MD5 of the parts' MD5s>-<parts>`, is kept in the
+  # metadata `workerdetag`. The upload's metadata, with room for that etag, must fit Azure's 8 KiB,
+  # or the upload is refused when it begins.
+  #
+  # A metadata name of a `bucket` service write (`x-meta-<name>`) must be a C# identifier, ASCII
+  # letters, digits and `_`, not starting with a digit, and not `workerdetag`; any other is
+  # refused with 400 `InvalidArgument`. R2's custom metadata is not affected, as it travels in one
+  # record, `workerd-r2`, which Azure keeps as `workerdr2`: that name, in any case, is refused too.
+  # Names that differ only in case are one name on Azure, and a write that gives one name twice is
+  # refused. Azure lists names in the order of their UTF-16 code units,
+  # R2 in that of their UTF-8 bytes, which differ only for names that hold both a character beyond
+  # U+FFFF and one from U+E000 to U+FFFF.
 
   bucketOptions @1 :List(Text);
-  # `key=value` settings for an `s3://` bucket: `aws_endpoint=https://...`, `aws_region=auto`,
-  # `aws_access_key_id=...`, `aws_secret_access_key=...`, and `aws_token=...`. In place of the
-  # last three, `aws_credentials_file=<path>` names a file of `AWS_ACCESS_KEY_ID=`,
-  # `AWS_SECRET_ACCESS_KEY=` and `AWS_SESSION_TOKEN=` lines, reread whenever it changes, so
-  # short-lived credentials rotate without a restart. Replace it by rename, not in place. Each
-  # setting not given falls back to an environment variable: `AWS_ENDPOINT_URL`, `AWS_REGION`,
-  # `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CREDENTIALS_FILE`.
+  # `key=value` settings for an `s3://` bucket: `aws_endpoint=https://...`,
+  # `aws_virtual_hosted_style_request=true` or `false` (or, in any case, `1`, `yes`, `y`, `on`, `0`,
+  # `no`, `n`, `off`), `aws_region=auto`, `aws_access_key_id=...`, `aws_secret_access_key=...`, and
+  # `aws_token=...`. In place of the last three, `aws_credentials_file=<path>` names a file of
+  # `AWS_ACCESS_KEY_ID=`, `AWS_SECRET_ACCESS_KEY=` and `AWS_SESSION_TOKEN=` lines, reread whenever
+  # it changes, so short-lived credentials rotate without a restart. Replace it by rename, not in
+  # place. Each omitted setting falls back as follows: `aws_endpoint` to `AWS_ENDPOINT_URL_S3`, then
+  # `AWS_ENDPOINT_URL`, then `https://s3.<region>.amazonaws.com`; `aws_virtual_hosted_style_request`
+  # to `AWS_VIRTUAL_HOSTED_STYLE_REQUEST`; and the other settings to `AWS_REGION`,
+  # `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_CREDENTIALS_FILE`,
+  # respectively. A setting given empty is unset, and so is an empty variable. Any other setting is
+  # an error that stops the instance.
+  #
+  # Requests name the bucket path-style, `<endpoint>/<bucket>/<key>`, or virtual-hosted-style,
+  # `<scheme>://<bucket>.<host>[:<port>][/<endpoint path>]/<key>`. With
+  # `aws_virtual_hosted_style_request=true`, they are virtual-hosted-style. An endpoint whose host
+  # starts with `<bucket>.` is used as given; otherwise, `<bucket>.` is prepended to its host. The
+  # host must be a name rather than an IP address, and the bucket name may contain only lowercase
+  # letters, digits, hyphens and dots. With `false`, requests are always path-style. When the
+  # setting is unset, requests are virtual-hosted-style only to the default AWS endpoint and only
+  # for a bucket whose name is 3 to 63 lowercase letters, digits and hyphens, starting and ending
+  # with a letter or digit. Other bucket names use path-style requests, as does every configured
+  # endpoint. Some S3-compatible stores, such as Volcengine TOS, take only virtual-hosted-style
+  # requests. At startup and during `workerd deploy`, workerd lists the probe object it writes to
+  # the bucket and fails if the listing does not show it, as when such a store gets path-style
+  # requests.
+  #
   # Without keys or a credentials file, an instance gets temporary keys from the container
   # credentials endpoint that the environment names, as the AWS SDKs do: EKS Pod Identity's
   # (`AWS_CONTAINER_CREDENTIALS_FULL_URI` with `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`) or an
@@ -278,7 +350,23 @@ struct ClusterConfig {
   # `workerd deploy --endpoint` or `--region` is for the command. The `AWS_*` environment
   # variables do not apply to it.
   #
-  # For either scheme, an entry without `=` is ignored.
+  # An `az://` container takes `azure_storage_account=...`, the storage account;
+  # `azure_endpoint=https://...`, by default `https://<account>.blob.core.windows.net`; and
+  # `azure_storage_key=...`, the account's base64 key. Each setting not given falls back to the
+  # environment variable the az CLI reads: `AZURE_STORAGE_ACCOUNT`,
+  # `AZURE_STORAGE_SERVICE_ENDPOINT`, `AZURE_STORAGE_KEY`. As for S3, a setting given empty is
+  # unset. Any other setting is an error that stops the instance. The endpoint may have a path,
+  # which comes before the container's, as for Azurite, which takes its account in the path:
+  # `http://127.0.0.1:10000/devstoreaccount1`. Azurite must be 3.37.0 or later: requests ask for API
+  # version 2025-11-05, and a listing that resumes after a key asks for `startFrom`, which older
+  # versions ignore, listing from the start again. The endpoint must be http or https, without a
+  # query or fragment, and a token goes over plain HTTP only to a loopback address. `workerd deploy`
+  # takes neither `--endpoint` nor `--region` for it.
+  #
+  # An `s3://` endpoint may have a path too, which comes before the bucket's and is signed with
+  # it.
+  #
+  # For any scheme, an entry without `=` is ignored.
 
   address @2 :Text;
   # Where this instance listens for other instances: `host:port`, a port of 0 for an ephemeral
@@ -361,9 +449,9 @@ struct ClusterConfig {
   # through a stub to the stopping instance may fail once, as retryable; the stub's next call finds
   # the object. WebSockets an object here accepted close as it is handed off. An alarm that comes
   # due on a stopping instance runs where its object goes: when a request claims the object there,
-  # or else once a peer adopts the alarms of the instance that left, within five seconds of its
-  # leaving, so up to one stop and five seconds late; for an instance that stays a member with
-  # objects still running, once its lease expires, up to 20 seconds later still.
+  # or else when the cluster alarm index wakes a serving peer once the alarm is due; for an
+  # instance that stays a member with objects still running, once its lease expires, up to 20
+  # seconds later still.
   #
   # `GET /ready` on the cluster port answers 200 while the instance serves, holds its lease and is
   # not stopping, and 503 otherwise: a readiness probe for a rolling restart.
@@ -383,8 +471,8 @@ struct ClusterConfig {
   unsafeTimeDivisor @7 :UInt32 = 1;
   # For tests: divides by this the times that a takeover and a stop wait out, which tests would
   # otherwise spend most of their time on. These are the 20-second lease, with the rounds that
-  # renew it and the bounds on them, the five seconds between rounds that adopt dead instances'
-  # alarms, and the five seconds a stopping instance accepts requests for at least.
+  # renew it and the bounds on them, the five-second alarm index poll interval and two-second
+  # wake retry base, and the five seconds a stopping instance accepts requests for at least.
   # `stopTimeoutMs` is not divided. A divisor of 0, or one that rounds a time down to 0 (above
   # 1000), fails the config. Bucket requests that stall past the shortened bounds fence the
   # instance, so leave this at 1 outside tests.
@@ -985,6 +1073,10 @@ struct Worker {
         # from it, they'll end up sharing the same loaded Worker.
         #
         # (If omitted, the binding will not share a cache with any other binding.)
+
+        limits @29 :Limits;
+        # Optional resource limits for Workers loaded through this binding. Bindings sharing an
+        # `id` must specify matching limits.
       }
 
       workerdDebugPort @28 :Void;
@@ -1254,11 +1346,8 @@ struct Worker {
     # inherited by other workers, who will specify `durableObjectStorage`).
 
     inMemory @10 :Void;
-    # The `state.storage` API stores in-memory only. All stored data will persist for the
-    # lifetime of the process, but will be lost upon process exit.
-    #
-    # Individual objects will still shut down when idle as normal -- only data stored with the
-    # `state.storage` interface is persistent for the lifetime of the process.
+    # The `state.storage` API stores data in memory only. Recycling the Worker's isolate after
+    # a memory limit error can discard that data. All data is lost when the process exits.
     #
     # This mode is intended for local testing purposes.
 
@@ -1344,6 +1433,17 @@ struct Worker {
 
   workflowsEngine @20 :WorkflowsEngine;
   # the externally-supplied service responsible for running Workflows defined in this worker
+
+  limits @21 :Limits;
+  # Resource limits for this Worker's isolate.
+
+  struct Limits {
+    memoryMb @0 :UInt32 = 0;
+    # Per-isolate limit in MiB (at most 3584). At 0 (the default), V8 uses its own limits
+    # and can terminate the entire process if it runs out of memory. V8 can temporarily exceed
+    # a positive limit. If GC cannot reclaim enough heap and external memory (ArrayBuffers,
+    # Wasm), workerd restarts the isolate or unloads the dynamic Worker.
+  }
 }
 
 struct ExternalServer {
@@ -1656,7 +1756,9 @@ struct Extension {
 
 # ========================================================================================
 # Fallback Service Request
-#  Used only to define the JSON structure of a request to the fallback service.
+#  Used only to define the JSON structure of a request to the fallback service. The client in
+#  fallback-client/ writes this JSON itself (`encode_v2` in protocol.rs), and its tests fail if
+#  this struct gains a field it does not write.
 
 struct FallbackServiceRequest {
   type @0 :Text;

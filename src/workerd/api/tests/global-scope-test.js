@@ -27,12 +27,18 @@ export const cacheWithoutEmbedder = {
 
 export const timeoutClamping = {
   async test() {
-    // p2 should resolve, p1 should never resolve.
+    // Under enable_nodejs_global_timers, delays above 2 ** 31 - 1 overflow to
+    // 1 ms (matching Node.js), so 2 ** 31 - 1 is the largest delay that stays
+    // long. Without that flag, workerd clamps delays to 3153600000000 ms.
+    const nodeTimers =
+      Cloudflare.compatibilityFlags['enable_nodejs_global_timers'];
+    const longDelay = nodeTimers ? 2 ** 31 - 1 : 9223372036854775808;
 
+    // p2 should resolve, p1 should never resolve.
     const p1 = new Promise((resolve) => {
       setTimeout(() => {
         resolve('b');
-      }, 9223372036854775808); // Will be clamped to a max of 3153600000000
+      }, longDelay);
     });
 
     const p2 = new Promise((resolve) => {
@@ -100,6 +106,27 @@ export const intervalVarargs = {
   },
 };
 
+// The per-isolate bootstrap installs these as lazy data properties of the
+// global, which reading the descriptor instantiates.
+export const globalInstanceDescriptors = {
+  test() {
+    for (const name of ['crypto', 'caches', 'scheduler', 'performance']) {
+      const { value, ...attributes } = Object.getOwnPropertyDescriptor(
+        globalThis,
+        name
+      );
+      strictEqual(typeof value, 'object', name);
+      deepStrictEqual(
+        attributes,
+        { writable: true, enumerable: true, configurable: true },
+        name
+      );
+    }
+    ok(caches instanceof CacheStorage);
+    ok(crypto instanceof Crypto);
+  },
+};
+
 export const mutableGlobals = {
   async test() {
     {
@@ -137,12 +164,14 @@ export const mutableGlobals = {
   },
 };
 
-export const datagramRequiresUdpIngress = {
+export const origin = {
   test() {
-    strictEqual(
-      typeof globalThis.Datagram,
-      Cloudflare.compatibilityFlags.udp_ingress ? 'function' : 'undefined'
-    );
+    deepStrictEqual(Object.getOwnPropertyDescriptor(globalThis, 'origin'), {
+      value: 'null',
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
   },
 };
 
@@ -367,6 +396,67 @@ export const structuredClone = {
       strictEqual(de1.stack, de2.stack);
       strictEqual(de1.code, de2.code);
       notStrictEqual(de1, de2);
+    }
+  },
+};
+
+export const StructuredCloneTransferViewsAndTheirBuffer = {
+  test() {
+    // A view and its buffer, in either order, transfer the buffer once: the sender's buffer is
+    // detached, and the clone's view is on the clone's buffer.
+    for (const order of ['view first', 'buffer first']) {
+      const b = new ArrayBuffer(8);
+      const u = new Uint8Array(b, 4, 2);
+      u[0] = 7;
+      const transfer = order === 'view first' ? [u, b] : [b, u];
+      const out = globalThis.structuredClone({ u, b }, { transfer });
+      strictEqual(b.byteLength, 0, order);
+      strictEqual(u.length, 0, order);
+      strictEqual(out.u.buffer, out.b, order);
+      strictEqual(out.b.byteLength, 8, order);
+      strictEqual(out.u.byteOffset, 4, order);
+      strictEqual(out.u.length, 2, order);
+      strictEqual(out.u[0], 7, order);
+    }
+
+    // Two views of one buffer share one buffer in the clone.
+    {
+      const b = new ArrayBuffer(8);
+      const x = new Uint8Array(b, 0, 4);
+      const y = new DataView(b, 4);
+      x[0] = 1;
+      y.setUint8(0, 2);
+      const out = globalThis.structuredClone({ x, y }, { transfer: [x, y] });
+      strictEqual(b.byteLength, 0);
+      strictEqual(out.x.buffer, out.y.buffer);
+      strictEqual(out.x[0], 1);
+      strictEqual(out.y.getUint8(0), 2);
+    }
+
+    // Views of different buffers stay on different buffers.
+    {
+      const x = new Uint8Array(2);
+      const y = new Uint8Array(2);
+      const out = globalThis.structuredClone(
+        { x, y },
+        { transfer: [x, y.buffer, x.buffer, y] }
+      );
+      strictEqual(x.byteLength, 0);
+      strictEqual(y.byteLength, 0);
+      notStrictEqual(out.x.buffer, out.y.buffer);
+    }
+
+    // A SharedArrayBuffer later in the list refuses the whole list and detaches nothing.
+    {
+      const b = new ArrayBuffer(8);
+      throws(
+        () =>
+          globalThis.structuredClone(b, {
+            transfer: [b, new Uint8Array(b), new SharedArrayBuffer(8)],
+          }),
+        { name: 'DataCloneError' }
+      );
+      strictEqual(b.byteLength, 8);
     }
   },
 };

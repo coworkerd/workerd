@@ -38,10 +38,10 @@ termination as it unwinds. Where a refusal fails with a value instead:
  7 files changed, 348 insertions(+), 5 deletions(-)
 
 diff --git a/include/v8-isolate.h b/include/v8-isolate.h
-index ba909b3..802ba0d 100644
+index 8d9b2aa..6d763b8 100644
 --- a/include/v8-isolate.h
 +++ b/include/v8-isolate.h
-@@ -1376,6 +1376,27 @@ class V8_EXPORT Isolate {
+@@ -1378,6 +1378,27 @@ class V8_EXPORT Isolate {
     */
    bool IsExecutionTerminating();
  
@@ -70,10 +70,10 @@ index ba909b3..802ba0d 100644
     * Resume execution capability in the given isolate, whose execution
     * was previously forcefully terminated using TerminateExecution().
 diff --git a/src/api/api.cc b/src/api/api.cc
-index 28ff55b..7dc5502 100644
+index f454721..20abc5f 100644
 --- a/src/api/api.cc
 +++ b/src/api/api.cc
-@@ -10297,6 +10297,17 @@ bool Isolate::IsExecutionTerminating() {
+@@ -10450,6 +10450,17 @@ bool Isolate::IsExecutionTerminating() {
    return i_isolate->is_execution_terminating();
  }
  
@@ -92,10 +92,10 @@ index 28ff55b..7dc5502 100644
    i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(this);
    i_isolate->stack_guard()->ClearTerminateExecution();
 diff --git a/src/compiler/turboshaft/builtin-call-descriptors.h b/src/compiler/turboshaft/builtin-call-descriptors.h
-index 724e1b4..2451594 100644
+index 03dc6df..9e5f048 100644
 --- a/src/compiler/turboshaft/builtin-call-descriptors.h
 +++ b/src/compiler/turboshaft/builtin-call-descriptors.h
-@@ -1166,8 +1166,11 @@ struct BuiltinCallDescriptor {
+@@ -1167,8 +1167,11 @@ struct BuiltinCallDescriptor {
      static constexpr bool kNeedsFrameState = false;
      static constexpr bool kNeedsContext = false;
      static constexpr Operator::Properties kProperties = Operator::kNoProperties;
@@ -110,10 +110,10 @@ index 724e1b4..2451594 100644
  
    struct WasmStringFromCodePoint : public Descriptor<WasmStringFromCodePoint> {
 diff --git a/src/runtime/runtime-wasm.cc b/src/runtime/runtime-wasm.cc
-index 867fe75..0b8a728 100644
+index 94f27c3..950f28d 100644
 --- a/src/runtime/runtime-wasm.cc
 +++ b/src/runtime/runtime-wasm.cc
-@@ -172,10 +172,18 @@ RUNTIME_FUNCTION(Runtime_WasmMemoryGrow) {
+@@ -174,10 +174,18 @@ RUNTIME_FUNCTION(Runtime_WasmMemoryGrow) {
    DirectHandle<WasmMemoryObject> memory_object{
        trusted_instance_data->memory_object(memory_index), isolate};
    int ret = WasmMemoryObject::Grow(isolate, memory_object, delta_pages);
@@ -135,10 +135,10 @@ index 867fe75..0b8a728 100644
  }
  
 diff --git a/src/wasm/wasm-engine.cc b/src/wasm/wasm-engine.cc
-index 71500a1..671829c 100644
+index 2f8bcba..18bc8bd 100644
 --- a/src/wasm/wasm-engine.cc
 +++ b/src/wasm/wasm-engine.cc
-@@ -740,6 +740,16 @@ void WasmEngine::AsyncInstantiate(
+@@ -748,6 +748,16 @@ void WasmEngine::AsyncInstantiate(
    // They will still be set as exceptions on the isolate.
    // TODO(clemensb): Avoid TryCatch, use Execution::TryCall internally to invoke
    // start function and report thrown exception explicitly via out argument.
@@ -155,7 +155,7 @@ index 71500a1..671829c 100644
    v8::TryCatch catcher(reinterpret_cast<v8::Isolate*>(isolate));
    catcher.SetVerbose(false);
    catcher.SetCaptureMessage(false);
-@@ -752,6 +762,20 @@ void WasmEngine::AsyncInstantiate(
+@@ -760,6 +770,20 @@ void WasmEngine::AsyncInstantiate(
      return;
    }
  
@@ -177,16 +177,17 @@ index 71500a1..671829c 100644
      thrower.Reset();
      if (isolate->is_execution_terminating()) return;
 diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
-index 5309c19..649e6b2 100644
+index 40c306c..baf6dd8 100644
 --- a/test/unittests/api/v8-array-buffer-unittest.cc
 +++ b/test/unittests/api/v8-array-buffer-unittest.cc
-@@ -6,21 +6,31 @@
+@@ -6,22 +6,32 @@
  
  #include <algorithm>
  #include <cstdint>
 +#include <functional>
  #include <limits>
  #include <memory>
+ #include <optional>
  #include <span>
  #include <string>
  
@@ -212,7 +213,7 @@ index 5309c19..649e6b2 100644
  namespace v8 {
  namespace {
  
-@@ -116,6 +126,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -295,6 +305,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
    size_t committed() const { return committed_; }
    size_t reservations() const { return reservations_; }
    void set_commit_limit(size_t limit) { commit_limit_ = limit; }
@@ -223,7 +224,7 @@ index 5309c19..649e6b2 100644
  
    size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
    size_t CommitPageSize() override { return inner_->CommitPageSize(); }
-@@ -147,7 +161,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -326,7 +340,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
      if (permissions == kNoAccess) {
        committed_ -= length;
      } else {
@@ -235,7 +236,7 @@ index 5309c19..649e6b2 100644
        committed_ = length;
      }
      return inner_->SetPermissions(address, length, permissions);
-@@ -162,6 +179,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -341,6 +358,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
    size_t committed_ = 0;
    size_t reservations_ = 0;
    size_t commit_limit_ = std::numeric_limits<size_t>::max();
@@ -243,7 +244,7 @@ index 5309c19..649e6b2 100644
  };
  
  // The default allocator, with a page allocator of its own.
-@@ -388,6 +406,228 @@ TEST_F(ResizableArrayBufferPagesTest, CopiesWasmMemoryIntoEmbedderPages) {
+@@ -567,6 +585,228 @@ TEST_F(ResizableArrayBufferPagesTest, CopiesWasmMemoryIntoEmbedderPages) {
    isolate->Dispose();
    EXPECT_EQ(0u, pages.reserved());
  }
@@ -473,10 +474,10 @@ index 5309c19..649e6b2 100644
  
  }  // namespace
 diff --git a/test/unittests/execution/thread-termination-unittest.cc b/test/unittests/execution/thread-termination-unittest.cc
-index 19a3521..b052298 100644
+index 3236136..d5b40ba 100644
 --- a/test/unittests/execution/thread-termination-unittest.cc
 +++ b/test/unittests/execution/thread-termination-unittest.cc
-@@ -795,6 +795,42 @@ TEST_F(ThreadTerminationTest, RequestedTerminationComesBeforeCatchableException)
+@@ -804,6 +804,42 @@ TEST_F(ThreadTerminationTest, RequestedTerminationComesBeforeCatchableException)
    }
  }
  

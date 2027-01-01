@@ -24,7 +24,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import { default as diagnosticsChannel } from 'node-internal:diagnostics_channel';
-import { default as asyncHooks } from 'node-internal:async_hooks';
+import { SelectedAsyncLocalStorage } from 'node-internal:async_local_storage';
 
 import type {
   Channel as ChannelType,
@@ -37,7 +37,7 @@ import { validateObject } from 'node-internal:validators';
 
 type TransformCallback = (value: unknown) => unknown;
 type ChannelName = string | symbol;
-type AsyncLocalStorage = InstanceType<typeof asyncHooks.AsyncLocalStorage>;
+type AsyncLocalStorage = InstanceType<typeof SelectedAsyncLocalStorage>;
 
 const hasSubscribersGetter =
   !!Cloudflare.compatibilityFlags['diagnostics_channel_has_subscribers_getter'];
@@ -45,7 +45,7 @@ const hasSubscribersGetter =
 // Called directly, so that a subclass overriding them changes nothing.
 // eslint-disable-next-line @typescript-eslint/unbound-method
 const { getStore: alsGetStore, run: alsRun } =
-  asyncHooks.AsyncLocalStorage.prototype;
+  SelectedAsyncLocalStorage.prototype;
 
 function illegalInvocation(): TypeError {
   return new TypeError(
@@ -116,9 +116,9 @@ class Table<K, V> {
     }
   }
 
-  delete(key: K): void {
+  delete(key: K): boolean {
     const i = this.#index.get(key);
-    if (i === undefined) return;
+    if (i === undefined) return false;
     this.#index.delete(key);
     const lastKey = this.#keys.pop() as K;
     const lastValue = this.#values.pop() as V;
@@ -127,6 +127,7 @@ class Table<K, V> {
       this.#values[i] = lastValue;
       this.#index.set(lastKey, i);
     }
+    return true;
   }
 
   keys(): K[] {
@@ -173,6 +174,12 @@ export class Channel {
     diagnosticsChannel.publishToTracer(this.#name, message);
   }
 
+  // Node has a writable data property; a getter keeps the name read-only.
+  get name(): ChannelName {
+    Channel.#check(this);
+    return this.#name;
+  }
+
   // A getter instead, when the diagnostics_channel_has_subscribers_getter flag is on. See the
   // static block below.
   hasSubscribers(): boolean {
@@ -198,12 +205,13 @@ export class Channel {
     }
   }
 
-  unsubscribe(callback: unknown): void {
+  // Returns whether the callback was subscribed.
+  unsubscribe(callback: unknown): boolean {
     Channel.#check(this);
     if (typeof callback !== 'function') {
       throw argumentTypeError('Channel', 'unsubscribe', 1, 'function');
     }
-    this.#subscribers.delete(callback as MessageCallback);
+    return this.#subscribers.delete(callback as MessageCallback);
   }
 
   bindStore(store: unknown, transform?: unknown): void {
@@ -322,7 +330,7 @@ export function subscribe(
 export function unsubscribe(
   name: string | symbol,
   callback: MessageCallback
-): void {
+): boolean {
   const key = registryKey(toName(name));
   if (typeof callback !== 'function') {
     throw argumentTypeError(
@@ -332,7 +340,7 @@ export function unsubscribe(
       'function'
     );
   }
-  channels.get(key)?.unsubscribe(callback);
+  return channels.get(key)?.unsubscribe(callback) ?? false;
 }
 
 export interface TracingChannelSubscriptions {
@@ -440,17 +448,26 @@ export class TracingChannel {
       this[kError]?.subscribe(subscriptions.error);
   }
 
-  unsubscribe(subscriptions: TracingChannelSubscriptions): void {
-    if (subscriptions.start !== undefined)
-      this[kStart]?.unsubscribe(subscriptions.start);
-    if (subscriptions.end !== undefined)
-      this[kEnd]?.unsubscribe(subscriptions.end);
-    if (subscriptions.asyncStart !== undefined)
-      this[kAsyncStart]?.unsubscribe(subscriptions.asyncStart);
-    if (subscriptions.asyncEnd !== undefined)
-      this[kAsyncEnd]?.unsubscribe(subscriptions.asyncEnd);
-    if (subscriptions.error !== undefined)
-      this[kError]?.unsubscribe(subscriptions.error);
+  // Returns true only if every given handler was subscribed. A handler that
+  // wasn't doesn't stop the others from being removed.
+  unsubscribe(subscriptions: TracingChannelSubscriptions): boolean {
+    let done = true;
+    for (const [name, key] of [
+      ['start', kStart],
+      ['end', kEnd],
+      ['asyncStart', kAsyncStart],
+      ['asyncEnd', kAsyncEnd],
+      ['error', kError],
+    ] as const) {
+      const callback = subscriptions[name];
+      // The cast is to the Channel class above: eslint's type checker reads
+      // ChannelType as @types/node's Channel, whose unsubscribe() is void.
+      const ch = this[key] as Channel | undefined;
+      if (callback !== undefined && !ch?.unsubscribe(callback)) {
+        done = false;
+      }
+    }
+    return done;
   }
 
   traceSync(

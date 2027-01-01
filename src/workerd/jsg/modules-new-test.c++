@@ -3629,7 +3629,7 @@ KJ_TEST("Using a deferred eval callback works") {
   auto registry = ModuleRegistry::Builder(BASE)
                       .add(builder.finish())
                       .setEvalCallback([&called](Lock& js, const Module& module, auto v8Module,
-                                           const auto& observer) {
+                                           const auto& observer, v8::ModuleImportPhase) {
     called = true;
     return js.resolvedJsPromise(js.num(123));
   }).finish();
@@ -3650,7 +3650,7 @@ KJ_TEST("Using a deferred eval callback works") {
 
 // ======================================================================================
 KJ_TEST("A shared registry's eval callback can be called from many threads at once") {
-  // Edgeworker builds one registry per script and shares it among all of the script's replicas,
+  // An embedder may build one registry per script and share it among all of the script's replicas,
   // each an isolate with its own lock, possibly on its own thread. Every replica calls the eval
   // callback for each ES module it evaluates, so the calls overlap.
   constexpr size_t kThreads = 4;
@@ -3666,10 +3666,11 @@ KJ_TEST("A shared registry's eval callback can be called from many threads at on
   // Captures nothing, like the callback worker-modules.h installs; the count is static.
   static std::atomic<size_t> evaluations{0};
   evaluations = 0;
-  auto registry = ModuleRegistry::Builder(BASE)
-                      .add(bundleBuilder.finish())
-                      .setEvalCallback([](Lock& js, const Module&, v8::Local<v8::Module> v8Module,
-                                           const CompilationObserver&) -> JsPromise {
+  auto registry =
+      ModuleRegistry::Builder(BASE)
+          .add(bundleBuilder.finish())
+          .setEvalCallback([](Lock& js, const Module&, v8::Local<v8::Module> v8Module,
+                               const CompilationObserver&, v8::ModuleImportPhase) -> JsPromise {
     evaluations.fetch_add(1, std::memory_order_relaxed);
     return JsPromise(check(v8Module->Evaluate(js.v8Context())).As<v8::Promise>());
   }).finish();

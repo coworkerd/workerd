@@ -1,0 +1,31 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+# transform-cpp-legacy-gate.wd-test's modules against the TypeScript
+# implementation (the TS_WEB_STREAMS autogate), with the same flags. The
+# TypeScript implementation consults both flags as C++ does, so its
+# standard TransformStream constructor throws the ReadableStream
+# constructor's Error too. Without spec_compliant_streams, which is off at
+# this date, the encoding streams are built under those rules, as C++'s are
+# (encoding ledger #10); transform-ts-legacy-gate-spec.wd-test runs the same
+# modules with the flag. The BUILD rule disables the @all-compat-flags
+# variant, which would turn the omitted flag back on.
+
+const unitTests :Workerd.Config = (
+  services = [
+    ( name = "streams-transform-ts-legacy-gate",
+      worker = (
+        modules = [
+          (name = "main", esModule = embed "legacy-gate-main.js"),
+          (name = "legacy-gate", esModule = embed "legacy-gate.js"),
+          (name = "which-impl", esModule = embed "which-impl.js"),
+        ],
+        compatibilityFlags = [
+          "nodejs_compat",
+          "transformstream_enable_standard_constructor",
+        ],
+        bindings = [(name = "USING_TS_IMPL", json = "true")],
+      )
+    ),
+  ],
+  autogates = ["workerd-autogate-ts-web-streams"],
+);

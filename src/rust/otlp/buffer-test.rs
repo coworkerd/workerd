@@ -226,14 +226,14 @@ fn a_batch_is_handed_out_once_it_is_large() {
 }
 
 #[test]
-fn kind_status_and_url_rules_apply_at_close() {
+fn kind_and_status_rules_apply_at_close() {
     let mut buffer = buffer();
     assert!(buffer.open(ROOT, 0, "scheduled".to_owned(), T0));
     for (id, name) in [(1, "fetch"), (3, "queue_send"), (6, "fetch")] {
         assert!(buffer.open(id, ROOT, name.to_owned(), T0));
     }
 
-    // A 4xx child becomes an error with error.type; its URL is split into parts.
+    // A 4xx child becomes an error with error.type.
     buffer.close(
         1,
         T0,
@@ -275,14 +275,6 @@ fn kind_status_and_url_rules_apply_at_close() {
     assert_eq!(
         attribute(&fetch.attributes, "error.type"),
         Some(&string("404"))
-    );
-    assert_eq!(
-        attribute(&fetch.attributes, "server.port"),
-        Some(&Value::Int(8443))
-    );
-    assert_eq!(
-        attribute(&fetch.attributes, "url.query"),
-        Some(&string("x=1&y"))
     );
 
     let queue_send = named(&request, "queue_send");
@@ -388,7 +380,60 @@ fn explicit_error_messages_take_precedence_over_recorded_exceptions() {
 }
 
 #[test]
-fn a_status_the_worker_set_and_exceptions_come_before_derived_errors() {
+fn recording_an_exception_does_not_set_error_status() {
+    let mut buffer = buffer();
+    assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+    assert!(buffer.open(1, ROOT, "child".to_owned(), T0));
+    buffer.add_exception(1, T0, "Error".to_owned(), "handled".to_owned(), None);
+    assert!(buffer.close(1, T0, Attributes::default()).is_none());
+
+    buffer.add_exception(
+        ROOT,
+        T0,
+        "Error".to_owned(),
+        "also handled".to_owned(),
+        None,
+    );
+    let batch = buffer
+        .close(
+            ROOT,
+            T0,
+            attributes(&[("cloudflare.outcome", string("ok"))]),
+        )
+        .unwrap();
+    let request = decode(&batch);
+
+    for name in ["child", "GET"] {
+        let span = named(&request, name);
+        assert_eq!(span.status, None);
+        assert_eq!(attribute(&span.attributes, "error.type"), None);
+        assert_eq!(span.events.len(), 1);
+        assert_eq!(span.events[0].name, "exception");
+    }
+
+    // An uncaught invocation exception still gets ERROR from cloudflare.outcome.
+    let mut uncaught = self::buffer();
+    assert!(uncaught.open(ROOT, 0, "GET".to_owned(), T0));
+    uncaught.add_exception(ROOT, T0, "Error".to_owned(), "uncaught".to_owned(), None);
+    let batch = uncaught
+        .close(
+            ROOT,
+            T0,
+            attributes(&[("cloudflare.outcome", string("exception"))]),
+        )
+        .unwrap();
+    let request = decode(&batch);
+    let root = named(&request, "GET");
+    assert_eq!(status_code(root), StatusCode::Error);
+    assert!(root.status.as_ref().unwrap().message.is_empty());
+    assert_eq!(
+        attribute(&root.attributes, "error.type"),
+        Some(&string("exception"))
+    );
+}
+
+#[test]
+fn a_status_the_worker_set_comes_before_derived_errors() {
     let mut buffer = buffer_with(true, Attributes::default());
     assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
     assert!(buffer.open(1, ROOT, "mine".to_owned(), T0));
@@ -430,7 +475,7 @@ fn a_status_the_worker_set_and_exceptions_come_before_derived_errors() {
 
     let root = named(&request, "GET");
     assert_eq!(status_code(root), StatusCode::Error);
-    assert_eq!(root.status.as_ref().unwrap().message, "boom");
+    assert!(root.status.as_ref().unwrap().message.is_empty());
     assert_eq!(
         attribute(&root.attributes, "error.type"),
         Some(&string("500"))
@@ -471,7 +516,7 @@ fn a_buffer_that_exports_no_spans_still_keeps_its_root() {
     assert!(buffer.close(ROOT, T0 + 1, closed).is_none());
     assert!(buffer.finish(T0 + 2).is_none());
 
-    // The root's OTLP form: the URL rules, the derived error and the sequence number apply.
+    // The root's OTLP form: the redaction, the derived error and the sequence number apply.
     let root = buffer.take_root().unwrap();
     assert_eq!(root.name, "GET");
     assert_eq!(root.end_time_unix_nano, (T0 + 1).cast_unsigned());
@@ -510,4 +555,191 @@ fn timestamps_can_be_omitted() {
     assert_eq!(root.end_time_unix_nano, 0);
     assert_eq!(root.events[0].time_unix_nano, 0);
     assert_eq!(root.flags, 0);
+}
+
+#[test]
+fn empty_exception_attributes_are_omitted() {
+    let mut buffer = buffer();
+    assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+    buffer.add_exception(ROOT, T0, String::new(), "only message".to_owned(), None);
+    buffer.add_exception(
+        ROOT,
+        T0 + 1,
+        "OnlyType".to_owned(),
+        String::new(),
+        Some(String::new()),
+    );
+    buffer.add_exception(ROOT, T0 + 2, String::new(), String::new(), None);
+    buffer.add_exception(
+        ROOT,
+        T0 + 3,
+        String::new(),
+        String::new(),
+        Some("at x".to_owned()),
+    );
+    let batch = buffer.close(ROOT, T0 + 4, Attributes::default()).unwrap();
+    let request = decode(&batch);
+    let root = named(&request, "GET");
+    assert_eq!(root.events.len(), 4);
+    assert_eq!(
+        root.events[0].attributes,
+        vec![key_value("exception.message", "only message")]
+    );
+    assert_eq!(
+        root.events[1].attributes,
+        vec![key_value("exception.type", "OnlyType")]
+    );
+    assert!(root.events[2].attributes.is_empty());
+    assert_eq!(
+        root.events[3].attributes,
+        vec![key_value("exception.stacktrace", "at x")]
+    );
+}
+
+fn link(trace_byte: u8, span_id: u64, trace_flags: u32, attributes: Attributes) -> Link {
+    Link {
+        trace_id: vec![trace_byte; 16],
+        span_id,
+        trace_flags,
+        attributes,
+        dropped_attributes_count: 0,
+    }
+}
+
+#[test]
+fn links_accumulate_in_order_until_the_span_closes() {
+    let mut buffer = buffer();
+    assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+    assert!(buffer.open(1, ROOT, "linked".to_owned(), T0));
+    buffer.add_link(
+        1,
+        Link {
+            dropped_attributes_count: 2,
+            ..link(
+                0xaa,
+                0x0102,
+                0x81,
+                attributes(&[("source", string("queue"))]),
+            )
+        },
+    );
+    // Later links follow, and duplicates are kept.
+    buffer.add_link(1, link(0xbb, 0x0304, 0, Attributes::default()));
+    buffer.add_link(1, link(0xbb, 0x0304, 0, Attributes::default()));
+    // A link for a span that is not open is ignored.
+    buffer.add_link(2, link(0xcc, 5, 1, Attributes::default()));
+    // So is one for a span that has closed.
+    assert!(buffer.close(1, T0 + 1, Attributes::default()).is_none());
+    buffer.add_link(1, link(0xdd, 6, 1, Attributes::default()));
+
+    let request = decode(&buffer.close(ROOT, T0 + 2, Attributes::default()).unwrap());
+    assert!(named(&request, "GET").links.is_empty());
+    let links = &named(&request, "linked").links;
+    assert_eq!(links.len(), 3);
+    let first = &links[0];
+    assert_eq!(first.trace_id, vec![0xaa; 16]);
+    assert_eq!(first.span_id, 0x0102_u64.to_be_bytes().to_vec());
+    assert_eq!(
+        attribute(&first.attributes, "source"),
+        Some(&string("queue"))
+    );
+    assert_eq!(first.dropped_attributes_count, 2);
+    // The W3C flags, with the is-remote bits clear: whether the linked span is remote is unknown.
+    assert_eq!(first.flags, 0x81);
+    assert_eq!(links[1].trace_id, vec![0xbb; 16]);
+    assert_eq!(links[1].flags, 0);
+    assert_eq!(links[1], links[2]);
+}
+
+#[test]
+fn link_flags_carry_only_the_w3c_trace_flags() {
+    let mut buffer = buffer();
+    assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+    buffer.add_link(ROOT, link(1, 1, 0x3ff, Attributes::default()));
+    let request = decode(&buffer.close(ROOT, T0 + 1, Attributes::default()).unwrap());
+    assert_eq!(named(&request, "GET").links[0].flags, 0xff);
+}
+
+#[test]
+fn a_span_closed_by_finish_keeps_its_links() {
+    let mut buffer = buffer();
+    assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+    assert!(buffer.close(ROOT, T0 + 1, Attributes::default()).is_some());
+    assert!(buffer.open(1, ROOT, "late".to_owned(), T0));
+    buffer.add_link(1, link(1, 1, 1, Attributes::default()));
+    let request = decode(&buffer.finish(T0 + 2).unwrap());
+    assert_eq!(named(&request, "late").links.len(), 1);
+}
+
+#[test]
+fn a_span_is_exported_with_the_url_attributes_it_was_given() {
+    const DERIVED: [&str; 6] = [
+        "url.scheme",
+        "server.address",
+        "server.port",
+        "url.path",
+        "url.query",
+        "network.protocol.name",
+    ];
+    let url = "https://user:pass@example.com:8443/p?secret=1#frag";
+    for redact in [false, true] {
+        let mut buffer = buffer_with(redact, Attributes::default());
+        assert!(buffer.open(ROOT, 0, "GET".to_owned(), T0));
+        assert!(buffer.open(1, ROOT, "only-url-full".to_owned(), T0));
+        assert!(buffer.open(2, ROOT, "with-parts".to_owned(), T0));
+
+        // A span that carries url.full alone gets nothing derived from it.
+        let only_url_full = attributes(&[("url.full", string(url))]);
+        assert!(buffer.close(1, T0, only_url_full).is_none());
+        // The parts a span carries are exported as given, apart from a redacted query.
+        let with_parts = attributes(&[
+            ("url.full", string(url)),
+            ("url.scheme", string("https")),
+            ("server.address", string("example.com")),
+            ("server.port", Value::Int(8443)),
+            ("url.path", string("/p")),
+            ("url.query", string("secret=1")),
+        ]);
+        assert!(buffer.close(2, T0, with_parts).is_none());
+        let batch = buffer.close(ROOT, T0, Attributes::default()).unwrap();
+        let request = decode(&batch);
+
+        let expected_url = if redact {
+            "https://example.com:8443/p"
+        } else {
+            url
+        };
+        let expected_query = (!redact).then(|| string("secret=1"));
+
+        let only_url_full = named(&request, "only-url-full");
+        assert_eq!(
+            attribute(&only_url_full.attributes, "url.full"),
+            Some(&string(expected_url))
+        );
+        for key in DERIVED {
+            assert_eq!(attribute(&only_url_full.attributes, key), None, "{key}");
+        }
+
+        let with_parts = named(&request, "with-parts");
+        assert_eq!(
+            attribute(&with_parts.attributes, "url.full"),
+            Some(&string(expected_url))
+        );
+        assert_eq!(
+            attribute(&with_parts.attributes, "url.query"),
+            expected_query.as_ref()
+        );
+        assert_eq!(
+            attribute(&with_parts.attributes, "server.port"),
+            Some(&Value::Int(8443))
+        );
+        assert_eq!(
+            attribute(&with_parts.attributes, "url.path"),
+            Some(&string("/p"))
+        );
+        assert_eq!(
+            attribute(&with_parts.attributes, "network.protocol.name"),
+            None
+        );
+    }
 }

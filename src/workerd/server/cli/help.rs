@@ -13,8 +13,8 @@
 
 macro_rules! config_arg {
     () => {
-        "<config> is a wrangler.json or wrangler.jsonc, or a directory with\n\
-         one; see workerd -h.\n"
+        "A config is a project directory, cloudflare.config.json, wrangler.json,\n\
+         wrangler.jsonc or a .capnp file. See workerd -h.\n"
     };
 }
 
@@ -24,7 +24,7 @@ macro_rules! run_options {
   -w, --watch                        Reload when files change
       --experimental                 Allow experimental features
       --verbose                      Log to stderr
-      --data-dir <dir>               Keep state in dir, not in .wrangler/state
+      --data-dir <dir>               Keep state in dir, not in .cloudflare/state
   -d, --directory-path <name>=<dir>  Point disk service name at dir
   -e, --external-addr <name>=<addr>  Point external service name at addr
   -h, --help                         Print this help
@@ -36,6 +36,20 @@ macro_rules! socket_options {
     () => {
         "  -s, --socket-addr <name>=<addr>    Serve on addr, as in -s http=*:8080
   -S, --socket-fd <name>=<fd>        Serve on an inherited fd (systemd)
+      --env-file <path>              Read variables from a .env file
+      --multithreaded[=on|off|auto]  Choose whether to use worker threads
+"
+    };
+}
+
+macro_rules! proxy_options {
+    () => {
+        "Outbound fetch():
+  HTTP_PROXY and HTTPS_PROXY take http://host[:port] without credentials.
+  HTTPS uses CONNECT. The proxy resolves names and must block non-public IPs.
+  NO_PROXY lists domains or IPs with optional ports, CIDR ranges, or *.
+  Use *.example.com for subdomains only. Separate entries with commas.
+  These apply only to the default internet service.
 "
     };
 }
@@ -43,19 +57,57 @@ macro_rules! socket_options {
 macro_rules! cluster_options {
     () => {
         "\
+Worker threads:
+  --multithreaded and --multithreaded=on enable multithreaded serving
+  (scaling down to one loop on <2 CPUs or <512 MiB memory) and reject
+  --inspector-addr, Python snapshot saving, and incompatible node services.
+  --multithreaded=off always serves single-threaded.
+  With --multithreaded=auto (the default), an experimental cluster with
+  at least 2 CPUs and 512 MiB memory uses one worker thread per CPU (and
+  per 256 MiB of cgroup memory), up to 64. Other configs serve
+  single-threaded.
+  Auto falls back to one thread on Windows, under ThreadSanitizer, with
+  --inspector-addr, --watch, tracing, or Python snapshot saving, or for
+  incompatible node services. Use --verbose for details.
+  An incompatible deployment fails on its own. Dynamic local-inspector
+  Workers (workerLoader), cross-thread ctx.restore(), and workerd:unsafe's
+  abortAllDurableObjects(), deleteAllDurableObjects(), and
+  evictAllDurableObjects() are not detected at startup; pass
+  --multithreaded=off if an application needs them.
+
 Cluster (experimental):
       --cluster-addr <addr>          Cluster address, joining if config has none
       --cluster-advertise <addr>     Address peers reach this instance at
-  s3:// buckets read AWS_ENDPOINT_URL, AWS_REGION, AWS_ACCESS_KEY_ID,
-  AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_CREDENTIALS_FILE,
-  else the credentials endpoint of EKS Pod Identity or ECS;
-  gs:// buckets read GOOGLE_APPLICATION_CREDENTIALS.
+  s3:// buckets read AWS_ENDPOINT_URL_S3, then AWS_ENDPOINT_URL, and
+  AWS_REGION. Credentials come from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+  AWS_SESSION_TOKEN and AWS_CREDENTIALS_FILE, or the credentials endpoint of
+  EKS Pod Identity or ECS. Requests to a configured endpoint default to path
+  style. AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true selects virtual-hosted style
+  (<bucket>.<host>), as some S3-compatible stores require; false always
+  selects path style;
+  gs:// buckets read GOOGLE_APPLICATION_CREDENTIALS;
+  az:// buckets read AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY and
+  AZURE_STORAGE_SERVICE_ENDPOINT, else AKS Workload Identity's
+  AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE.
   WORKERD_CLUSTER_KEY, or the file that WORKERD_CLUSTER_KEY_FILE names,
   overrides the config's cluster key, WORKERD_CLUSTER_BUCKET its bucket.
   On SIGTERM, after any shutdown delay, an instance hands its objects to
   its peers and exits within WORKERD_CLUSTER_STOP_TIMEOUT_MS, or else
   stopTimeoutMs (8 s by default). GET /ready on the cluster address
   answers OK once serving, until SIGTERM.
+"
+    };
+}
+
+macro_rules! memory_options {
+    () => {
+        "\
+Memory:
+  Worker.limits.memoryMb and workerLoader.limits.memoryMb set a per-isolate
+  limit of up to 3584 MiB. At 0 (the default), V8 can terminate the entire
+  process if it runs out of memory. WORKERD_ISOLATE_MEMORY_MB sets the
+  default only for Workers and loader bindings without a limits block.
+  On Linux, serve warns at 90% of a finite cgroup limit (working set).
 "
     };
 }
@@ -71,7 +123,8 @@ Stopping:
   for a while; a second SIGTERM drains at once. The supervisor's grace
   period must cover the delay and the drain, in a cluster the delay
   plus stopTimeoutMs. A cluster instance's GET /ready answers 503 from
-  the first SIGTERM on.
+  the first SIGTERM on. SIGTERM also closes DevTools sessions, which
+  resumes a Worker paused in the debugger.
 "
     };
 }
@@ -80,13 +133,13 @@ macro_rules! cluster_setup {
     () => {
         "\
 Cluster setup:
-  Start each instance with the same key and bucket. A wrangler.json
-  joins with --cluster-addr. --data-dir holds its Durable Objects and
-  those of the bucket's deployments.
+  Start each instance with the same key and bucket. Join a project to
+  the cluster with --cluster-addr. --data-dir holds its Durable Objects
+  and those of the bucket's deployments.
 
     $ export WORKERD_CLUSTER_KEY=<secret>      # openssl rand -hex 32
     $ export WORKERD_CLUSTER_BUCKET=s3://bucket/prefix
-    $ workerd serve --experimental wrangler.json \\
+    $ workerd serve --experimental \\
         --cluster-addr 10.0.0.1:7000 --data-dir /var/lib/workerd
 
   key is at least 32 bytes, the same everywhere. --cluster-addr is where
@@ -131,29 +184,42 @@ Python:
   --pyodide-bundle-disk-cache-dir <dir> caches downloads;
   --python-snapshot-dir <dir>, --python-save-snapshot,
   --python-save-baseline-snapshot and --python-load-snapshot <path>
-  manage snapshots.
+  manage snapshots. Saving snapshots cannot be used with --multithreaded
+  unless --loops=1.
 "
     };
 }
 
-macro_rules! wrangler_options {
+macro_rules! project_options {
     () => {
         "\
-Wrangler configs:
-  <config> may be a wrangler.json, a wrangler.jsonc, or a directory with
-  one. main is bundled with esbuild (WORKERD_ESBUILD, node_modules or
-  PATH) unless no_bundle is set; with assets, main may be omitted to
-  serve files only. State lives in .wrangler/state/workerd/ or --data-dir.
+Projects:
+  In order: .cloudflare/output, cloudflare.config.json, wrangler.json,
+  wrangler.jsonc. Name a file to override discovery. For cloudflare.config.ts,
+  run cf build first. Restart after a build; --watch doesn't follow it.
+  esbuild bundles worker.entrypoint or Wrangler's main unless Wrangler's
+  no_bundle is set. With assets, main may be omitted to serve files only.
+  Only bundle trusted projects. workerd can run the project's own esbuild.
+  State: .cloudflare/state/workerd/v1/ or --data-dir.
+  Declare secrets with { type: \"secret\" } in worker.env (cloudflare.config.json)
+  or env (build output), or with secrets.required (Wrangler). Each reads
+  the matching environment variable. Missing secrets stop serve, warn in
+  test, bench and repl, and are skipped in compile. --env-file adds variables to
+  workerd's environment (nonempty variables win); for wrangler.json without
+  secrets, non-WORKERD_* keys also bind over vars (with secrets, only over
+  existing vars).
   With --experimental:
   - kv_namespaces and d1_databases each run in one Durable Object. In a
     cluster, a KV read can be up to its cacheTtl (60 s) stale.
   - r2_buckets store each object in the store; give a cluster's bucket a
-    lifecycle rule that aborts incomplete multipart uploads.
+    lifecycle rule that aborts incomplete multipart uploads (on Azure,
+    one that deletes old upload records under <prefix>/uploads/).
   - caches store entries on disk; without --experimental they throw.
-  - secrets_store_secrets read WORKERD_SECRET_<NAME> at startup (upper-
-    cased, non-alphanumerics as _, e.g. api-key -> WORKERD_SECRET_API_KEY)
-    and never write values to disk; Workers can only call get().
-  - ratelimits count in memory per instance and reset on restart.
+  - secrets_store_secrets read <NAME> from the environment at startup
+    (upper-cased, non-alphanumerics as _, e.g. api-key -> API_KEY) and
+    never write values to disk; Workers can only call get().
+  - ratelimits count in memory per instance (per worker thread under
+    --multithreaded, so limits are approximate) and reset on restart.
   - secrets_store_secrets and ratelimits use JS RPC and need
     compatibility_date >= 2024-04-03 (or the rpc flag); secrets before
     2024-03-26 also need fetcher_no_get_put_delete.
@@ -187,12 +253,12 @@ pub const SHARED_NOTE: &str = shared_note!();
 
 pub const MAIN: &str = "\
 workerd runs Cloudflare Workers on your own machines: JavaScript,
-TypeScript, Wasm and Python, from a wrangler.json, on one machine or many.
+TypeScript, Wasm and Python, on one machine or many.
 Durable Objects, KV, Queues, D1, R2, Workflows, Cron Triggers, static
 assets, Cache API, Secrets Store and rate limits are built in.
 
 Usage:
-  workerd serve <config>             Serve the Worker
+  workerd serve [config]             Serve the Worker (default: .)
   workerd test <config> [filter]     Run its test handlers
   workerd bench <config> [filter]    Run its bench handlers
   workerd compile <config> > app     Build a self-contained binary
@@ -201,9 +267,11 @@ Usage:
 
 Quick start:
   index.js       export default { fetch: () => new Response(\"hello\") };
-  wrangler.json  { \"main\": \"index.js\", \"compatibility_date\": \"2026-11-01\" }
+  cloudflare.config.json
+    { \"worker\": { \"name\": \"hello\", \"entrypoint\": \"index.js\",
+                  \"compatibilityDate\": \"2026-11-01\" } }
 
-  $ workerd serve wrangler.json --watch        # http://localhost:8787
+  $ workerd serve --watch            # http://localhost:8787
 
 Cluster (experimental):
   Machines that share an object store bucket serve as one: each Durable
@@ -212,16 +280,20 @@ Cluster (experimental):
   so keep peers on a private network. Setup: workerd serve --help.
 
 Config:
-  A wrangler.json or wrangler.jsonc, as for wrangler dev, or a project
-  directory, which uses its wrangler.json, else wrangler.jsonc. Fields:
+  A project directory uses .cloudflare/output/v1/workers/default, then
+  cloudflare.config.json, wrangler.json or wrangler.jsonc, in that order.
+  Name a file to override discovery. Wrangler fields:
     $schema, name, main, compatibility_date, compatibility_flags, vars,
-    durable_objects, exports, migrations, no_bundle
+    secrets, durable_objects, exports, migrations, no_bundle
     with --experimental: kv_namespaces, r2_buckets, triggers, queues,
     workflows, d1_databases, secrets_store_secrets, ratelimits, assets
-  Other fields are errors. Under --experimental, caches also work on
-  disk. esbuild (WORKERD_ESBUILD, node_modules or PATH) bundles main
-  unless no_bundle is set. State: .wrangler/state/workerd/, or
-  --data-dir. A .capnp config also works. Details: workerd serve -h.
+  Deploy-only fields are ignored with a warning. Other unknown fields
+  are errors. Caches work on disk with --experimental.
+  esbuild (WORKERD_ESBUILD, node_modules or PATH) bundles
+  worker.entrypoint or Wrangler's main unless Wrangler sets no_bundle.
+  Only bundle trusted projects. workerd can run the project's own esbuild.
+  State: .cloudflare/state/workerd/v1/ or --data-dir. A .capnp config
+  also works. Details: workerd serve -h.
 
 Options:
   -s, --socket-addr <name>=<addr>    Serve on addr, as in -s http=*:8080
@@ -230,7 +302,7 @@ Options:
       --experimental                 Allow experimental features
       --verbose                      Log to stderr
   -h, --help                         Print this help
-  -V, --version                      Print the newest supported compat date
+  -V, --version                      Print the compat date and V8 version
 
 workerd is not a hardened sandbox; run untrusted code in a VM.
 
@@ -242,16 +314,18 @@ Docs:
 
 pub const SERVE: &str = concat!(
     "\
-workerd serve: serve the Workers in <config>.
+workerd serve: serve the Workers in [config] (default: current directory).
 
 Usage:
-  workerd serve [options] <config> [const]
+  workerd serve [options] [config] [const]
 
 ",
     config_arg!(),
     "\nOptions:\n",
     socket_options!(),
     run_options!(),
+    "\n",
+    proxy_options!(),
     "\n",
     cluster_options!(),
     "\n",
@@ -261,9 +335,11 @@ Usage:
     "\n",
     python_options!(),
     "\n",
-    wrangler_options!(),
+    project_options!(),
     "\n",
     capnp_options!(),
+    "\n",
+    memory_options!(),
     "\n",
     stopping!(),
     "\n",
@@ -358,10 +434,11 @@ Usage:
 Writes to stdout a copy of this workerd with <config> and all its code
 and data inside. The binary needs no other files:
 
-  $ workerd compile wrangler.json > app && chmod +x app && ./app
+  $ workerd compile . > app && chmod +x app && ./app --experimental
 
-It takes serve's options (./app --help); pass it --experimental if the
-application needs it.
+It takes serve's options (./app --help). Use --experimental for a compiled
+project's cache service. The binary reads declared secrets at startup and
+binds null for missing values.
 
 ",
     config_arg!(),
@@ -387,21 +464,22 @@ cluster serves it beside its own config from its next start, so
 restart the instances. Publishing an earlier version rolls back. Prints
 the deployment version and catalog revision.
 
-[project], . by default, is a wrangler project directory or its
-wrangler.json or wrangler.jsonc, bundled as for serve. Its Worker becomes
+[project], . by default, is a project directory or its JSON config,
+bundled as for serve. Its Worker becomes
 a service named after the deployment. Its Durable Objects are stored in
 each instance's disk service `do-storage`, keyed by deployment name and
 class, so deploying under another name starts with empty objects.
 
 Options:
-      --bucket <url>                 s3:// or gs://bucket[/prefix]
+      --bucket <url>                 s3://, gs:// or az://bucket[/prefix]
       --name <name>                  Deployment name; default: the config's
-      --endpoint <url>               s3:// endpoint; default AWS_ENDPOINT_URL
+      --endpoint <url>               s3:// endpoint; same defaults as serve
       --region <region>              s3:// region; AWS_REGION, or us-east-1
       --experimental                 Required
       --verbose                      Log to stderr
   -h, --help                         Print this help
-  Credentials are read as for serve.
+  Credentials and bucket environment variables are read as for serve
+  (including AWS_VIRTUAL_HOSTED_STYLE_REQUEST).
 
 Cap'n Proto configs:
   [project] can be a .capnp config that holds only services, with --name;
@@ -421,7 +499,7 @@ result. Otherwise stdin is one script, run once stdin ends. Its result
 isn't printed, and a timer it doesn't await may never fire.
 The workerd global loads configs, as serve does, and calls their
 services and sockets; type .help in the REPL for more. [config], a
-wrangler.json, wrangler.jsonc or .capnp config as for serve, is loaded
+project or config file as for serve, is loaded
 into the global s first; the script doesn't run if it fails to load.
 [const] names the constant of a .capnp config.
 
@@ -451,7 +529,7 @@ Options:
   nodejs_compat_v2 on or off, and so is
   unhandled_rejection_after_microtask_checkpoint unless one turns it on
   or off. Autogates are named in kebab-case, as in
-  --autogate=compression-rs. Every config the REPL loads runs with these
+  --autogate=ts-web-streams. Every config the REPL loads runs with these
   autogates and V8 flags, not its own autogates and v8Flags.
   --input-timeout stops awaiting as Ctrl+C does, and the input fails;
   JavaScript that runs without awaiting, such as a loop, runs on.
@@ -469,7 +547,9 @@ Options:
 ",
     socket_options!(),
     run_options!(),
-    "  -V, --version                      Print the newest supported compat date\n\n",
+    "  -V, --version                      Print the compat date and V8 version\n\n",
+    proxy_options!(),
+    "\n",
     cluster_options!(),
     "\n",
     tool_options!(),
@@ -477,6 +557,8 @@ Options:
     trace_options!(),
     "\n",
     python_options!(),
+    "\n",
+    memory_options!(),
     "\n",
     stopping!(),
 );

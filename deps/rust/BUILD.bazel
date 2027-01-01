@@ -10,7 +10,6 @@ cc_library(
     name = "runtime",
     linkopts = select({
         "@platforms//os:windows": [
-            "ntdll.lib",
             # System certificate store APIs behind rustls-platform-verifier.
             "crypt32.lib",
         ],

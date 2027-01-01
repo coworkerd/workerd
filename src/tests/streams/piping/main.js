@@ -2,7 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-// Entry point for the piping suite. Explicit named re-exports only.
+// Entry point for the piping suite. Explicit named re-exports, and the
+// handler for SELF requests.
+
+import { cyclesResponse } from 'cycles';
 
 export {
   pipeThroughJsToInternal,
@@ -59,6 +62,12 @@ export {
   syntheticAbortEventIgnored,
   stopImmediatePropagationDoesNotBlockAbort,
   abortAfterPipeSettled,
+  preAbortedPipeIntoInternal,
+  abortedPipeLeavesEarlierWriteAlone,
+  pipeBehindEarlierWriteReadsNothing,
+  failedPumpErrorsSource,
+  abortedJsSourcePipeWaitsForWrite,
+  abortDuringLastWriteWinsOverSourceClose,
 } from 'abort-signal';
 
 export {
@@ -82,6 +91,16 @@ export {
   destWriteThrowsMidPipePreventCancel,
   destControllerErrorsMidPipe,
   destErroringWaitsForInFlightWrite,
+  destStartsErroredCancelFails,
+  destErrorsMidPipeCancelFails,
+  destWriteThrowsMidPipeCancelFails,
+  closeQueuedDestCancelFails,
+  pipeIntoDestinationClosedBeforePipe,
+  pipeIntoClosingDestinationPreventCancel,
+  destReadableCancelledMidPipe,
+  closedDestReleasedAtOnce,
+  preventCloseHidesLastChunkFailure,
+  destErrorReasonThrowsOnConversion,
 } from 'close-propagation';
 
 export {
@@ -127,3 +146,28 @@ export {
   resizableViewThroughIdentityTransform,
   resizableViewThroughJsPipeChain,
 } from 'special-buffers';
+
+export { pipeCycleWarnings } from 'cycles';
+
+export {
+  byteSourceIntoDigestStream,
+  defaultSourceIntoDigestStream,
+  byteSourceIntoIdentityTransformStream,
+  teedByteSourceIntoDigestStreams,
+  nativeSourceIntoDigestStream,
+  nativeSourceIntoDigestStreamPreventAbort,
+  closedSourceIntoAbortingWritableStream,
+  unhandledPipeIntoDigestStreamIsReported,
+  unhandledPipeIntoIdentityTransformStreamIsReported,
+  unhandledReadOfAbortedIdentityReadableIsReported,
+  unhandledWriteBeforePipeIsReported,
+} from 'unhandled-rejection';
+
+// Serves cycles.js at /cycles.
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/cycles') return cyclesResponse();
+    return new Response('not found', { status: 404 });
+  },
+};

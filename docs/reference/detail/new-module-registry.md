@@ -47,8 +47,9 @@ The new module registry was designed to address several limitations of the legac
    consume it, skipping recompilation. The first isolate does not serialize, so
    a module compiled by only one isolate never pays for it. If the embedder
    gives isolates a code cache store
-   (`jsg::CodeCacheStore`, see `jsg/code-cache.h`), bundle, builtin and fallback
-   modules use the store when a cache key is available. Both registries share
+   (`jsg::CodeCacheStore`, see `jsg/code-cache.h`), bundle modules use the store
+   when a cache key is available, and so do builtin and fallback modules unless
+   the store declines them (`CodeCacheStore::cachesBuiltins()`). Both registries share
    the store. Embedded builtin bytecode takes precedence. Otherwise, compilation
    uses the per-module slot if the store or cache key is unavailable; see
    [Code cache store](#code-cache-store). Bundle ES modules in an isolate with
@@ -174,7 +175,7 @@ EsModule extends Module {
   codeCacheKey:  Maybe<CodeCacheKey>                             // Worker bundle key
   builtinCodeCacheKey: Lazy<CodeCacheKey>                        // Encoded builtin/fallback key
   staticCompileCache: ArrayPtr<const byte>                      // Embedded builtin bytecode
-  compileHints: Array<int>                                     // Owned bundle function positions
+  compileHints:  OwnedCompileHints                              // Owned positions and skip spans
   sharedCompileCache: SharedModuleCompilationCache             // Cross-isolate fallback cache
 }
 ```
@@ -196,30 +197,39 @@ and the definition-local shared cache. Builtins, fallback modules, and synthetic
 modules do not participate.
 
 `jsg::getProducedCompileHints(js)` snapshots the session. It returns one entry per
-compiled bundle ES module name, merging and deduplicating positions across
-query/fragment instances. Names preserve the spelling supplied to the bundle
-builder, including dot segments. The shared registry does not retain hint state
-or production policy between isolates. An enabled isolate hosts one Worker bundle.
-Positions accumulate as functions compile during evaluation and subsequent
-requests; taking a snapshot does not end collection. The session retains module
-handles and releases them under the isolate lock before disposal.
+compiled bundle ES module name, merging and deduplicating eager function positions across
+query/fragment instances, along with V8-version-independent `functionSpans` for cold
+top-level non-arrow functions (sorted, deduplicated, and disjoint from the eager
+`functionPositions`) and per-category character `parseStats`. Names preserve the spelling
+supplied to the bundle builder, including dot segments. The shared registry does not retain
+hint state or production policy between isolates. An enabled isolate hosts one Worker bundle.
+Positions accumulate as functions compile during evaluation and subsequent requests; taking a
+snapshot does not end collection. The session retains module handles and releases them under
+the isolate lock before disposal.
 
 #### Compile hint consumption
 
-Bundle ES modules retain their supplied `WorkerSource::EsModule::compileHints`
-in the shared definition. The bundle builder copies the function positions before
-the source bundle is released, so they remain valid through lazy resolution and
-across isolate replicas. Both registries pass hints to `jsg::compileModule`, which
-uses one sorted-position callback for V8's `kConsumeCompileHints` and reports actual
-consumption through `CompilationObserver::onCompileHintsConsumed`.
+Bundle ES modules retain their supplied `WorkerSource::EsModule::compileHints` and
+`WorkerSource::EsModule::functionSpans` in the shared definition as `OwnedCompileHints`. The
+bundle builder copies both before the source bundle is released, so they remain valid through
+lazy resolution and across isolate replicas. Both registries pass them to `jsg::compileModule`,
+which can combine V8's `kConsumeCompileHints` (eagerly compiling hot startup functions) and
+`kConsumeFunctionSpans` (skipping preparsing of cold top-level non-arrow functions and eligible
+object-literal methods) in a single compilation. Actual consumption is reported through
+`CompilationObserver::onCompileHintsConsumed` and `CompilationObserver::onFunctionSpansConsumed`
+(the latter counting only skips accepted by V8).
 
-Embedded bytecode takes precedence. For bundle modules with a `codeCacheKey`, an
-installed isolate code cache takes precedence on both misses and hits. Modules
-without an applicable store use the definition-local shared slot: existing bytecode
-takes precedence, while an empty slot compiles with hints and, from the second
-compile on, caches the result for subsequent isolates. Hint production bypasses
-caches and supplied hints. Missing hints preserve ordinary source compilation, and
-builtins do not consume bundle hints.
+Embedded bytecode takes precedence. For bundle modules with a `codeCacheKey`, a
+store miss or a failed compatibility check compiles with the supplied hints and spans.
+On a compatible hit, V8 tries to consume the cached bytes. If deserialization
+fails, V8 compiles from source without hints in the same call.
+
+Modules without an applicable store use the definition-local shared slot. An
+existing entry takes precedence. An empty slot compiles with hints/spans and, from the
+second compile on, serializes the module for subsequent isolates (preserving V8's
+`skipped_function_inner_info_bases` mapping so deserialized bytecode can still lazily
+compile skipped functions). Hint production bypasses caches and supplied hints/spans.
+Missing hints preserve ordinary source compilation, and builtins do not consume bundle hints.
 
 #### Source Encoding (`EncodedSource`)
 
@@ -292,7 +302,9 @@ cannot alias different JavaScript.
 - Builtins consume embedded compile caches if supplied, including caches loaded
   from Cap'n Proto bundles. Otherwise builtins and fallback modules compute their
   keys automatically from the Latin-1 or UTF-16 source handed to V8, once per
-  shared module definition. Their store lookups and CommonJS hashing happen at
+  shared module definition, unless the store declines every module that is not
+  a bundle module (`CodeCacheStore::cachesBuiltins()`); they then use
+  `sharedCompileCache`. Their store lookups and CommonJS hashing happen at
   compilation time, inside the startup CPU limit when compiled during startup.
 - Modules in isolates without a store, and bundle modules without prepared keys,
   keep using `sharedCompileCache`.
@@ -482,9 +494,11 @@ User code: const mod = await import('./bar.js')
       referrer's type (see "Referrer-Based Context Determination").
    c. findResolved or resolveWithCaching (same as static)
    d. Reject an already-errored target with its stored exception.
-   e. When nested in module evaluation, try linking an uninstantiated target.
-      If linking fails, defer linking and evaluation to a microtask instead.
-      Graphs that link successfully still evaluate inline.
+   e. With `import_defer`, defer linking and evaluating a target that has not
+      started evaluating to a microtask. Otherwise, when nested in module
+      evaluation, try linking an uninstantiated target. If linking fails, defer
+      linking and evaluation to a microtask instead. Graphs that link
+      successfully still evaluate inline.
    f. If the target is kEvaluating, resolve to its namespace without evaluating
       it again, matching the legacy registry.
    g. Otherwise, call module.evaluate(js, v8Module, observer, maybeEvaluate) -> Promise
@@ -492,12 +506,21 @@ User code: const mod = await import('./bar.js')
 
 6. Return Promise to V8
 
-Nested evaluation does not drain microtasks, so deferred links run after the
+Nested evaluation does not drain microtasks, so deferred work runs after the
 current synchronous evaluation stack unwinds. This lets a new graph link when
 it statically imports an evaluating module. Deferred work captures a persistent
-module handle, not a borrowed registry entry, and retries only once: permanent
-link errors and evaluation failures reject the import. Synchronous `require()`
-cannot wait and continues to reject such ESM cycles.
+module handle, not a borrowed registry entry, and runs once: link errors and
+evaluation failures reject the import. Synchronous `require()` cannot wait and
+continues to reject such ESM cycles.
+
+A graph that has not finished evaluating can also reach an evaluating module
+through modules linked earlier, which linking does not reject. V8 requires
+every evaluating module to be on the evaluation stack; debug builds check it,
+and release builds evaluate the graph regardless, as Node.js does. With
+`import_defer`, V8 may be evaluating a module the registry didn't start, so
+every dynamic import of a target that has not started evaluating is deferred,
+as the spec defers it, and `require()` rejects a graph that isn't ready (step d
+of the require flow).
 
 An import that resolves directly to an already-evaluating target's namespace
 does not wait for its evaluation promise or reject if that evaluation later
@@ -533,13 +556,19 @@ CJS code: const foo = require('./bar.js')
    b. If ESM and status == kEvaluating -> throw circular dependency error
    c. If status == kEvaluated or kEvaluating -> return namespace directly
       (allows CJS circular deps with incomplete exports, same as Node.js)
-   d. Otherwise: call module.evaluate() -> Promise
+   d. With `import_defer`, if an instantiated ESM graph without top-level await
+      reaches a module that is still evaluating (`!IsReadyForSyncExecution()`,
+      the import defer proposal's ReadyForSyncExecution), throw circular
+      dependency error: require() cannot wait for it.
+   e. Otherwise: call module.evaluate() -> Promise
       (wrapped in Lock::ModuleEvaluationScope, which tracks evaluation depth)
-   e. If nested inside another module's evaluation (js.isEvaluatingModule()), do
+   f. If nested inside another module's evaluation (js.isEvaluatingModule()), do
       not drain microtasks -- doing so could trip a fatal V8 CHECK
-      (status() >= kEvaluatingAsync). Otherwise (evaluation depth 0) run
-      microtasks.
-   f. Check promise state:
+      (status() >= kEvaluatingAsync). With `import_defer`, also skip the drain
+      unless the caller passed `SETTLE_TOP_LEVEL_AWAIT`, which only the main
+      module's resolve does (see item 10 of Key Characteristics). Otherwise
+      (evaluation depth 0) run microtasks.
+   g. Check promise state:
       - kFulfilled -> return module namespace
       - kRejected -> throw rejection reason
       - kPending -> throw "top-level await" error
@@ -559,14 +588,26 @@ implementation (from `worker-modules.h`) creates a `SuppressIoContextScope`:
 
 ```cpp
 builder.setEvalCallback([](Lock& js, const auto& module, auto v8Module,
-                            const auto& observer) -> Promise<Value> {
-  return js.tryOrReject<Value>([&] {
-    SuppressIoContextScope suppressIoContextScope;
-    KJ_DASSERT(!IoContext::hasCurrent());
-    return check(v8Module->Evaluate(js.v8Context()));
-  });
+                            const auto& observer, v8::ModuleImportPhase phase) -> JsPromise {
+  SuppressIoContextScope suppressIoContextScope;
+  KJ_DASSERT(!IoContext::hasCurrent());
+  JSG_TRY(js) {
+    auto ret = check(phase == v8::ModuleImportPhase::kDefer
+            ? v8Module->EvaluateForImportDefer(js.v8Context())
+            : v8Module->Evaluate(js.v8Context()));
+    return JsPromise(ret.As<v8::Promise>());
+  }
+  JSG_CATCH(exception) {
+    return js.rejectedJsPromise(JsValue(exception.getHandle(js)));
+  }
 });
 ```
+
+`phase` is `kDefer` only for `import.defer()`, which passes it to
+`Module::evaluate()`. `EvaluateForImportDefer()` evaluates just the
+module's asynchronous dependencies, and the caller then reads the deferred
+namespace with `GetModuleNamespace(kDefer)`. V8 evaluates the rest itself on the
+first property read, without calling back into the registry.
 
 ### How it flows
 
@@ -575,8 +616,9 @@ builder.setEvalCallback([](Lock& js, const auto& module, auto v8Module,
    - The `evaluator(js, module, v8Module, observer)` is invoked.
    - The evaluator calls `ModuleRegistry::evaluateImpl` which invokes the
      `EvalCallback` (wrapping evaluation in `SuppressIoContextScope`).
-   - The `EvalCallback` calls `v8Module->Evaluate()`. V8 evaluates the
-     source text directly.
+   - The `EvalCallback` calls `v8Module->Evaluate()`, or
+     `v8Module->EvaluateForImportDefer()` when the phase is `kDefer`. V8
+     evaluates the source text directly.
 3. For Synthetic modules (dynamic import and require paths):
    - If `Flags::EVAL` is set, the evaluator is invoked first (same as ESM).
    - Otherwise, `module->Evaluate()` is called directly.
@@ -928,8 +970,10 @@ returning a rejected promise with the cached exception.
 
 4. **Cross-isolate caching.** ESM compile cache and Wasm compiled modules are
    shared across isolate replicas, reducing startup time for later replicas.
-   With a code cache store, bundle, builtin and fallback module caches are shared
-   across registries. Builtin bundles consume embedded build-time caches first.
+   With a code cache store, bundle module caches are shared across registries,
+   and so are the caches of all other ES modules, builtin and fallback, unless
+   the store declines them all (`CodeCacheStore::cachesBuiltins()`). Builtin
+   bundles consume embedded build-time caches first.
    Runtime cache production is deferred until startup evaluation completes;
    modules first compiled during a request can consume entries but do not produce
    them. CommonJS evaluation functions use the same store, with distinct keys for
@@ -1008,7 +1052,12 @@ returning a rejected promise with the cached exception.
     tracked by `Lock::ModuleEvaluationScope`, queried via
     `js.isEvaluatingModule()`). Draining while an ancestor module is still
     `kEvaluating` could fire an async module's fulfillment callback early and trip
-    a fatal V8 CHECK (`status() >= kEvaluatingAsync`). If the returned Promise is
+    a fatal V8 CHECK (`status() >= kEvaluatingAsync`). With `import_defer`, V8
+    evaluates a deferred module on a namespace property read, outside any
+    `ModuleEvaluationScope`, so the depth no longer proves the stack is clear;
+    only the main module's evaluation drains, as `tryResolveMainModule()` passes
+    `SettleTopLevelAwait::YES`. `require()` is unaffected, since it already
+    rejects asynchronous graphs (`NO_TOP_LEVEL_AWAIT`). If the returned Promise is
     still pending, a "top-level await" error is thrown. Workers must fully
     initialize synchronously.
 

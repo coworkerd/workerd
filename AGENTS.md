@@ -28,6 +28,10 @@ Subdirectory `AGENTS.md` files provide component-specific context (key classes, 
 - Main build command: `bazel build //src/workerd/server:workerd`
 - Binary output: `bazel-bin/src/workerd/server/workerd`
 - Remote execution: if `cloudflared access token -app=https://bazelflare-workerd.runtime-playground.workers.dev` prints a token, pass `--config=bazelflare` to Bazel, directly or through a `just` recipe that forwards its arguments to Bazel (`just build`, `just test`, `just stream-test`, `just node-test`); otherwise build locally. See `docs/development.md`
+- **Keeping the Bazel analysis cache warm**: Bazel keeps only one top-level configuration in its analysis cache, and changing startup flags restarts the server.
+  - Pass the same base config (e.g. `--config=bazelflare`) consistently across `bazel build`, `bazel test`, `bazel cquery`, and `bazel aquery`.
+  - Avoid toggling configuration-changing flags (`--config=asan`/`tsan`/`release`, `--build_runfile_links`, `--repo_env`) on the main server mid-iteration; use a separate `--output_base` with `--experimental_convenience_symlinks=ignore` when you need a second mode alongside your main build. Never change startup flags (`--host_jvm_args`, `--nohome_rc`, `--ignore_all_rc_files`) or run `bazel shutdown`/`bazel clean --expunge` on the main server.
+  - Safe to toggle without discarding the analysis cache: `--config=clippy`, `--config=rustfmt`, `--config=clang-tidy`, `--config=lint`, `--config=parse_headers`, `--config=bazelflare-generated`, `bazel build` ↔ `bazel test`, test-only flags (`--test_filter`, `--test_output`, `--runs_per_test`, `--nocache_test_results`, `--test_env`, `--test_arg`, `--test_tag_filters`, `--test_timeout`), `bazel query`, `bazel info`, `--build_tag_filters`, `--remote_download_*`, `--jobs`, and `just format` (uses an isolated output base).
 
 ### Just Commands (recommended for development)
 
@@ -178,7 +182,7 @@ Be aware that workerd uses tcmalloc for memory allocation in the typical case. W
 - **`src/cloudflare/`** - Cloudflare-specific APIs (TypeScript)
 - **`src/node/`** - Node.js compatibility layer (TypeScript)
 - **`src/pyodide/`** - Python runtime support via Pyodide
-- **`src/rust/`** - Rust crates without a C++ home of their own and the in-tree cxx fork; see `src/rust/AGENTS.md` for the full macro reference and GC tracing guide (component crates such as the server live beside their C++)
+- **`src/rust/`** - Rust crates without a C++ home of their own and the in-tree cxx fork; see `src/rust/AGENTS.md`, and `src/rust/jsg-macros/README.md` for the full macro reference and GC tracing guide (component crates such as the server live beside their C++)
 - **`src/opentelemetry/`** - OTLP schemas vendored from opentelemetry-proto, for tests that decode the spans and logs workerd exports; see `src/opentelemetry/AGENTS.md` for how they are updated
 
 ### The Rust seam
@@ -190,8 +194,8 @@ side can move to Rust while embedders stay C++. See
 
 ### Configuration System
 
-- Uses **Cap'n Proto** for configuration files (`.capnp` format); a `wrangler.json(c)` is also
-  accepted and translated (`src/workerd/server/cli/wrangler.rs`)
+- Uses **Cap'n Proto** for configuration files (`.capnp` format); a project's build output, or
+  its `wrangler.json(c)`, is also accepted and translated (`src/workerd/server/cli/project.rs`)
 - Main schema: `src/workerd/server/workerd.capnp`
 - Sample configurations in `samples/` directory
 - Configuration uses capability-based security model
@@ -217,10 +221,10 @@ side can move to Rust while embedders stay C++. See
 | Bazel build rules      | `build/`                                                      | Custom `wd_*` macros; `wd_test.bzl` generates 3 test variants                                                |
 | JS benchmarks          | `src/workerd/api/bench-api/`, `bench-core/`, `build/wd_bench.bzl` | Rust `BenchController` and runner (`bench-api`); report building, clocks (`bench-core`); schema `io/bench.capnp`; driver `server/server/bench.rs` |
 | Streams benchmarks     | `src/bench/streams/`                                          | C++ vs TS streams: the same modules under a cell per implementation; see its `AGENTS.md`                     |
-| Clone benchmarks       | `src/bench/serialization/`                                    | `structuredClone()`, C++ vs TS (`TS_STRUCTURED_CLONE`): object graphs, arrays, strings, options, cold calls  |
+| Clone benchmarks       | `src/bench/serialization/`                                    | `structuredClone()`: object graphs, arrays, strings, options, cold calls                                     |
 | TypeScript types       | `types/`                                                      | Extracted from C++ RTTI + hand-written `defines/*.d.ts`; see `types/AGENTS.md` for detailed typings guidance |
 | V8 patches             | `patches/v8/`                                                 | See `docs/v8-updates.md`                                                                                     |
-| DOMException           | `src/workerd/jsg/dom-exception.{h,c++}`, `patches/v8/2026-11-23-Implement-DOMException-*`  | C++ class, or under the `V8_DOM_EXCEPTION` autogate V8's (our V8 patch, not upstream V8); create with `js.domException()` |
+| DOMException           | `patches/v8/2026-11-23-Implement-DOMException-*`, `src/workerd/jsg/dom-exception.{h,c++}` | V8's (our V8 patch, not upstream V8); create with `js.domException()`, or `jsg::newDOMException()` without a `jsg::Lock` |
 | Startup snapshot       | `src/workerd/jsg/snapshot.{h,c++}`, `setup.{h,c++}`           | Zygote bakes the top level into a V8 snapshot; `STARTUP_SNAPSHOT` autogate; see `docs/startup-snapshot.md`   |
 
 ## Coding Conventions
@@ -301,6 +305,13 @@ C++ classes are exposed to JavaScript via JSG macros in `src/workerd/jsg/`. See 
   views. See `docs/reference/detail/async-patterns.md` §Continuation Captures
   for the safe-capture pattern catalog.
 
+### Built-in JavaScript modules
+
+Keep internal JSG objects and internal module namespaces out of calls to user-overridable
+functions such as `Function.prototype.bind`. Built-in modules can initialize after user code has
+run, so this applies at module scope too. Use a plain wrapper that calls the method on its
+internal receiver, or use a direct function reference when the function does not need `this`.
+
 ### Feature Management
 
 - **Compatibility flags** (`src/workerd/io/compatibility-date.capnp`) — per-worker, date-driven, permanent. Flags MUST be documented before their enable date.
@@ -312,7 +323,7 @@ C++ classes are exposed to JavaScript via JSG macros in `src/workerd/jsg/`. See 
 - **NEVER** put `v8::Global<T>` or `v8::Local<T>` in `kj::Promise` (compile-time deleted)
 - **NEVER** pass `jsg::Lock` into KJ promise coroutines
 - **NEVER** hold JS heap refs to KJ I/O objects without `IoOwn`; enforced by `DISALLOW_KJ_IO_DESTRUCTORS_SCOPE`
-- **NEVER** use `JSG_INSTANCE_PROPERTY` without good reason (breaks GC optimization); prefer `JSG_PROTOTYPE_PROPERTY`
+- **NEVER** use `JSG_INSTANCE_PROPERTY` without good reason (costs construction work; reading a lazy one keeps the wrapper from minor GCs); prefer `JSG_PROTOTYPE_PROPERTY`
 - **NEVER** call `recursivelyFreeze()` on user-provided content (unsafe for cyclic values)
 - **NEVER** add new `Fetcher` methods without compat flag (conflicts with JS RPC wildcard)
 - **NEVER** change `Headers::Guard` enum values (serialized)
@@ -323,9 +334,9 @@ C++ classes are exposed to JavaScript via JSG macros in `src/workerd/jsg/`. See 
 - **NEVER** use generic names for top-level ambient types in `types/defines/` (e.g., `Identity`, `Preview`, `Config`); always prefix with the product/feature name (e.g., `CloudflareAccessIdentity`, `TracePreviewInfo`, `AiSearchConfig`)
 - **NEVER** use bare `object` as a type in `types/defines/`; use a proper interface with known fields (optionally extending `Record<string, unknown>` for forward-compatibility)
 - **NEVER** edit `types/generated-snapshot/` directly; fix the source layer and run `just generate-types`
-- **NEVER** use C++ JSG in Rust JSG's C++ shims (`jsg::Lock::from`, `JSG_TRY`, `jsg::check`, `createTunneledException`, ...); see `src/rust/jsg/README.md` §Safety rules
+- **NEVER** use C++ JSG in Rust JSG's C++ shims (`jsg::Lock::from`, `JSG_TRY`, `jsg::check`, `createTunneledException`, ...); see `src/rust/jsg/safety.md`, rule 3
 - **NEVER** throw a JS exception while execution is terminating; it replaces the termination and lets the script keep running
-- **NEVER** call a V8 API that takes a `v8::Local<v8::Context>` while a termination, or an exception that must keep propagating, is pending; V8 either clears the exception on entry, so the script runs on, or fails a debug check and in a release build runs on with it pending. (Reading an exception that your own `v8::TryCatch` caught is fine; reset it before calling into Rust JSG, whose shims treat a caught exception as pending.) Rust JSG's C++ shims check `exceptionPending()` for this; see `src/rust/jsg/README.md` §Safety rules. Creating strings, numbers, objects, arrays, error objects and templates is fine at any time
+- **NEVER** call a V8 API that takes a `v8::Local<v8::Context>` while a termination, or an exception that must keep propagating, is pending; V8 either clears the exception on entry, so the script runs on, or fails a debug check and in a release build runs on with it pending. (Reading an exception that your own `v8::TryCatch` caught is fine; reset it before calling into Rust JSG, whose shims treat a caught exception as pending.) Rust JSG's C++ shims check `exceptionPending()` for this; see `src/rust/jsg/safety.md`, rule 1. Creating strings, numbers, objects, arrays, error objects and templates is fine at any time
 
 ## Backward Compatibility
 

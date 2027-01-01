@@ -16,11 +16,11 @@
 #include <workerd/io/io-own.h>
 #include <workerd/io/worker.h>
 #include <workerd/jsg/jsg.h>
+#include <workerd/util/strong-bool.h>
 
 #include <kj/async.h>
 
 namespace workerd::api {
-class SqlStorage;
 class SyncKvStorage;
 
 // Forward-declared to avoid dependency cycle (actor.h -> http.h -> basics.h -> actor-state.h)
@@ -237,7 +237,8 @@ class DurableObjectStorage: public jsg::Object, public DurableObjectStorageOpera
 
   jsg::Promise<void> sync(jsg::Lock& js);
 
-  jsg::Ref<SqlStorage> getSql(jsg::Lock& js);
+  // The `storage.sql` object that the per-isolate bootstrap makes (src/per_isolate/storage/sql.ts).
+  jsg::JsObject getSql(jsg::Lock& js);
 
   jsg::Ref<SyncKvStorage> getKv(jsg::Lock& js);
 
@@ -376,6 +377,8 @@ class DurableObjectStorage: public jsg::Object, public DurableObjectStorageOpera
 
       transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
       transactionSync<T>(closure: () => T): T;
+
+      sql: SqlStorage;
     });
   }
 
@@ -417,7 +420,7 @@ class DurableObjectTransaction final: public jsg::Object, public DurableObjectSt
 
   // Called from C++, not JS, after the transaction callback has completed (successfully or not).
   // These methods do nothing if the transaction is already committed / rolled back.
-  kj::Promise<void> maybeCommit();
+  kj::Maybe<kj::Promise<void>> maybeCommit();
 
   // Called from C++, not JS, after the transaction callback has completed (successfully or not).
   // These methods do nothing if the transaction is already committed / rolled back.
@@ -471,10 +474,15 @@ class DurableObjectTransaction final: public jsg::Object, public DurableObjectSt
   friend DurableObjectStorage;
 };
 
+// Whether a Durable Object is a read replica, which can't change its data or its facets.
+WD_STRONG_BOOL(IsReplica);
+
 class DurableObjectFacets: public jsg::Object {
  public:
-  DurableObjectFacets(kj::Maybe<IoPtr<Worker::Actor::FacetManager>> facetManager)
-      : facetManager(kj::mv(facetManager)) {}
+  DurableObjectFacets(
+      kj::Maybe<IoPtr<Worker::Actor::FacetManager>> facetManager, IsReplica isReplica)
+      : facetManager(kj::mv(facetManager)),
+        isReplica(isReplica) {}
 
   // Describes how to run a facet. The app provides this when first accessing a facet that isn't
   // already running.
@@ -508,7 +516,7 @@ class DurableObjectFacets: public jsg::Object {
   //
   // Returns a `Fetcher` instead of a `DurableObject` becasue the returend stub does not have the
   // `id` or `name` methods that a DO stub normally has.
-  jsg::Ref<Fetcher> get(jsg::Lock& js,
+  ServiceStub get(jsg::Lock& js,
       kj::String name,
       jsg::Function<jsg::Promise<StartupOptions>()> getStartupOptions);
 
@@ -532,11 +540,15 @@ class DurableObjectFacets: public jsg::Object {
 
  private:
   kj::Maybe<IoPtr<Worker::Actor::FacetManager>> facetManager;
+  IsReplica isReplica;
 
   Worker::Actor::FacetManager& getFacetManager() {
     return *JSG_REQUIRE_NONNULL(
         facetManager, Error, "This Durable Object does not support creating facets.");
   }
+
+  // `method` is the calling method's name in JavaScript.
+  void requireNotReplica(kj::StringPtr method);
 };
 
 // The type placed in event.actorState (pre-modules API).
@@ -652,7 +664,6 @@ class DurableObjectState: public jsg::Object {
   // Same as ExecutionContext::restore() but calls `[restore]()` on the actor instance.
   jsg::Promise<jsg::Value> restore(jsg::Lock& js,
       jsg::JsObject params,
-      const jsg::TypeHandler<jsg::Ref<Fetcher>>& fetcherHandler,
       const jsg::TypeHandler<jsg::Ref<JsRpcStub>>& rpcStubHandler);
 
   kj::OneOf<jsg::Ref<DurableObjectId>, kj::StringPtr> getId(jsg::Lock& js);
@@ -675,7 +686,11 @@ class DurableObjectState: public jsg::Object {
   }
 
   jsg::Ref<DurableObjectFacets> getFacets(jsg::Lock& js) {
-    return js.alloc<DurableObjectFacets>(facetManager);
+    bool isReplica = false;
+    KJ_IF_SOME(s, storage) {
+      isReplica = s->isReplica();
+    }
+    return js.alloc<DurableObjectFacets>(facetManager, IsReplica(isReplica));
   }
 
   jsg::Promise<jsg::JsRef<jsg::JsValue>> blockConcurrencyWhile(
@@ -744,6 +759,10 @@ class DurableObjectState: public jsg::Object {
   // Get the currently set hibernatable websocket event timeout if set, or kj::none if not.
   kj::Maybe<uint32_t> getHibernatableWebSocketEventTimeout();
 
+  // Lowers this Durable Object instance's limit on open non-hibernatable WebSockets, so that tests
+  // can reach it quickly. Values above the default have no effect. Experimental only.
+  void setMaxNonHibernatableWebSocketsForTest(uint32_t limit);
+
   // Gets an array of tags that this websocket was accepted with. If the given websocket is not
   // hibernatable, we'll throw an error because regular websockets do not have tags.
   kj::Array<kj::StringPtr> getTags(jsg::Lock& js, jsg::Ref<api::WebSocket> ws);
@@ -783,30 +802,7 @@ class DurableObjectState: public jsg::Object {
 
     if (flags.getWorkerdExperimental()) {
       JSG_LAZY_READONLY_INSTANCE_PROPERTY(primaryStub, getPrimaryStub);
-
-      // Types for the `onHibernate` export of "cloudflare:durable-objects", which is experimental
-      // (see EntrypointsModule). JSG_TS_DEFINE_LITERAL because Clang rejects the `module`
-      // keyword inside macro arguments.
-      JSG_TS_DEFINE_LITERAL(R"(
-        /** Passed to a Durable Object's `[onHibernate]` handler. */
-        interface DurableObjectHibernationInfo {
-          /** Why the object is hibernating. More reasons may be added later. */
-          readonly reason: "inactive" | "codeUpdated" | "system" | (string & {});
-        }
-        declare module "cloudflare:durable-objects" {
-          /**
-           * Key of a Durable Object's hibernation handler, a best-effort hook that runs before
-           * the object hibernates:
-           *
-           * ```ts
-           * class MyObject extends DurableObject {
-           *   async [onHibernate](info: DurableObjectHibernationInfo) {}
-           * }
-           * ```
-           */
-          export const onHibernate: unique symbol;
-        }
-      )");
+      JSG_METHOD(setMaxNonHibernatableWebSocketsForTest);
     }
 
     JSG_METHOD(blockConcurrencyWhile);
@@ -832,6 +828,8 @@ class DurableObjectState: public jsg::Object {
     // * Make `storage` non-optional
     // * Make `id` strictly `DurableObjectId` (it's only a string for colo-local actors which are
     //   not available publicly).
+    // * Hide `setMaxNonHibernatableWebSocketsForTest`, which is only for tests. It's here because
+    //   only the last override applies.
     if (flags.getEnableCtxExports()) {
       JSG_TS_OVERRIDE(<Props = unknown> {
         readonly props: Props;
@@ -839,6 +837,7 @@ class DurableObjectState: public jsg::Object {
         readonly id: DurableObjectId;
         readonly storage: DurableObjectStorage;
         blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+        setMaxNonHibernatableWebSocketsForTest: never;
       });
     } else {
       // No ctx.exports yet.
@@ -847,6 +846,7 @@ class DurableObjectState: public jsg::Object {
         readonly id: DurableObjectId;
         readonly storage: DurableObjectStorage;
         blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+        setMaxNonHibernatableWebSocketsForTest: never;
       });
     }
   }

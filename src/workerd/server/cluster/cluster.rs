@@ -25,27 +25,32 @@ use crate::Bucket;
 use crate::Claim;
 use crate::Error;
 use crate::Guard;
+use crate::LeaderInfo;
 use crate::Leadership;
 use crate::Registry;
 use crate::Result;
+use crate::ServedNamespaces;
 use crate::Version;
-use crate::alarms::Adopted;
-use crate::alarms::Index;
+use crate::azure::AzureBlob;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
 use crate::http::prompt;
 use crate::keeper;
 use crate::keeper::Fence;
+use crate::keeper::Held;
 #[cfg(test)]
 use crate::keeper::Keeper;
 use crate::keeper::Lessee;
+use crate::keeper::LoopWatch;
 use crate::keeper::Progress;
+use crate::keeper::WatchHandle;
 use crate::keeper::Within;
 use crate::leader::Layout;
+use crate::leader::LeaderLimits;
 use crate::leader::Leaders;
 use crate::leadership::Led;
-use crate::namespace_hash;
+use crate::registry::SharedPeers;
 use crate::s3::S3;
 
 /// The bucket layout's version, the last element of every key's prefix.
@@ -54,13 +59,12 @@ const FORMAT: &str = "v1";
 /// Claims a new object retries when another node opened it first.
 const FRESH_ATTEMPTS: usize = 3;
 
-/// How often each node looks for orphaned alarms (`alarms::Index::round`).
-const ORPHANS_EVERY_MS: u64 = 60 * 60 * 1000;
-
 pub struct Setup {
-    /// `s3://<bucket>/<prefix>` or `gs://<bucket>/<prefix>`.
+    /// `s3://<bucket>/<prefix>`, `gs://<bucket>/<prefix>` or
+    /// `az://<container>/<prefix>`.
     pub url: String,
-    /// `name=value` bucket options (see `S3::new` and `Gcs::new`).
+    /// `name=value` bucket options (see `S3::new`, `Gcs::new` and
+    /// `AzureBlob::new`).
     pub options: Vec<String>,
     /// This instance's identity, fresh per process.
     pub node: String,
@@ -88,6 +92,74 @@ pub enum Route {
     Releasing(u64),
 }
 
+/// Thread-safe handle to the process's shared cluster state in `--multithreaded` mode.
+///
+/// Carries the node identity, lease state, peer listing table, watchdog, and tier/evict
+/// concurrency limits for worker and Durable Object shard threads.
+#[derive(Clone)]
+pub struct SharedCluster {
+    url: String,
+    options: Vec<String>,
+    node: String,
+    address: String,
+    timing: Timing,
+    key: Vec<u8>,
+    held: Held,
+    peers: SharedPeers,
+    limits: LeaderLimits,
+    watch: Option<WatchHandle>,
+}
+
+impl SharedCluster {
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Builds a worker-local [`Cluster`] from this shared handle.
+    ///
+    /// Shares the node identity, lease expiry, peer table, and tier/evict concurrency limits while
+    /// keeping a per-thread bucket client, leadership cache, and WAL capture.
+    pub fn open_worker(&self) -> Result<Rc<Cluster>> {
+        let bucket = open_bucket(&self.url, &self.options)?;
+        Ok(self.open_worker_with_bucket(bucket))
+    }
+
+    fn open_worker_with_bucket(&self, bucket: Bucket) -> Rc<Cluster> {
+        let registry = Registry::from_shared(
+            bucket.clone(),
+            &self.node,
+            &self.address,
+            self.timing.lease_ms,
+            self.peers.clone(),
+        )
+        .contended_pause(ms(self.timing.contended_pause_ms));
+        let registry = Rc::new(registry);
+        Rc::new(Cluster {
+            leaders: Leaders::with_limits(bucket.clone(), self.limits.clone()),
+            leadership: Leadership::new(bucket.clone(), registry.clone()),
+            lessee: Lessee::Shared(self.held.clone()),
+            bucket,
+            registry,
+            claims: RefCell::new(HashMap::new()),
+            url: self.url.clone(),
+            options: self.options.clone(),
+            key: self.key.clone(),
+            timing: self.timing,
+            registered: Cell::new(None),
+        })
+    }
+
+    /// Registers a worker or shard thread's event loop with the lease thread's watchdog until the
+    /// returned guard is dropped.
+    pub fn watch(&self, progress: Progress) -> Option<LoopWatch> {
+        self.watch.as_ref().map(|handle| handle.watch(progress))
+    }
+}
+
 pub struct Cluster {
     registry: Rc<Registry>,
     leadership: Leadership,
@@ -95,12 +167,13 @@ pub struct Cluster {
     /// Claims won but not yet taken over, for `restore_actor`.
     claims: RefCell<HashMap<String, Led>>,
     bucket: Bucket,
+    url: String,
+    options: Vec<String>,
     key: Vec<u8>,
     lessee: Lessee,
     timing: Timing,
     /// When the registration, `join`'s renewal, answered.
     registered: Cell<Option<u64>>,
-    alarms: Index,
 }
 
 impl Cluster {
@@ -143,7 +216,7 @@ impl Cluster {
     pub(crate) fn over(bucket: Bucket, setup: Setup) -> Rc<Self> {
         let timing = setup.timing;
         Self::with(bucket.clone(), setup, |registry| {
-            Lessee::Here(Keeper::new(bucket, Rc::clone(registry), timing))
+            Lessee::Here(Box::new(Keeper::new(bucket, Rc::clone(registry), timing)))
         })
     }
 
@@ -160,22 +233,35 @@ impl Cluster {
         );
         let registry = Rc::new(registry.contended_pause(ms(setup.timing.contended_pause_ms)));
         Rc::new(Self {
-            alarms: Index::new(
-                bucket.clone(),
-                &setup.node,
-                2 * setup.timing.lease_ms,
-                ORPHANS_EVERY_MS,
-            ),
             leaders: Leaders::new(bucket.clone()),
             leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: lessee(&registry),
             bucket,
             registry,
             claims: RefCell::new(HashMap::new()),
+            url: setup.url,
+            options: setup.options,
             key: setup.key,
             timing: setup.timing,
             registered: Cell::new(None),
         })
+    }
+
+    /// Returns a thread-safe handle for spawning worker-local `Cluster` clients sharing this
+    /// node's lease, peer table, and tier/evict concurrency limits.
+    pub fn shared(&self) -> SharedCluster {
+        SharedCluster {
+            url: self.url.clone(),
+            options: self.options.clone(),
+            node: self.registry.node().to_owned(),
+            address: self.registry.advertise().to_owned(),
+            timing: self.timing,
+            key: self.key.clone(),
+            held: self.lessee.held().clone(),
+            peers: self.registry.shared(),
+            limits: self.leaders.limits(),
+            watch: self.lessee.watch_handle(),
+        }
     }
 
     /// The bucket below `<prefix>services/<path>/`, apart from the cluster's
@@ -196,10 +282,17 @@ impl Cluster {
     }
 
     /// Expires this instance's membership: it renews its lease no more,
-    /// and peers take over what it still leads and adopt its alarms.
+    /// and peers take over what it still leads.
     pub async fn deregister(&self) -> Result<()> {
         self.registry.leave();
         self.lessee.deregister().await
+    }
+
+    /// Checks whether the bucket contains any legacy per-node alarm files under
+    /// `alarms/` from an earlier version (one `max = 1` listing).
+    pub async fn has_legacy_alarms(&self) -> Result<bool> {
+        let page = self.bucket.page("alarms/", None, None, 1, None).await?;
+        Ok(!page.entries.is_empty() || !page.prefixes.is_empty())
     }
 
     /// Live peers' records, as the bucket lists them now.
@@ -278,7 +371,7 @@ impl Cluster {
     /// leader's epoch fences anything else. Answers whether it was released.
     pub async fn hand_off_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
         self.leaders.retire(ns, actor);
-        self.leaders.evict(ns, actor, epoch).await;
+        let _ = self.leaders.evict(ns, actor, epoch).await;
         self.release_actor(ns, actor, epoch).await
     }
 
@@ -327,9 +420,16 @@ impl Cluster {
         self.leaders.commit(&self.leadership, ns, actor).await
     }
 
-    /// Stop capturing an object that left this node.
+    /// Stop capturing an object that left this node cleanly, keeping it for
+    /// its eviction.
     pub fn close_actor(&self, ns: &str, actor: &str) {
         self.leaders.retire(ns, actor);
+    }
+
+    /// Stop capturing an object that broke or was aborted, discarding it so it
+    /// is not kept dormant and the next request restores from the bucket.
+    pub fn discard_actor(&self, ns: &str, actor: &str) {
+        self.leaders.close(ns, actor);
     }
 
     /// Capture the database at `path` of an object's facet, lane
@@ -379,54 +479,76 @@ impl Cluster {
 
     /// Keep an object workerd evicted, uploading what the bucket lacks.
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
-        self.leaders.evict(ns, actor, epoch).await;
+        if let Some(tiered) = self.leaders.evict(ns, actor, epoch).await {
+            tracing::info!("cluster: {ns}/{actor} epoch {epoch} dormant at {tiered}");
+        }
     }
 
-    /// Index an object's alarm, `None` once cleared, so that peers
-    /// wake the object if this node dies (`alarms::Index::arm`).
-    pub async fn arm_alarm(
+    /// Whether an object has captured records not yet uploaded to the bucket.
+    pub fn has_pending_actor(&self, ns: &str, actor: &str) -> bool {
+        self.leaders.has_pending(ns, actor)
+    }
+
+    /// Upload pending captured records for an object (such as a
+    /// `deleteAllDurableObjects()` reset or queued facet ops) and discard its
+    /// retiring and dormant state.
+    pub async fn flush_and_discard_actor(&self, ns: &str, actor: &str, epoch: u64) {
+        self.leaders.flush_and_discard(ns, actor, epoch).await;
+    }
+
+    /// The cluster's lease timing parameters.
+    pub const fn timing(&self) -> Timing {
+        self.timing
+    }
+
+    /// Live non-draining nodes as of the last peer listing.
+    pub fn serving_nodes(&self, now_ms: u64) -> Vec<String> {
+        self.registry.serving_nodes(now_ms)
+    }
+
+    /// Live non-draining nodes serving `namespace` as of the last peer listing.
+    pub fn serving_nodes_for(&self, namespace: &str, now_ms: u64) -> Vec<String> {
+        self.registry.serving_nodes_for(namespace, now_ms)
+    }
+
+    /// Union of namespaces advertised by live non-draining nodes as of the last peer listing.
+    pub fn served_namespaces(&self, now_ms: u64) -> ServedNamespaces {
+        self.registry.served_namespaces(now_ms)
+    }
+
+    /// Whether `node` was live and not draining as of the last peer listing.
+    pub fn listed_serving(&self, node: &str, now_ms: u64) -> bool {
+        self.registry.listed_serving(node, now_ms)
+    }
+
+    /// Where `node` listens, while the last listing has it live and not draining.
+    pub fn serving_address(&self, node: &str, now_ms: u64) -> Option<String> {
+        self.registry.serving_address(node, now_ms)
+    }
+
+    /// Subscribes to changes in the live peer set, draining flags, or advertised namespaces.
+    pub fn subscribe_membership(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.registry.subscribe_membership()
+    }
+
+    /// Whether this node currently holds an open leader slot for `(ns, actor)`.
+    pub fn holds_actor(&self, ns: &str, actor: &str) -> bool {
+        self.leaders.holds(ns, actor)
+    }
+
+    /// Read-only inspection of `(ns, actor)`'s current live leader without claiming it.
+    pub async fn inspect_leader(
         &self,
         ns: &str,
         actor: &str,
-        name: Option<&str>,
-        at_ms: Option<u64>,
-    ) -> Result<()> {
-        self.alarms
-            .arm(&namespace_hash(ns), actor, name, at_ms)
-            .await
-    }
-
-    /// Index the alarm an object came with as it opened here
-    /// (`alarms::Index::opened`).
-    pub async fn opened_alarm(
-        &self,
-        ns: &str,
-        actor: &str,
-        name: Option<&str>,
-        at_ms: u64,
-    ) -> Result<()> {
-        self.alarms
-            .opened(&namespace_hash(ns), actor, name, at_ms)
-            .await
-    }
-
-    /// An indexed alarm fired here for an object `leader` leads:
-    /// whether to fire it again later (`alarms::Index::elsewhere`).
-    pub async fn alarm_elsewhere(
-        &self,
-        ns: &str,
-        actor: &str,
-        leader: &str,
         now_ms: u64,
-    ) -> Result<bool> {
-        self.alarms
-            .elsewhere(&namespace_hash(ns), actor, leader, now_ms)
-            .await
+    ) -> Result<Option<LeaderInfo>> {
+        self.leadership.inspect_leader(ns, actor, now_ms).await
     }
 
-    /// One round of the alarms loop (`alarms::Index::round`).
-    pub async fn alarms_round(&self, now_ms: u64, adopted: impl FnMut(Adopted)) {
-        self.alarms.round(&self.registry, now_ms, adopted).await;
+    /// Whether a live peer currently leads `(ns, actor)` in the bucket, without claiming.
+    pub async fn led_elsewhere(&self, ns: &str, actor: &str, now_ms: u64) -> Result<bool> {
+        self.leadership.led_elsewhere(ns, actor, now_ms).await
     }
 
     pub async fn refresh_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<()> {
@@ -441,7 +563,10 @@ impl Cluster {
     /// The MAC a peer call carries. The cluster key is used only through
     /// labelled derivations, so no two uses share a key: this, with each
     /// message labelled, and the channel token key.
-    pub fn mac(&self, data: &[u8]) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Returns an error if `BoringSSL` cannot compute the MAC.
+    pub fn mac(&self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         hmac_sha256(&self.key, data)
     }
 }
@@ -453,6 +578,7 @@ impl Cluster {
     fn keep_lease(&self) {
         match &self.lessee {
             Lessee::Thread(thread) => thread.maintain(),
+            Lessee::Shared(_) => {}
             #[cfg(test)]
             Lessee::Here(_) => {}
         }
@@ -486,11 +612,19 @@ impl Cluster {
         }
     }
 
+    /// Updates the `namespace_hash` values configured on this instance and
+    /// wakes the lease loop to publish them so the System DO alarm leader
+    /// only dispatches wakes to it for namespaces it serves.
+    pub fn publish_namespaces(&self, namespaces: Vec<String>) {
+        self.lessee.publish_namespaces(namespaces);
+    }
+
     /// Stops claiming before the claim reaches the bucket. The lease is
     /// still renewed, so that the objects this instance leads stay where
     /// they are until it hands them off; then `deregister`.
     pub fn start_draining(&self) {
         self.leadership.may_claim.set(false);
+        self.registry.start_draining();
         self.lessee.start_draining();
     }
 
@@ -528,7 +662,7 @@ impl Cluster {
 
     /// Whether `start_draining` ran: this node claims nothing more.
     pub fn is_draining(&self) -> bool {
-        !self.leadership.may_claim.get()
+        !self.leadership.may_claim.get() || self.registry.is_draining()
     }
 
     /// The first renewal, before the node links its services, and the
@@ -577,26 +711,36 @@ const BUSY_POLL: Duration = Duration::from_millis(10);
 
 /// The cluster's part of the bucket `url` names, under the layout's version.
 ///
-/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`) or `gs://<bucket>/<prefix>`
-/// (`gcs.rs`); every key of the layout is relative to what this answers.
-/// `options` are `name=value` (see `S3::new` and `Gcs::new`).
+/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`), `gs://<bucket>/<prefix>`
+/// (`gcs.rs`) or `az://<container>/<prefix>` (`azure.rs`), the schemes of
+/// `options::BUCKET_SCHEMES`; every key of the layout is relative to what
+/// this answers. `options` are `name=value` (see `S3::new`, `Gcs::new` and
+/// `AzureBlob::new`).
 pub fn open_bucket(url: &str, options: &[String]) -> Result<Bucket> {
     let options: Vec<_> = options
         .iter()
         .filter_map(|option| option.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
-    if url.starts_with("gs://") {
-        let (gcs, prefix) = Gcs::new(url, &options)?;
-        return Ok(Bucket::new(gcs, &format!("{prefix}/{FORMAT}")));
+    let at = |prefix: String| format!("{prefix}/{FORMAT}");
+    match url.split_once("://").map(|(scheme, _)| scheme) {
+        Some("s3") => {
+            let (s3, prefix) = S3::new(url, &options)?;
+            Ok(Bucket::new(s3, &at(prefix)))
+        }
+        Some("gs") => {
+            let (gcs, prefix) = Gcs::new(url, &options)?;
+            Ok(Bucket::new(gcs, &at(prefix)))
+        }
+        Some("az") => {
+            let (azure, prefix) = AzureBlob::new(url, &options)?;
+            Ok(Bucket::new(azure, &at(prefix)))
+        }
+        _ => Err(Error::Config(format!(
+            "{url}: expected {}",
+            crate::options::bucket_url_forms()
+        ))),
     }
-    if !url.starts_with("s3://") {
-        return Err(Error::Config(format!(
-            "{url}: expected s3://<bucket>/<prefix> or gs://<bucket>/<prefix>"
-        )));
-    }
-    let (s3, prefix) = S3::new(url, &options)?;
-    Ok(Bucket::new(s3, &format!("{prefix}/{FORMAT}")))
 }
 
 const fn ms(ms: u64) -> Duration {
@@ -623,6 +767,12 @@ pub fn now_ms() -> u64 {
 /// write's body differs, so that no two writes could share an S3 `ETag`,
 /// and so that what the object holds says which write an unknown outcome
 /// was (`Bucket::put_if_settled`, which waits `pause` to write again).
+///
+/// Also refuse a store whose listing under `key` does not show the newly
+/// created object. A store that accepts only virtual-hosted-style requests
+/// may keep a path-style request's object under `<bucket>/`, so its reads and
+/// writes agree even though it stores objects under different keys than the
+/// requests name. Only a listing detects that mismatch.
 pub(crate) async fn check_conditional_writes(
     bucket: &Bucket,
     key: &str,
@@ -636,6 +786,7 @@ pub(crate) async fn check_conditional_writes(
         written => written,
     };
     let created = held(put(b"1", Guard::Absent).await)?;
+    let listed = bucket.list(key).await;
     let again = held(put(b"2", Guard::Absent).await)?;
     let (replaced, stale) = match &created {
         Some(first) => {
@@ -648,8 +799,8 @@ pub(crate) async fn check_conditional_writes(
     bucket.delete(key).await?;
     if again.is_some() || stale.is_some() {
         return Err(Error::Config(
-            "the bucket ignores conditional writes (If-None-Match and If-Match on S3, \
-             x-goog-if-generation-match on Cloud Storage)"
+            "the bucket ignores conditional writes (If-None-Match and If-Match on S3 and \
+             Azure, x-goog-if-generation-match on Cloud Storage)"
                 .into(),
         ));
     }
@@ -663,7 +814,21 @@ pub(crate) async fn check_conditional_writes(
                 .into(),
         ));
     }
-    Ok(())
+    let addressing = "For an s3:// bucket, set aws_virtual_hosted_style_request or \
+                      AWS_VIRTUAL_HOSTED_STYLE_REQUEST to the store's addressing style";
+    match listed {
+        Ok(entries) if entries.iter().any(|entry| entry.key == key) => Ok(()),
+        Ok(_) => Err(Error::Config(format!(
+            "a listing of the bucket under {key} does not show the object just written there: \
+             the store may keep objects under other keys than requests name, as one that takes \
+             only virtual-hosted-style requests does with path-style ones. {addressing}"
+        ))),
+        Err(error) => Err(Error::Config(format!(
+            "a listing of the bucket under {key} failed ({error}): the credentials may not \
+             allow listing it, which the cluster needs, or the store may take only \
+             virtual-hosted-style requests. {addressing}"
+        ))),
+    }
 }
 
 #[cfg(test)]

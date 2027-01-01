@@ -12,10 +12,10 @@ class Blob;
 
 namespace messageevent {
 
-// A MessagePort as a MessageEvent holds one: an instance of the per-isolate bootstrap's
-// MessagePort (src/per_isolate/messagechannel/), whose constructor marks it with the private
-// brand BRAND (`utils.setPrivate(port, BRAND, true)`). The class is named after the type users
-// know, and lives in a namespace of its own, so that JSG's conversion errors name the type.
+// A MessagePort as a MessageEvent holds one: an instance of the per-isolate bootstrap's MessagePort
+// (src/per_isolate/messagechannel/), whose constructor marks it with the private brand BRAND
+// (`port[nativeOps('util').getPrivateSymbol(BRAND)] = true`). The class is named after the type
+// users know, and lives in a namespace of its own, so that JSG's conversion errors name the type.
 //
 // RTTI describes it as an object; MessageEvent's TypeScript overrides name it MessagePort,
 // which src/per_isolate/messagechannel/messagechannel.public.d.ts declares.
@@ -352,6 +352,10 @@ class PromiseRejectionEvent final: public Event {
       v8::PromiseRejectEvent type, jsg::V8Ref<v8::Promise> promise, jsg::Value reason);
 
   static jsg::Ref<PromiseRejectionEvent> constructor(kj::String type) = delete;
+
+  // The event's type: 'unhandledrejection' or 'rejectionhandled'. `type` is one of the two that
+  // the runtime fires an event for.
+  static kj::StringPtr getTypeName(v8::PromiseRejectEvent type);
 
   jsg::V8Ref<v8::Promise> getPromise(jsg::Lock& js) {
     return promise.addRef(js);

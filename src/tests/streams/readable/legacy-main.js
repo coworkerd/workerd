@@ -6,5 +6,9 @@
 
 export {
   legacyConstructorsThrow,
+  legacyArgumentsConvertBeforeTheGate,
   legacyNativeStreamsStillWork,
+  legacyRuntimeStreamsConstruct,
 } from 'legacy-constructors';
+export { legacyBodyTextKeepsLeadingBom } from 'legacy-body-bom';
+export { legacyAttributesAreOwnProperties } from 'legacy-api-surface';

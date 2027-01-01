@@ -10,7 +10,9 @@
 #include <workerd/api/bench-api/ffi.rs.h>
 #include <workerd/api/crypto/impl.h>
 #include <workerd/api/execution-context/execution-context.h>
+#include <workerd/api/hyperdrive.h>
 #include <workerd/api/memory-cache-api/ffi.rs.h>
+#include <workerd/api/memory-cache.h>
 #include <workerd/api/streams/standard.h>
 #include <workerd/io/features.h>
 #include <workerd/io/worker-modules.h>
@@ -18,13 +20,10 @@
 #include <workerd/jsg/url.h>
 #include <workerd/jsg/util.h>
 #include <workerd/rust/jsg/ffi-inl.h>
-#ifdef WORKERD_USE_TRANSPILER
-#include <workerd/rust/transpiler/lib.rs.h>
-#endif  // defined(WORKERD_USE_TRANSPILER)
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/cron/cron_js.embed.h>
 #include <workerd/server/d1/d1_js.embed.h>
-#include <workerd/server/fallback-service.h>
+#include <workerd/server/fallback-client/fallback-client.h>
 #include <workerd/server/kv/kv_js.embed.h>
 #include <workerd/server/queues/queues_js.embed.h>
 #include <workerd/server/r2/r2_js.embed.h>
@@ -140,6 +139,7 @@ struct WorkerdApi::Impl final {
   JsgWorkerdIsolate jsgIsolate;
   api::MemoryCacheProvider& memoryCacheProvider;
   const PythonConfig& pythonConfig;
+  kj::Maybe<BundledProcessConfig> bundledProcess;
 
   class Configuration {
    public:
@@ -174,6 +174,7 @@ struct WorkerdApi::Impl final {
       api::MemoryCacheProvider& memoryCacheProvider,
       const PythonConfig& pythonConfig = defaultConfig,
       kj::Maybe<jsg::SnapshotConfig> snapshotConfig = kj::none,
+      kj::Maybe<BundledProcessConfig> bundledProcess = kj::none,
       kj::Own<jsg::ExternalStringAllocator> externalStringAllocator =
           jsg::defaultExternalStringAllocator())
       : features(capnp::clone(featuresParam)),
@@ -188,7 +189,8 @@ struct WorkerdApi::Impl final {
             /*instantiateTypeWrapper=*/true,
             kj::mv(snapshotConfig)),
         memoryCacheProvider(memoryCacheProvider),
-        pythonConfig(pythonConfig) {
+        pythonConfig(pythonConfig),
+        bundledProcess(kj::mv(bundledProcess)) {
     jsgIsolate.runInLockScope([&](JsgWorkerdIsolate::Lock& lock) {
       if (isNewModuleRegistryEnabled(featuresParam)) {
         jsgIsolate.setUsingNewModuleRegistry();
@@ -215,6 +217,7 @@ WorkerdApi::WorkerdApi(jsg::V8System& v8System,
     kj::Array<Worker::Api::InboundListener> inboundListeners,
     kj::Maybe<jsg::SnapshotConfig> snapshotConfig,
     kj::Maybe<const EmbedderBootstrap&> embedderBootstrap,
+    kj::Maybe<BundledProcessConfig> bundledProcess,
     kj::Own<jsg::ExternalStringAllocator> externalStringAllocator)
     : impl(kj::heap<Impl>(v8System,
           features,
@@ -225,6 +228,7 @@ WorkerdApi::WorkerdApi(jsg::V8System& v8System,
           memoryCacheProvider,
           pythonConfig,
           kj::mv(snapshotConfig),
+          kj::mv(bundledProcess),
           kj::mv(externalStringAllocator))),
       inboundListeners(kj::mv(inboundListeners)),
       embedderBootstrap(embedderBootstrap) {}
@@ -264,13 +268,7 @@ NamedExport WorkerdApi::unwrapExport(jsg::Lock& lock, v8::Local<v8::Value> expor
       lock.v8Context(), exportVal);
 }
 EntrypointClasses WorkerdApi::getEntrypointClasses(jsg::Lock& lock) const {
-  auto& typedLock = kj::downcast<JsgWorkerdIsolate::Lock>(lock);
-
-  return {
-    .workerEntrypoint = typedLock.getConstructor<api::WorkerEntrypoint>(lock.v8Context()),
-    .durableObject = typedLock.getConstructor<api::DurableObjectBase>(lock.v8Context()),
-    .workflowEntrypoint = typedLock.getConstructor<api::WorkflowEntrypoint>(lock.v8Context()),
-  };
+  return api::getEntrypointClasses(kj::downcast<JsgWorkerdIsolate::Lock>(lock));
 }
 const jsg::TypeHandler<Worker::Api::ErrorInterface>& WorkerdApi::getErrorInterfaceTypeHandler(
     jsg::Lock& lock) const {
@@ -317,11 +315,6 @@ bool WorkerdApi::isRustExecutionContext(jsg::Lock& js, v8::Local<v8::Value> valu
   return api::isRustExecutionContext(js, value);
 }
 
-jsg::JsObject WorkerdApi::wrapReplControl(jsg::Lock& lock, jsg::Ref<ReplControl> ref) const {
-  return jsg::JsObject(
-      kj::downcast<JsgWorkerdIsolate::Lock>(lock).wrap(lock.v8Context(), kj::mv(ref)));
-}
-
 const jsg::IsolateObserver& WorkerdApi::getObserver() const {
   return *impl->observer;
 }
@@ -330,7 +323,6 @@ void WorkerdApi::setIsolateObserver(IsolateObserver&) {};
 
 Worker::Script::Source WorkerdApi::extractSource(kj::StringPtr name,
     config::Worker::Reader conf,
-    CompatibilityFlags::Reader featureFlags,
     Worker::ValidationErrorReporter& errorReporter) {
   TRACE_EVENT("workerd", "WorkerdApi::extractSource()");
   switch (conf.which()) {
@@ -346,7 +338,7 @@ Worker::Script::Source WorkerdApi::extractSource(kj::StringPtr name,
         if (module.isPythonModule()) {
           isPython = true;
         }
-        return readModuleConf(module, featureFlags, errorReporter);
+        return readModuleConf(module, errorReporter);
       };
 
       Worker::Script::ModulesSource result{
@@ -410,12 +402,11 @@ kj::Maybe<jsg::ModuleRegistry::ModuleInfo> WorkerdApi::tryCompileModule(jsg::Loc
     config::Worker::Module::Reader conf,
     const jsg::CompilationObserver& observer,
     CompatibilityFlags::Reader featureFlags) {
-  auto module = readModuleConf(conf, featureFlags);
+  auto module = readModuleConf(conf);
   return tryCompileLegacyModule(js, module.name, module.content, observer, featureFlags);
 }
 
 Worker::Script::Module WorkerdApi::readModuleConf(config::Worker::Module::Reader conf,
-    CompatibilityFlags::Reader featureFlags,
     kj::Maybe<Worker::ValidationErrorReporter&> errorReporter) {
   return {.name = conf.getName(), .content = [&]() -> Worker::Script::ModuleContent {
     switch (conf.which()) {
@@ -428,31 +419,6 @@ Worker::Script::Module WorkerdApi::readModuleConf(config::Worker::Module::Reader
       case config::Worker::Module::JSON:
         return Worker::Script::JsonModule{conf.getJson()};
       case config::Worker::Module::ES_MODULE:
-        // TODO(soon): Update this to also support full TS transform
-        // with a separate compat flag.
-#ifdef WORKERD_USE_TRANSPILER
-        if (featureFlags.getTypescriptStripTypes()) {
-          auto output = rust::transpiler::ts_strip(
-              // value comes from capnp so it is a valid utf-8
-              conf.getName().as<RustUncheckedUtf8>(), conf.getEsModule().asBytes().as<Rust>());
-
-          if (output.success) {
-            return Worker::Script::EsModule{
-              .body = output.code.as<Kj>(), .ownBody = kj::mv(output.code)};
-          }
-
-          auto description = kj::str("Error transpiling ", conf.getName(), " : ", output.error);
-          for (auto& diag: output.diagnostics) {
-            description = kj::str(description, "\n    ", diag.message);
-          }
-          KJ_IF_SOME(reporter, errorReporter) {
-            reporter.addError(kj::mv(description));
-            return Worker::Script::TextModule{""};
-          } else {
-            KJ_FAIL_REQUIRE(description);
-          }
-        }
-#endif  // defined(WORKERD_USE_TRANSPILER)
         return Worker::Script::EsModule{static_cast<kj::StringPtr>(conf.getEsModule())};
       case config::Worker::Module::COMMON_JS_MODULE: {
         Worker::Script::CommonJsModule result{.body = conf.getCommonJsModule()};
@@ -541,6 +507,13 @@ void WorkerdApi::compileModules(jsg::Lock& lockParam,
                                  : jsg::ModuleRegistry::Type::BUILTIN);
       }
     }
+
+    KJ_IF_SOME(bundled, impl->bundledProcess) {
+      modules->addBuiltinModule("workerd:bundled",
+          lockParam.alloc<BundledProcess>(kj::str(bundled.processId), bundled.clockSkew.addRef(),
+              bundled.blobCacheBytes.addRef()),
+          jsg::ModuleRegistry::Type::BUILTIN);
+    }
   });
 }
 
@@ -556,11 +529,15 @@ WD_STRONG_BOOL(IsInternalBinding);
 //   too), which no snapshotClone() copies.
 // * MEMORY_CACHE: a MemoryCache holds a binding into the factory-wide shared cache, acquired
 //   from the provider at construction.
-// * WRAPPED: the binding is whatever JS an internal module returns, and the Hyperdrive wrapper
-//   registers a connect override on the zygote's global scope, which the restored Worker's
-//   fresh global scope would lack.
 // * LOOPBACK_*: only ever `ctx.exports` entries, built for the real Worker after the zygote has
 //   run; their classes do not transfer.
+//
+// A WRAPPED binding is whatever an internal module returns for its inner bindings, so its kind
+// says nothing about the object: it qualifies when every inner binding does, and the zygote then
+// holds what the module returned to the same checks as anything else the top level leaves
+// behind (see docs/startup-snapshot.md). The Hyperdrive wrappers are refused up front: each maps
+// a virtual host when it is built, which always fails the zygote, so letting one in would only
+// run the Worker's top level twice.
 bool WorkerdApi::isBindingTransferableThroughSnapshot(Global::Reader global) {
   switch (global.which()) {
     case Global::TEXT:
@@ -579,9 +556,14 @@ bool WorkerdApi::isBindingTransferableThroughSnapshot(Global::Reader global) {
     case Global::WORKER_LOADER:
     case Global::WORKERD_DEBUG_PORT:
       return true;
+    case Global::WRAPPED:
+      if (api::isHyperdriveWrapperModule(global.getWrapped().getModuleName())) return false;
+      for (auto inner: global.getWrapped().getInnerBindings()) {
+        if (!isBindingTransferableThroughSnapshot(inner)) return false;
+      }
+      return true;
     case Global::CRYPTO_KEY:
     case Global::MEMORY_CACHE:
-    case Global::WRAPPED:
     case Global::LOOPBACK_SERVICE_STUB:
     case Global::LOOPBACK_EPHEMERAL_ACTOR_NAMESPACE:
     case Global::LOOPBACK_DURABLE_ACTOR_NAMESPACE:
@@ -624,17 +606,18 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
 
     case Global::FETCHER:
       return lock.wrap(context,
-          lock.alloc<api::Fetcher>(global.getFetcher(), api::Fetcher::RequiresHostAndProtocol::YES,
-              /*isInHouse=*/false, api::RpcCompatGateBypassed(isInternal.toBool())));
+          api::newServiceStub(lock,
+              api::ServiceTarget(global.getFetcher(),
+                  api::ServiceTarget::RequiresHostAndProtocol::YES, api::InHouse::NO,
+                  api::RpcCompatGateBypassed(isInternal.toBool()))));
 
     case Global::LOOPBACK_SERVICE_STUB:
-      return lock.wrap(
-          context, lock.alloc<api::LoopbackServiceStub>(global.getLoopbackServiceStub()));
+      return lock.wrap(context,
+          api::newServiceStub(lock, api::stubkind::Loopback{global.getLoopbackServiceStub()}));
 
     case Global::KV_NAMESPACE:
-      return lock.wrap(context,
-          lock.alloc<api::KvNamespace>(kj::str(global.getName()),
-              kj::Array<api::KvNamespace::AdditionalHeader>{}, global.getKvNamespace()));
+      return api::newKvNamespaceBinding(lock, kj::str(global.getName()),
+          kj::Array<api::KvNamespace::AdditionalHeader>{}, global.getKvNamespace());
 
     case Global::R2_BUCKET: {
       auto r2 = global.getR2Bucket();
@@ -713,16 +696,11 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
     case Global::ANALYTICS_ENGINE: {
       auto ae = global.getAnalyticsEngine();
       // Use subrequestChannel as logfwdrChannel
-      if (util::Autogate::isEnabled(util::AutogateKey::RUST_ANALYTICS_ENGINE)) {
-        auto dataset = ae.getDataset();
-        return jsg::check(::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(
-            api::analytics_engine_new(lock.v8Isolate, ae.getChannel(),
-                ::rust::Str(dataset.begin(), dataset.size()), /*schema_version=*/0,
-                /*account_id=*/1)));
-      }
-      return lock.wrap(context,
-          lock.alloc<api::AnalyticsEngine>(
-              ae.getChannel(), kj::str(ae.getDataset()), /*version=*/0, /*ownerId=*/1));
+      auto dataset = ae.getDataset();
+      return jsg::check(::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(
+          api::analytics_engine_new(lock.v8Isolate, ae.getChannel(),
+              ::rust::Str(dataset.begin(), dataset.size()), /*schema_version=*/0,
+              /*account_id=*/1)));
     }
 
     case Global::TEXT:
@@ -854,7 +832,8 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
     capnp::List<config::Extension>::Reader extensions,
     kj::Maybe<kj::String> maybeFallbackService,
     kj::Maybe<kj::Own<api::pyodide::ArtifactBundler_State>> artifacts,
-    jsg::modules::ModuleRegistry::Builder::Options options) {
+    jsg::modules::ModuleRegistry::Builder::Options options,
+    kj::Maybe<BundledProcessConfig> bundledProcess) {
 
   return newWorkerModuleRegistry<JsgWorkerdIsolate_TypeWrapper>(maybeSource, featureFlags,
       bundleBase,
@@ -981,33 +960,46 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
     builder.add(publicExtensionsBuilder.finish());
     builder.add(privateExtensionsBuilder.finish());
 
+    KJ_IF_SOME(bundled, bundledProcess) {
+      jsg::modules::ModuleBundle::BuiltinBuilder bundledBuilder(
+          jsg::modules::ModuleBundle::BuiltinBuilder::Type::BUILTIN);
+      static const auto kBundledSpecifier = "workerd:bundled"_url;
+      bundledBuilder.addSynthetic(kBundledSpecifier,
+          jsg::modules::Module::newJsgObjectModuleHandler<BundledProcess,
+              JsgWorkerdIsolate_TypeWrapper>(
+              [processId = kj::str(bundled.processId), clockSkew = bundled.clockSkew.addRef(),
+                  blobCacheBytes = bundled.blobCacheBytes.addRef()](jsg::Lock& js) mutable {
+        return js.alloc<BundledProcess>(
+            kj::str(processId), clockSkew.addRef(), blobCacheBytes.addRef());
+      }));
+      builder.add(bundledBuilder.finish());
+    }
+
     // If we have a fallback service configured, add the fallback bundle.
     // The fallback bundle is used only in workerd local development mode.
     // If a module is not found in the static bundles, a registry that is
     // configured to use the fallback will send a request to the fallback
     // service to try resolving.
     KJ_IF_SOME(fallbackService, maybeFallbackService) {
-      auto fallbackClient =
-          kj::heap<workerd::fallback::FallbackServiceClient>(kj::str(fallbackService));
-      auto ownedFeatureFlags = capnp::clone(featureFlags);
+      auto fallbackClient = kj::heap<workerd::fallback::FallbackServiceClient>(fallbackService);
 
       // Map from the module resolution source to the fallback service import type.
       constexpr auto sourceToImportType = [](jsg::modules::ResolveContext::Source source) {
         switch (source) {
           case jsg::modules::ResolveContext::Source::STATIC_IMPORT:
           case jsg::modules::ResolveContext::Source::DYNAMIC_IMPORT:
-            return workerd::fallback::ImportType::IMPORT;
+            return workerd::fallback::ImportType::Import;
           case jsg::modules::ResolveContext::Source::REQUIRE:
-            return workerd::fallback::ImportType::REQUIRE;
+            return workerd::fallback::ImportType::Require;
           case jsg::modules::ResolveContext::Source::INTERNAL:
-            return workerd::fallback::ImportType::INTERNAL;
+            return workerd::fallback::ImportType::Internal;
         }
         KJ_UNREACHABLE;
       };
 
       builder.add(jsg::modules::ModuleBundle::newFallbackBundle(
-          [client = kj::mv(fallbackClient), featureFlags = kj::mv(ownedFeatureFlags),
-              sourceToImportType](const jsg::modules::ResolveContext& context) mutable
+          [client = kj::mv(fallbackClient), sourceToImportType](
+              const jsg::modules::ResolveContext& context) mutable
           -> kj::Maybe<kj::OneOf<kj::String, kj::Own<jsg::modules::Module>>> {
         auto normalizedSpecifier = kj::str(context.normalizedSpecifier.getHref());
         auto referrer = kj::str(context.referrerNormalizedSpecifier.getHref());
@@ -1031,7 +1023,7 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
             KJ_CASE_ONEOF(def, kj::Own<server::config::Worker::Module::Reader>) {
               // The fallback service returned a module definition.
               // We need to convert that into a Module instance.
-              auto mod = readModuleConf(*def, *featureFlags, kj::none);
+              auto mod = readModuleConf(*def, kj::none);
               KJ_IF_SOME(id, jsg::Url::tryParse(mod.name)) {
                 // Note that unlike the regular case, the module content returned
                 // by the fallback service is not guaranteed to be memory-resident.

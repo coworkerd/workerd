@@ -63,12 +63,17 @@ export interface CacheContext {
 
 export function getCtxCache(): CacheContext | undefined;
 
-// Like ctx.mapVirtualHost(). Returns `host:port`.
-export function mapVirtualHost(fetcher: ServiceStub, port: number): string;
+// Like ctx.mapVirtualHost(). Returns `host:port`. With `ignoreSocketOptions`, `connect()` to the
+// virtual host drops its socket options instead of forwarding them to `fetcher`.
+export function mapVirtualHost(
+  fetcher: ServiceStub,
+  port: number,
+  options?: { ignoreSocketOptions?: boolean }
+): string;
 
 export function abortIsolate(reason?: string): never;
 
 export function retryable(...methods: ((...args: never[]) => unknown)[]): void;
 
 export const restore: symbol;
-export const onHibernate: symbol | undefined;
+export const onHibernate: symbol;

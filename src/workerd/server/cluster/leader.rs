@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream;
@@ -36,7 +37,8 @@ use crate::log::File;
 use crate::log::Log;
 use crate::log::plan;
 
-/// Objects compacting at once, and deletes in flight for one compaction.
+/// Objects tiering at once across the process, per-`Leaders` concurrent tier
+/// checks, and deletes in flight per compaction or prune.
 const TIER_CONCURRENCY: usize = 64;
 /// Evictions a node uploads at once.
 const EVICT_CONCURRENCY: usize = 32;
@@ -48,12 +50,18 @@ pub trait Layout {
     /// The database file of lane `lane`, its facet numbered if new.
     fn place(&self, lane: &str) -> Result<PathBuf>;
     /// Removes every local file of the object: databases, WALs, and
-    /// whatever numbers its facets.
-    fn clear(&self) -> Result<()>;
+    /// whatever numbers its facets. Answers the removal, which runs on the
+    /// blocking pool; what must happen on this thread happens first.
+    fn clear(&self) -> Result<Removal>;
 }
+
+/// File system work that runs off the event loop.
+pub type Removal = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// An object led here, its capture, and how far its commits are acknowledged.
 struct Slot {
+    /// The epoch it was opened at, its object's, which never changes.
+    epoch: Epoch,
     object: tokio::sync::Mutex<Object>,
     /// Outside the lock: `SQLite` reports WAL writes synchronously, and may
     /// while an upload holds the lock.
@@ -68,6 +76,7 @@ impl Slot {
     fn opened(object: Object, capture: Capture) -> Rc<Self> {
         let acked = (object.epoch, object.tiered);
         Rc::new(Self {
+            epoch: object.epoch,
             object: tokio::sync::Mutex::new(object),
             capture: RefCell::new(capture),
             acked: tokio::sync::watch::Sender::new(acked),
@@ -122,6 +131,42 @@ struct Object {
     prune: bool,
 }
 
+/// Process-wide concurrency limits shared across all threads' [`Leaders`] instances.
+#[derive(Clone)]
+pub struct LeaderLimits {
+    tier: Arc<tokio::sync::Semaphore>,
+    evictions: Arc<tokio::sync::Semaphore>,
+}
+
+impl LeaderLimits {
+    #[cfg(test)]
+    pub(crate) fn with_permits(tier: usize, evictions: usize) -> Self {
+        Self {
+            tier: Arc::new(tokio::sync::Semaphore::new(tier)),
+            evictions: Arc::new(tokio::sync::Semaphore::new(evictions)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tier_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.tier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evictions_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.evictions
+    }
+}
+
+impl Default for LeaderLimits {
+    fn default() -> Self {
+        Self {
+            tier: Arc::new(tokio::sync::Semaphore::new(TIER_CONCURRENCY)),
+            evictions: Arc::new(tokio::sync::Semaphore::new(EVICT_CONCURRENCY)),
+        }
+    }
+}
+
 pub struct Leaders {
     bucket: Bucket,
     objects: RefCell<BTreeMap<String, Rc<Slot>>>,
@@ -130,14 +175,86 @@ pub struct Leaders {
     opened: RefCell<HashMap<String, Epoch>>,
     /// Objects workerd closed, until their eviction.
     retiring: RefCell<HashMap<String, Rc<Slot>>>,
-    /// Evictions in flight. Objects written together go idle together, and
-    /// a node's lease renewals must not wait behind all their uploads.
-    evictions: tokio::sync::Semaphore,
+    /// Compactions and evictions in flight across the process. Objects written
+    /// together go idle together, and a node's lease renewals must not wait
+    /// behind all their uploads.
+    limits: LeaderLimits,
     /// Objects evicted with the bucket holding their epoch's session: this
     /// node's database file is that session's state.
     dormant: RefCell<HashMap<String, Object>>,
     /// Objects whose compaction is in flight.
     compacting: RefCell<HashSet<String>>,
+    /// Per object, the lock of `Hold`. Under `--multithreaded` an object's
+    /// takeovers all run on the thread whose `Leaders` leads it, so a lock
+    /// need not be seen by the other threads' `Leaders`.
+    holds: Arc<Holds>,
+}
+
+/// Each object's `Hold` lock, while anything holds or awaits it.
+type Holds = std::sync::Mutex<HashMap<String, std::sync::Weak<HoldLock>>>;
+
+type HoldLock = tokio::sync::Mutex<HoldEntry>;
+
+/// What a `Hold` lock guards: its entry in `Holds`, which goes with the
+/// lock's last reference, on whichever thread drops it, a blocking task's
+/// included.
+struct HoldEntry {
+    holds: Arc<Holds>,
+    key: String,
+}
+
+impl Drop for HoldEntry {
+    fn drop(&mut self) {
+        let mut holds = self
+            .holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Unless a holder made the object a new lock since.
+        if holds.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            holds.remove(&self.key);
+        }
+    }
+}
+
+/// A hold on an object's local files, for a takeover. Each task the holder
+/// starts on the blocking pool shares it, so that a holder dropped meanwhile,
+/// a takeover cancelled, holds the object until the last such task has
+/// finished: the next holder waits, and never removes, moves or reads the
+/// files beside a task of the last. The files' paths are the object's
+/// whatever the epoch, so an epoch cannot tell them apart.
+struct Hold(Arc<tokio::sync::OwnedMutexGuard<HoldEntry>>);
+
+impl Hold {
+    async fn new(leaders: &Leaders, key: &str) -> Self {
+        let lock = {
+            let mut holds = leaders
+                .holds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let held = holds.get(key).and_then(std::sync::Weak::upgrade);
+            held.unwrap_or_else(|| {
+                let lock = Arc::new(HoldLock::new(HoldEntry {
+                    holds: Arc::clone(&leaders.holds),
+                    key: key.to_owned(),
+                }));
+                holds.insert(key.to_owned(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        Self(Arc::new(lock.lock_owned().await))
+    }
+
+    /// A share of the hold, for a task the holder starts.
+    fn share(&self) -> Share {
+        Share(Arc::clone(&self.0) as Arc<dyn std::any::Any + Send + Sync>)
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        blocking_sharing(&self.share(), f).await
+    }
 }
 
 /// An object's compaction in flight, until this is dropped.
@@ -158,15 +275,24 @@ fn object_key(ns: &str, actor: &str) -> String {
 
 impl Leaders {
     pub fn new(bucket: Bucket) -> Self {
+        Self::with_limits(bucket, LeaderLimits::default())
+    }
+
+    pub fn with_limits(bucket: Bucket, limits: LeaderLimits) -> Self {
         Self {
             bucket,
             objects: RefCell::new(BTreeMap::new()),
             opened: RefCell::new(HashMap::new()),
             retiring: RefCell::new(HashMap::new()),
-            evictions: tokio::sync::Semaphore::new(EVICT_CONCURRENCY),
+            limits,
             dormant: RefCell::new(HashMap::new()),
             compacting: RefCell::new(HashSet::new()),
+            holds: Arc::default(),
         }
+    }
+
+    pub fn limits(&self) -> LeaderLimits {
+        self.limits.clone()
     }
 
     fn client(&self, ns: &str, actor: &str) -> Log {
@@ -187,6 +313,20 @@ impl Leaders {
         actor: &str,
         led: &Led,
         layout: &dyn Layout,
+    ) -> Result<()> {
+        let hold = Hold::new(self, &object_key(ns, actor)).await;
+        self.take_over_held(leadership, ns, actor, led, layout, &hold)
+            .await
+    }
+
+    async fn take_over_held(
+        &self,
+        leadership: &Leadership,
+        ns: &str,
+        actor: &str,
+        led: &Led,
+        layout: &dyn Layout,
+        hold: &Hold,
     ) -> Result<()> {
         let key = object_key(ns, actor);
         let path = &layout.place(DB)?;
@@ -213,53 +353,64 @@ impl Leaders {
                 .insert(key, Slot::opened(object, capture));
             return Ok(());
         }
-        // Woken here from the epoch this node evicted: its database file is
-        // what the bucket holds, so the restore is skipped. The entry stays
-        // until the epoch opens, so a concurrent claim here also finds the
-        // object dormant.
-        let dormant = self.dormant.borrow().get(&key).map(|o| o.epoch);
-        let recover = led.recover.filter(|&from| from != 0);
-        let local = path.exists() && recover.is_some_and(|from| dormant == Some(from));
+        // Advancing epochs always discards dormant local files and restores
+        // from the bucket: written with no syncs, local files are an ephemeral
+        // cache and must never feed into a new epoch's bucket snapshot. An
+        // eviction still running must not leave the files it no longer
+        // describes dormant.
+        self.retiring.borrow_mut().remove(&key);
+        self.dormant.borrow_mut().remove(&key);
+        hold.blocking(layout.clear()?).await?;
         let mut databases = vec![(DB.to_owned(), path.clone())];
-        if local {
-            let dormant = self.dormant.borrow().get(&key).map(|o| o.databases.clone());
-            databases = dormant.unwrap_or(databases);
-        } else {
-            // An eviction still running must not leave the files it no
-            // longer describes dormant.
-            self.retiring.borrow_mut().remove(&key);
-            self.dormant.borrow_mut().remove(&key);
-            layout.clear()?;
-            remove_dir(&cache_root(path))?;
-            if let Some(recover) = recover {
-                // Nothing in the bucket: an object that committed nothing.
-                let log = self.client(ns, actor);
-                let spool = crate::log::with_suffix(path, ".restore");
-                let restored = crate::log::restore(&log, recover as u32, &spool).await;
-                let placed = restored.and_then(|(end, lanes)| {
-                    databases = place(layout, lanes)?;
-                    Ok(end)
-                });
-                remove_dir(&spool)?;
-                let end = placed?;
-                tracing::info!(
-                    "cluster: {ns}/{actor} epoch {} recovers {recover}: bucket up to {end}, \
-                     {} databases",
-                    led.epoch,
-                    databases.len()
-                );
-            }
+        if let Some(recover) = led.recover.filter(|&from| from != 0) {
+            // Nothing in the bucket: an object that committed nothing.
+            let log = self.client(ns, actor);
+            let spools = restore_root(path);
+            let spool = {
+                let restore = next_restore();
+                let spools = spools.clone();
+                hold.blocking(move || Ok(open_spool(&spools, restore)?))
+                    .await?
+            };
+            let restored = crate::log::restore(&log, recover as u32, &spool, &hold.share()).await;
+            let placed = match restored {
+                Ok((end, lanes)) => place(layout, lanes, hold).await.map(|placed| {
+                    databases = placed;
+                    end
+                }),
+                Err(e) => Err(e),
+            };
+            // As `open_spool` would: the restore may have left downloads
+            // behind if it failed.
+            hold.blocking(move || {
+                let _ = std::fs::remove_dir_all(&spool);
+                let _ = std::fs::remove_dir(&spools);
+                Ok(())
+            })
+            .await?;
+            let end = placed?;
+            tracing::info!(
+                "cluster: {ns}/{actor} epoch {} recovers {recover}: bucket up to {end}, \
+                 {} databases",
+                led.epoch,
+                databases.len()
+            );
         }
         // The state the epoch inherits is its session's snapshot at frame
         // 0, written from the files on the blocking pool; a new object has
         // none.
-        let cache = open_cache(path, led.epoch)?;
+        let cache = {
+            let (root, epoch) = (cache_root(path), led.epoch);
+            hold.blocking(move || Ok(open_epoch_dir(&root, epoch)?))
+                .await?
+        };
         let session = led.epoch as u32;
         let (snapshot, lanes) = if self.opened.borrow().contains_key(&key) {
             (None, Vec::new())
         } else {
             let (databases, cache) = (databases.clone(), cache.clone());
-            blocking(move || crate::log::snapshot_file(&databases, &cache, session)).await?
+            hold.blocking(move || crate::log::snapshot_file(&databases, &cache, session))
+                .await?
         };
         let cursor = Cursor {
             session,
@@ -409,14 +560,35 @@ impl Leaders {
         let objects: Vec<_> = self.objects.borrow().clone().into_iter().collect();
         stream::iter(objects)
             .for_each_concurrent(TIER_CONCURRENCY, |(key, object)| async move {
-                // Marked before anything waits, and only while the object is
-                // served here: a handoff retires the object first, then waits
-                // for the mark to go before it releases it (`busy`).
+                // Marked before waiting on the object's lock, and only while
+                // the object is served here: a handoff retires the object
+                // first, then waits for the mark to go before it releases it
+                // (`busy`).
+                let Some(compacting) = self.start_compacting(&key, &object) else {
+                    return;
+                };
+                let needed = {
+                    let guard = object.object.lock().await;
+                    self.serves(&key, &object) && (guard.prune || snapshot_due(&guard.files))
+                };
+                drop(compacting);
+                if !needed {
+                    return;
+                }
+                // Acquire the process-wide permit only when pruning or
+                // compaction is due, and without holding the busy mark while
+                // queued on the semaphore.
+                let Ok(_permit) = self.limits.tier.acquire().await else {
+                    return;
+                };
                 let Some(_compacting) = self.start_compacting(&key, &object) else {
                     return;
                 };
                 let (due, prune) = {
                     let mut guard = object.object.lock().await;
+                    if !self.serves(&key, &object) {
+                        return;
+                    }
                     let prune = std::mem::take(&mut guard.prune);
                     (
                         snapshot_due(&guard.files),
@@ -426,7 +598,7 @@ impl Leaders {
                 if let Some(replica) = prune {
                     prune_older(&replica).await;
                 }
-                if due {
+                if due && self.serves(&key, &object) {
                     self.compact(&key, &object).await;
                 }
             })
@@ -566,35 +738,113 @@ impl Leaders {
         }
     }
 
+    /// Whether `ns/actor` has captured records not yet uploaded to the bucket
+    /// (such as queued facet deletes/clones or a `database_reset`), returning
+    /// `true` conservatively if the object lock is currently held.
+    pub fn has_pending(&self, ns: &str, actor: &str) -> bool {
+        let objects = self.objects.borrow();
+        let Some(slot) = objects.get(&object_key(ns, actor)) else {
+            return false;
+        };
+        let Ok(guard) = slot.object.try_lock() else {
+            return true;
+        };
+        slot.capture
+            .borrow()
+            .last()
+            .is_ok_and(|last| last > guard.tiered)
+    }
+
+    /// Uploads what the bucket lacks for the retiring slot of `ns/actor` at
+    /// `epoch`, removes it from `retiring` if it was not superseded meanwhile,
+    /// and passes `(key, slot, guard)` to `finish` while holding the object
+    /// lock with no `.await` after removal.
+    async fn flush_retiring<T>(
+        &self,
+        ns: &str,
+        actor: &str,
+        epoch: Epoch,
+        finish: impl FnOnce(&str, &Slot, tokio::sync::MutexGuard<'_, Object>) -> Option<T>,
+    ) -> Option<T> {
+        let key = object_key(ns, actor);
+        // Take the slot at `epoch` before queueing for a permit: a takeover
+        // at a later epoch may retire its own slot meanwhile, which belongs to
+        // that epoch's eviction.
+        let slot = self.retiring_at(&key, epoch)?;
+        let _permit = self.limits.evictions.acquire().await.ok()?;
+        if !self.retires(&key, &slot) {
+            return None;
+        }
+        // Not held: an upload can take long, and a takeover here, at the next
+        // epoch, need not wait for it (`open_epoch_dir`).
+        self.tier_one(&slot).await;
+        let guard = slot.object.lock().await;
+        // Still retiring: no takeover or close cleared its files while the
+        // upload or lock wait ran. Remove from `retiring` and run `finish`
+        // with no `.await` between them.
+        if !self.retires(&key, &slot) {
+            return None;
+        }
+        self.retiring.borrow_mut().remove(&key);
+        finish(&key, &slot, guard)
+    }
+
     /// Keep an object workerd evicted for being idle: upload what the bucket
     /// lacks, and remember that this node's file holds the epoch. The record
     /// still names this node, so other nodes route here, and the next
-    /// request wakes it without a restore.
-    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
-        let _permit = self.evictions.acquire().await;
-        let key = object_key(ns, actor);
-        let Some(slot) = self.retiring.borrow().get(&key).cloned() else {
-            return;
-        };
-        self.tier_one(&slot).await;
-        // Still retiring: no takeover here cleared its files meanwhile.
-        let current = self.retiring.borrow().get(&key).cloned();
-        if !current.is_some_and(|r| Rc::ptr_eq(&r, &slot)) {
-            return;
-        }
-        self.retiring.borrow_mut().remove(&key);
-        let mut guard = slot.object.lock().await;
-        let last = slot.capture.borrow().last();
-        guard.cursor = slot.capture.borrow().cursor();
-        guard.databases = slot.capture.borrow().databases();
-        if guard.epoch == epoch && last.is_ok_and(|last| guard.tiered >= last) {
+    /// request wakes it without a restore. Returns the contiguous sequence
+    /// tiered to the bucket if the object was recorded as dormant.
+    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) -> Option<Sequence> {
+        self.flush_retiring(ns, actor, epoch, |key, slot, mut guard| {
+            let last = slot.capture.borrow().last();
+            guard.cursor = slot.capture.borrow().cursor();
+            guard.databases = slot.capture.borrow().databases();
+            let object = last
+                .is_ok_and(|last| guard.tiered >= last)
+                .then(|| guard.clone())?;
+            drop(guard);
+            let tiered = object.tiered;
             // Bounded: a forgotten entry costs its object a restore.
             let mut map = self.dormant.borrow_mut();
             if map.len() >= DORMANT_MAX {
                 map.clear();
             }
-            map.insert(key, guard.clone());
-        }
+            map.insert(key.to_owned(), object);
+            Some(tiered)
+        })
+        .await
+    }
+
+    /// Uploads any pending captured records for a retiring object (such as a
+    /// `deleteAllDurableObjects()` reset or queued facet ops) and then discards
+    /// its retiring and dormant state so the next request recovers cleanly from
+    /// the bucket.
+    pub async fn flush_and_discard(&self, ns: &str, actor: &str, epoch: Epoch) {
+        self.flush_retiring(ns, actor, epoch, |key, slot, guard| {
+            let last = slot.capture.borrow().last();
+            if !last.is_ok_and(|last| guard.tiered >= last) {
+                tracing::warn!(
+                    "cluster: {ns}/{actor} epoch {epoch}: failed to upload pending records to \
+                     bucket before discarding"
+                );
+            }
+            drop(guard);
+            self.dormant.borrow_mut().remove(key);
+            Some(())
+        })
+        .await;
+    }
+
+    /// The slot retiring for `key`, if it was opened at `epoch`.
+    fn retiring_at(&self, key: &str, epoch: Epoch) -> Option<Rc<Slot>> {
+        let retiring = self.retiring.borrow();
+        retiring.get(key).filter(|s| s.epoch == epoch).cloned()
+    }
+
+    /// Whether `slot` is still the one retiring for `key`.
+    fn retires(&self, key: &str, slot: &Rc<Slot>) -> bool {
+        let retiring = self.retiring.borrow().get(key).cloned();
+        retiring.is_some_and(|r| Rc::ptr_eq(&r, slot))
     }
 
     /// The epoch this node evicted an object at, with the bucket holding it.
@@ -603,11 +853,14 @@ impl Leaders {
         dormant.get(&object_key(ns, actor)).map(|o| o.epoch)
     }
 
-    /// Forget an object that left this node.
+    /// Forget an object that broke or was aborted: it is not kept dormant, so
+    /// the next request clears its local files and restores from the bucket.
     pub fn close(&self, ns: &str, actor: &str) {
         let key = object_key(ns, actor);
         self.objects.borrow_mut().remove(&key);
         self.opened.borrow_mut().remove(&key);
+        self.retiring.borrow_mut().remove(&key);
+        self.dormant.borrow_mut().remove(&key);
     }
 
     fn slot(&self, ns: &str, actor: &str) -> Result<Rc<Slot>> {
@@ -633,7 +886,7 @@ impl Leaders {
     /// An object's facet with lane prefix `dst` was replaced with
     /// its descendants by copies of the facet with prefix `src`'s: the next
     /// commit makes it durable. The copies are captured from now, started
-    /// or not, so a dormant takeover's snapshot holds them.
+    /// or not, so a dormant resume captures them.
     pub fn clone_lanes(
         &self,
         ns: &str,
@@ -711,9 +964,34 @@ fn tmp_path(path: &Path) -> PathBuf {
     tmp.into()
 }
 
-pub async fn blocking<T: Send + 'static>(
+/// What a task keeps while it runs: a share of a hold on its files. Only a
+/// `Hold` makes one (`Hold::share`).
+pub struct Share(Arc<dyn std::any::Any + Send + Sync>);
+
+impl Share {
+    /// A share of no hold, for a test's restore.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+/// `blocking`, keeping a clone of `share` until `f` returns. The way to
+/// the blocking pool from outside this module, so that file work on an
+/// object runs under its hold.
+pub async fn blocking_sharing<T: Send + 'static>(
+    share: &Share,
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let share = Arc::clone(&share.0);
+    blocking(move || {
+        let _share = share;
+        f()
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     // Tests run on one thread, the simulation outside tokio.
     if cfg!(test) {
         return f();
@@ -732,20 +1010,211 @@ struct Replica {
     session: u32,
 }
 
-/// The copies' directory for `epoch` of the database at `path`, created
-/// empty. Other epochs' copies are removed.
-fn open_cache(path: &Path, epoch: Epoch) -> Result<PathBuf> {
-    let root = cache_root(path);
-    remove_dir(&root)?;
-    let cache = root.join(format!("e{epoch}"));
-    std::fs::create_dir_all(&cache)?;
-    Ok(cache)
+/// `root`'s directory for `epoch`, created empty: a database's copies,
+/// `<database>.log/e<epoch>`. Later epochs' are kept. Earlier epochs' are
+/// removed if they can be, and anything else there: what a takeover holds
+/// (`Hold`) writes only its own epoch's, but an earlier epoch's eviction may
+/// still be uploading from its copies or its compaction writing them, and
+/// on Windows a file open there cannot be removed. Nothing reads an earlier
+/// epoch's, so what is left is only garbage. This epoch's must go: a
+/// compaction trusts a copy it finds there.
+fn open_epoch_dir(root: &Path, epoch: Epoch) -> std::io::Result<PathBuf> {
+    let name = format!("e{epoch}");
+    let later = |name: &std::ffi::OsStr| {
+        let n = name.to_str().and_then(|n| n.strip_prefix('e'));
+        n.and_then(|n| n.parse::<Epoch>().ok())
+            .is_some_and(|n| n > epoch)
+    };
+    let entries = match std::fs::read_dir(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        entries => Some(entries?),
+    };
+    for entry in entries.into_iter().flatten() {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        if later(&entry_name) {
+            continue;
+        }
+        let is_current = entry_name == *name;
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            Ok(_) => std::fs::remove_file(entry.path()),
+            Err(e) => Err(e),
+        };
+        match removed {
+            Err(e) if is_current && e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The suffix appended to a root actor's `<id>.sqlite` path for its log copies
+/// directory (`<id>.sqlite.log`).
+const LOG_DIR_SUFFIX: &str = ".log";
+/// The suffix appended to a root actor's `<id>.sqlite` path for its restore
+/// spools directory (`<id>.sqlite.restore`).
+const RESTORE_DIR_SUFFIX: &str = ".restore";
+/// The database extension that precedes `LOG_DIR_SUFFIX` and `RESTORE_DIR_SUFFIX`.
+const SQLITE_SUFFIX: &str = ".sqlite";
+
+/// A number for a restore's spool (`open_spool`), unique within the process.
+fn next_restore() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Restore `restore`'s spool, `<database>.restore/<restore>`, created
+/// empty. A restore's tasks share its takeover's hold (`Hold::share`), but
+/// for its downloads' writers, which the bucket client starts and nothing
+/// awaits once a takeover is cancelled; such a writer writes only its own
+/// restore's spool. The others are removed if they can be: nothing reads
+/// them, and on Windows a file open there cannot be removed.
+fn open_spool(spools: &Path, restore: u64) -> std::io::Result<PathBuf> {
+    for entry in std::fs::read_dir(spools).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+    let spool = spools.join(restore.to_string());
+    std::fs::create_dir_all(&spool)?;
+    Ok(spool)
 }
 
 fn cache_root(path: &Path) -> PathBuf {
-    let mut root = path.as_os_str().to_owned();
-    root.push(".log");
-    root.into()
+    crate::log::with_suffix(path, LOG_DIR_SUFFIX)
+}
+
+fn restore_root(path: &Path) -> PathBuf {
+    crate::log::with_suffix(path, RESTORE_DIR_SUFFIX)
+}
+
+/// Whether `path` is a directory created by the cluster beside a root object's
+/// database.
+///
+/// Recognizes `<64-char hex id>.sqlite.log` containing only `e<N>` epoch
+/// directories (each holding regular files and optional `compact/` regular
+/// files), and `<64-char hex id>.sqlite.restore` containing only `<N>` restore
+/// spool directories (each holding optional `files/` and `lanes/` directories
+/// of regular files) or the legacy direct `files/` and `lanes/` directories of
+/// regular files. Symlinks or unexpected entries at any level return
+/// `Ok(false)` so startup cleanup refuses foreign directories rather than
+/// deleting them.
+pub fn is_cluster_directory(path: &Path) -> std::io::Result<bool> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    let is_log = name
+        .strip_suffix(LOG_DIR_SUFFIX)
+        .and_then(|s| s.strip_suffix(SQLITE_SUFFIX))
+        .is_some_and(is_durable_actor_id);
+    let is_restore = !is_log
+        && name
+            .strip_suffix(RESTORE_DIR_SUFFIX)
+            .and_then(|s| s.strip_suffix(SQLITE_SUFFIX))
+            .is_some_and(is_durable_actor_id);
+    if !is_log && !is_restore {
+        return Ok(false);
+    }
+    if !std::fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Ok(false);
+    }
+    if is_log {
+        return check_entries(path, |entry, kind| {
+            if !kind.is_dir() {
+                return Ok(false);
+            }
+            let file_name = entry.file_name();
+            let Some(epoch_name) = file_name.to_str() else {
+                return Ok(false);
+            };
+            if !is_epoch_dir_name(epoch_name) {
+                return Ok(false);
+            }
+            is_log_epoch_dir(&entry.path())
+        });
+    }
+    check_entries(path, |entry, kind| {
+        if !kind.is_dir() {
+            return Ok(false);
+        }
+        let file_name = entry.file_name();
+        let Some(entry_name) = file_name.to_str() else {
+            return Ok(false);
+        };
+        if is_u64_digits(entry_name) {
+            return is_restore_spool_dir(&entry.path());
+        }
+        // Accept legacy pre-spool layout (`<id>.sqlite.restore/{files,lanes}`)
+        // so upgrading over a crashed restore cleans up cleanly.
+        if entry_name == crate::log::RESTORE_FILES_DIR
+            || entry_name == crate::log::RESTORE_LANES_DIR
+        {
+            return only_regular_files(&entry.path());
+        }
+        Ok(false)
+    })
+}
+
+/// A durable actor's root key is a SHA-256 hex digest (64 lowercase hex digits).
+fn is_durable_actor_id(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_u64_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+fn is_epoch_dir_name(name: &str) -> bool {
+    name.strip_prefix('e').is_some_and(is_u64_digits)
+}
+
+fn check_entries(
+    dir: &Path,
+    mut valid: impl FnMut(&std::fs::DirEntry, std::fs::FileType) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !valid(&entry, kind)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn only_regular_files(dir: &Path) -> std::io::Result<bool> {
+    check_entries(dir, |_, kind| Ok(kind.is_file()))
+}
+
+fn is_log_epoch_dir(dir: &Path) -> std::io::Result<bool> {
+    check_entries(dir, |entry, kind| {
+        if kind.is_file() {
+            return Ok(true);
+        }
+        if kind.is_dir() && entry.file_name() == crate::log::COMPACT_DIR {
+            return only_regular_files(&entry.path());
+        }
+        Ok(false)
+    })
+}
+
+fn is_restore_spool_dir(dir: &Path) -> std::io::Result<bool> {
+    check_entries(dir, |entry, kind| {
+        if !kind.is_dir() {
+            return Ok(false);
+        }
+        let name = entry.file_name();
+        if name == crate::log::RESTORE_FILES_DIR || name == crate::log::RESTORE_LANES_DIR {
+            return only_regular_files(&entry.path());
+        }
+        Ok(false)
+    })
 }
 
 fn remove_dir(path: &Path) -> Result<()> {
@@ -807,47 +1276,35 @@ async fn put(replica: &Replica, to: Sequence, staged: Option<Vec<u8>>) -> Result
     upload(replica, file).await.map(Some)
 }
 
-/// Moves restored `lanes` to where `layout` places them. Returns each
-/// lane's name and database.
-fn place(layout: &dyn Layout, lanes: Vec<(String, PathBuf)>) -> Result<Vec<(String, PathBuf)>> {
+/// Moves restored `lanes` to where `layout` places them, the moves on the
+/// blocking pool. Placing stays on this thread: it numbers new facets in
+/// the namespace's storage, which lives here, with a write but no sync in a
+/// cluster. Returns each lane's name and database.
+async fn place(
+    layout: &dyn Layout,
+    lanes: Vec<(String, PathBuf)>,
+    hold: &Hold,
+) -> Result<Vec<(String, PathBuf)>> {
     let mut databases = Vec::new();
+    let mut moves = Vec::new();
     for (lane, file) in lanes {
         let path = layout.place(&lane)?;
-        std::fs::rename(&file, &path)?;
+        moves.push((file, path.clone()));
         databases.push((lane, path));
     }
     if !databases.iter().any(|(lane, _)| lane == DB) {
         databases.push((DB.to_owned(), layout.place(DB)?));
     }
+    hold.blocking(move || {
+        for (file, path) in &moves {
+            std::fs::rename(file, path)?;
+        }
+        Ok(())
+    })
+    .await?;
     Ok(databases)
 }
 
 #[cfg(test)]
 #[path = "leader-test.rs"]
 mod sim;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn file(snapshot: bool, frame: Sequence, size: u64) -> File {
-        File {
-            snapshot,
-            session: 1,
-            frame,
-            size,
-        }
-    }
-
-    #[test]
-    fn a_snapshot_is_due_when_the_log_reaches_its_size() {
-        let mut files = vec![file(true, 0, 1000), file(false, 3, 960)];
-        assert!(!snapshot_due(&files), "960 bytes of log, a 1000-byte image");
-        files.push(file(false, 5, 40));
-        assert!(snapshot_due(&files));
-        files.push(file(true, 5, 1000));
-        assert!(!snapshot_due(&files), "a snapshot covers the log");
-        assert!(snapshot_due(&[file(false, 2, 1)]), "no snapshot yet");
-        assert!(!snapshot_due(&[]));
-    }
-}

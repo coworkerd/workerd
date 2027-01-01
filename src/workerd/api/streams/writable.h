@@ -151,6 +151,7 @@ class WritableStream: public jsg::Object, public kj::PtrTarget {
   WritableStreamController& getController();
 
   jsg::Ref<WritableStream> addRef();
+  kj::Maybe<jsg::Ref<WritableStream>> tryAddRef(jsg::Lock& js);
 
   // Remove and return the underlying implementation of this WritableStream. Throw a TypeError if
   // this WritableStream is locked or closed, otherwise this WritableStream becomes immediately
@@ -217,6 +218,12 @@ class WritableStream: public jsg::Object, public kj::PtrTarget {
   void visitForMemoryInfo(jsg::MemoryTracker& tracker) const;
 
  private:
+  friend class JsWritableStream;
+  // Shared setup for the public constructor and the abstraction's internal value streams.
+  static jsg::Ref<WritableStream> createJsBacked(jsg::Lock& js,
+      jsg::Optional<UnderlyingSink> underlyingSink,
+      jsg::Optional<StreamQueuingStrategy> queuingStrategy);
+
   kj::Own<WritableStreamController> controller;
 
   void visitForGc(jsg::GcVisitor& visitor);

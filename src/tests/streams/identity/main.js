@@ -7,6 +7,8 @@
 // explicit (not `export *`) so that a name collision between two modules is
 // a load-time SyntaxError instead of a silently dropped test.
 
+import { crossRequestResponse } from 'cross-request';
+
 export {
   toStringTag,
   fixedLengthIsSubclassOfIdentity,
@@ -109,12 +111,15 @@ export {
   abortClearsParkedWrite,
   abortClearsParkedWriteAndQueue,
   abortParkedWriteErrorsReadable,
+  readInAbortTurnGetsNothing,
+  abortErrorsReadableAtNextRead,
   abortRejectsSubsequentWrites,
 } from 'abort-propagation';
 
 export {
   cancelRejectsPendingWriteAndClose,
   cancelRejectsSubsequentWrites,
+  pipeRejectsWithReasonWithoutFrames,
   pipeCancellationWinsOverLaterReadableCancel,
   cancelResolvesReaderClosedPromise,
   cancelledReaderReadsResolveDone,
@@ -134,6 +139,9 @@ export {
 export {
   singleOverwriteErrorsReadable,
   incrementalOverwriteErrorsReadable,
+  partialReadOverwriteRejectsWrite,
+  spanningReadOverwriteCompletesWrites,
+  overwriteAtFirstWriteRejectsLaterWrites,
   underwriteErrorsStream,
   closeWithoutAnyWriteErrorsStream,
   abortSkipsUnderwriteCheck,
@@ -160,6 +168,7 @@ export {
   teeLaggingBranchHoldsWriterDesiredSize,
   teeCancelSlowerBranchSettlesWrites,
   teeMixedByobAndDefaultReaders,
+  teePartialByobReadLeavesRestIntact,
   nestedTeeByobLeavesReadDifferentSizes,
 } from 'tee-byob';
 
@@ -173,8 +182,10 @@ export {
   drainingReaderExpectedLengthPassThrough,
   drainingReaderDrainsIdentityStream,
   drainingReaderBatchesBufferedChunks,
+  drainingReaderTakesTeeBranchBacklogAlone,
   drainingReaderDrainsFixedLengthStream,
   drainingReaderLocking,
+  drainingReaderFindsShortFixedLengthClose,
 } from 'draining-reader';
 
 export {
@@ -232,12 +243,20 @@ export { internalDictionariesIgnorePollution } from 'pollution';
 export {
   fixedLengthBodyContentLength,
   fixedLengthTeeAfterReadContentLength,
+  fixedLengthTeeBranchKeepsUnreadLength,
 } from 'content-length';
 
-// Echo handler for content-length.js: reports the Content-Length the
-// subrequest actually carried and echoes the body.
+export { crossRequestClose } from 'cross-request';
+
+// Serves cross-request.js at /cross-request/; otherwise the echo handler for
+// content-length.js, which reports the Content-Length the subrequest
+// actually carried and echoes the body.
 export default {
   async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/cross-request/')) {
+      return crossRequestResponse(url);
+    }
     return new Response(request.body, {
       headers: {
         'observed-content-length': String(
@@ -247,3 +266,11 @@ export default {
     });
   },
 };
+
+export {
+  throwingReasonLeavesStreamOpen,
+  reasonConvertedOnce,
+  abortAfterReadRejectsWrite,
+  largeWriteReadWhole,
+  fixedLengthOverflowDeliversNothing,
+} from 'shutdown-details';

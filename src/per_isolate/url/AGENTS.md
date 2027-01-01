@@ -1,8 +1,6 @@
 # src/per_isolate/url/
 
-`URL` and `URLSearchParams` in TypeScript, installed by `main.ts` under the
-`TS_URL` autogate in place of both C++ implementations (`api/url-standard.h`
-and `api/url.h`), which `global-scope.h` then leaves out. Parent directory
+`URL` and `URLSearchParams`, installed by `main-post.ts`. Parent directory
 conventions apply; see `src/per_isolate/AGENTS.md`.
 
 ## MODULES
@@ -14,18 +12,16 @@ conventions apply; see `src/per_isolate/AGENTS.md`.
 | `ada-backend.ts` | `url_standard`: href plus ada's offsets, sliced by the getters; `ListStore` |
 | `kj-backend.ts` | `url_original`: adapts the native `LegacyUrlHandle` (`api/url.h`) |
 | `urlencoded.ts` | application/x-www-form-urlencoded parsing and serializing, for `ListStore` |
-| `internal-array.ts` | Null-prototype arrays for internal lists |
 | `cpp_exports.ts` | The functions the C++ bridge calls |
 
 The graph is acyclic: `url` requires `backend`, one backend, `runtime-class`
-and `serialization`; the backends require only `backend`, `urlencoded` and
+and `serialization`; the backends require only `backend`, `urlencoded` and the top-level
 `internal-array`.
 
 ## SEMANTICS
 
-`src/tests/url/AGENTS.md` describes the behavior and keeps the ledger of
-every departure from the C++, toward WHATWG URL and WebIDL. Its suite runs
-against both implementations; change the code and the ledger together.
+`src/tests/url/AGENTS.md` describes the behavior. Its suite runs against
+both backends; change the code and the description together.
 
 - The backend is chosen once per context from `url_standard`. It decides
   the parser and every attribute's value; the facade decides everything
@@ -45,9 +41,9 @@ against both implementations; change the code and the ledger together.
 - **A URL's store is its query.** Every `ListStore` mutation reserializes
   the URL's query, even one that changes nothing; the `href` and `search`
   setters reload the list. The kj backend's handle is both URL and store.
-- **Internal lists** are made with `internalArray()`: a push onto an
-  ordinary array runs any index setter user code put on `Array.prototype`.
-  Return them to user code through `toUserArray()`.
+- **Internal lists** are made with `internalArray()` (`../internal-array.ts`):
+  a push onto an ordinary array runs any index setter user code put on
+  `Array.prototype`. Return them to user code through `toUserArray()`.
 - Every instance, iterators included, is `markUncloneable()`.
 
 ## THE C++ CONTRACT

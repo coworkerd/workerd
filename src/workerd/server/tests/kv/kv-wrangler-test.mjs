@@ -45,6 +45,11 @@ const WORKER = `export default {
 `;
 
 const CONTROL_FD = 3;
+const MULTITHREADED =
+  env.WORKERD_MULTITHREADED === '1' || process.argv.includes('--multithreaded');
+const MULTITHREADED_ARGS = MULTITHREADED
+  ? ['--multithreaded', '--loops=3']
+  : [];
 
 // Runs workerd on `dir`'s wrangler.jsonc until it listens, or until it
 // exits. Answers {port, stop} or {code, stderr}.
@@ -56,6 +61,7 @@ function serve(dir, args) {
       join(dir, 'wrangler.jsonc'),
       `--control-fd=${CONTROL_FD}`,
       '--socket-addr=http=127.0.0.1:0',
+      ...MULTITHREADED_ARGS,
       ...args,
     ],
     { stdio: ['ignore', 'inherit', 'pipe', 'pipe'] }
@@ -91,7 +97,7 @@ test('kv_namespaces in a wrangler.jsonc', async () => {
 
   const refused = await serve(dir, []);
   assert.notStrictEqual(refused.code, 0);
-  assert.match(refused.stderr, /kv_namespaces.*--experimental/s);
+  assert.match(refused.stderr, /kv bindings.*--experimental/s);
 
   const big = 'x'.repeat(70_000);
   let server = await serve(dir, ['--experimental']);
@@ -120,16 +126,16 @@ test('kv_namespaces in a wrangler.jsonc', async () => {
   assert.strictEqual(await get('/A/k'), null);
   assert.strictEqual(await get('/B/k'), 'in b');
   await server.stop();
-  const storage = join(dir, '.wrangler/state/workerd/kv');
+  const storage = join(dir, '.cloudflare/state/workerd/v1/kv');
   assert.ok((await stat(join(storage, 'KVNamespace'))).isDirectory());
 
   // Two processes on the same storage, as `wrangler dev` and `wrangler kv
   // key put --local` are: each sees the other's writes at once, misses
   // included, since nothing is cached outside a cluster.
-  const [one, two] = [
-    await serve(dir, ['--experimental']),
-    await serve(dir, ['--experimental']),
-  ];
+  // Started sequentially because both open the same metadata.sqlite without
+  // a busy timeout.
+  const one = await serve(dir, ['--experimental']);
+  const two = await serve(dir, ['--experimental']);
   const at = (s, path) => `http://127.0.0.1:${s.port}${path}`;
   const read = async (s, path) => {
     const r = await fetch(at(s, path));
@@ -140,6 +146,5 @@ test('kv_namespaces in a wrangler.jsonc', async () => {
   assert.strictEqual(await read(one, '/A/shared'), 'from two');
   await fetch(at(two, '/A/shared'), { method: 'DELETE' });
   assert.strictEqual(await read(one, '/A/shared'), null);
-  await one.stop();
-  await two.stop();
+  await Promise.all([one.stop(), two.stop()]);
 });

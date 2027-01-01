@@ -41,6 +41,7 @@ use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
+use crate::Error;
 use crate::isolate_state::IsolateState;
 use crate::v8;
 
@@ -117,7 +118,7 @@ impl Isolate {
 
     /// Returns true while V8 is terminating execution on this isolate
     /// (`v8::Isolate::IsExecutionTerminating`). Don't throw a JavaScript exception then; see
-    /// `README.md` §Safety rules, rule 1.
+    /// `safety.md`, rule 1.
     #[expect(unsafe_code, reason = "asks V8 about the locked isolate")]
     pub fn is_execution_terminating(&mut self) -> bool {
         // SAFETY: the isolate is valid and locked (guaranteed by `&mut self`).
@@ -139,6 +140,31 @@ impl Isolate {
     pub fn captures_throws_as_rejections(&mut self) -> bool {
         // SAFETY: the isolate is valid and locked (guaranteed by `&mut self`).
         unsafe { v8::ffi::isolate_captures_throws_as_rejections(self.as_ffi()) }
+    }
+
+    /// Returns true if the isolate allows code generation from strings: `eval()`,
+    /// `new Function()` and compiling WebAssembly, as C++ `jsg::Lock::isEvalAllowed()` does.
+    #[expect(unsafe_code, reason = "asks JSG about the locked isolate")]
+    pub fn is_eval_allowed(&mut self) -> bool {
+        // SAFETY: the isolate is valid and locked (guaranteed by `&mut self`).
+        unsafe { v8::ffi::isolate_is_eval_allowed(self.as_ffi()) }
+    }
+
+    /// Allows or disallows code generation from strings, as C++ `jsg::Lock::setAllowEval()`
+    /// does. It has no effect in an isolate that always allows it.
+    #[expect(unsafe_code, reason = "changes a JSG setting of the locked isolate")]
+    pub fn set_allow_eval(&mut self, allow: bool) {
+        // SAFETY: the isolate is valid and locked (guaranteed by `&mut self`).
+        unsafe { v8::ffi::isolate_set_allow_eval(self.as_ffi(), allow) }
+    }
+
+    /// Returns true if the isolate was started from a startup snapshot, rather than evaluating
+    /// its Worker's top level itself (C++ `IsolateBase::isStartingFromSnapshot()`; see
+    /// `docs/startup-snapshot.md`).
+    #[expect(unsafe_code, reason = "asks JSG about the locked isolate")]
+    pub fn is_starting_from_snapshot(&mut self) -> bool {
+        // SAFETY: the isolate is valid and locked (guaranteed by `&mut self`).
+        unsafe { v8::ffi::isolate_is_starting_from_snapshot(self.as_ffi()) }
     }
 }
 
@@ -696,7 +722,7 @@ where
 /// `v8::Local` of the property name.
 pub type RawGetterCallback = unsafe extern "C" fn(usize, *mut v8::ffi::PropertyCallbackInfo);
 
-/// A V8 native data property setter (`AccessorNameSetterCallbackV2`). The `usize`s are the
+/// A V8 native data property setter (`AccessorNameSetterCallback`). The `usize`s are the
 /// `v8::Local`s of the property name and of the value assigned.
 pub type RawSetterCallback =
     unsafe extern "C" fn(usize, usize, *mut v8::ffi::PropertySetterCallbackInfo);
@@ -781,6 +807,90 @@ impl Intercepted {
             Self::Yes => 0,
             Self::No => 1,
         }
+    }
+}
+
+/// The return type of a `#[jsg_wildcard_property]` method: `Option<T>`, or `Result<Option<T>, E>`
+/// with `E: Into<Error>`. `None` means there is no such property.
+///
+/// The macro checks the return type through this trait rather than by its name, so an alias of
+/// either type is accepted.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a #[jsg_wildcard_property] method returns `Option<T>` or `Result<Option<T>, E>`: \
+               `None` if there is no such property, not `{Self}`",
+    label = "returns `{Self}`"
+)]
+pub trait WildcardLookup {
+    /// The value of a property that exists.
+    type Value;
+
+    /// The property's value, `None` if there is no such property, or the method's error.
+    fn into_lookup(self) -> Result<Option<Self::Value>, Error>;
+}
+
+impl<T> WildcardLookup for Option<T> {
+    type Value = T;
+
+    fn into_lookup(self) -> Result<Self, Error> {
+        Ok(self)
+    }
+}
+
+impl<T, E: Into<Error>> WildcardLookup for Result<Option<T>, E> {
+    type Value = T;
+
+    fn into_lookup(self) -> Result<Option<T>, Error> {
+        self.map_err(Into::into)
+    }
+}
+
+/// A type that a `#[jsg_wildcard_property]` method takes the property name as: `String` or
+/// [`crate::Wtf8String`], which keeps lone surrogates as C++ JSG's `kj::String` does. Like C++
+/// JSG, which copies the name out of V8 as a C string, the name ends at its first NUL, so
+/// `obj['a\0b']` is looked up as `a`. The trait is sealed.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a #[jsg_wildcard_property] method takes the property name as a `String`, `&str`, \
+               `jsg::Wtf8String` or `&jsg::Wtf8String`, not `{Self}`",
+    label = "takes the name as `{Self}`"
+)]
+pub trait WildcardName: wildcard_name::Sealed + Sized {
+    /// Converts `name`, which V8 passes the interceptor and is always a string, so this runs no
+    /// JavaScript.
+    fn from_name<'s>(
+        lock: &mut crate::Lock<'s>,
+        name: v8::Local<'s, v8::Name>,
+    ) -> Result<Self, Error>;
+}
+
+mod wildcard_name {
+    pub trait Sealed {}
+    impl Sealed for String {}
+    impl Sealed for crate::Wtf8String {}
+}
+
+impl WildcardName for String {
+    fn from_name<'s>(
+        lock: &mut crate::Lock<'s>,
+        name: v8::Local<'s, v8::Name>,
+    ) -> Result<Self, Error> {
+        let mut name = <Self as crate::FromJS<'s>>::from_js(lock, name.into())?;
+        if let Some(nul) = name.find('\0') {
+            name.truncate(nul);
+        }
+        Ok(name)
+    }
+}
+
+impl WildcardName for crate::Wtf8String {
+    fn from_name<'s>(
+        lock: &mut crate::Lock<'s>,
+        name: v8::Local<'s, v8::Name>,
+    ) -> Result<Self, Error> {
+        let mut name = <Self as crate::FromJS<'s>>::from_js(lock, name.into())?;
+        name.truncate_at_nul();
+        Ok(name)
     }
 }
 

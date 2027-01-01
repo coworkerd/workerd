@@ -44,7 +44,7 @@ pub struct NoName;
 impl NoName {
     #[jsg_wildcard_property]
     pub fn get(&self) -> Option<String> {
-        //~^ ERROR the property name as a `String` or `&str`
+        //~^ ERROR the property name as a `String`, `&str`
         None
     }
 }
@@ -58,6 +58,18 @@ impl NotOptional {
     pub fn get(&self, name: String) -> String {
         //~^ ERROR returns `Option<T>` or `Result<Option<T>, E>`
         name
+    }
+}
+
+#[jsg_resource]
+pub struct NoReturn;
+
+#[jsg_resource]
+impl NoReturn {
+    #[jsg_wildcard_property]
+    pub fn get(&self, name: String) {
+        //~^ ERROR returns `Option<T>` or `Result<Option<T>, E>`
+        let _ = name;
     }
 }
 
@@ -92,8 +104,21 @@ pub struct BorrowedString;
 impl BorrowedString {
     #[jsg_wildcard_property]
     pub fn get(&self, name: &String) -> Option<String> {
-        //~^ ERROR the property name as a `String` or `&str`
+        //~^ ERROR the property name as a `String`, `&str`
         Some(name.clone())
+    }
+}
+
+#[jsg_resource]
+pub struct HandleName;
+
+#[jsg_resource]
+impl HandleName {
+    #[jsg_wildcard_property]
+    pub fn get(&self, name: jsg::v8::String) -> Option<String> {
+        //~^ ERROR takes the property name as a `String`, `&str`, `jsg::Wtf8String`
+        let _ = name;
+        None
     }
 }
 
@@ -104,7 +129,7 @@ pub struct ExtraParameter;
 impl ExtraParameter {
     #[jsg_wildcard_property]
     pub fn get(&self, name: String, extra: String) -> Option<String> {
-        //~^ ERROR the property name as a `String` or `&str`
+        //~^ ERROR the property name as a `String`, `&str`
         Some(name + &extra)
     }
 }

@@ -807,7 +807,7 @@ class TailStreamTarget final: public rpc::TailStreamTarget::Server, public kj::R
       kj::Own<kj::PromiseFulfiller<void>> doneFulfiller,
       bool isDynamicDispatch)
       : weakIoContext(ioContext.getWeakRef()),
-        entrypointNamePtr(kj::mv(entrypointNamePtr)),
+        entrypointName(entrypointNamePtr.clone()),
         versionInfo(kj::mv(versionInfo)),
         props(kj::mv(props)),
         access(kj::mv(access)),
@@ -845,7 +845,7 @@ class TailStreamTarget final: public rpc::TailStreamTarget::Server, public kj::R
 
     auto promise =
         ioContext.run([self = addRefToThis(), sharedResults = sharedResults.addRef(), reportContext,
-                          ownReportContext = ownReportContext->addRef()](
+                          ownReportContext = ownReportContext.addRef()](
                           Worker::Lock& lock, IoContext& ioContext) mutable -> kj::Promise<void> {
       auto params = reportContext.getParams();
       KJ_ASSERT(params.hasEvents(), "Events are required.");
@@ -893,12 +893,7 @@ class TailStreamTarget final: public rpc::TailStreamTarget::Server, public kj::R
       // customEvent. Instead, we propagate the exception to the doneFulfiller, where it is used to
       // set the right outcome code and re-thrown if appropriate. By rejecting the doneFulfiller, we
       // also ensure that no more tail events get delivered.
-      if (jsg::isTunneledException(e.getDescription())) {
-        auto description = jsg::stripRemoteExceptionPrefix(e.getDescription());
-        if (!description.startsWith("remote.")) {
-          e.setDescription(kj::str("remote.", description));
-        }
-      }
+      jsg::addRemoteExceptionPrefixIfTunneled(e);
       // We still fulfill this fulfiller to disarm the cancellation check below
       fulfiller->getWrapped().fulfill();
       results->setStop(true);
@@ -951,7 +946,7 @@ class TailStreamTarget final: public rpc::TailStreamTarget::Server, public kj::R
     auto& event = events[0];
 
     auto handler = KJ_REQUIRE_NONNULL(
-        lock.getExportedHandler(entrypointNamePtr, kj::mv(versionInfo), kj::mv(props),
+        lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
             ioContext.getActor(), kj::mv(access), isDynamicDispatch),
         "Failed to get handler to worker.");
     StringCache stringCache;
@@ -1161,7 +1156,8 @@ class TailStreamTarget final: public rpc::TailStreamTarget::Server, public kj::R
   }
 
   kj::Own<IoContext::WeakRef> weakIoContext;
-  kj::Maybe<kj::StringPtr> entrypointNamePtr;
+  // A copy, since the capability can outlive the WorkerEntrypoint that owns the caller's string.
+  kj::Maybe<kj::String> entrypointName;
   kj::Maybe<Worker::VersionInfo> versionInfo;
   Frankenvalue props;
   // The Access information of the tail stream session's request, for the handler's `ctx.access`.
@@ -1188,7 +1184,7 @@ kj::Own<TailStreamCustomEvent> TailStreamCustomEvent::fromRpc(
   if (params.hasCompletion()) {
     completion = params.getCompletion();
   }
-  return kj::heap<TailStreamCustomEvent>(kj::mv(completion));
+  return kj::refcounted<TailStreamCustomEvent>(kj::mv(completion));
 }
 
 EventInfo TailStreamCustomEvent::getEventInfo() const {
@@ -1263,11 +1259,11 @@ kj::Promise<WorkerInterface::CustomEvent::Result> TailStreamCustomEvent::sendRpc
 
   rpc::TailStreamTarget::Client cap = sent.getTopLevel();
 
-  cap = capnp::membrane(kj::mv(cap), kj::refcounted<RevokerMembrane>(kj::mv(revokePaf.promise)));
+  cap = capnp::membrane(kj::mv(cap), kj::rc<RevokerMembrane>(kj::mv(revokePaf.promise), kj::none));
 
   auto completionPaf = kj::newPromiseAndFulfiller<void>();
   cap = capnp::membrane(
-      kj::mv(cap), kj::refcounted<CompletionMembrane>(kj::mv(completionPaf.fulfiller)));
+      kj::mv(cap), kj::rc<CompletionMembrane>(kj::mv(completionPaf.fulfiller), kj::none));
 
   capFulfiller->fulfill(kj::mv(cap));
 
@@ -1576,15 +1572,15 @@ void TailStreamWriter::report(const InvocationSpanContext& context,
 
       // Transitions into the active state by grabbing the pending client capability.
       inner = kj::Vector<kj::Own<Active>>( KJ_MAP(wi, pending) {
-        auto customEvent = kj::heap<TailStreamCustomEvent>();
+        auto customEvent = kj::refcounted<TailStreamCustomEvent>();
         auto result = customEvent->getCap();
         auto active = kj::refcounted<Active>(
             kj::mv(result), budget.map([](kj::Rc<TailStreamBudget>& b) { return b.addRef(); }));
 
-        // Attach the workerInterface and customEvent to the waitUntil tasks so that they stay alive
+        // Attach the workerInterface to the waitUntil tasks so that it and the event stay alive
         // until tail worker operations including JS execution are complete, including returning the
         // outcome.
-        waitUntilTasks.add(wi->customEvent(kj::mv(customEvent))
+        waitUntilTasks.add(wi->customEventReportingFailure(*customEvent)
                                .attach(kj::mv(wi), kj::addRef(*active))
                                .ignoreResult());
         return active;

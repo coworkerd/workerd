@@ -10,7 +10,7 @@ boilerplate when implementing the JSG type system for Rust-backed JavaScript API
 | `lib.rs`      | Public macro entry points — thin dispatchers only                              |
 | `resource.rs` | Code generation for `#[jsg_resource]` on structs and impl blocks               |
 | `trace.rs`    | GC trace code generation — field classification and `trace()` body emission    |
-| `traced.rs`   | Code generation for `#[jsg_traced]`                                            |
+| `traced.rs`   | Code generation for `#[jsg_traced]` and `#[jsg_no_gc_references]`              |
 | `utils.rs`    | Shared helpers: `extract_named_fields`, `snake_to_camel`, `is_lock_ref`, etc.  |
 
 ---
@@ -18,7 +18,7 @@ boilerplate when implementing the JSG type system for Rust-backed JavaScript API
 ## `#[jsg_struct]`
 
 Generates `jsg::Struct`, `jsg::Type`, `jsg::TypeInfo`, `jsg::ToJS`, and `jsg::FromJS` for a plain data
-struct. Only `pub` fields are projected into the JavaScript object. Use
+struct. Each field is a property of the JavaScript object, and must be `pub`. Use
 `#[jsg_struct(name = "MyName")]` to override the JavaScript class name.
 
 Like C++ JSG's `JSG_STRUCT`, converting to JavaScript follows the `fast_jsg_struct` flag: with
@@ -32,7 +32,7 @@ absent), `jsg::LenientOption<T>` (`None` is absent) or `jsg::NullOrUndefined<T>`
 is absent). Prefer `NullOrUndefined<T>` to `Option<jsg::Nullable<T>>` when a field must
 distinguish `null` from `undefined`; its `Null` state always produces a property whose value is
 `null`. An absent input property converts from `undefined`, so it becomes the absent state. If
-all public fields are optional, a `null` or `undefined` input is accepted as an empty
+all fields are optional, a `null` or `undefined` input is accepted as an empty
 dictionary.
 
 A field that holds a JavaScript value, as a C++ `jsg::JsRef<jsg::JsValue>` field does, is a
@@ -42,18 +42,33 @@ holds GC references, and a resource that keeps it traces the value. Once GC has 
 the handle is weak and relies on that trace, so a resource that sets or takes the struct after
 construction keeps it in a `jsg::Cell` or `jsg::RefCell`, which make the handle strong again
 before the struct can leave; a `std::cell::Cell` or `RefCell` of it doesn't compile. See "Cells"
-in `src/rust/jsg/README.md`.
+in `src/rust/jsg/resources.md`.
+
+A field's property is named after the field, without the `r#` of a raw identifier (`r#type` is
+`type`), as C++ `JSG_STRUCT` names it. `rename_all = "camelCase"` names each property in
+`camelCase` instead, as `#[jsg_method]` names a method, so a field keeps Rust's `snake_case` and
+needs no `non_snake_case` suppression. The conversion drops each `_` and uppercases the character
+after it: `content_type` is `contentType`, `ipv4_addr` is `ipv4Addr`, and a trailing `_` disappears
+(`type_` is `type`). A field's `#[jsg(name = "...")]` names its property over either, for a name
+that conversion can't make, such as `cacheTTL`. The names are fixed when the macro expands, and
+RTTI and the TypeScript declaration use them too. These don't compile: two fields with one
+property name (`a_1` and `a1` under `rename_all`), a field that starts with `_` under
+`rename_all`, a `rename_all` other than `rename_all = "camelCase"`, a field that isn't `pub`, and
+a `#[jsg(...)]` other than `#[jsg(name = "...")]`, whose name must be an ASCII identifier
+(letters, digits, `_` and `$`, not starting with a digit) other than `__proto__`. The struct's
+conversions are still generated, so the mistake is the only error reported.
 
 `ts_root`, `ts_override` and `ts_define` customize the TypeScript declaration, as on a
 resource struct (see `#[jsg_resource]`), and can be combined with `name`.
-RTTI describes the public fields using their types' `TypeInfo` implementations.
+RTTI describes the fields using their types' `TypeInfo` implementations.
 
-The struct implements `jsg::HoldsNoGcReferences` when every field's type does, which lets it into a
+The struct implements `jsg::NoGcReferences`, and so `jsg::HoldsNoGcReferences`, when every
+field's type does, which lets it into a
 `std::cell::Cell`, `RefCell` or `std::sync::Mutex`, and into an `Arc` if it is also `Sync`. A
 recursive struct, or two that contain each other, can't derive it, since the trait solver reports
 the cycle as an overflow, so `custom_holds_no_gc_references` on one struct in the cycle keeps the
-generated `Traced` impl and leaves the marker to its author, who implements it only if no struct in
-the cycle holds a GC reference.
+generated `Traced` impl and leaves the marker to its author, who implements `jsg::NoGcReferences`
+only if no struct in the cycle holds a GC reference.
 
 ```rust
 #[jsg_struct]
@@ -73,6 +88,14 @@ pub struct ProduceResult {
 pub struct MyRecord {
     pub value: String,
 }
+
+// { contentType?: string; cacheTTL?: number }
+#[jsg_struct(rename_all = "camelCase")]
+pub struct SendOptions {
+    pub content_type: Option<String>,
+    #[jsg(name = "cacheTTL")]
+    pub cache_ttl: Option<f64>,
+}
 ```
 
 ---
@@ -85,15 +108,16 @@ Generates a V8 `FunctionCallback` for a method on a `#[jsg_resource]` type.
   a resource while one of its methods runs, so methods never get `&mut self`; keep state
   they change in `Cell` or `RefCell` fields; state that holds a `jsg::Rc` or a `TracedGlobal`
   goes in a `jsg::Cell` or `jsg::RefCell`, whose `take`, `replace` and `borrow_mut` take the lock
-  and make the contents strong (see "Cells" in `src/rust/jsg/README.md`). Prefer `Cell`: a
+  and make the contents strong (see "Cells" in `src/rust/jsg/resources.md`). Prefer `Cell`: a
   `RefCell` borrow held across a call that can run JavaScript makes a re-entrant call panic.
 - **Static methods** (no receiver) are placed on the constructor. See "Static member names"
-  below for the names they cannot take.
+  below for the names they cannot take. Any other receiver, such as `&mut self`, is a compile
+  error.
 - **`this: jsg::Rc<Self>`** as the first parameter, instead of `&self`, also makes an instance
   method. `this` is a `jsg::Rc` of the resource the method was called on, like `JSG_THIS` in
   C++ JSG. Use it when the method gives the resource to something that runs after the call,
   such as a callback or a promise continuation. See "Reaching the resource from a callback" in
-  `src/rust/jsg/README.md`. A method that takes `this` has no Fast API callback.
+  `src/rust/jsg/resources.md`. A method that takes `this` has no Fast API callback.
   The macro matches both the name `this` and the type, so a JavaScript argument of type
   `jsg::Rc<Self>` with another name is still an ordinary argument. A `this` parameter that
   isn't first, or has another type, is a compile error.
@@ -126,11 +150,12 @@ Generates a V8 `FunctionCallback` for a method on a `#[jsg_resource]` type.
 - A last parameter of type `jsg::Arguments<T>` takes the remaining arguments, each converted
   to `T`, like C++ JSG's `jsg::Arguments<T>`; it is empty when there are none. It must be the
   last parameter, of a method or a `#[jsg_constructor]`, and TypeScript declares it as
-  `...name: any[]`. See [Rest parameters](../jsg/README.md#rest-parameters).
+  `...name: any[]`. See [Rest parameters](../jsg/conversions.md#rest-parameters).
 - When `spec_compliant_property_attributes` is enabled, the function's `.length` is the
   Web IDL count of leading required arguments: `this`, the lock and a `jsg::Arguments` are not
   counted, and counting stops at the first type whose `FromJS::is_optional()` returns true (such
-  as `Option<T>` or `jsg::LenientOption<T>`). Otherwise `.length` is `0`.
+  as `Option<T>` or `jsg::LenientOption<T>`), so put optional parameters last. Otherwise
+  `.length` is `0`.
 
 ```rust
 #[jsg_resource]
@@ -283,7 +308,8 @@ handling apply in both modes. Getter and setter annotations must agree on placem
 Inspect properties remain symbol-keyed and do not take a placement argument.
 `LazyInstance` keeps the getter's `readonly` (see `lazy_instance` below); asking for it for a
 property with a setter panics when the template is created.
-Properties are registered in the order they are added to `registry`. V8 enumerates instance native
+Properties are registered in the order they are added to `registry`, which automatic registration
+does in declaration order. V8 enumerates instance native
 data properties in reverse registration order, as it does for C++ JSG.
 `nested_types(...)` cannot be combined with `custom_members`; a custom `members` registers nested
 types itself, as `jsg::nested_type::<Foo>(name)`. Neither can `inherit_intrinsic`; a custom
@@ -488,12 +514,13 @@ Registers a method as the wildcard property of a `#[jsg_resource]` type. Equival
 `JSG_WILDCARD_PROPERTY`. Reading a string-named property that neither the object nor its
 prototypes have calls the method with the name; `None` means there is no such property.
 
-The method takes `&self`, optionally `lock: &mut jsg::Lock`, and the name as a `String` or
-`&str`, and returns `Option<T>` or `Result<Option<T>, E>` with `T: ToJS`. The attribute takes
-no arguments. A type has at most one; with automatic registration a second is a compile error,
-and a custom `members` list that includes two fails at runtime. `name in obj` and assignment
-call the method as well, so it must not have side effects. See [Wildcard properties](../jsg/README.md#wildcard-properties) for how they
-behave.
+The method takes `&self`, optionally `lock: &mut jsg::Lock`, and the name as a `String`, `&str`,
+`jsg::Wtf8String` or `&jsg::Wtf8String`, which ends at its first NUL as in C++. It returns
+`Option<T>` or `Result<Option<T>, E>` with `T: ToJS` and `E: Into<jsg::Error>`, or an alias of
+either. The attribute takes no arguments. A type has at most one; with automatic registration a
+second is a compile error, and a custom `members` list that includes two fails at runtime.
+`name in obj` and assignment call the method as well, so it must not have side effects. See
+[Wildcard properties](../jsg/resources.md#wildcard-properties) for how they behave.
 
 ```rust
 use jsg_macros::{jsg_resource, jsg_wildcard_property};
@@ -527,7 +554,7 @@ is created.
 A disposer must be idempotent and safe to re-enter. JavaScript can call it directly any number of
 times, and from inside itself when it runs JavaScript: mark the resource disposed before calling
 out, and hold no `RefCell` borrow across the call. See
-[Explicit resource management](../jsg/README.md#explicit-resource-management) for how to write one.
+[Explicit resource management](../jsg/resources.md#explicit-resource-management) for how to write one.
 
 ```rust
 use jsg_macros::{jsg_dispose, jsg_method, jsg_resource};
@@ -554,7 +581,7 @@ a `#[jsg_method]`. The attribute takes no arguments. A type is callable at most 
 automatic registration a second `#[jsg_callable]` is a compile error, and a custom `members` list
 that includes two fails at runtime. The macro generates `<name>_callable_callback()` and, through
 `#[jsg_resource]`, the factory `<name>_callable_member()`, which differ from a `#[jsg_method]`'s,
-so a method may also be a `#[jsg_method]`. See [Callable resources](../jsg/README.md#callable-resources)
+so a method may also be a `#[jsg_method]`. See [Callable resources](../jsg/resources.md#callable-resources)
 for how they behave.
 
 ```rust
@@ -583,7 +610,7 @@ one `#[jsg_iterable]`; with automatic registration a second is a compile error, 
 `members` that registers two panics when the template is created. The macro generates
 `<name>_iterable_callback()` and, through `#[jsg_resource]`, the factory
 `<name>_iterable_member()`, which differ from a `#[jsg_method]`'s, so a method such as `entries`
-may also be a `#[jsg_method]`. See [Iterable resources](../jsg/README.md#iterable-resources) for
+may also be a `#[jsg_method]`. See [Iterable resources](../jsg/resources.md#iterable-resources) for
 how they behave.
 
 An iterator is usually a resource of its own. Its `next()` is a `#[jsg_method]` that returns a
@@ -635,7 +662,7 @@ tried in passes that leave coercion for last, in declaration order within a pass
 variant converts the value, a `TypeError` is thrown naming the expected types, such as
 `Expected string or number but got symbol`. Like `kj::OneOf`, a union that breaks Web
 IDL's rules for unions, such as one with two string types, doesn't compile. See
-[Union Types](../jsg/README.md#union-types).
+[Union Types](../jsg/conversions.md#union-types).
 
 ```rust
 #[jsg_oneof]
@@ -683,11 +710,20 @@ use no-op `Traced` impls (`#[jsg_traced]` or `jsg::jsg_traced_unchecked!`); cont
 recurse to inner values. `Traced::trace` has no default, so a hand-written impl must spell out
 its visits.
 
-`#[jsg_traced]` on a struct or enum implements a no-op `Traced` and `jsg::HoldsNoGcReferences`,
-bounding each field's type (in every variant, for an enum) by `HoldsNoGcReferences`, so a field
-that holds a `jsg::Rc` or a `TracedGlobal` fails to compile. `jsg::jsg_traced_unchecked!(Foo)`
-makes the same claim without checking it; it is for a type whose fields can't implement the
-marker, such as a wrapper of a type from outside JSG.
+`#[jsg_traced]` on a struct or enum implements a no-op `Traced` and `jsg::NoGcReferences`, which
+make it `jsg::HoldsNoGcReferences`, bounding each field's type (in every variant, for an enum) by
+`HoldsNoGcReferences`, so a field that holds a `jsg::Rc` or a `TracedGlobal` fails to compile.
+`jsg::jsg_traced_unchecked!(Foo)` makes the same claim without checking it; it is for a type whose
+fields can't implement the marker, such as a wrapper of a type from outside JSG.
+`jsg::jsg_traced_unchecked!(<T> Foo<T>)` does so for a generic type that holds a `T`, and requires
+`T: jsg::HoldsNoGcReferences`.
+
+`#[jsg_no_gc_references]` implements only `jsg::NoGcReferences`, bounding each field's type by it,
+for a type GC never reaches, such as the value of an `IoContext`'s `IoOwned`. Not being `Traced`,
+such a type can't go directly into a resource or a reaction's data, so it may hold something GC
+must not drop, such as a `kj_rs::LoopChecked`, which aborts if dropped where asynchronous
+destructors are forbidden. Prefer it to `jsg_traced_unchecked!` for such a type: the fields are
+checked, and the type stays out of places GC drops.
 
 ### Supported field shapes
 
@@ -701,8 +737,8 @@ marker, such as a wrapper of a type from outside JSG.
 | `Vec<T>`, `jsg::Dict<V>`, `HashMap<K,V>`, `BTreeMap<K,V>`, `HashSet<T>`, `BTreeSet<T>` | Delegates recursively to contained values; map keys are not visited, so they must be `jsg::HoldsNoGcReferences`, which the bounds require |
 | `std::rc::Rc<T>` | **Not allowed** — no `Traced` impl, since a clone could reach the resource's state without the isolate lock; share a resource through `jsg::Rc` or `jsg::Weak`, and plain data with a future through `Arc<T: Send + Sync>` |
 | `std::cell::Cell<T>` / `std::cell::RefCell<T>` | Only for `T: jsg::HoldsNoGcReferences`: a `jsg::Rc` or a `TracedGlobal` inside is a compile error |
-| `jsg::Cell<T>` / `jsg::RefCell<T>` | Delegates to `T`, for any `T: Traced` (a `Cell` through an `as_ptr()` read, safe because visits change nothing other than through the visitor and `replace` moves the value out before detaching it; a `RefCell` through `try_borrow()`, skipping a mutably borrowed cell, whose contents are strong); `take`, `replace` and `borrow_mut` make strong what leaves the cell (see "Cells" in `src/rust/jsg/README.md`) |
-| Plain data / primitives | No-op `Traced` |
+| `jsg::Cell<T>` / `jsg::RefCell<T>` | Delegates to `T`, for any `T: Traced` (a `Cell` through an `as_ptr()` read, safe because visits change nothing other than through the visitor and `replace` moves the value out before detaching it; a `RefCell` through `try_borrow()`, skipping a mutably borrowed cell, whose contents are strong); `take`, `replace` and `borrow_mut` make strong what leaves the cell (see "Cells" in `src/rust/jsg/resources.md`) |
+| Plain data / primitives / atomics | No-op `Traced` |
 | `#[jsg_struct]` types | Delegates to each field, like a resource; implements `jsg::HoldsNoGcReferences` when every field does |
 | Any other `T: Traced` | Uses `T`'s implementation |
 
@@ -716,14 +752,14 @@ because `Traced::trace` receives `&self`. A field that holds a `jsg::Rc` or a
 interchangeable with any other, so a live instance can transfer through a V8 startup snapshot:
 the macro implements `jsg::SnapshotTransfer` with an empty snapshot, restoring every instance
 as the type's `Default`. The type must implement `Default`. See
-`jsg/README.md` §Startup snapshots.
+`jsg/resources.md` §Startup snapshots.
 
 ### Manual tracing with `custom_trace`
 
 For cases where default field-by-field `Traced` behavior is not enough, use
 `#[jsg_resource(custom_trace)]` to suppress the generated `Traced` impl and
 write your own. The impl must visit every GC reference, and the type must be `Send`, which
-`Traced` requires (see `jsg/README.md` §Safety rules, rules 2 and 5).
+`Traced` requires (see `jsg/safety.md`, rules 2 and 5).
 
 The macro still generates:
 
@@ -880,25 +916,31 @@ jsg::jsg_memory_retainer!(Cache);
 A retainer held as a field of a resource without `custom_trace` is traced too, so it also needs a
 `Traced` impl: `#[jsg_traced]` on `Cache` for one that holds no GC references.
 
-A retainer's node counts its own bytes, so a collection of retainers counts only its spare
-capacity. A retainer reached twice is one node, and so is an allocation that several
-`std::sync::Arc`s share, which also ends a cycle through them. Nodes nest at most
-`jsg::MemoryTracker::MAX_DEPTH` deep: a node that would be that deep is a leaf with nothing inside
-it, or an edge to a resource's JavaScript wrapper, which bounds any long chain, and which is not
-deduplicated, so that a shorter path to the same value still reports it in full. A retainer type
-is `'static`.
+A retainer's node counts its own bytes, so a collection of retainers counts only its spare capacity:
+when a collection or a pointer holds retainers inline (directly or in an `Option`, a `jsg::Cell` or
+another inline wrapper), `MemoryInfo::self_bytes_reported` leaves their bytes to their own nodes,
+and a hand-written impl for an inline wrapper must forward it. `Box` and `Arc` report what they hold
+the same way: a retainer as its node, plain data as a node of its size, and anything else as a node
+of its uncounted bytes. A retainer reached twice is one node, and so is an allocation that several
+`std::sync::Arc`s share (deduplicated by its address and the pointer's kind), which keeps a snapshot
+linear and ends a cycle through them. Nodes nest at most `jsg::MemoryTracker::MAX_DEPTH` deep (C++
+`MemoryTracker::depth()`): a node that would be that deep is a leaf with nothing inside it, or an
+edge to a resource's JavaScript wrapper, which bounds any long chain, and which is not deduplicated,
+so that a shorter path to the same value still reports it in full. A retainer type is `'static`.
 
 The reporting code (`visit_for_memory_info`, `memory_info` and any `MemoryInfo` impl) follows the
 rules in `jsg::MemoryInfo`'s docs:
 
 - It must not panic. It runs in a callback from C++, where a panic aborts the process.
-- It must not write into anything it can reach. A `jsg::Cell<T>` is reported in place, and the
-  `set`, `replace` and `take` of any `jsg::Cell` on the thread panic while it is; a `RefCell` is
-  borrowed while its value is reported, so a `borrow_mut` panics; either aborts the process.
+- It must not write into anything it can reach. A `jsg::Cell<T>` is reported in place, so that a
+  retainer in it keeps its address, and the `set`, `replace` and `take` of any `jsg::Cell` on the
+  thread panic while it is (one thread-local flag, no per-cell state); a `RefCell` is borrowed
+  while its value is reported, so a `borrow_mut` panics; either aborts the process.
   `MemoryInfo for std::cell::Cell<T>` exists only for `T: Copy` and reports nothing, as plain
-  data does; hold a retainer in a `jsg::Cell` instead.
+  data does; hold a retainer in a `jsg::Cell` instead. Keep any new `MemoryInfo` impl for an
+  interior-mutable type sound in the same way.
 - It must not call into JavaScript.
 
 `memory_info` or `custom_memory_info` (not both) can be combined with `name`, `custom_trace`,
-`ts_root`, `ts_override` and `ts_define`. Any other flag on the struct, or one given twice, is a compile error, so a misspelled
-`memory_info` is not silently off.
+`snapshot_stateless`, `ts_root`, `ts_override` and `ts_define`. Any other flag on the struct, or one
+given twice, is a compile error, so a misspelled `memory_info` is not silently off.

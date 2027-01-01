@@ -10,7 +10,7 @@ const {
   SymbolToStringTag,
 } = primordials;
 
-const { getApiSymbol } = utils;
+const { getApiSymbol } = nativeOps('util');
 
 const kInternalClass = SymbolFor('cloudflare:internal-class');
 const kResourceTypeInspect = getApiSymbol('kResourceTypeInspect');
@@ -81,8 +81,22 @@ function markAsInternalClass(proto: object): void {
 // `proto`. It reads the flags, so it may run only in the post-snapshot
 // phase (main-post.ts) or in a module that loads after it.
 function removeToStringTagUnlessFlagged(proto: object): void {
-  if (utils.getCompatFlags()['set_tostring_tag'] !== true) {
+  if (nativeOps('bootstrap').getCompatFlags()['set_tostring_tag'] !== true) {
     delete (proto as Record<symbol, unknown>)[SymbolToStringTag];
+  }
+}
+
+// Under immutable_api_prototypes JSG makes a constructor's `prototype`
+// read-only, so this does the same to `ctor`'s. It reads the flags, as
+// removeToStringTagUnlessFlagged() does.
+function makePrototypeReadOnlyIfFlagged(ctor: object): void {
+  if (
+    nativeOps('bootstrap').getCompatFlags()['immutable_api_prototypes'] === true
+  ) {
+    ObjectDefineProperty(ctor, 'prototype', {
+      __proto__: null,
+      writable: false,
+    } as PropertyDescriptor);
   }
 }
 
@@ -90,6 +104,7 @@ export type RuntimeClassHelpers = {
   kIllegalInvocation: string;
   markAsInternalClass: typeof markAsInternalClass;
   markAsRuntimeClass: typeof markAsRuntimeClass;
+  makePrototypeReadOnlyIfFlagged: typeof makePrototypeReadOnlyIfFlagged;
   removeToStringTagUnlessFlagged: typeof removeToStringTagUnlessFlagged;
   setNameAndLength: typeof setNameAndLength;
 };
@@ -98,6 +113,7 @@ module.exports = {
   kIllegalInvocation,
   markAsInternalClass,
   markAsRuntimeClass,
+  makePrototypeReadOnlyIfFlagged,
   removeToStringTagUnlessFlagged,
   setNameAndLength,
 };

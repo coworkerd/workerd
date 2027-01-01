@@ -1,14 +1,18 @@
 using Workerd = import "/workerd/workerd.capnp";
+%PYTHON_COMPAT_DATES_IMPORT;
 
 const unitTests :Workerd.Config = (
+  # Tiering Pyodide up to TurboFan costs these short tests more CPU than it saves.
+  v8Flags = ["--liftoff-only"],
   services = [
     ( name = "TEST_TMPDIR", disk = (writable = true) ),
     ( name = "d1-api-test",
       worker = (
+        %COMPAT_DATE,
         modules = [
           (name = "worker.py", pythonModule = embed "d1-api-test.py")
         ],
-        compatibilityFlags = ["nodejs_compat", %PYTHON_FEATURE_FLAGS, "disable_python_no_global_handlers"],
+        compatibilityFlags = ["nodejs_compat", %PYTHON_FEATURE_FLAGS],
         bindings = [
         (
           name = "d1",
@@ -25,6 +29,7 @@ const unitTests :Workerd.Config = (
     ),
     ( name = "d1-mock",
       worker = (
+        %COMPAT_DATE,
         compatibilityFlags = ["experimental", "nodejs_compat"],
         modules = [
           (name = "worker", esModule = embed "d1-mock.js")

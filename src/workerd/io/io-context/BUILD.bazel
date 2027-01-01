@@ -21,8 +21,11 @@ wd_rust_crate(
     ],
     cxx_bridge_hdrs = ["ffi.h"],
     cxx_bridge_src = "ffi.rs",
-    # The entrypoint crate's bridge names IncomingRequest.
-    cxx_bridge_visibility = ["//src/workerd/io/entrypoint:__pkg__"],
+    # The entrypoint crate's bridge names IncomingRequest, and the worker-actor crate's IoContext.
+    cxx_bridge_visibility = [
+        "//src/workerd/io/entrypoint:__pkg__",
+        "//src/workerd/io/worker-actor:__pkg__",
+    ],
     link_deps = [":ffi"],
     proc_macro_deps = ["//src/rust/jsg-macros"],
     test_deps = ["//src/rust/jsg-test"],
@@ -38,8 +41,17 @@ wd_cc_library(
     name = "ffi",
     srcs = ["ffi.c++"],
     hdrs = ["ffi.h"],
-    # The entrypoint crate's shims hand C++ IncomingRequests to Rust.
-    visibility = ["//src/workerd/io/entrypoint:__pkg__"],
+    # A bridge that names one of this bridge's types includes ffi.h, which declares it.
+    visibility = [
+        # EvictWebSocketMode.
+        "//src/workerd/api/channel-interop:__pkg__",
+        # The entrypoint crate's shims hand C++ IncomingRequests to Rust.
+        "//src/workerd/io/entrypoint:__pkg__",
+        # The worker-actor crate's shims take the IoContexts that Rust holds.
+        "//src/workerd/io/worker-actor:__pkg__",
+        # IncomingRequest, which the server opens for a host (worker_new_incoming_request).
+        "//src/workerd/server/server:__pkg__",
+    ],
     deps = [
         ":current-with-id",
         ":ffi.rs@cxx",
@@ -51,8 +63,8 @@ wd_cc_library(
     ],
 )
 
-# The IoContext that an `io_context::IoContext` stands for, by its id. A library of its own so that
-# the per-type and per-method shims of API crates, which take that id, need not depend on :ffi.
+# The IoContext that an `io_context::IoContextRef` stands for, by its id. A library of its own so
+# that the per-type and per-method shims of API crates, which take that id, need not depend on :ffi.
 wd_cc_library(
     name = "current-with-id",
     srcs = ["current-with-id.c++"],
@@ -69,7 +81,9 @@ wd_rust_compile_test(
     proc_macro_deps = ["//src/rust/jsg-macros"],
     deps = [
         ":io-context",
+        "//src/rust/cxx/kj-rs",
         "//src/rust/jsg",
+        "@crates_vendor//static_assertions",
     ],
 )
 
@@ -122,23 +136,28 @@ wd_cc_library(
 # io-context inside a request of a real worker and in a Durable Object, and the IoContext that
 # Rust builtin modules see when a request resolves them. Large: most of its cases start a worker
 # of their own, which with every autogate on adds up to more than the moderate timeout in a debug
-# build.
+# build. Sharded because under TSan all its cases together take about 30 s on a quiet machine and
+# past the 60 s cap on a loaded CI runner.
 kj_test(
     size = "large",
     src = "io-context-test.c++",
+    shard_count = 4,
     deps = [
         ":ffi",
         ":io-context-test-bridge",
         ":test-bridge",
         "//src/rust/jsg:bridge",
+        "//src/workerd/server:workerd-api",
         "//src/workerd/tests:test-fixture-expose-gc",
     ],
 )
 
 # The operations behind ctx.waitUntil(), ctx.passThroughOnException() and ctx.abort(), compared
-# with the C++ ExecutionContext in the requests of a real worker.
+# with the C++ ExecutionContext in the requests of a real worker. Shard the worker startups
+# across two runs to stay within the 15 s debug test timeout on loaded CI runners.
 kj_test(
     src = "request-ops-test.c++",
+    shard_count = 2,
     deps = [
         ":ffi",
         ":io-context-test-bridge",

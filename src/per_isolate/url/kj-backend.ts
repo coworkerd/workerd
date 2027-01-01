@@ -7,9 +7,10 @@
 // synchronization.
 
 import type { UrlAttributes, UrlBackend } from './backend';
-import type { InternalArrayHelpers } from './internal-array';
+import type { InternalArrayHelpers } from '../internal-array';
 
-const { createLegacySearchParams, createLegacyUrl, tryCreateLegacyUrl } = utils;
+const { createLegacySearchParams, createLegacyUrl, tryCreateLegacyUrl } =
+  nativeOps('url');
 
 const {
   HREF,
@@ -23,7 +24,7 @@ const {
   SEARCH,
   HASH,
 } = require('url/backend') as UrlAttributes;
-const { internalArray } = require('url/internal-array') as InternalArrayHelpers;
+const { internalArray } = require('internal-array') as InternalArrayHelpers;
 
 const backend: UrlBackend<LegacyUrlHandle> = {
   parse(url, base) {

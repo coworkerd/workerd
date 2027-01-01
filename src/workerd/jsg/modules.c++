@@ -330,6 +330,20 @@ v8::Local<v8::Promise> deferInstantiation(Lock& js, v8::Local<v8::Module> module
 
 }  // namespace
 
+v8::MaybeLocal<v8::Promise> rejectDynamicImportWithPhase(
+    v8::Local<v8::Context> context, v8::ModuleImportPhase phase) {
+  auto& js = Lock::current();
+  // As V8 rejects import.source() when the embedder registers no phase callback.
+  auto error = phase == v8::ModuleImportPhase::kDefer ? importDeferNotEnabledError(js)
+                                                      : js.v8Error("Not supported"_kj);
+  v8::Local<v8::Promise::Resolver> resolver;
+  if (!v8::Promise::Resolver::New(context).ToLocal(&resolver) ||
+      resolver->Reject(context, error).IsNothing()) {
+    return {};
+  }
+  return resolver->GetPromise();
+}
+
 ModuleRegistry* getModulesForResolveCallback(v8::Isolate* isolate) {
   return &KJ_ASSERT_NONNULL(jsg::getAlignedPointerFromEmbedderData<ModuleRegistry>(
       isolate->GetCurrentContext(), jsg::ContextPointerSlot::MODULE_REGISTRY));
@@ -491,7 +505,7 @@ ModuleRegistry::ModuleInfo::ModuleInfo(jsg::Lock& js,
     kj::StringPtr name,
     kj::ArrayPtr<const char> content,
     const CompilationObserver& observer,
-    kj::ArrayPtr<const int> compileHints)
+    ConsumedCompileHints compileHints)
     : ModuleInfo(js, name, content, nullptr, observer, compileHints) {}
 
 ModuleRegistry::ModuleInfo::ModuleInfo(jsg::Lock& js,
@@ -499,7 +513,7 @@ ModuleRegistry::ModuleInfo::ModuleInfo(jsg::Lock& js,
     kj::ArrayPtr<const char> content,
     kj::ArrayPtr<const kj::byte> compileCache,
     const CompilationObserver& observer,
-    kj::ArrayPtr<const int> compileHints)
+    ConsumedCompileHints compileHints)
     : ModuleInfo(js,
           compileEsmModule(js,
               name,
@@ -527,7 +541,8 @@ ModuleRegistry::ModuleInfo::ModuleInfo(jsg::Lock& js,
               observer,
               [&](const v8::ScriptOrigin& origin) {
                 return compileModule(js, jsg::newExternalString(js, content), origin, observer,
-                    [&](IsolateCodeCache&) -> kj::Maybe<CodeCacheKey> {
+                    [&](IsolateCodeCache& cache) -> kj::Maybe<CodeCacheKey> {
+                  if (!cache.cachesBuiltins()) return kj::none;
                   return codeCacheKeyForModule(content);
                 }, {.embeddedCache = compileCache});
               })) {}
@@ -545,7 +560,8 @@ ModuleRegistry::ModuleInfo::ModuleInfo(jsg::Lock& js,
               [&](const v8::ScriptOrigin& origin) {
                 auto source = content->asPtr();
                 return compileModule(js, jsg::newExternalOneByteString(js, kj::mv(content)), origin,
-                    observer, [&](IsolateCodeCache&) -> kj::Maybe<CodeCacheKey> {
+                    observer, [&](IsolateCodeCache& cache) -> kj::Maybe<CodeCacheKey> {
+                  if (!cache.cachesBuiltins()) return kj::none;
                   return CodeCacheKey::compute(CodeCacheKey::Unit::ONE_BYTE_ESM, source);
                 }, {.embeddedCache = compileCache});
               })) {}
@@ -581,6 +597,7 @@ v8::Local<v8::WasmModuleObject> compileWasmModule(jsg::Lock& js,
     kj::ArrayPtr<const uint8_t> code,
     const CompilationObserver& observer,
     kj::Maybe<kj::ArrayPtr<const char>> sourceUrl) {
+  js.requireWasmObjectAllowed();
   // destroy the observer after compilation finishes to indicate the end of the process.
   auto compilationObserver = observer.onWasmCompilationStart(js.v8Isolate, code.size());
 
@@ -598,6 +615,12 @@ v8::Local<v8::WasmModuleObject> compileWasmModule(jsg::Lock& js,
       js.v8Isolate, std::span<const uint8_t>(code.begin(), code.size()), options));
 }
 
+v8::Local<v8::WasmModuleObject> wasmModuleFromCompiled(
+    jsg::Lock& js, const v8::CompiledWasmModule& compiled) {
+  js.requireWasmObjectAllowed();
+  return jsg::check(v8::WasmModuleObject::FromCompiledModule(js.v8Isolate, compiled));
+}
+
 v8::Local<v8::WasmModuleObject> CompiledWasmModuleHolder::getOrCompile(jsg::Lock& js,
     kj::ArrayPtr<const kj::byte> wireBytes,
     const CompilationObserver& observer) const {
@@ -606,7 +629,7 @@ v8::Local<v8::WasmModuleObject> CompiledWasmModuleHolder::getOrCompile(jsg::Lock
     auto lock = slot.lockShared();
     KJ_IF_SOME(module, *lock) {
       auto metrics = observer.onWasmCompilationFromCacheStart(js.v8Isolate);
-      return jsg::check(v8::WasmModuleObject::FromCompiledModule(js.v8Isolate, module));
+      return wasmModuleFromCompiled(js, module);
     }
   }
 

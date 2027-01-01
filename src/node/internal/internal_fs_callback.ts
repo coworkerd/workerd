@@ -25,7 +25,6 @@
 import * as fssync from 'node-internal:internal_fs_sync';
 import { default as cffs } from 'cloudflare-internal:filesystem';
 import { getPathFromURLPosix } from 'node-internal:internal_url';
-import { isStdioFd, writeStdio } from 'node-internal:internal_fs_stdio';
 import type {
   FStatOptions,
   MkdirTempSyncOptions,
@@ -35,7 +34,7 @@ import type {
   StatOptions,
 } from 'node-internal:internal_fs_sync';
 import {
-  validatePosition,
+  validateReadPosition,
   getDate,
   validateAccessArgs,
   validateChownArgs,
@@ -48,6 +47,7 @@ import {
   validateReaddirArgs,
   validateWriteArgs,
   validateWriteFileArgs,
+  stringWithWriteOptionsToBuffer,
   normalizePath,
   Stats,
   type FilePath,
@@ -57,6 +57,8 @@ import {
   type ReadDirOptions,
   type WriteSyncOptions,
   type ValidEncoding,
+  toEncodingOptions,
+  getValidEncoding,
   getValidatedFd,
   validateBufferArray,
   stringToFlags,
@@ -199,22 +201,19 @@ setCustomPromisifyArgs(writev, ['bytesWritten', 'buffer']);
 export function appendFile(
   path: number | FilePath,
   data: string | ArrayBufferView,
-  optionsOrCallback: WriteFileOptions | ErrorOnlyCallback,
+  optionsOrCallback: ValidEncoding | WriteFileOptions | ErrorOnlyCallback,
   callback?: ErrorOnlyCallback
 ): void {
   let options: WriteFileOptions;
   if (typeof optionsOrCallback === 'function') {
     callback = optionsOrCallback;
-    options = {
-      encoding: 'utf8',
-      mode: 0o666,
-      flag: 'a',
-      flush: false,
-    };
+    options = {};
   } else {
-    options = optionsOrCallback;
+    options = toEncodingOptions(optionsOrCallback);
+    validateObject(options, 'options');
   }
-  writeFile(path, data, options, callback);
+  // Like Node, a falsy flag means the default one, which appends.
+  writeFile(path, data, { ...options, flag: options.flag || 'a' }, callback);
 }
 
 export function chmod(
@@ -438,18 +437,17 @@ export function fsync(
 
 export function ftruncate(
   fd: number,
-  lenOrCallback: number | ErrorOnlyCallback,
+  lenOrCallback: number | undefined | ErrorOnlyCallback,
   callback?: ErrorOnlyCallback
 ): void {
-  let len: number;
+  let rawLen: number | undefined;
   if (typeof lenOrCallback === 'function') {
     callback = lenOrCallback;
-    len = 0;
   } else {
-    len = lenOrCallback;
+    rawLen = lenOrCallback;
   }
   fd = getValidatedFd(fd);
-  validateUint32(len, 'len');
+  const len = fssync.getValidatedTruncateLen(rawLen);
   callWithErrorOnlyCallback(() => {
     fssync.ftruncateSync(fd, len);
   }, callback);
@@ -556,10 +554,13 @@ export function lstat(
 export function mkdir(
   path: FilePath,
   optionsOrCallback:
-    number | SingleArgCallback<string | undefined> | MakeDirectoryOptions,
+    | number
+    | string
+    | SingleArgCallback<string | undefined>
+    | MakeDirectoryOptions,
   callback?: SingleArgCallback<string | undefined>
 ): void {
-  let options: number | MakeDirectoryOptions;
+  let options: number | string | MakeDirectoryOptions;
   if (typeof optionsOrCallback === 'function') {
     callback = optionsOrCallback;
     options = {};
@@ -586,23 +587,11 @@ export function mkdtemp(
   } else {
     options = optionsOrCallback;
   }
-  if (typeof options === 'string' || options == null) {
-    options = { encoding: options };
-  }
-  validateObject(options, 'options');
-  const { encoding = null } = options;
-  if (
-    encoding !== null &&
-    encoding !== 'buffer' &&
-    !Buffer.isEncoding(encoding)
-  ) {
-    throw new ERR_INVALID_ARG_VALUE('options.encoding', encoding);
-  }
+  const opts = toEncodingOptions(options);
+  validateObject(opts, 'options');
+  getValidEncoding(opts.encoding);
 
-  callWithSingleArgCallback(
-    () => fssync.mkdtempSync(prefix, options),
-    callback
-  );
+  callWithSingleArgCallback(() => fssync.mkdtempSync(prefix, opts), callback);
 }
 
 export function open(
@@ -626,7 +615,7 @@ export function open(
     mode = modeOrCallback;
   }
   path = normalizePath(path);
-  mode = parseFileMode(mode, 'mode');
+  mode = parseFileMode(mode, 'mode', 0o666);
   flags = stringToFlags(flags);
   callWithSingleArgCallback(() => fssync.openSync(path, flags, mode), callback);
 }
@@ -783,7 +772,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
     }
     validateUint32(offset, 'options.offset');
     validateUint32(length, 'options.length');
-    validatePosition(position, 'options.position');
+    validateReadPosition(position, 'options.position');
 
     actualBuffer = buffer as unknown as T;
     actualOffset = offset;
@@ -831,7 +820,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
       } = offsetOptionsOrCallback;
       validateUint32(offset, 'options.offset');
       validateUint32(length, 'options.length');
-      validatePosition(position, 'options.position');
+      validateReadPosition(position, 'options.position');
       actualOffset = offset;
       actualLength = length;
       actualPosition = position;
@@ -860,7 +849,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
         actualLength =
           lengthOrCallback ?? actualBuffer.byteLength - actualOffset;
 
-        validateUint32(position, 'position');
+        validateReadPosition(position, 'position');
         actualPosition = position;
 
         actualCallback = callback;
@@ -905,9 +894,9 @@ export function read<T extends NodeJS.ArrayBufferView>(
       'must be >= 0 and <= buffer.length'
     );
   }
-  // The actualOffset, actualLength, and actualPosition values should always
-  // be greater or equal to 0 (unless actualPosition is null)... keeping in
-  // mind that actualPosition can be a number or a bigint.
+  // The actualOffset and actualLength values should always be greater or
+  // equal to 0. actualPosition can be a number or a bigint, or null or -1
+  // for the fd's current position.
 
   // As a special case, if the actualBuffer length is 0, or if actualLength
   // is 0, then can just call the callback with 0 bytes read and return.
@@ -1010,19 +999,10 @@ export function readlink(
   } else {
     options = optionsOrCallback;
   }
-  if (typeof options === 'string' || options == null) {
-    options = { encoding: options };
-  }
+  const opts = toEncodingOptions(options);
   const normalizedPath = normalizePath(path);
-  validateObject(options, 'options');
-  const { encoding = 'utf8' } = options;
-  if (
-    encoding !== null &&
-    encoding !== 'buffer' &&
-    !Buffer.isEncoding(encoding)
-  ) {
-    throw new ERR_INVALID_ARG_VALUE('options.encoding', encoding);
-  }
+  validateObject(opts, 'options');
+  const encoding = getValidEncoding(opts.encoding);
   callWithSingleArgCallback(
     () => fssync.readlinkSync(normalizedPath, { encoding }),
     callback
@@ -1042,8 +1022,6 @@ export function readv<T extends NodeJS.ArrayBufferView>(
   if (typeof callback !== 'function') {
     throw new ERR_INVALID_ARG_TYPE('callback', ['function'], callback);
   }
-
-  validatePosition(positionOrCallback, 'position');
 
   try {
     const read = fssync.readvSync(fd, buffers, positionOrCallback);
@@ -1071,19 +1049,9 @@ export function realpath(
     options = optionsOrCallback;
   }
 
-  if (typeof options === 'string' || options == null) {
-    options = { encoding: options };
-  }
-
-  validateObject(options, 'options');
-  const { encoding = 'utf8' } = options;
-  if (
-    encoding !== null &&
-    encoding !== 'buffer' &&
-    !Buffer.isEncoding(encoding)
-  ) {
-    throw new ERR_INVALID_ARG_VALUE('options.encoding', encoding);
-  }
+  const opts = toEncodingOptions(options);
+  validateObject(opts, 'options');
+  const encoding = getValidEncoding(opts.encoding);
 
   const normalizedPath = normalizePath(path);
 
@@ -1232,18 +1200,17 @@ export function symlink(
 
 export function truncate(
   path: FilePath,
-  lenOrCallback: number | ErrorOnlyCallback,
+  lenOrCallback: number | undefined | ErrorOnlyCallback,
   callback?: ErrorOnlyCallback
 ): void {
-  let len: number;
+  let rawLen: number | undefined;
   if (typeof lenOrCallback === 'function') {
     callback = lenOrCallback;
-    len = 0;
   } else {
-    len = lenOrCallback;
+    rawLen = lenOrCallback;
   }
   const normalizedPath = normalizePath(path);
-  validateUint32(len, 'len');
+  const len = fssync.getValidatedTruncateLen(rawLen);
   callWithErrorOnlyCallback(() => {
     fssync.truncateSync(normalizedPath, len);
   }, callback);
@@ -1304,29 +1271,16 @@ export function write<T extends NodeJS.ArrayBufferView>(
   if (typeof callback !== 'function') {
     throw new ERR_INVALID_ARG_TYPE('callback', ['function'], callback);
   }
-  // Because the callback expects the buffer to be returned in the callback,
-  // we need to make sure that the buffer is not a string here rather than
-  // relying on the transformation in the writeSync call.
-  if (typeof buffer === 'string') {
-    let encoding = 'utf8';
-    if (typeof lengthOrEncoding === 'string') {
-      encoding = lengthOrEncoding;
-      lengthOrEncoding = undefined;
-    }
-    buffer = Buffer.from(buffer, encoding) as unknown as T;
-  }
-
+  const data = stringWithWriteOptionsToBuffer(
+    buffer,
+    offsetOrOptions,
+    lengthOrEncoding
+  );
   const {
     fd: validatedFd,
     buffer: actualBuffer,
     position: actualPosition,
-  } = validateWriteArgs(
-    fd,
-    buffer,
-    offsetOrOptions,
-    lengthOrEncoding,
-    position
-  );
+  } = validateWriteArgs(fd, data, offsetOrOptions, lengthOrEncoding, position);
 
   try {
     const written = fssync.writevSync(
@@ -1366,15 +1320,11 @@ export function writeFile(
   const {
     path: validatedPath,
     data: validatedData,
-    append,
-    exclusive,
+    openOptions,
   } = validateWriteFileArgs(path, data, options);
 
   callWithSingleArgCallback<number>(
-    () =>
-      isStdioFd(validatedPath)
-        ? writeStdio(validatedPath, [validatedData])
-        : cffs.writeAll(validatedPath, validatedData, { append, exclusive }),
+    () => fssync.writeFileImpl(validatedPath, validatedData, openOptions),
     callback
   );
 }
@@ -1395,7 +1345,6 @@ export function writev<T extends NodeJS.ArrayBufferView>(
 
   fd = getValidatedFd(fd);
   validateBufferArray(buffers);
-  validatePosition(positionOrCallback, 'position');
 
   try {
     const written = fssync.writevSync(fd, buffers, positionOrCallback);

@@ -17,25 +17,39 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use cluster::Cluster;
 use cluster::Layout;
 use cluster::Route;
+use cluster::SharedCluster;
 use cluster_logic::handoff::Budget;
 use cluster_logic::handoff::GRACE_MS;
 use cluster_logic::lease::Timing;
+use cxx::KjException;
 use futures::FutureExt;
 use futures::TryFutureExt;
+use futures::future::Either;
 use futures::future::LocalBoxFuture;
 use futures::future::Shared;
+use kj::http::ConnectResponse;
+use kj::http::ConnectSettings;
 use kj::http::Headers;
 use kj::http::HeadersRef;
 use kj::http::Method;
+use kj::http::Service;
 use kj::http::ServiceResponse;
+use kj::http::ServiceResult;
+use kj::io::AsyncInputStream;
+use kj::io::AsyncIoStream;
 use kj_hyper::client::Dialed;
 use kj_hyper::server::Connect;
 use kj_hyper::server::Handler;
@@ -47,11 +61,22 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::sync::watch;
 use tokio::time::Instant;
+use worker::AlarmResult;
+use worker::Interface;
+use worker::ScheduledResult;
 use workerd_capnp::cluster_config;
 
 use crate::Result;
 use crate::actor::ActorNamespace;
+use crate::alarm_system::MAX_ALARM_BODY;
+use crate::alarm_system::MUTATE_URL;
+use crate::alarm_system::MutateOutcome;
+use crate::alarm_system::PEER_RPC_TIMEOUT;
+use crate::alarm_system::SystemAlarms;
+use crate::alarm_system::WAKE_URL;
 use crate::bridge::ffi;
 use crate::channels::Channel;
 use crate::channels::PendingToken;
@@ -63,6 +88,7 @@ use crate::config::Factory;
 use crate::services::header_table;
 use crate::services::not_transferable;
 use crate::services::send_error;
+use crate::services::unsupported;
 
 /// A session's CONNECT carries `<node>.<ms>.<nonce>.<mac>`: see `connect_mac`.
 const AUTH_HEADER: &str = "cf-cluster-auth";
@@ -70,28 +96,98 @@ const AUTH_HEADER: &str = "cf-cluster-auth";
 const AUTH_WINDOW_MS: u64 = 30_000;
 /// How long dialing a peer and its answer to the CONNECT may take.
 const TUNNEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a shard thread keeps an unused outbound peer RPC session open when no stub holds it.
+const SHARD_PEER_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Objects handed off concurrently across the whole process during a bulk drain
+/// (`actor::hand_off_all`); request-triggered releases of dormant objects during a drain do not
+/// take a slot.
+pub const HANDOFFS_AT_ONCE: usize = 32;
+
+/// Process-wide cluster state shared between the coordinator thread and spawned worker / Durable
+/// Object shard threads in `--multithreaded` mode.
+pub struct SharedClusterNode {
+    pub shared: SharedCluster,
+    /// `unsafeTimeDivisor`: what the lease's times are divided by.
+    pub time_divisor: u64,
+    /// How a stop's time is spent (`stopTimeoutMs`).
+    pub budget: Budget,
+    /// How often the event loop counts its progress while it sleeps: once a lease round.
+    pub beat: Duration,
+    /// Set once when the coordinator starts draining; shard threads read it for handoff relay
+    /// deadlines.
+    deadlines: OnceLock<Deadlines>,
+    /// Process-wide concurrency limit for bulk-drain actor handoffs (`actor::hand_off_all`)
+    /// across all worker threads.
+    handoff_slots: Arc<Semaphore>,
+    /// Objects (`<namespace hash>/<root key>`) currently handing off across all shard threads, so
+    /// re-entrant cross-shard drain calls are admitted (`ClusterNode::hands_off`).
+    handing_off: Mutex<HashSet<String>>,
+    /// Monotonic counter bumped whenever an object is inserted into `handing_off`, waking cross-
+    /// shard drain waiters so they can re-check `Cause::admitted_by`.
+    handing_off_ver: watch::Sender<u64>,
+}
+
+impl SharedClusterNode {
+    pub fn deadlines(&self) -> Option<Deadlines> {
+        self.deadlines.get().copied()
+    }
+
+    pub fn handoff_slots(&self) -> &Arc<Semaphore> {
+        &self.handoff_slots
+    }
+
+    fn mark_handing_off(&self, object: String) {
+        {
+            self.handing_off
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(object);
+        }
+        self.handing_off_ver.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn unmark_handing_off(&self, object: &str) {
+        self.handing_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(object);
+    }
+
+    fn is_handing_off(&self, object: &str) -> bool {
+        self.handing_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(object)
+    }
+
+    fn watch_handing_off(&self) -> watch::Receiver<u64> {
+        self.handing_off_ver.subscribe()
+    }
+}
 
 /// This instance's cluster: the crate's state and the factory sessions to leaders start from.
 pub struct ClusterNode {
     pub cluster: Rc<Cluster>,
-    /// `unsafeTimeDivisor`: what the lease's times are divided by.
-    pub time_divisor: u64,
+    /// Process-wide shared cluster handle (same `Arc` on coordinator and every DO shard thread).
+    shared: Arc<SharedClusterNode>,
     factory: Rc<Factory>,
-    /// One session per peer instance at its address, dropped when it disconnects. A peer that
-    /// vanishes without its session noticing keeps its entry for the life of the process.
-    sessions: Rc<Sessions<Rc<RpcConnection>>>,
+    /// One session per peer instance at its address, dropped on disconnect (and on idle expiry on
+    /// shard threads once no live stub references it).
+    sessions: Rc<Sessions<Rc<CachedSession>>>,
+    /// Idle expiration for cached outbound peer sessions (`Some` on DO shard threads so
+    /// `shards × peers` sockets don't stay open indefinitely).
+    peer_session_idle: Option<Duration>,
     /// The address peers dial, which their CONNECTs are bound to.
     advertise: String,
     /// The nonces of CONNECTs accepted within twice the window, by timestamp.
     nonces: RefCell<HashMap<String, u64>>,
     /// The clustered namespaces, by their part of the bucket's keys.
     namespaces: RefCell<HashMap<String, Weak<ActorNamespace>>>,
-    /// How a stop's time is spent (`stopTimeoutMs`).
-    budget: Budget,
     /// `ALARMS_INTERVAL`, unless a test shortens it.
     alarms_interval: Duration,
-    /// Set once this instance drains.
-    deadlines: Cell<Option<Deadlines>>,
+    /// Cluster-wide System DO alarm index (`Some` on the single-loop or coordinator
+    /// node; `None` on `--multithreaded` worker threads, which forward via `AlarmHub`).
+    system_alarms: Option<Rc<SystemAlarms>>,
     /// The requests the debug port has in flight here; a peer's are its session's.
     peer_requests: Rc<Count>,
     /// The sessions peers have open here (`PeerConnection::connect`).
@@ -105,12 +201,10 @@ pub struct ClusterNode {
     /// How long a stop waits from its drain's start to leave: the leases a service granted
     /// here (the cache's), else 0.
     pub leave_wait_ms: Cell<u64>,
-    /// The `cache` services a peer's session reaches here (`ServerHandle::resolve_peer_cache`).
+    /// The `cache` services a peer's session reaches here (`ServerHandle::resolve_peer_entrypoint`).
     pub caches: RefCell<HashSet<String>>,
     /// Whether the lease thread watches this thread's event loop (`ready`).
     watched: Cell<bool>,
-    /// How often the event loop counts its progress while it sleeps: once a lease round.
-    beat: Duration,
 }
 
 /// When the phases of this instance's stop end (`cluster_logic::handoff::Budget`).
@@ -205,13 +299,19 @@ impl Signal {
     }
 }
 
-/// How often an instance tidies its alarm index and adopts dead peers' alarms.
+/// How often a non-leader checks the System DO alarm index (when no cached live
+/// leader is known) and upper bound on the leader's sleep timer.
 const ALARMS_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct RpcConnection {
     client: KjOwn<ffi::RpcClient>,
     /// Set once the session it runs over disconnected: nothing sent on it arrives.
     down: Rc<Cell<bool>>,
+}
+
+struct CachedSession {
+    conn: Rc<RpcConnection>,
+    last_used: Cell<Instant>,
 }
 
 type Dial<V> = LocalBoxFuture<'static, std::result::Result<V, String>>;
@@ -392,18 +492,13 @@ fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A new instance's id (`NodeRecord::node`): 16 random bytes in lowercase hex.
-fn new_node_id() -> String {
-    cluster::hex(&rand::random::<[u8; 16]>())
-}
-
-/// Whether `node` has the form of an instance's id (`new_node_id`).
+/// Whether `node` has the form of an instance's id (`cluster::random_id`).
 fn is_node_id(node: &str) -> bool {
     node.len() == 32 && node.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The cluster key's MAC of some bytes (`Cluster::mac`).
-type Mac<'a> = dyn Fn(&[u8]) -> Vec<u8> + 'a;
+type Mac<'a> = dyn Fn(&[u8]) -> std::io::Result<Vec<u8>> + 'a;
 
 /// The MAC a CONNECT to instance `node` at `target` carries, at `ms` with `nonce`: a header seen
 /// on the wire is refused by any other instance, at any other target, once used, or once stale.
@@ -411,7 +506,13 @@ type Mac<'a> = dyn Fn(&[u8]) -> Vec<u8> + 'a;
 /// An address outlives its instance. A peer that dials a dead leader's address reaches whatever
 /// took the port since: another instance of the cluster, or of another cluster with the same key
 /// and a bucket of its own, which would serve the object from that bucket's state.
-fn connect_mac(mac: &Mac<'_>, node: &str, target: &str, ms: u64, nonce: &str) -> Vec<u8> {
+fn connect_mac(
+    mac: &Mac<'_>,
+    node: &str,
+    target: &str,
+    ms: u64,
+    nonce: &str,
+) -> std::io::Result<Vec<u8>> {
     mac(format!("workerd cluster connect v2\n{node}\n{target}\n{ms}\n{nonce}").as_bytes())
 }
 
@@ -429,7 +530,7 @@ fn connect_auth(
             "a peer's record in the bucket names {node:?}, which is not an instance id"
         )));
     }
-    let tag = cluster::hex(&connect_mac(mac, node, target, ms, nonce));
+    let tag = cluster::hex(&connect_mac(mac, node, target, ms, nonce)?);
     Ok(format!("{node}.{ms}.{nonce}.{tag}"))
 }
 
@@ -456,7 +557,8 @@ fn check_connect_auth(
     }
     let ms: u64 = ms.parse().map_err(|_| bad())?;
     let tag = cluster::unhex(tag).ok_or_else(bad)?;
-    if !constant_time_eq(&connect_mac(mac, node, advertise, ms, nonce), &tag) {
+    let expected = connect_mac(mac, node, advertise, ms, nonce).map_err(|e| kj::failed!("{e}"))?;
+    if !constant_time_eq(&expected, &tag) {
         return Err(bad());
     }
     if node != me {
@@ -498,6 +600,7 @@ impl ClusterNode {
         factory: Rc<Factory>,
         conf: cluster_config::Reader<'_>,
         address: String,
+        storage_root: Option<PathBuf>,
     ) -> Result<Rc<Self>> {
         let options = conf.get_bucket_options().map_err(|e| capnp(&e))?;
         let divisor = conf.get_unsafe_time_divisor();
@@ -509,7 +612,7 @@ impl ClusterNode {
         let setup = cluster::Setup {
             url: text(conf.get_bucket())?,
             options: options.iter().map(text).collect::<Result<_>>()?,
-            node: new_node_id(),
+            node: cluster::random_id(),
             address: address.clone(),
             timing,
             key: text(conf.get_key())?.into_bytes(),
@@ -542,20 +645,83 @@ impl ClusterNode {
         });
         let cluster = Cluster::new(setup, fence, crate::log::within_thread())
             .map_err(|e| kj::failed!("cluster: {e}"))?;
-        Ok(Rc::new(Self {
-            cluster,
+        let budget = Budget {
+            stop_ms: conf.get_stop_timeout_ms().into(),
+            accept_ms: GRACE_MS / u64::from(divisor),
+        };
+        let beat = Duration::from_millis(timing.interval_ms);
+        let shared = Arc::new(SharedClusterNode {
+            shared: cluster.shared(),
             time_divisor: divisor.into(),
+            budget,
+            beat,
+            deadlines: OnceLock::new(),
+            handoff_slots: Arc::new(Semaphore::new(HANDOFFS_AT_ONCE)),
+            handing_off: Mutex::new(HashSet::new()),
+            handing_off_ver: watch::channel(0).0,
+        });
+        Ok(Self::from_parts(
+            cluster,
+            shared,
+            factory,
+            address,
+            None,
+            true,
+            storage_root,
+        ))
+    }
+
+    /// Builds a worker-local `ClusterNode` from the coordinator's shared handle.
+    ///
+    /// Shares the lease, peer table, draining deadlines, handoff concurrency limits, and handoff
+    /// set while keeping per-thread bucket, leadership, WAL capture, and idle-expiring peer RPC
+    /// state.
+    pub fn for_worker(factory: Rc<Factory>, shared: Arc<SharedClusterNode>) -> Result<Rc<Self>> {
+        let cluster = shared
+            .shared
+            .open_worker()
+            .map_err(|e| kj::failed!("cluster: {e}"))?;
+        let advertise = shared.shared.address().to_owned();
+        Ok(Self::from_parts(
+            cluster,
+            shared,
+            factory,
+            advertise,
+            Some(SHARD_PEER_SESSION_IDLE_TIMEOUT),
+            false,
+            None,
+        ))
+    }
+
+    fn from_parts(
+        cluster: Rc<Cluster>,
+        shared: Arc<SharedClusterNode>,
+        factory: Rc<Factory>,
+        advertise: String,
+        peer_session_idle: Option<Duration>,
+        owns_system_alarms: bool,
+        storage_root: Option<PathBuf>,
+    ) -> Rc<Self> {
+        let divisor_u32 = u32::try_from(shared.time_divisor.max(1)).unwrap_or(u32::MAX);
+        let system_alarms = owns_system_alarms.then(|| {
+            SystemAlarms::new(
+                Rc::clone(&cluster),
+                Rc::clone(&factory),
+                shared.time_divisor,
+                storage_root,
+            )
+        });
+        let node = Rc::new(Self {
+            cluster,
+            shared,
             factory,
             sessions: Rc::default(),
-            advertise: address,
+            peer_session_idle,
+            advertise,
             nonces: RefCell::default(),
             namespaces: RefCell::default(),
-            budget: Budget {
-                stop_ms: conf.get_stop_timeout_ms().into(),
-                accept_ms: GRACE_MS / u64::from(divisor),
-            },
-            alarms_interval: ALARMS_INTERVAL / divisor,
-            deadlines: Cell::new(None),
+            alarms_interval: ALARMS_INTERVAL / divisor_u32,
+            system_alarms,
             peer_requests: Rc::default(),
             peer_sessions: Rc::default(),
             refusing_peers: Rc::default(),
@@ -563,8 +729,26 @@ impl ClusterNode {
             leave_wait_ms: Cell::new(0),
             caches: RefCell::default(),
             watched: Cell::new(false),
-            beat: Duration::from_millis(timing.interval_ms),
-        }))
+        });
+        if let Some(system) = &node.system_alarms {
+            system.attach_node(Rc::downgrade(&node));
+        }
+        node
+    }
+
+    /// `unsafeTimeDivisor`: what the lease's times are divided by.
+    pub fn time_divisor(&self) -> u64 {
+        self.shared.time_divisor
+    }
+
+    /// Thread-safe handle for sharing this node's cluster identity and lease with worker threads.
+    pub fn shared(&self) -> Arc<SharedClusterNode> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Process-wide concurrency limit for actor handoffs across all worker threads.
+    pub fn handoff_slots(&self) -> &Arc<Semaphore> {
+        self.shared.handoff_slots()
     }
 
     /// Marks the instance as taking traffic, as far as its listeners go, until the guard is
@@ -577,7 +761,7 @@ impl ClusterNode {
             // The loop beats once a round while it sleeps. A loop that cannot be watched serves
             // on, and says that it does; what stops it from being watched lasts, so it is not
             // tried again.
-            match kj_rs_tokio::watch_progress(self.beat) {
+            match kj_rs_tokio::watch_progress(self.shared.beat) {
                 Ok(progress) => self.cluster.watch(Box::new(move || progress.count())),
                 Err(e) => tracing::warn!(
                     "cluster: the lease thread cannot watch the event loop, so a loop that makes \
@@ -593,16 +777,17 @@ impl ClusterNode {
     pub fn start_draining(&self) -> Deadlines {
         let now = Instant::now();
         let at = |ms| now + Duration::from_millis(ms);
+        let budget = self.shared.budget;
         let deadlines = Deadlines {
-            in_flight: at(self.budget.in_flight_ms()),
-            handoff: at(self.budget.handoff_ms()),
-            release: at(self.budget.release_ms()),
+            in_flight: at(budget.in_flight_ms()),
+            handoff: at(budget.handoff_ms()),
+            release: at(budget.release_ms()),
             leave: at(self.leave_wait_ms.get()),
-            grace: at(self.budget.grace_ms()),
-            connections: at(self.budget.connections_ms()),
-            stop: at(self.budget.stop_ms),
+            grace: at(budget.grace_ms()),
+            connections: at(budget.connections_ms()),
+            stop: at(budget.stop_ms),
         };
-        self.deadlines.set(Some(deadlines));
+        let _ = self.shared.deadlines.set(deadlines);
         self.cluster.start_draining();
         let cluster = Rc::clone(&self.cluster);
         self.factory
@@ -614,7 +799,7 @@ impl ClusterNode {
     /// at rest here, unless the handoff's deadline passes first. Answers whether it was released;
     /// one that was not is abandoned (`Cluster::abandon_actor`).
     pub async fn release(&self, namespace: &str, actor: &str, epoch: u64) -> bool {
-        let Some(deadlines) = self.deadlines.get() else {
+        let Some(deadlines) = self.shared.deadlines() else {
             return false;
         };
         let release = self.cluster.release_actor(namespace, actor, epoch);
@@ -633,14 +818,22 @@ impl ClusterNode {
     }
 
     /// When a relay of a peer's request that waited here for its object's handoff must start by,
-    /// once this instance stops; none before. Sent on, the request does not outlast its caller's
-    /// retries; but a call this instance relays when its connections deadline comes is cut off as
-    /// one that may have run, which the peer cannot send again. So it relays only while the call
-    /// has the time work in flight on an object being handed off has had, until the `in_flight`
-    /// deadline; from then on it answers `moved`, and the peer sends the request where the object
-    /// went itself.
+    /// once this instance stops; none before. A relay still in flight at `handed_off_relay_cutoff`
+    /// is cut off as a call that may have run, however long the new owner takes to take the
+    /// object over. So it relays only while the call has the time work in flight on an object
+    /// being handed off has had, until the `in_flight` deadline; from then on it answers `moved`,
+    /// and the peer's caller may send the request where the object went itself.
     pub fn handed_off_relay_deadline(&self) -> Option<Instant> {
-        self.deadlines.get().map(|deadlines| deadlines.in_flight)
+        self.shared.deadlines().map(|deadlines| deadlines.in_flight)
+    }
+
+    /// When a relay of a peer's request that waited here for its object's handoff is cut off,
+    /// once this instance stops; none before: the connections deadline, after which it exits with
+    /// the requests it still serves.
+    pub fn handed_off_relay_cutoff(&self) -> Option<Instant> {
+        self.shared
+            .deadlines()
+            .map(|deadlines| deadlines.connections)
     }
 
     /// Starts a request a peer makes here, or the debug port: counted on the peer's `session`,
@@ -670,8 +863,51 @@ impl ClusterNode {
         self.namespaces.borrow_mut().insert(hash, namespace);
     }
 
+    /// Sorted, deduplicated `namespace_hash` values of the clustered Durable Object and Workflow
+    /// namespaces registered on this node.
+    pub fn configured_namespaces(&self) -> Vec<String> {
+        let mut namespaces: Vec<String> = self
+            .namespaces
+            .borrow()
+            .iter()
+            .filter(|(_, ns)| ns.upgrade().is_some())
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        namespaces.sort();
+        namespaces
+    }
+
+    /// Updates this instance's configured namespaces and wakes the lease loop to publish them so
+    /// the System DO alarm index only sends it wakes for namespaces it serves.
+    pub fn publish_namespaces(&self) {
+        let namespaces = self.configured_namespaces();
+        self.cluster.publish_namespaces(namespaces);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn namespace(&self, unique_key: &str) -> Option<Rc<ActorNamespace>> {
+        let hash = cluster::namespace_hash(unique_key);
+        self.namespaces.borrow().get(&hash).and_then(Weak::upgrade)
+    }
+
+    pub fn mark_handing_off(&self, object: String) {
+        self.shared.mark_handing_off(object);
+    }
+
+    pub fn unmark_handing_off(&self, object: &str) {
+        self.shared.unmark_handing_off(object);
+    }
+
+    /// Subscribes to updates whenever another shard marks an object as handing off.
+    pub fn watch_handing_off(&self) -> watch::Receiver<u64> {
+        self.shared.watch_handing_off()
+    }
+
     /// Whether this instance is handing off `object`, named `<namespace hash>/<root key>`.
     pub fn hands_off(&self, object: &str) -> bool {
+        if self.shared.is_handing_off(object) {
+            return true;
+        }
         let Some((hash, key)) = object.split_once('/') else {
             return false;
         };
@@ -679,29 +915,122 @@ impl ClusterNode {
         namespace.is_some_and(|namespace| namespace.hands_off(key))
     }
 
-    /// Keeps this instance's alarm index tidy and schedules its share of dead peers' alarms.
-    /// Never returns.
-    pub async fn alarms_loop(&self) {
-        loop {
-            tokio::time::sleep(self.alarms_interval).await;
-            // A draining instance takes on no alarms; its own go to its peers as it leaves.
-            if self.cluster.is_draining() {
-                continue;
-            }
-            let schedule = |alarm: cluster::Adopted| {
-                let namespace = self.namespaces.borrow().get(&alarm.namespace).cloned();
-                let Some(namespace) = namespace.and_then(|ns| ns.upgrade()) else {
-                    // Not configured here: a peer that has it adopts it once this one dies.
-                    tracing::warn!("an adopted alarm's namespace is not configured here");
-                    return;
-                };
-                let (actor, name) = (&alarm.actor, alarm.name.as_deref());
-                if let Err(e) = namespace.adopt_alarm(actor, name, alarm.at_ms) {
-                    tracing::warn!("scheduling an adopted alarm: {}", e.description());
-                }
-            };
-            self.cluster.alarms_round(cluster::now_ms(), schedule).await;
+    pub(crate) fn system_alarms(&self) -> Option<Rc<SystemAlarms>> {
+        self.system_alarms.as_ref().map(Rc::clone)
+    }
+
+    pub(crate) fn spawn_detached(&self, fut: impl Future<Output = ()> + 'static) {
+        self.factory.spawn_detached(fut);
+    }
+
+    /// Indexes a Durable Object's alarm (or clears it when `at_ms` is `None`) in
+    /// the cluster's System DO alarm index.
+    pub(crate) async fn arm_alarm(
+        &self,
+        unique_key: &str,
+        actor: &str,
+        epoch: u64,
+        seq: u64,
+        name: Option<&[u8]>,
+        at_ms: Option<u64>,
+    ) -> Result<()> {
+        let Some(system) = &self.system_alarms else {
+            return Err(kj::failed!(
+                "System DO alarm index is only available on the coordinator node"
+            ));
+        };
+        let ns_hash = cluster::namespace_hash(unique_key);
+        system.arm(&ns_hash, actor, epoch, seq, name, at_ms).await
+    }
+
+    /// Reconciles an alarm observed when opening a Durable Object in the
+    /// cluster's System DO alarm index.
+    pub(crate) async fn opened_alarm(
+        &self,
+        unique_key: &str,
+        actor: &str,
+        epoch: u64,
+        name: Option<&[u8]>,
+        at_ms: u64,
+    ) -> Result<()> {
+        let Some(system) = &self.system_alarms else {
+            return Err(kj::failed!(
+                "System DO alarm index is only available on the coordinator node"
+            ));
+        };
+        let ns_hash = cluster::namespace_hash(unique_key);
+        system.opened(&ns_hash, actor, epoch, name, at_ms).await
+    }
+
+    /// Forwards a 1-hop fire-and-forget wake hint to `leader` when an alarm
+    /// triggered here discovers the object is led on another live node.
+    pub(crate) async fn forward_alarm_wake(
+        &self,
+        unique_key: &str,
+        actor: &str,
+        name: Option<&[u8]>,
+        due_ms: u64,
+        leader: &str,
+    ) {
+        let Some(system) = &self.system_alarms else {
+            return;
+        };
+        let ns_hash = cluster::namespace_hash(unique_key);
+        system
+            .forward_wake(&ns_hash, actor, name, due_ms, leader)
+            .await;
+    }
+
+    /// Gracefully hands off the System DO alarm index during `SIGTERM` drain,
+    /// after user Durable Objects have finished handing off. Reserves a bounded
+    /// window up to `deadlines.stop` so an exhausted user-DO handoff budget
+    /// cannot skip releasing `system/alarms/leader.json`.
+    pub async fn hand_off_system_alarms(&self, deadlines: Deadlines) -> bool {
+        let Some(system) = &self.system_alarms else {
+            return true;
+        };
+        let min_budget = Instant::now() + Duration::from_secs(2);
+        let deadline = deadlines.handoff.max(min_budget.min(deadlines.stop));
+        system.hand_off(deadline).await
+    }
+
+    /// Schedules a local fire-and-forget wake hint for `wake`. Returns `Ok(true)`
+    /// if the namespace is served here, `Ok(false)` if not served or broken.
+    pub(crate) fn schedule_local_wake(&self, wake: &cluster::AlarmWake) -> Result<bool> {
+        let namespace = self
+            .namespaces
+            .borrow()
+            .get(&wake.namespace)
+            .and_then(Weak::upgrade);
+        let Some(namespace) = namespace else {
+            return Ok(false);
+        };
+        if namespace.is_broken() {
+            return Ok(false);
         }
+        let name = cluster::decode_alarm_name(wake.name_b64.as_deref())
+            .map_err(|e| kj::failed!("invalid alarm wake name_b64: {e}"))?;
+        if wake.hops >= 1
+            && let Some(system) = &self.system_alarms
+        {
+            system.mark_no_forward(&wake.namespace, &wake.actor);
+        }
+        namespace.wake_alarm(&wake.actor, name.as_deref(), wake.due_ms)?;
+        Ok(true)
+    }
+
+    /// Handles an incoming System DO alarm `mutate` RPC from a peer.
+    async fn handle_system_alarm_mutate(&self, mutation: cluster::AlarmMutation) -> MutateOutcome {
+        let Some(system) = &self.system_alarms else {
+            return MutateOutcome::Moved;
+        };
+        system.handle_remote_mutate(mutation).await
+    }
+
+    /// Runs the cluster's System DO alarm loop (monitoring leadership and, when
+    /// leading, dispatching fire-and-forget wakes for due alarms). Never returns.
+    pub async fn alarms_loop(self: &Rc<Self>) {
+        SystemAlarms::run_loop(Rc::clone(self), self.alarms_interval).await;
     }
 
     /// Where a request for Durable Object `actor` of `namespace` should run.
@@ -715,6 +1044,7 @@ impl ClusterNode {
         service: &str,
         class: &str,
         actor: &str,
+        name: Option<&[u8]>,
     ) -> Result<Leader> {
         let now = cluster::now_ms();
         let route = self
@@ -749,7 +1079,13 @@ impl ClusterNode {
         })?;
         // A channel per stub, so a stub stays with the instance it reached.
         let connection = RpcConnection {
-            client: ffi::rpc_client_debug_actor(&session.client, service, class, actor)?,
+            client: ffi::rpc_client_debug_actor(
+                &session.client,
+                service,
+                class,
+                actor,
+                name.into(),
+            )?,
             down: Rc::clone(&session.down),
         };
         Ok(Leader::Remote(Rc::new(connection), node))
@@ -774,18 +1110,49 @@ impl ClusterNode {
         }))))
     }
 
+    /// The internal System DO alarm endpoint on peer `node` at `address`, over this instance's
+    /// authenticated CONNECT session to it (`WorkerdDebugPort.getEntrypoint`).
+    pub(crate) async fn peer_alarm_service(
+        &self,
+        node: &str,
+        address: &str,
+    ) -> Result<Rc<dyn Channel>> {
+        let session = self
+            .session(node, address)
+            .await
+            .map_err(|e| kj::disconnected!("cluster node {node}: {e}"))?;
+        Ok(Rc::new(PeerService(Rc::new(RpcConnection {
+            client: ffi::rpc_client_debug_system_alarms(&session.client)?,
+            down: Rc::clone(&session.down),
+        }))))
+    }
+
+    /// Channel served over authenticated peer CONNECT sessions for internal System DO alarm
+    /// `mutate` and `wake` RPCs (`ServerHandle::resolve_peer_entrypoint`).
+    pub(crate) fn system_alarms_channel(self: &Rc<Self>) -> Rc<dyn Channel> {
+        Rc::new(SystemAlarmsChannel {
+            node: Rc::clone(self),
+        })
+    }
+
     /// The session to instance `node` at `address`: the open one, the one
     /// being dialed, or a new one.
     async fn session(&self, node: &str, address: &str) -> std::io::Result<Rc<RpcConnection>> {
         let dial = |node: &str, address: &str| self.dial(node, address);
-        let session = self.sessions.get(node, address, dial).await;
-        session.map_err(std::io::Error::other)
+        let cached = self
+            .sessions
+            .get(node, address, dial)
+            .await
+            .map_err(std::io::Error::other)?;
+        cached.last_used.set(Instant::now());
+        Ok(Rc::clone(&cached.conn))
     }
 
-    fn dial(&self, node: &str, address: &str) -> Dial<Rc<RpcConnection>> {
+    fn dial(&self, node: &str, address: &str) -> Dial<Rc<CachedSession>> {
         let cluster = Rc::clone(&self.cluster);
         let factory = Rc::clone(&self.factory);
         let sessions = Rc::clone(&self.sessions);
+        let peer_session_idle = self.peer_session_idle;
         let (node, address) = (node.to_owned(), address.to_owned());
         async move {
             // A stalled peer accepts the connection and never answers.
@@ -794,19 +1161,67 @@ impl ClusterNode {
                 .await
                 .map_err(|_| "no answer to CONNECT".to_owned())?
                 .map_err(|e| e.to_string())?;
-            let session = Rc::new(RpcConnection {
-                client: ffi::new_rpc_client(factory.raw(), Dialed::from(stream).into_kj()),
-                down: Rc::default(),
+            let session = Rc::new(CachedSession {
+                conn: Rc::new(RpcConnection {
+                    client: ffi::new_rpc_client(factory.raw(), Dialed::from(stream).into_kj()),
+                    down: Rc::default(),
+                }),
+                last_used: Cell::new(Instant::now()),
             });
             let watched = Rc::clone(&session);
-            factory.spawn_detached(async move {
-                let _ = ffi::rpc_client_on_disconnect(&watched.client).await;
-                watched.down.set(true);
-                sessions.forget(&node, &address, |s| Rc::ptr_eq(s, &watched));
-            });
+            factory.spawn_detached(watch_peer_session(
+                watched,
+                sessions,
+                node,
+                address,
+                peer_session_idle,
+            ));
             Ok(session)
         }
         .boxed_local()
+    }
+}
+
+/// Watches an outbound peer RPC session until it disconnects or (on shard threads) stays idle past
+/// `idle_timeout` with no live child stubs referencing it.
+async fn watch_peer_session(
+    watched: Rc<CachedSession>,
+    sessions: Rc<Sessions<Rc<CachedSession>>>,
+    node: String,
+    address: String,
+    idle_timeout: Option<Duration>,
+) {
+    let mut disconnect = std::pin::pin!(ffi::rpc_client_on_disconnect(&watched.conn.client));
+    loop {
+        let Some(idle) = idle_timeout else {
+            let _ = disconnect.as_mut().await;
+            watched.conn.down.set(true);
+            sessions.forget(&node, &address, |s| Rc::ptr_eq(s, &watched));
+            break;
+        };
+        let deadline = watched.last_used.get() + idle;
+        let sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+        match futures::future::select(disconnect.as_mut(), sleep).await {
+            Either::Left(_) => {
+                watched.conn.down.set(true);
+                sessions.forget(&node, &address, |s| Rc::ptr_eq(s, &watched));
+                break;
+            }
+            Either::Right(_) => {
+                let now = Instant::now();
+                // Every live `Leader::Remote` and `PeerService` holds an `Rc` clone of
+                // `watched.conn.down`, so a strong count of 1 proves no stub uses this session.
+                if Rc::strong_count(&watched.conn.down) == 1
+                    && now >= watched.last_used.get() + idle
+                {
+                    sessions.forget(&node, &address, |s| Rc::ptr_eq(s, &watched));
+                    break;
+                }
+                if now >= watched.last_used.get() + idle {
+                    watched.last_used.set(now);
+                }
+            }
+        }
     }
 }
 
@@ -815,7 +1230,7 @@ async fn tunnel(cluster: &Cluster, node: &str, address: &str) -> std::io::Result
     let mut stream = TcpStream::connect(address).await?;
     stream.set_nodelay(true)?;
     let ms = cluster::now_ms();
-    let nonce = cluster::hex(&rand::random::<[u8; 16]>());
+    let nonce = cluster::random_id();
     let auth = connect_auth(&|data| cluster.mac(data), node, address, ms, &nonce)?;
     let auth = format!("{AUTH_HEADER}: {auth}");
     let request = format!("CONNECT cluster:1 HTTP/1.1\r\nhost: cluster:1\r\n{auth}\r\n\r\n");
@@ -848,7 +1263,7 @@ impl Channel for PeerService {
     }
 }
 
-/// A service here that a peer's session reaches (`ServerHandle::resolve_peer_cache`): each
+/// A service here that a peer's session reaches (`ServerHandle::resolve_peer_entrypoint`): each
 /// request is counted on the session, and refused once this instance stops its peers' sessions.
 pub(crate) struct SessionService {
     pub(crate) node: Rc<ClusterNode>,
@@ -883,10 +1298,16 @@ pub enum Leader {
 /// retryable, and its details tell it from one: the caller may send the request again to
 /// whichever instance serves the object now.
 pub fn moved(description: &str) -> crate::Error {
-    kj::disconnected!("{description}").with_details(vec![
-        (ffi::request_not_delivered_detail_id(), vec![]),
-        (ffi::actor_predecessor_rejected_detail_id(), vec![]),
-    ])
+    kj::disconnected!("{description}")
+        .with_details(moved_detail_ids().map(|id| (id, vec![])).to_vec())
+}
+
+/// The details that make a failure a `moved` answer, all of which it carries.
+fn moved_detail_ids() -> [u64; 2] {
+    [
+        ffi::request_not_delivered_detail_id(),
+        ffi::actor_predecessor_rejected_detail_id(),
+    ]
 }
 
 /// `error`, marked as a failure before the request reached the object: it may be sent again.
@@ -909,7 +1330,14 @@ pub fn is_moved(error: &crate::Error) -> bool {
             .details()
             .is_some_and(|d| d.iter().any(|(k, _)| *k == id))
     };
-    has(ffi::request_not_delivered_detail_id()) && has(ffi::actor_predecessor_rejected_detail_id())
+    moved_detail_ids().into_iter().all(has)
+}
+
+/// Whether `error`, a failure that C++ owns, is a `moved` answer.
+pub fn is_moved_exception(error: &KjException) -> bool {
+    moved_detail_ids()
+        .into_iter()
+        .all(|id| error.detail(id).is_some())
 }
 
 impl RpcConnection {
@@ -979,6 +1407,159 @@ impl PeerConnection {
     }
 }
 
+/// Reads up to `limit` bytes from `body`. Returns `Ok(None)` if the body
+/// exceeds `limit`.
+async fn read_bounded_body(
+    mut body: Pin<&mut AsyncInputStream>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = body.as_mut().try_read(&mut chunk, 1).await?;
+        if read == 0 {
+            return Ok(Some(buf));
+        }
+        if buf.len() + read > limit {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Channel for internal System DO alarm `mutate` and `wake` RPCs over an
+/// authenticated peer CONNECT session (`ServerHandle::resolve_peer_entrypoint`).
+struct SystemAlarmsChannel {
+    node: Rc<ClusterNode>,
+}
+
+impl Channel for SystemAlarmsChannel {
+    fn start_request(&self, _metadata: KjOwn<RequestMetadata>) -> Result<KjOwn<WorkerInterface>> {
+        Ok(SystemAlarmsRequest {
+            node: Rc::clone(&self.node),
+        }
+        .into_kj())
+    }
+
+    fn token(&self, _usage: TokenUsage) -> Result<KjOwn<PendingToken>> {
+        Err(not_transferable("System DO alarm service"))
+    }
+}
+
+struct SystemAlarmsRequest {
+    node: Rc<ClusterNode>,
+}
+
+impl SystemAlarmsRequest {
+    async fn serve(
+        &self,
+        method: Method,
+        url: &[u8],
+        body: Pin<&mut AsyncInputStream>,
+        response: ServiceResponse<'_>,
+    ) -> Result<()> {
+        let headers = Headers::new(header_table(&self.node.factory));
+        if method != Method::POST || (url != MUTATE_URL.as_bytes() && url != WAKE_URL.as_bytes()) {
+            return send_error(response, 404, "Not Found", &headers).await;
+        }
+        let is_mutate = url == MUTATE_URL.as_bytes();
+        if !is_mutate && self.node.cluster.is_draining() {
+            return send_error(response, 503, "Service Unavailable", &headers).await;
+        }
+        let bytes =
+            match tokio::time::timeout(PEER_RPC_TIMEOUT, read_bounded_body(body, MAX_ALARM_BODY))
+                .await
+            {
+                Ok(Ok(Some(bytes))) => bytes,
+                Ok(Ok(None)) => {
+                    return send_error(response, 413, "Payload Too Large", &headers).await;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return send_error(response, 408, "Request Timeout", &headers).await;
+                }
+            };
+        if is_mutate {
+            let Ok(mutation) = serde_json::from_slice::<cluster::AlarmMutation>(&bytes) else {
+                return send_error(response, 400, "Bad Request", &headers).await;
+            };
+            return match self.node.handle_system_alarm_mutate(mutation).await {
+                MutateOutcome::Ok => send_error(response, 200, "OK", &headers).await,
+                MutateOutcome::Moved => send_error(response, 409, "Conflict", &headers).await,
+                MutateOutcome::BadRequest(msg) => {
+                    tracing::warn!("cluster {MUTATE_URL} bad request: {msg}");
+                    send_error(response, 400, "Bad Request", &headers).await
+                }
+                MutateOutcome::Error(msg) => {
+                    tracing::warn!("cluster {MUTATE_URL} failed: {msg}");
+                    send_error(response, 500, "Internal Server Error", &headers).await
+                }
+            };
+        }
+        let Ok(wake) = serde_json::from_slice::<cluster::AlarmWake>(&bytes) else {
+            return send_error(response, 400, "Bad Request", &headers).await;
+        };
+        if wake.hops > 1 {
+            return send_error(response, 400, "Bad Request", &headers).await;
+        }
+        if cluster::decode_alarm_name(wake.name_b64.as_deref()).is_err() {
+            return send_error(response, 400, "Bad Request", &headers).await;
+        }
+        match self.node.schedule_local_wake(&wake) {
+            Ok(true) => send_error(response, 200, "OK", &headers).await,
+            Ok(false) => send_error(response, 404, "Not Found", &headers).await,
+            Err(e) => {
+                tracing::warn!("cluster {WAKE_URL} failed: {}", e.description());
+                send_error(response, 500, "Internal Server Error", &headers).await
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl Service for SystemAlarmsRequest {
+    async fn request<'a>(
+        &'a mut self,
+        method: Method,
+        url: &'a [u8],
+        _headers: HeadersRef<'a>,
+        body: Pin<&'a mut AsyncInputStream>,
+        response: ServiceResponse<'a>,
+    ) -> ServiceResult {
+        Ok(self.serve(method, url, body, response).await?)
+    }
+
+    async fn connect<'a>(
+        &'a mut self,
+        _host: &'a [u8],
+        _headers: HeadersRef<'a>,
+        _connection: Pin<&'a mut AsyncIoStream>,
+        _response: ConnectResponse<'a>,
+        _settings: ConnectSettings<'a>,
+    ) -> ServiceResult {
+        Err(unsupported("System DO alarm service").into())
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl Interface for SystemAlarmsRequest {
+    async fn run_scheduled(
+        &mut self,
+        _time: &SystemTime,
+        _cron: &str,
+    ) -> worker::Result<ScheduledResult> {
+        Err(unsupported("System DO alarm service").into())
+    }
+
+    async fn run_alarm(
+        &mut self,
+        _time: &SystemTime,
+        _retry_count: u32,
+    ) -> worker::Result<AlarmResult> {
+        Err(unsupported("System DO alarm service").into())
+    }
+}
+
 #[async_trait::async_trait(?Send)]
 impl Handler for PeerConnection {
     async fn request<'a>(
@@ -986,21 +1567,21 @@ impl Handler for PeerConnection {
         method: Method,
         url: &'a [u8],
         _headers: HeadersRef<'a>,
-        _body: Pin<&'a mut kj::io::AsyncInputStream>,
+        _body: Pin<&'a mut AsyncInputStream>,
         response: ServiceResponse<'a>,
     ) -> Result<()> {
         let headers = Headers::new(header_table(&self.node.factory));
-        if method != Method::GET || url != b"/ready" {
-            return send_error(response, 404, "Not Found", &headers).await;
+        if method == Method::GET && url == b"/ready" {
+            // Ready to take traffic: serving and not told to stop, a member of the cluster, not
+            // draining.
+            let cluster = &self.node.cluster;
+            return if self.node.ready.get() && cluster.lease_holds() && !cluster.is_draining() {
+                send_error(response, 200, "OK", &headers).await
+            } else {
+                send_error(response, 503, "Service Unavailable", &headers).await
+            };
         }
-        // Ready to take traffic: serving and not told to stop, a member of the cluster, not
-        // draining.
-        let cluster = &self.node.cluster;
-        if self.node.ready.get() && cluster.lease_holds() && !cluster.is_draining() {
-            send_error(response, 200, "OK", &headers).await
-        } else {
-            send_error(response, 503, "Service Unavailable", &headers).await
-        }
+        send_error(response, 404, "Not Found", &headers).await
     }
 
     async fn connect<'a>(
@@ -1033,14 +1614,11 @@ impl Handler for PeerConnection {
         // Closes once the instance stops its peers' sessions and no request started on this one
         // is in flight.
         let refusing = Rc::clone(&node.refusing_peers);
-        let closing = Box::new(ResultTask(
-            async move {
-                refusing.wait().await;
-                requests.none().await;
-                Err(moved("this instance stopped"))
-            }
-            .boxed_local(),
-        ));
+        let closing = Box::new(ResultTask::new(async move {
+            refusing.wait().await;
+            requests.none().await;
+            Err(moved("this instance stopped"))
+        }));
         // A peer holds the cluster key, so it reaches the clustered objects here.
         let factory = node.factory.raw();
         Ok(ffi::factory_accept_cluster_peer(factory, tunnel.into_kj(), session, closing).await?)
@@ -1067,11 +1645,32 @@ pub struct PeerSession {
     pub(crate) requests: Rc<Count>,
 }
 
-/// A Rust future C++ awaits (`result_task_run`).
-pub struct ResultTask(pub LocalBoxFuture<'static, Result<()>>);
+/// A Rust future C++ awaits (`result_task_run`), or `None` when the operation already completed
+/// synchronously (`ResultTask::ready()`).
+pub struct ResultTask(pub Option<LocalBoxFuture<'static, Result<()>>>);
+
+impl ResultTask {
+    #[must_use]
+    pub fn new(fut: impl Future<Output = Result<()>> + 'static) -> Self {
+        Self(Some(Box::pin(fut)))
+    }
+
+    #[must_use]
+    pub fn ready() -> Self {
+        Self(None)
+    }
+
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.0.is_none()
+    }
+}
 
 pub async fn result_task_run(task: Box<ResultTask>) -> Result<()> {
-    task.0.await
+    match task.0 {
+        Some(fut) => fut.await,
+        None => Ok(()),
+    }
 }
 
 /// What makes one actor's commits durable: `sync_actor` on its object.
@@ -1079,35 +1678,50 @@ pub struct Committer {
     pub cluster: Rc<Cluster>,
     pub namespace: String,
     pub object: String,
+    pub epoch: u64,
 }
 
 impl Committer {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn commit(&self) -> Box<ResultTask> {
         let cluster = Rc::clone(&self.cluster);
         let (namespace, object) = (self.namespace.clone(), self.object.clone());
-        Box::new(ResultTask(
-            async move {
-                cluster
-                    .sync_actor(&namespace, &object)
-                    .await
-                    .map_err(|e| kj::failed!("{namespace}/{object}: commit failed: {e}"))
-            }
-            .boxed_local(),
-        ))
+        Box::new(ResultTask::new(async move {
+            cluster
+                .sync_actor(&namespace, &object)
+                .await
+                .map_err(|e| kj::failed!("{namespace}/{object}: commit failed: {e}"))
+        }))
     }
+}
+
+/// What dropping `Led` does with the object's local leadership state.
+#[derive(Clone, Copy)]
+enum LedDrop {
+    /// Clean container drop: close capture and evict into dormancy.
+    Evict,
+    /// Caller runs handoff or eviction itself: only close capture on drop.
+    CloseOnly,
+    /// Aborted or broken actor: discard capture and dormancy so the next request recovers from
+    /// the bucket.
+    Discard,
 }
 
 /// This instance's leadership of one Durable Object at an epoch.
 ///
-/// Its container holds it while the container is in its namespace's map. Dropping it stops capturing the object and keeps it
-/// dormant here, uploading what the bucket lacks; the next request wakes it.
+/// Its container holds it while the container is in its namespace's map. Dropping it stops
+/// capturing the object and keeps it dormant here, uploading what the bucket lacks; the next
+/// request wakes it. Aborted or broken containers call `discard` instead, so a failed local
+/// database is never reused as dormant.
 pub struct Led {
     node: Rc<ClusterNode>,
     namespace: String,
     actor: String,
     epoch: u64,
-    /// Whether dropping it keeps the object dormant here; not once it is handed off.
-    evict: Cell<bool>,
+    on_drop: Cell<LedDrop>,
     /// The takeover, shared by the requests that wait for it.
     restore: RefCell<Option<futures::future::Shared<LocalBoxFuture<'static, Result<()>>>>>,
 }
@@ -1119,15 +1733,75 @@ impl Led {
             namespace: namespace.to_owned(),
             actor: actor.to_owned(),
             epoch,
-            evict: Cell::new(true),
+            on_drop: Cell::new(LedDrop::Evict),
             restore: RefCell::new(None),
         }
+    }
+
+    /// Leadership epoch for this actor.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Whether the object has captured records not yet uploaded to the bucket.
+    pub fn has_pending(&self) -> bool {
+        self.node
+            .cluster
+            .has_pending_actor(&self.namespace, &self.actor)
+    }
+
+    /// Discards this instance's capture and any dormant state for the object without evicting it
+    /// into dormancy, so the next request purges local files and recovers from the bucket.
+    pub fn discard(self) {
+        self.on_drop.set(LedDrop::Discard);
+    }
+
+    /// Closes capture and runs `action` in a server-owned detached task so cancelling the caller's
+    /// future cannot leave the object stranded in `retiring`.
+    fn retire_detached<F: Future<Output = ()> + 'static>(
+        self,
+        action: impl FnOnce(Rc<Cluster>, String, String, u64) -> F + 'static,
+    ) -> impl Future<Output = ()> + 'static {
+        self.on_drop.set(LedDrop::CloseOnly);
+        let cluster = Rc::clone(&self.node.cluster);
+        let factory = Rc::clone(&self.node.factory);
+        let (namespace, actor, epoch) = (self.namespace.clone(), self.actor.clone(), self.epoch);
+        drop(self);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        factory.spawn_detached(async move {
+            action(cluster, namespace, actor, epoch).await;
+            let _ = tx.send(());
+        });
+        async move {
+            let _ = rx.await;
+        }
+    }
+
+    /// Closes capture and awaits eviction into dormancy (used by the test eviction hook).
+    /// Runs in a server-owned detached task so cancelling the caller's future cannot leave the
+    /// object stranded in `retiring`.
+    pub fn evict(self) -> impl Future<Output = ()> + use<> {
+        self.retire_detached(|cluster, namespace, actor, epoch| async move {
+            cluster.evict_actor(&namespace, &actor, epoch).await;
+        })
+    }
+
+    /// Closes capture, uploads pending records (such as a `deleteAllDurableObjects()` reset or
+    /// queued facet ops) to the bucket, and discards retiring/dormant state so the next request
+    /// recovers cleanly from the bucket. Runs in a server-owned detached task so cancelling the
+    /// caller cannot strand the object in `retiring`.
+    pub fn flush_and_discard(self) -> impl Future<Output = ()> + use<> {
+        self.retire_detached(|cluster, namespace, actor, epoch| async move {
+            cluster
+                .flush_and_discard_actor(&namespace, &actor, epoch)
+                .await;
+        })
     }
 
     /// Hands the object off as this instance drains, once it stopped: uploads what the bucket
     /// lacks, then releases it to the next claim. Answers whether it was released.
     pub fn hand_off(self) -> impl Future<Output = bool> + use<> {
-        self.evict.set(false);
+        self.on_drop.set(LedDrop::CloseOnly);
         let cluster = Rc::clone(&self.node.cluster);
         let (namespace, actor, epoch) = (self.namespace.clone(), self.actor.clone(), self.epoch);
         drop(self);
@@ -1167,44 +1841,27 @@ impl Led {
     }
 }
 
-impl Led {
-    /// What dropping this does, to run again for an object a restore opened after the drop.
-    pub fn retire(&self) -> Retire {
-        Retire {
-            node: Rc::clone(&self.node),
-            namespace: self.namespace.clone(),
-            actor: self.actor.clone(),
-            epoch: self.epoch,
-        }
-    }
-}
-
 impl Drop for Led {
     fn drop(&mut self) {
-        if self.evict.get() {
-            self.retire().run();
-        } else {
-            self.node.cluster.close_actor(&self.namespace, &self.actor);
+        match self.on_drop.get() {
+            LedDrop::Evict => {
+                let cluster = Rc::clone(&self.node.cluster);
+                cluster.close_actor(&self.namespace, &self.actor);
+                let (namespace, actor, epoch) =
+                    (self.namespace.clone(), self.actor.clone(), self.epoch);
+                self.node.factory.spawn_detached(async move {
+                    cluster.evict_actor(&namespace, &actor, epoch).await;
+                });
+            }
+            LedDrop::CloseOnly => {
+                self.node.cluster.close_actor(&self.namespace, &self.actor);
+            }
+            LedDrop::Discard => {
+                self.node
+                    .cluster
+                    .discard_actor(&self.namespace, &self.actor);
+            }
         }
-    }
-}
-
-/// Stops capturing an object that left this node, and evicts it (`Led::retire`).
-pub struct Retire {
-    node: Rc<ClusterNode>,
-    namespace: String,
-    actor: String,
-    epoch: u64,
-}
-
-impl Retire {
-    pub fn run(self) {
-        let cluster = Rc::clone(&self.node.cluster);
-        cluster.close_actor(&self.namespace, &self.actor);
-        let (namespace, actor, epoch) = (self.namespace, self.actor, self.epoch);
-        self.node.factory.spawn_detached(async move {
-            cluster.evict_actor(&namespace, &actor, epoch).await;
-        });
     }
 }
 

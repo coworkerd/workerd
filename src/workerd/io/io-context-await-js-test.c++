@@ -200,6 +200,22 @@ KJ_TEST("a fulfilled fetch result preserves microtask order, context and immedia
   KJ_EXPECT(order == 1234);
 }
 
+KJ_TEST("a fulfilled fetch keeps GC-visitable send captures in a promise reaction") {
+  TestFixture fixture;
+  auto sameFrame = fixture.runInIoContext([](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto frame = Frame::create(js, kj::ArrayPtr<Frame::StorageEntry>());
+    auto response = js.resolvedPromise(frame.addRef());
+    auto original = response.whenResolved(js).consumeHandle(js);
+    auto sending = env.context.awaitFetchResponse(js, kj::mv(response),
+        JSG_VISITABLE_LAMBDA((expected = kj::mv(frame)), (expected),
+            (jsg::Lock&, FrameRef received) { return received.get() == expected.get(); }));
+    KJ_EXPECT(original->HasHandler());
+    return sending;
+  });
+  KJ_EXPECT(sameFrame);
+}
+
 KJ_TEST("a fetch canceled before its queued send never calls into the HTTP response") {
   TestFixture fixture;
   bool ran = false;

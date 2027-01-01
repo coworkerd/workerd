@@ -88,7 +88,7 @@ struct FetchTargetIoChannelFactory final: public TestFixture::DummyIoChannelFact
   }
 };
 
-// fetchImplNoOutputLock forwards payload and target retryability to RequestObserver so edgeworker
+// fetchImplNoOutputLock forwards payload and target retryability to RequestObserver so an embedder
 // can classify disconnected outgoing actor calls. The stashed signal is per-call, not sticky: one
 // RequestObserver is shared across every outgoing subrequest in an IoContext, so the value set for
 // one call must not carry over into the next. Two fetches exercise consecutive values.
@@ -298,6 +298,41 @@ KJ_TEST("fetch setup does not emit unsupported spans or consume existing span ID
     KJ_EXPECT(span.name != "fetch_dispatch"_kj);
     KJ_EXPECT(span.name != "fetch_promise_setup"_kj);
   }
+}
+
+KJ_TEST("fetch logs a warning on non-GET WebSocket upgrades") {
+  TestFixture fixture(TestFixture::SetupParams{
+    .mainModuleSource = R"SCRIPT(
+      export default {
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/no-warn") {
+            await fetch("http://example.com/get", {headers: {Upgrade: "websocket"}});
+            await fetch("http://example.com/get-lower", {method: "get", headers: {Upgrade: "websocket"}});
+            await fetch("http://example.com/h2c", {method: "POST", headers: {Upgrade: "h2c"}});
+            await fetch("http://example.com/multi", {
+              method: "POST",
+              headers: [["Upgrade", "websocket"], ["Upgrade", "h2c"]],
+            });
+          } else {
+            await fetch("http://example.com/post", {method: "POST", headers: {Upgrade: "websocket"}});
+          }
+          return new Response("OK");
+        }
+      };
+    )SCRIPT"_kj,
+    .ioChannelFactory = kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>(
+        [](TimerChannel& timer) -> kj::Rc<IoChannelFactory> {
+    return kj::rc<FetchTargetIoChannelFactory>(timer);
+  }),
+  });
+
+  // None of these should trigger the periodic log; if any did, the check below would miss it.
+  KJ_EXPECT(
+      fixture.runRequest(kj::HttpMethod::GET, "http://worker/no-warn"_kj, ""_kj).statusCode == 200);
+
+  KJ_EXPECT_LOG(WARNING, "NOSENTRY fetch() WebSocket upgrade with non-GET method; method = POST");
+  KJ_EXPECT(
+      fixture.runRequest(kj::HttpMethod::GET, "http://worker/warn"_kj, ""_kj).statusCode == 200);
 }
 
 }  // namespace

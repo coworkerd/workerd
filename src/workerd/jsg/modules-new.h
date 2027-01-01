@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <workerd/jsg/compilation.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/jsvalue.h>
 #include <workerd/jsg/module-source.h>
@@ -290,7 +291,8 @@ class Module {
     kj::Maybe<jsg::JsPromise> operator()(jsg::Lock& js,
         const Module& module,
         v8::Local<v8::Module> v8Module,
-        const CompilationObserver& observer) const;
+        const CompilationObserver& observer,
+        v8::ModuleImportPhase phase = v8::ModuleImportPhase::kEvaluation) const;
 
    private:
     Evaluator(const ModuleRegistry& registry): registry(registry) {}
@@ -354,10 +356,15 @@ class Module {
   // isolate via the lock. If the module has not yet been instantiated, it will
   // be instantiated first. Do not throw C++ exceptions from this method unless they
   // are fatal.
-  virtual v8::MaybeLocal<v8::Value> evaluate(Lock& js,
+  //
+  // With `phase` kDefer, for `import.defer()`, evaluates only the module's asynchronous
+  // transitive dependencies, leaving the module itself to be evaluated by V8 when a property of
+  // its deferred namespace is first read. The result then resolves to undefined or an array.
+  v8::MaybeLocal<v8::Value> evaluate(Lock& js,
       v8::Local<v8::Module> module,
       const CompilationObserver& observer,
-      const Evaluator& maybeEvaluate) const KJ_WARN_UNUSED_RESULT = 0;
+      const Evaluator& maybeEvaluate,
+      v8::ModuleImportPhase phase = v8::ModuleImportPhase::kEvaluation) const KJ_WARN_UNUSED_RESULT;
 
   virtual v8::MaybeLocal<v8::Value> actuallyEvaluate(Lock& js,
       v8::Local<v8::Module> module,
@@ -583,11 +590,12 @@ class ModuleBundle {
 
     // Adds source backed by static process-lifetime storage, such as a
     // compiled-in string literal. Use the Arc<OwnedAscii> overload for all
-    // other source buffers. Both overloads copy `compileHints` into the shared definition.
+    // other source buffers. Both overloads copy `compileHints` into the shared
+    // definition.
     BundleBuilder& addEsmModule(kj::StringPtr name,
         kj::ArrayPtr<const char> code,
         Module::Flags flags = Module::Flags::ESM,
-        kj::ArrayPtr<const int> compileHints = nullptr) KJ_LIFETIMEBOUND;
+        ConsumedCompileHints compileHints = {}) KJ_LIFETIMEBOUND;
 
     // Adds source with shared ownership of its backing storage. See
     // ModuleRegistry::Builder::newCodeCacheKey() for `codeCacheKey`.
@@ -595,7 +603,7 @@ class ModuleBundle {
         kj::Arc<OwnedAscii> code,
         Module::Flags flags = Module::Flags::ESM,
         kj::Maybe<CodeCacheKey> codeCacheKey = kj::none,
-        kj::ArrayPtr<const int> compileHints = nullptr) KJ_LIFETIMEBOUND;
+        ConsumedCompileHints compileHints = {}) KJ_LIFETIMEBOUND;
 
     BundleBuilder& addWasmModule(kj::StringPtr name,
         kj::ArrayPtr<const kj::byte> data,
@@ -725,10 +733,14 @@ class ModuleRegistry final: public kj::AtomicRefcounted, public ModuleRegistryBa
   // A shared registry serves multiple isolates, each with its own lock, so the callback may be
   // called concurrently from different threads. It is a kj::ConstFunction, not a jsg::Function:
   // calling a jsg::Function adds and drops a reference to it, which is not thread-safe.
+  //
+  // `phase` is kDefer for `import.defer()`, which calls v8Module->EvaluateForImportDefer() rather
+  // than Evaluate().
   using EvalCallback = kj::ConstFunction<jsg::JsPromise(Lock& js,
       const Module& module,
       v8::Local<v8::Module> v8Module,
-      const CompilationObserver& observer)>;
+      const CompilationObserver& observer,
+      v8::ModuleImportPhase phase)>;
 
   class Builder final {
    public:
@@ -809,7 +821,8 @@ class ModuleRegistry final: public kj::AtomicRefcounted, public ModuleRegistryBa
       ResolveContext::Source source = ResolveContext::Source::INTERNAL,
       kj::Maybe<const Url&> maybeReferrer = kj::none,
       UnwrapDefault unwrapDefault = UnwrapDefault::NO,
-      RequireEsm requireEsm = RequireEsm::NO);
+      RequireEsm requireEsm = RequireEsm::NO,
+      SettleTopLevelAwait settle = SettleTopLevelAwait::NO);
 
   // The constructor is public because kj::heap requires is to be. Do not
   // use the constructor directly. Use the ModuleRegistry::Builder
@@ -878,7 +891,8 @@ class ModuleRegistry final: public kj::AtomicRefcounted, public ModuleRegistryBa
   kj::Maybe<jsg::JsPromise> evaluateImpl(jsg::Lock& js,
       const Module& module,
       v8::Local<v8::Module> v8Module,
-      const CompilationObserver& observer) const;
+      const CompilationObserver& observer,
+      v8::ModuleImportPhase phase) const;
 
   friend class Module::Evaluator;
 };

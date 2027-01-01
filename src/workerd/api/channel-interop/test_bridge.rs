@@ -14,7 +14,7 @@ use channel_interop::InHouse;
 use channel_interop::RequiresHostAndProtocol;
 use channel_interop::ScopedChannel;
 use channel_interop::SubrequestChannel;
-use io_context::IoContext;
+use io_context::IoContextRef;
 use jsg::ToJS;
 use jsg::v8;
 use jsg_macros::jsg_method;
@@ -108,7 +108,7 @@ impl Probe {
         lock: &mut jsg::Lock<'s>,
         outbounds: Outbounds,
     ) -> Result<String, jsg::Error> {
-        let io_context = IoContext::current(lock)?;
+        let io_context = IoContextRef::current(lock)?;
         let mut require_transfer = |fetcher: &jsg_cpp::Ref<Fetcher>| {
             let channel = fetcher.get(lock).subrequest_channel(lock, &io_context)?;
             channel.require_allows_transfer(lock)
@@ -136,7 +136,7 @@ impl Probe {
         lock: &mut jsg::Lock<'s>,
         fetcher: jsg_cpp::Ref<Fetcher>,
     ) -> Result<jsg_cpp::Ref<Fetcher>, jsg::Error> {
-        let io_context = IoContext::current(lock)?;
+        let io_context = IoContextRef::current(lock)?;
         let channel = fetcher.get(lock).subrequest_channel(lock, &io_context)?;
         Fetcher::from_channel(lock, &io_context, channel)
     }
@@ -149,7 +149,7 @@ impl Probe {
         lock: &mut jsg::Lock<'s>,
         fetcher: jsg_cpp::Ref<Fetcher>,
     ) -> Result<jsg_cpp::Ref<Fetcher>, jsg::Error> {
-        let io_context = IoContext::current(lock)?;
+        let io_context = IoContextRef::current(lock)?;
         let channel = fetcher.get(lock).subrequest_channel(lock, &io_context)?;
         let kept = channel.require_allows_transfer(lock)?;
         Fetcher::from_channel(lock, &io_context, ScopedChannel::new(&io_context, kept))
@@ -163,7 +163,7 @@ impl Probe {
         lock: &mut jsg::Lock<'s>,
         class: jsg_cpp::Ref<DurableObjectClass>,
     ) -> Result<jsg_cpp::Ref<DurableObjectClass>, jsg::Error> {
-        let io_context = IoContext::current(lock)?;
+        let io_context = IoContextRef::current(lock)?;
         let channel = class.get(lock).channel(lock, &io_context)?;
         channel.require_allows_transfer(lock)?;
         DurableObjectClass::from_channel(lock, &io_context, channel)
@@ -198,6 +198,18 @@ impl Probe {
         fetcher.get(lock).map_virtual_host(lock, port)
     }
 
+    /// `fetcher.callRpcMethodInternal(name, ...args)`: the `JsRpcPromise` of the call.
+    #[jsg_method]
+    pub fn call_rpc_method<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+        fetcher: jsg_cpp::Ref<Fetcher>,
+        name: String,
+        args: jsg::Arguments<v8::Local<'s, v8::Value>>,
+    ) -> Result<v8::Local<'s, v8::Value>, jsg::Error> {
+        fetcher.get(lock).call_rpc_method(lock, &name, &args)
+    }
+
     /// Keeps `fetcher` in a traced field.
     #[jsg_method]
     pub fn hold(&self, lock: &mut jsg::Lock<'_>, fetcher: jsg_cpp::Ref<Fetcher>) {
@@ -221,7 +233,7 @@ impl Probe {
         lock: &mut jsg::Lock<'s>,
         fetcher: jsg_cpp::Ref<Fetcher>,
     ) -> Result<(), jsg::Error> {
-        let io_context = IoContext::current(lock)?;
+        let io_context = IoContextRef::current(lock)?;
         let channel = fetcher
             .get(lock)
             .subrequest_channel(lock, &io_context)?

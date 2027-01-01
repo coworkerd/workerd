@@ -12,6 +12,7 @@
 //! metadata server, connects over TCP.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -67,13 +68,13 @@ pub enum Answer {
     AfterNextAnswered(Box<Self>),
     /// The head of a 200 answer with these headers, then a byte of its body
     /// every 20 ms.
-    Dribble(Vec<(&'static str, String)>),
+    Dribble(Vec<(String, String)>),
     /// As `Dribble`, but the body ends after its first byte, short of its
     /// length.
-    Cut(Vec<(&'static str, String)>),
+    Cut(Vec<(String, String)>),
     Reply {
         status: u16,
-        headers: Vec<(&'static str, String)>,
+        headers: Vec<(String, String)>,
         body: String,
     },
 }
@@ -88,6 +89,23 @@ pub fn reply(status: u16, body: &str) -> Answer {
 }
 
 type Handler = dyn Fn(&Request, usize) -> Answer + Send + Sync;
+
+/// The answers a `queued` server gives, in order.
+pub type Queue = Arc<Mutex<VecDeque<Answer>>>;
+
+/// A server that answers each request with the next answer of its queue,
+/// unless `check` answers it instead, as a server that refuses it would.
+pub async fn queued(
+    check: impl Fn(&Request) -> Option<Answer> + Send + Sync + 'static,
+) -> (Server, Queue) {
+    let queue = Queue::default();
+    let answers = queue.clone();
+    let server = Server::serving(move |request, _| {
+        check(request).unwrap_or_else(|| answers.lock().unwrap().pop_front().unwrap())
+    })
+    .await;
+    (server, queue)
+}
 
 /// How long a test waits for what the server should see promptly before it
 /// fails: far longer than any stall of a busy machine.
@@ -109,7 +127,7 @@ const IN_MEMORY_BUFFER: usize = 64 << 10;
 pub fn connect(host: &str) -> Option<DuplexStream> {
     let (accept, hang_ups) = IN_MEMORY.lock().unwrap().get(host)?.clone();
     let (client, server) = tokio::io::duplex(IN_MEMORY_BUFFER);
-    let hang_up = hang_ups.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    let hang_up = hang_ups.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     if hang_up.is_ok() {
         // Closed before the client reads from it or writes to it.
         drop(server);
@@ -122,6 +140,8 @@ pub fn connect(host: &str) -> Option<DuplexStream> {
 pub struct Server {
     /// `127.0.0.1:<port>`.
     pub host: String,
+    /// Its entry in `IN_MEMORY`, which `alias` adds under other hosts.
+    accept: Accept,
     received: Arc<Mutex<Vec<Request>>>,
     connections: Arc<AtomicUsize>,
     hang_ups: Arc<AtomicUsize>,
@@ -129,24 +149,19 @@ pub struct Server {
     progress: Arc<Progress>,
 }
 
-/// A server's entry in `IN_MEMORY`, removed when the server stops accepting
-/// connections: when its runtime ends, as its TCP listener closes, and not
-/// when its `Server` is dropped.
+/// A server's entries in `IN_MEMORY`, its host's and its aliases',
+/// removed when the server stops accepting connections: when its runtime
+/// ends, as its TCP listener closes, and not when its `Server` is dropped.
 struct Registered {
-    host: String,
     accept: mpsc::UnboundedSender<DuplexStream>,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
+        // This server's entries alone: a later server on the same port may
+        // have replaced its host's.
         let mut servers = IN_MEMORY.lock().unwrap();
-        // A later server on the same port replaced this one's entry.
-        if servers
-            .get(&self.host)
-            .is_some_and(|(s, _)| s.same_channel(&self.accept))
-        {
-            servers.remove(&self.host);
-        }
+        servers.retain(|_, (s, _)| !s.same_channel(&self.accept));
     }
 }
 
@@ -222,8 +237,7 @@ impl Server {
             .unwrap()
             .insert(host.clone(), (accept.clone(), hang_ups.clone()));
         let registered = Registered {
-            host: host.clone(),
-            accept,
+            accept: accept.clone(),
         };
         let received = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
@@ -251,12 +265,23 @@ impl Server {
         });
         Self {
             host,
+            accept: (accept, hang_ups.clone()),
             received,
             connections,
             hang_ups,
             abandoned,
             progress,
         }
+    }
+
+    /// Serves in-memory connections to `host`, `<name>:<port>`, too, such
+    /// as a bucket's virtual host: the name need not resolve. Each test
+    /// names hosts no other test does, as tests share `IN_MEMORY`.
+    pub fn alias(&self, host: &str) {
+        IN_MEMORY
+            .lock()
+            .unwrap()
+            .insert(host.to_owned(), self.accept.clone());
     }
 
     /// The next `n` in-memory connections to the server close as they open,
@@ -413,7 +438,7 @@ async fn answer(
             Answer::Dribble(ref headers) | Answer::Cut(ref headers) => {
                 let mut response = http::Response::builder().header("content-length", "100000");
                 for (name, value) in headers {
-                    response = response.header(*name, value);
+                    response = response.header(name, value);
                 }
                 let interval = tokio::time::interval(Duration::from_millis(20));
                 let left = if matches!(answer, Answer::Cut(_)) {

@@ -10,7 +10,7 @@
 // compatibility flags, which both test configs set explicitly.
 
 import { ok, strictEqual, deepStrictEqual, rejects } from 'node:assert';
-import { usingTsImpl } from 'which-impl';
+import { tsSpec } from 'which-impl';
 
 export const supportsByobReader = {
   async test() {
@@ -59,26 +59,42 @@ export const partialFillAcrossReads = {
   },
 };
 
-// Collects BYOB reads of `viewLength` until done, or until a read is
-// still pending after a macrotask.
-async function readAllByob(reader, viewLength) {
+// Drains `count` BYOB reads of `viewLength` directly, then checks one more
+// read: awaits EOF when `expectDone` is true, or verifies it stays pending
+// across a macrotask yield otherwise.
+async function readAllByob(
+  reader,
+  viewLength,
+  count,
+  { expectDone = false } = {}
+) {
   const reads = [];
-  for (;;) {
-    const result = await Promise.race([
-      reader.read(new Uint8Array(viewLength)),
-      scheduler.wait(5).then(() => 'pending'),
-    ]);
-    if (result === 'pending' || result.done) {
-      reads.push(result === 'pending' ? 'pending' : 'done');
+  for (let i = 0; i < count; i++) {
+    const result = await reader.read(new Uint8Array(viewLength));
+    if (result.done) {
+      reads.push('done');
       return reads;
     }
     reads.push([...result.value].join(''));
   }
+  const tail = reader.read(new Uint8Array(viewLength));
+  const result = expectDone
+    ? await tail
+    : await Promise.race([tail, scheduler.wait(0).then(() => 'pending')]);
+  if (result === 'pending') {
+    reads.push('pending');
+  } else if (result.done) {
+    reads.push('done');
+  } else {
+    reads.push([...result.value].join(''));
+  }
+  return reads;
 }
 
-// DIVERGENCE (ledger #22): a BYOB read fills its view with everything
-// already written, across write boundaries. Each write settles once a read
-// has taken its last byte. C++ answers a read with at most one write's
+// DIVERGENCE (ledger #22): under TypeScript with spec_compliant_streams a
+// BYOB read fills its view with everything already written, across write
+// boundaries. Each write settles once a read has taken its last byte. C++,
+// and TypeScript without the flag, answer a read with at most one write's
 // bytes.
 export const byobReadSpansQueuedWrites = {
   async test() {
@@ -103,7 +119,7 @@ export const byobReadSpansQueuedWrites = {
 
     const second = await reader.read(new Uint8Array(15));
     await scheduler.wait(5);
-    if (usingTsImpl) {
+    if (tsSpec) {
       strictEqual([...second.value].join(''), '11111' + '2'.repeat(10));
       deepStrictEqual(settled, [true, true]);
     } else {
@@ -121,8 +137,8 @@ export const byobReadSpansQueuedWrites = {
       w.write(new Uint8Array(10).fill(1));
       w.write(new Uint8Array(10).fill(2));
       deepStrictEqual(
-        await readAllByob(its.readable.getReader({ mode: 'byob' }), 12),
-        usingTsImpl
+        await readAllByob(its.readable.getReader({ mode: 'byob' }), 12, 2),
+        tsSpec
           ? ['1'.repeat(10) + '22', '2'.repeat(8), 'pending']
           : ['1'.repeat(10), '2'.repeat(10), 'pending']
       );
@@ -131,9 +147,10 @@ export const byobReadSpansQueuedWrites = {
   },
 };
 
-// Spanning (ledger #22) continues past zero-length writes and invalid
-// chunks between two writes, and through a FixedLengthStream; it stops at
-// a queued close, which then ends the stream (parity).
+// Spanning (ledger #22, TypeScript with spec_compliant_streams) continues
+// past zero-length writes and invalid chunks between two writes, and
+// through a FixedLengthStream; it stops at a queued close, which then ends
+// the stream (parity).
 export const byobReadSpanningBoundaries = {
   async test() {
     const cases = [
@@ -186,11 +203,14 @@ export const byobReadSpanningBoundaries = {
           (e) => e.name
         )
       );
+      const expected = tsSpec ? ts : cpp;
       const reads = await readAllByob(
         stream.readable.getReader({ mode: 'byob' }),
-        10
+        10,
+        expected.length - 1,
+        { expectDone: expected.at(-1) === 'done' }
       );
-      deepStrictEqual(reads, usingTsImpl ? ts : cpp);
+      deepStrictEqual(reads, expected);
       deepStrictEqual(await Promise.all(settled), outcomes);
     }
   },
