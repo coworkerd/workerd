@@ -12,7 +12,7 @@ every part in one runtime call; handle interrupts every 1,024 parts.
 String.prototype.replaceAll with a string replacement builds a ConsString
 per match without calling JavaScript; check the stack (and so interrupts)
 per match. ValueSerializer checked for termination once per object only;
-check before each string it flattens as well.
+check before flattening a string and before copying it into the output.
 
 A JSON array or a split with more elements than FixedArray::kMaxLength,
 and a JSON object with more properties than its dictionary can hold,
@@ -266,20 +266,23 @@ index 96ca0ba..5d95cba 100644
              element_val_node_stack.emplace_back(val_node);
            }
 diff --git a/src/objects/value-serializer.cc b/src/objects/value-serializer.cc
-index e018f9d..e3ad2f5 100644
+index e018f9d..8cdbcb4 100644
 --- a/src/objects/value-serializer.cc
 +++ b/src/objects/value-serializer.cc
-@@ -616,6 +616,10 @@ Maybe<bool> ValueSerializer::WriteObject(DirectHandle<Object> object) {
+@@ -616,7 +616,12 @@
  #endif  // V8_ENABLE_WEBASSEMBLY
      default:
        if (InstanceTypeChecker::IsString(instance_type)) {
-+        // Flattening a string allocates up to its length: a termination
-+        // requested meanwhile (a memory limit) takes effect before the next
-+        // one, as it does before the next object.
+-        WriteString(Cast<String>(object));
++        // A large flatten can itself hit the heap limit. Honor termination
++        // before expanding the serializer buffer to copy the flattened string.
 +        STACK_CHECK(isolate_);
-         WriteString(Cast<String>(object));
++        auto string = String::Flatten(isolate_, Cast<String>(object));
++        STACK_CHECK(isolate_);
++        WriteString(string);
          return ThrowIfOutOfMemory();
        } else if (InstanceTypeChecker::IsJSReceiver(instance_type)) {
+         return WriteJSReceiver(Cast<JSReceiver>(object));
 diff --git a/src/runtime/runtime-regexp.cc b/src/runtime/runtime-regexp.cc
 index 0e82fe7..d905450 100644
 --- a/src/runtime/runtime-regexp.cc
