@@ -144,28 +144,32 @@ function parseUrlencoded(input: string): SearchParamsEntry[] {
 
 // Each byte as the serializer writes it: itself if it is outside the
 // application/x-www-form-urlencoded percent-encode set, '+' for a space, else
-// percent-encoded. Built while the bootstrap runs, before any user code, so
-// String.fromCharCode is the built-in.
+// percent-encoded. Capture the built-in before user code runs, but only
+// build the lookup tables for isolates which actually serialize a non-empty list.
+const fromCharCode = String.fromCharCode;
 const kHexDigits = '0123456789ABCDEF';
-const kByteEncodings: string[] = [];
-const kUnencoded: boolean[] = [];
-for (let byte = 0; byte < 256; byte++) {
-  const unencoded =
-    (byte >= 0x30 && byte <= 0x39) ||
-    (byte >= 0x41 && byte <= 0x5a) ||
-    (byte >= 0x61 && byte <= 0x7a) ||
-    byte === 0x2a ||
-    byte === 0x2d ||
-    byte === 0x2e ||
-    byte === 0x5f;
-  kUnencoded[byte] = unencoded;
-  if (unencoded) {
-    kByteEncodings[byte] = String.fromCharCode(byte);
-  } else if (byte === kSpace) {
-    kByteEncodings[byte] = '+';
-  } else {
-    kByteEncodings[byte] =
-      `%${kHexDigits[byte >> 4] as string}${kHexDigits[byte & 15] as string}`;
+const kByteEncodings = internalArray<string>();
+const kUnencoded = internalArray<boolean>();
+
+function initializeEncodings(): void {
+  for (let byte = 0; byte < 256; byte++) {
+    const unencoded =
+      (byte >= 0x30 && byte <= 0x39) ||
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      byte === 0x2a ||
+      byte === 0x2d ||
+      byte === 0x2e ||
+      byte === 0x5f;
+    kUnencoded[byte] = unencoded;
+    if (unencoded) {
+      kByteEncodings[byte] = fromCharCode(byte);
+    } else if (byte === kSpace) {
+      kByteEncodings[byte] = '+';
+    } else {
+      kByteEncodings[byte] =
+        `%${kHexDigits[byte >> 4] as string}${kHexDigits[byte & 15] as string}`;
+    }
   }
 }
 
@@ -198,6 +202,7 @@ function serializeComponent(input: string): string {
 
 // https://url.spec.whatwg.org/#concept-urlencoded-serializer
 function serializeUrlencoded(list: readonly SearchParamsEntry[]): string {
+  if (list.length !== 0 && kByteEncodings.length !== 256) initializeEncodings();
   let result = '';
   for (let i = 0; i < list.length; i++) {
     const entry = list[i] as SearchParamsEntry;

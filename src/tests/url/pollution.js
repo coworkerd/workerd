@@ -73,6 +73,7 @@ export const builtinMethodsAreNotCalled = {
         [Array.prototype, 'sort'],
         [Array.prototype, 'join'],
         [Array.prototype, Symbol.iterator],
+        [String, 'fromCharCode'],
         [String.prototype, 'slice'],
         [String.prototype, 'indexOf'],
         [String.prototype, 'replace'],

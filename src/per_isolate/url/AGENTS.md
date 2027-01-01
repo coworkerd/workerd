@@ -44,6 +44,9 @@ both backends; change the code and the description together.
 - **Internal lists** are made with `internalArray()` (`../internal-array.ts`):
   a push onto an ordinary array runs any index setter user code put on
   `Array.prototype`. Return them to user code through `toUserArray()`.
+- The standard form serializer builds its byte tables on the first
+  nonempty list. Capture built-ins before user code runs and keep both
+  tables internal, including during the first fill.
 - Every instance, iterators included, is `markUncloneable()`.
 
 ## THE C++ CONTRACT
