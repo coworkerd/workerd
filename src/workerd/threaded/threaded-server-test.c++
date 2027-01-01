@@ -342,13 +342,13 @@ void expectOrdinaryRssBoundary(uint64_t budget, uint64_t expectedLine) {
   KJ_EXPECT(notification == 1);
 }
 
-KJ_TEST("ordinary RSS admission leaves ten percent below the headroom cap") {
+KJ_TEST("standalone ordinary admission leaves ten percent") {
   // A 1 GiB budget reserves 107,374,182 bytes, independently of call-thread count.
   expectOrdinaryRssBoundary(1ull << 30, 966367642);
 }
 
-KJ_TEST("ordinary RSS admission caps headroom at 512 MiB for large budgets") {
-  expectOrdinaryRssBoundary(8ull << 30, 7680ull << 20);
+KJ_TEST("standalone ordinary admission scales with large limits") {
+  expectOrdinaryRssBoundary(8ull << 30, (8ull << 30) - (8ull << 30) / 10);
 }
 
 KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample intervals") {
@@ -368,43 +368,46 @@ KJ_TEST("ordinary RSS samples every 500 ms and expires after three sample interv
   KJ_EXPECT(!server.ordinaryRssReclaim.load());
 }
 
-KJ_TEST("pooled memory growth is visible between RSS samples and counted once after sampling") {
+KJ_TEST("node growth is visible between physical samples and counted once after sampling") {
   constexpr uint64_t MiB = 1ull << 20;
   char path[] = "/tmp/coworkerd-usage-XXXXXX";
   kj::AutoCloseFd fd(mkstemp(path));
   KJ_REQUIRE(fd.get() >= 0);
   KJ_SYSCALL(unlink(path));
   const auto stride = sysconf(_SC_PAGESIZE);
-  KJ_SYSCALL(ftruncate(fd.get(), 3 * stride));
-  uint64_t other = 10 * MiB;
-  KJ_REQUIRE(pwrite(fd.get(), &other, sizeof(other), 0) == sizeof(other));
-
+  KJ_SYSCALL(ftruncate(fd.get(), 4 * stride));
+  auto put = [&](size_t page, size_t field, uint64_t n) {
+    KJ_REQUIRE(pwrite(fd.get(), &n, sizeof(n), page * stride + field * sizeof(n)) == sizeof(n));
+  };
+  // 400 MiB node, 100 MiB in use before either owner grows.
+  put(0, 2, 300 * MiB);
   ResourceBudget a(400 * MiB, 128, 0), b(400 * MiB, 128, 0);
-  a.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 1);
-  b.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 2);
-  a.sampleUsage(50 * MiB);
-  b.sampleUsage(40 * MiB);
+  a.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 2);
+  b.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 3);
   KJ_REQUIRE(a.change(0, 210 * MiB, 0, 0));
   KJ_EXPECT(!b.change(0, 90 * MiB + 1, 0, 0));
   KJ_EXPECT(b.memoryReserved.load() == 0);
-  KJ_EXPECT(a.usage->fits(310 * MiB));
-  a.sampleUsage(260 * MiB);
-  KJ_EXPECT(b.usage->fits(310 * MiB));
-  KJ_EXPECT(!b.usage->fits(310 * MiB - 1));
+  KJ_EXPECT(a.usage->fits(90 * MiB));
+  // The next service reading already includes a's committed bytes.
+  put(0, 3, 90 * MiB);
+  KJ_EXPECT(b.usage->fits(90 * MiB));  // The old bank is still in force.
+  put(2, 3, 210 * MiB);
+  put(0, 0, 4);
+  KJ_EXPECT(b.usage->fits(90 * MiB));
+  KJ_EXPECT(!b.usage->fits(90 * MiB + 1));
   KJ_REQUIRE(b.change(0, 90 * MiB, 0, 0));
   KJ_EXPECT(!a.change(0, 1, 0, 0));
   KJ_REQUIRE(b.change(90 * MiB, 0, 0, 0));
-  KJ_EXPECT(a.usage->fits(310 * MiB));
-  // An already observed change cannot be refused or forgotten.
   KJ_EXPECT(!b.change(0, 91 * MiB, 0, 0, false, true));
   KJ_EXPECT(!a.withinMaximum());
   KJ_REQUIRE(b.change(91 * MiB, 0, 0, 0));
   KJ_EXPECT(a.withinMaximum());
   KJ_REQUIRE(a.change(210 * MiB, 0, 0, 0));
-  // Physical pages still held by the process count until RSS falls.
   KJ_EXPECT(!b.change(0, 91 * MiB, 0, 0));
-  a.sampleUsage(50 * MiB);
-  KJ_EXPECT(b.usage->fits(100 * MiB));
+  put(0, 2, 300 * MiB);
+  put(2, 2, 0);
+  put(0, 0, 8);
+  KJ_EXPECT(b.usage->fits(300 * MiB));
 
   // Both processes can use the spare capacity. They cannot both take it.
   for (size_t i = 0; i < 32; ++i) {
@@ -420,86 +423,107 @@ KJ_TEST("pooled memory growth is visible between RSS samples and counted once af
     KJ_EXPECT(!accepted || !local);
     if (accepted) KJ_REQUIRE(a.change(151 * MiB, 0, 0, 0));
     if (local) KJ_REQUIRE(b.change(151 * MiB, 0, 0, 0));
-    KJ_EXPECT(a.usage->fits(100 * MiB));
+    KJ_EXPECT(a.usage->fits(300 * MiB));
   }
 }
 
-KJ_TEST("ordinary admission uses a fresh sample of the other execution processes exactly once") {
-  char path[] = "/tmp/coworkerd-peer-rss-XXXXXX";
+KJ_TEST("an explicit object cap publishes only growth and rolls back refused proposals") {
+  constexpr uint64_t MiB = ResourceBudget::MiB;
+  char path[] = "/tmp/coworkerd-object-usage-XXXXXX";
   kj::AutoCloseFd fd(mkstemp(path));
   KJ_REQUIRE(fd.get() >= 0);
   KJ_SYSCALL(unlink(path));
-  KJ_SYSCALL(ftruncate(fd.get(), LifecycleChannel::POOL_SIZE));
-  auto* mapped = static_cast<char*>(mmap(nullptr, LifecycleChannel::POOL_SIZE,
-      PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
-  KJ_REQUIRE(mapped != MAP_FAILED);
-  KJ_DEFER(munmap(mapped, LifecycleChannel::POOL_SIZE));
-  *reinterpret_cast<uint32_t*>(mapped + 8) = 0x434c5743;
-  *reinterpret_cast<uint32_t*>(mapped + 12) = LifecycleChannel::CAPACITY;
-  auto* pool = reinterpret_cast<uint64_t*>(mapped + LifecycleChannel::SIZE);
-  pool[0] = 4ull << 30;
-  auto prev = getenv("COWORKERD_LIFECYCLE_FD");
-  std::optional<std::string> saved;
-  if (prev) saved = prev;
-  KJ_DEFER({
-    if (saved) setenv("COWORKERD_LIFECYCLE_FD", saved->c_str(), 1);
-    else unsetenv("COWORKERD_LIFECYCLE_FD");
-  });
-  int childFd;
-  KJ_SYSCALL(childFd = dup(fd.get()));
-  KJ_SYSCALL(setenv("COWORKERD_LIFECYCLE_FD", std::to_string(childFd).c_str(), 1));
-  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
-  kj::AutoCloseFd managerWake(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-  server.managerWake = managerWake.get();
-  KJ_EXPECT(server.resources->memoryMaximum == pool[0]);
-  server.ordinaryRssSampledAt = nowNs();
-  server.ordinaryRssBytes = 2ull << 30;
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
-  pool[1] = nowNs();
-  pool[2] = server.resources->admissionMaximum - server.ordinaryRssBytes;
-  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
-  ++pool[2];
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory");
-  KJ_EXPECT(server.ordinaryRssPressure());
-  --server.ordinaryRssBytes;
-  KJ_EXPECT(!server.ordinaryRssPressure());
-  pool[2] = UINT64_MAX;
-  KJ_EXPECT(server.ordinaryRssPressure());
-  pool[1] = nowNs() - ThreadedServer::ORDINARY_RSS_MAX_AGE_NS - 1;
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
+  const auto stride = sysconf(_SC_PAGESIZE);
+  KJ_SYSCALL(ftruncate(fd.get(), 3 * stride));
+  auto put = [&](size_t field, uint64_t n) {
+    KJ_REQUIRE(pwrite(fd.get(), &n, sizeof(n), field * sizeof(n)) == sizeof(n));
+  };
+  auto expectGrowth = [&](uint64_t bytes) {
+    uint64_t record[2];
+    KJ_REQUIRE(pread(fd.get(), record, sizeof(record), 2 * stride) == sizeof(record));
+    KJ_EXPECT(record[0] == bytes, record[0], bytes);
+    KJ_EXPECT(record[1] == bytes, record[1], bytes);
+  };
+  ResourceBudget owner(256 * MiB, 128, 0, ResourceBudget::ReclaimMode::NONE);
+  owner.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 2);
+  KJ_REQUIRE(owner.baselineMemory > 0);
+  // A failed first preparation must leave room for the caller's response,
+  // even after switching sample banks.
+  put(2, MiB);
+  const char* refusal = nullptr;
+  KJ_EXPECT(!owner.registerPreparation(false, nullptr, &refusal));
+  KJ_REQUIRE(refusal != nullptr);
+  KJ_EXPECT(kj::StringPtr(refusal) == "copy-memory");
+  expectGrowth(0);
+  KJ_EXPECT(owner.usage->fits(4096));
+  put(3, MiB);
+  put(0, 4);
+  KJ_EXPECT(owner.usage->fits(4096));
 
-  // No new admission in this process. A real local statm sample and a fresh
-  // peer value must be sufficient to wake its manager. Missing or stale samples
-  // cannot evict a resident. The owner's idle and pin checks still run there.
-  uint64_t signals;
-  KJ_SYSCALL(read(server.managerWake, &signals, sizeof(signals)));
-  KJ_REQUIRE(server.ordinaryRssReclaim.exchange(false));
-  char localPath[] = "/tmp/coworkerd-local-rss-XXXXXX";
-  server.ordinaryRssFd = kj::AutoCloseFd(mkstemp(localPath));
-  KJ_SYSCALL(unlink(localPath));
-  auto sample = "100 42 7 0 0 0 0\n"_kj;
-  KJ_SYSCALL(write(server.ordinaryRssFd.get(), sample.begin(), sample.size()));
-  server.refreshOrdinaryRss(nowNs());
-  KJ_EXPECT(!server.ordinaryRssReclaim.load());
-  KJ_REQUIRE(server.ordinaryRssBytes == 42 * uint64_t(sysconf(_SC_PAGESIZE)));
-  pool[1] = nowNs();
-  pool[2] = server.resources->admissionMaximum - server.ordinaryRssBytes;
-  server.refreshOrdinaryRss(nowNs());
-  KJ_EXPECT(!server.ordinaryRssReclaim.load());
-  ++pool[2];
-  server.refreshOrdinaryRss(nowNs());
-  server.refreshOrdinaryRss(nowNs());
-  KJ_EXPECT(server.ordinaryRssReclaim.load());
-  KJ_SYSCALL(read(server.managerWake, &signals, sizeof(signals)));
-  KJ_EXPECT(signals == 1);
-  --pool[2];
+  put(2, 60 * MiB);
+  put(0, (nowNs() & ~uint64_t(7)) | ExecutionUsage::NO_ORDINARY);
+  KJ_REQUIRE(owner.registerPreparation(false, nullptr, &refusal));
+  constexpr auto prep = ResourceBudget::PREPARATION_MEMORY;
+  expectGrowth(prep);
+  KJ_EXPECT(!owner.change(prep, 61 * MiB, 0, 0));
+  expectGrowth(prep);
+  KJ_REQUIRE(owner.change(prep, 0, ResourceBudget::PREPARATION_HEAP, 0));
+  expectGrowth(0);
+  KJ_EXPECT(owner.memoryReserved.load() == owner.baselineMemory);
+}
+
+KJ_TEST("node admission distinguishes a new isolate from a warm call even without local RSS") {
+  char path[] = "/tmp/coworkerd-level-XXXXXX";
+  kj::AutoCloseFd fd(mkstemp(path));
+  KJ_REQUIRE(fd.get() >= 0);
+  KJ_SYSCALL(unlink(path));
+  KJ_SYSCALL(ftruncate(fd.get(), 3 * sysconf(_SC_PAGESIZE)));
+  auto pressure = [&](uint64_t value) {
+    KJ_REQUIRE(pwrite(fd.get(), &value, sizeof(value), 0) == sizeof(value));
+  };
+  auto saved = getenv("COWORKERD_EXECUTION_USAGE_FD");
+  auto savedPage = getenv("COWORKERD_EXECUTION_USAGE_PAGE");
+  KJ_REQUIRE(!saved && !savedPage);
+  KJ_SYSCALL(setenv("COWORKERD_EXECUTION_USAGE_FD", std::to_string(dup(fd.get())).c_str(), 1));
+  KJ_SYSCALL(setenv("COWORKERD_EXECUTION_USAGE_PAGE", "2", 1));
+  KJ_DEFER({
+    unsetenv("COWORKERD_EXECUTION_USAGE_FD");
+    unsetenv("COWORKERD_EXECUTION_USAGE_PAGE");
+  });
+  ThreadedServer server{4, "", "", -1, {}, {}, &initializeV8()};
+  KJ_REQUIRE(server.nodeManaged);
+  KJ_EXPECT(server.resources->admissionMaximum == server.resources->memoryMaximum);
+  auto at = nowNs() & ~uint64_t(7);
+  pressure(at);
+  KJ_EXPECT(!server.expansionPaused());
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  pressure(at | ExecutionUsage::NO_EXPANSION);
+  KJ_EXPECT(server.expansionPaused());
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  pressure(at | ExecutionUsage::NO_ORDINARY);
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory");
+  pressure(at | ExecutionUsage::NO_OBJECTS);
+  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory");
+  pressure(at - 2000000000);
+  KJ_EXPECT(server.expansionPaused());
   KJ_EXPECT(!server.ordinaryRssPressure());
-  KJ_SYSCALL(ftruncate(server.ordinaryRssFd.get(), 0));
-  pool[2] = UINT64_MAX;
-  server.ordinaryRssReclaim.store(false);
-  server.refreshOrdinaryRss(nowNs());
-  KJ_EXPECT(!server.ordinaryRssReclaim.load());
-  KJ_EXPECT(kj::StringPtr(server.ordinaryRssRefusal()) == "memory-sample-unavailable");
+  pressure(at);
+  server.ordinaryRssSampledAt = nowNs();
+  server.ordinaryRssBytes = server.resources->admissionMaximum + 1;
+  KJ_EXPECT(server.ordinaryRssRefusal() == nullptr);
+  KJ_EXPECT(!server.ordinaryRssPressure());
+
+  KJ_REQUIRE(getenv("COWORKERD_EXPLICIT_PROCESS_LIMIT") == nullptr);
+  KJ_SYSCALL(setenv("COWORKERD_EXPLICIT_PROCESS_LIMIT", "1", 1));
+  KJ_DEFER(unsetenv("COWORKERD_EXPLICIT_PROCESS_LIMIT"));
+  KJ_SYSCALL(setenv("COWORKERD_EXECUTION_USAGE_FD", std::to_string(dup(fd.get())).c_str(), 1));
+  ThreadedServer capped{4, "", "", -1, {}, {}, &initializeV8()};
+  KJ_REQUIRE(!capped.nodeManaged);
+  capped.ordinaryRssSampledAt = nowNs();
+  capped.ordinaryRssBytes = capped.resources->admissionMaximum + 1;
+  KJ_EXPECT(capped.ordinaryRssPressure());
+  capped.ordinaryRssBytes = capped.resources->admissionMaximum;
+  KJ_EXPECT(!capped.ordinaryRssPressure());
 }
 
 KJ_TEST("ordinary routing moves the socket to an accepting owner and reaps it after drain") {
