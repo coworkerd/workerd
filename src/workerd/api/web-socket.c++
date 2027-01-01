@@ -369,10 +369,6 @@ kj::Ptr<bool> WebSocket::getDispatchFailed() {
   return impl->getDispatchFailed();
 }
 
-const WebSocket::CloseHandshake& WebSocket::getCloseHandshake() {
-  return kj::downcast<LegacyWebSocketAdapter>(*impl).getCloseHandshake();
-}
-
 bool WebSocket::isPeerOf(jsg::Lock& js, const WebSocket& candidate) {
   return kj::downcast<LegacyWebSocketAdapter>(*impl).isPeerOf(js, candidate);
 }
@@ -933,11 +929,12 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
     materializePair(js);
   }
   kj::Maybe<kj::Ptr<bool>> peerDispatchFailed;
-  kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake;
+  kj::Maybe<const Native&> peerNative;
   KJ_IF_SOME(peerRef, maybePeerRef) {
     if (!peerRef->isHibernatable()) {
       peerDispatchFailed = peerRef->getDispatchFailed();
-      peerCloseHandshake = peerRef->getCloseHandshake();
+      // Borrow the same Native that owns the dispatch flag while its IoContext is current.
+      peerNative = *kj::downcast<LegacyWebSocketAdapter>(*peerRef->impl).farNative;
     }
   }
 
@@ -945,7 +942,7 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
       [](kj::Own<kj::WebSocket> self, kj::Own<kj::WebSocket> other,
           kj::Maybe<workerd::jsg::Ref<workerd::api::WebSocket>> maybePeerRef,
           kj::Maybe<kj::Ptr<bool>> peerDispatchFailed,
-          kj::Maybe<const WebSocket::CloseHandshake&> peerCloseHandshake,
+          kj::Maybe<const Native&> peerNative,
           RequestObserver& request,
           kj::String handoffProof) -> kj::Promise<DeferredProxy<void>> {
     // Tear down the IoOwn since we now need to extend the WebSocket to a `DeferredProxy` promise.
@@ -1016,14 +1013,8 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
           // over, fail the deferred proxy task instead, which classifies the disconnect the same
           // way as for a hibernatable or proxied WebSocket.
           //
-          // A clean close arrives here too: the pipe keeps the incoming pump running after it
-          // delivers a Close, so the session still ends when the worker releases its end. It is
-          // likewise reported as a stream disconnect, as it is for a hibernatable WebSocket.
-          //
-          // TODO(someday): Report a clean close as success for both kinds of WebSocket. Here, that
-          //   means completing normally once the worker has received a Close. A hibernatable
-          //   WebSocket's deferred proxy task would need the HibernationManager's view of the
-          //   session, since the pumps alone cannot tell a clean close from a disconnect.
+          // A clean close arrives here too. The pipe keeps the incoming pump running after it
+          // delivers a Close, so check the peer's handshake before reporting a disconnect.
           //
           // Since the disconnect bypasses the request handler's catch, wait for output locks here
           // as that catch would, so that a failed write takes precedence over the disconnect. An
@@ -1032,11 +1023,8 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
           KJ_IF_SOME(reason, context.getAbortReason()) {
             kj::throwFatalException(kj::mv(reason));
           }
-          // The handshake lives beside the dispatch flag in the peer's IoContext. Complete
-          // normally only after the peer has received a Close and its own Close write succeeded.
-          const auto& handshake = KJ_ASSERT_NONNULL(peerCloseHandshake);
-          if (handshake.received && handshake.sent) co_return;
-          peerCloseHandshake = kj::none;
+          if (KJ_ASSERT_NONNULL(peerNative).completedHandshake()) co_return;
+          peerNative = kj::none;
           dispatchFailed = nullptr;
           maybePeerRef = kj::none;
           KJ_CO_MAGIC BEGIN_DEFERRED_PROXYING;
@@ -1078,7 +1066,7 @@ kj::Promise<DeferredProxy<void>> LegacyWebSocketAdapter::coupleWithHandoff(jsg::
   auto self = kj::mv(KJ_ASSERT_NONNULL(native.state.tryGet<AwaitingAcceptanceOrCoupling>()).ws);
   native.release();
   return coupleImpl(kj::mv(self), kj::mv(other), kj::mv(maybePeerRef), kj::mv(peerDispatchFailed),
-      peerCloseHandshake, request, kj::mv(handoffProof));
+      peerNative, request, kj::mv(handoffProof));
 }
 
 void LegacyWebSocketAdapter::accept(
@@ -1423,7 +1411,7 @@ kj::Promise<void> LegacyWebSocketAdapter::runDirect(IoContext& context,
       }
       kj::throwFatalException(kj::mv(error));
     }
-    if (!native.closeHandshake.sent || !native.closeHandshake.received) {
+    if (!native.completedHandshake()) {
       kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "WebSocket close handshake interrupted"));
     }
   };
@@ -1648,10 +1636,6 @@ void LegacyWebSocketAdapter::setObserver(kj::Own<WebSocketObserver> observer) {
 
 kj::Ptr<bool> LegacyWebSocketAdapter::getDispatchFailed() {
   return farNative->dispatchFailed.asPtr();
-}
-
-const WebSocket::CloseHandshake& LegacyWebSocketAdapter::getCloseHandshake() {
-  return farNative->closeHandshake;
 }
 
 kj::Maybe<kj::String> LegacyWebSocketAdapter::getPreferredExtensions(
@@ -1981,7 +1965,6 @@ kj::Promise<void> LegacyWebSocketAdapter::pump(
         }
         KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
           co_await ws->close(close.code, close.reason);
-          native.closeHandshake.sent = true;
           native.outgoing.markCloseSent();
           break;
         }
@@ -2107,7 +2090,7 @@ kj::Promise<kj::Maybe<kj::Exception>> LegacyWebSocketAdapter::readLoop(
             }
           }
           KJ_CASE_ONEOF(close, kj::WebSocket::Close) {
-            native.closeHandshake.received = true;
+            native.receivedClose = true;
             native.incoming.markCloseReceived(allowHalfOpen);
             if (!allowHalfOpen && !native.shouldIgnoreClose()) {
               // Queue the reply before dispatch so the close listener observes CLOSED.
