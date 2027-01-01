@@ -7797,13 +7797,14 @@ struct ThreadedServer {
         }
         kj::throwFatalException(capacityError());
       });
-      IsolateLimits limits(workerLimit(descriptor, "cpuLimitMs", "COWORKERD_CPU_LIMIT_MS"),
+      auto limits = kj::refcounted<IsolateLimits>(
+          workerLimit(descriptor, "cpuLimitMs", "COWORKERD_CPU_LIMIT_MS"),
           workerLimit(descriptor, "memoryLimitMiB", "COWORKERD_MEMORY_LIMIT_MIB"),
           invocationIdentity(slot, descriptor), slot.reservation, kj::mv(group));
-      limits.sandboxName = slot.isolateLabel + "/source-json";
-      limits.durableEvents = bool(slot.resetDurableRoot);
+      limits->sandboxName = slot.isolateLabel + "/source-json";
+      limits->durableEvents = bool(slot.resetDurableRoot);
       isolateCreationAttempts.fetch_add(1);
-      KJ_IF_SOME(failure, sourceJsonFailure(content, limits)) {
+      KJ_IF_SOME(failure, sourceJsonFailure(content, *limits)) {
         kj::throwRecoverableException(
             kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::mv(failure)));
       }
