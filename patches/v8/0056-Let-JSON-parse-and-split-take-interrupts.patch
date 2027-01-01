@@ -276,7 +276,7 @@ index e018f9d..e3ad2f5 100644
 +        // Flattening a string allocates up to its length: a termination
 +        // requested meanwhile (a memory limit) takes effect before the next
 +        // one, as it does before the next object.
-+        STACK_CHECK(isolate_, Nothing<bool>());
++        STACK_CHECK(isolate_);
          WriteString(Cast<String>(object));
          return ThrowIfOutOfMemory();
        } else if (InstanceTypeChecker::IsJSReceiver(instance_type)) {
