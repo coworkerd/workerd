@@ -266,19 +266,26 @@ index 96ca0ba..5d95cba 100644
              element_val_node_stack.emplace_back(val_node);
            }
 diff --git a/src/objects/value-serializer.cc b/src/objects/value-serializer.cc
-index e018f9d..8cdbcb4 100644
+index e018f9d..f267c5d 100644
 --- a/src/objects/value-serializer.cc
 +++ b/src/objects/value-serializer.cc
-@@ -616,7 +616,12 @@
+@@ -616,7 +616,19 @@
  #endif  // V8_ENABLE_WEBASSEMBLY
      default:
        if (InstanceTypeChecker::IsString(instance_type)) {
 -        WriteString(Cast<String>(object));
-+        // A large flatten can itself hit the heap limit. Honor termination
-+        // before expanding the serializer buffer to copy the flattened string.
 +        STACK_CHECK(isolate_);
 +        auto string = String::Flatten(isolate_, Cast<String>(object));
-+        STACK_CHECK(isolate_);
++        // Flattening can queue the embedder's memory check. Service it before
++        // growing the output and copying the string, while all values are rooted.
++        StackLimitCheck check(isolate_);
++        if (V8_UNLIKELY(check.InterruptRequested())) {
++          if (IsExceptionHole(isolate_->stack_guard()->HandleInterrupts(
++                  StackGuard::InterruptLevel::kNoHeapWrites))) {
++            return Nothing<bool>();
++          }
++          STACK_CHECK(isolate_);
++        }
 +        WriteString(string);
          return ThrowIfOutOfMemory();
        } else if (InstanceTypeChecker::IsJSReceiver(instance_type)) {
