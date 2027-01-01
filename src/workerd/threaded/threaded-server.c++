@@ -14425,8 +14425,7 @@ int main(int argc, char **argv) {
     KJ_REQUIRE(wasmMiB <= 65536, "invalid WebAssembly memory configuration");
     if (wasmMiB != 0) {
       auto flags = std::string("--wasm-max-mem-pages=") +
-          std::to_string(std::min<uint64_t>(65536, wasmMiB * 16)) +
-          " --enforce-global-heap-limit --maximum-global-heap-limit-factor=1";
+          std::to_string(std::min<uint64_t>(65536, wasmMiB * 16));
       v8::V8::SetFlagsFromString(flags.c_str());
     }
   } catch (...) {
