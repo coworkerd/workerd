@@ -427,6 +427,51 @@ KJ_TEST("node growth is visible between physical samples and counted once after 
   }
 }
 
+KJ_TEST("an explicit object cap publishes only growth and rolls back refused proposals") {
+  constexpr uint64_t MiB = ResourceBudget::MiB;
+  char path[] = "/tmp/coworkerd-object-usage-XXXXXX";
+  kj::AutoCloseFd fd(mkstemp(path));
+  KJ_REQUIRE(fd.get() >= 0);
+  KJ_SYSCALL(unlink(path));
+  const auto stride = sysconf(_SC_PAGESIZE);
+  KJ_SYSCALL(ftruncate(fd.get(), 3 * stride));
+  auto put = [&](size_t field, uint64_t n) {
+    KJ_REQUIRE(pwrite(fd.get(), &n, sizeof(n), field * sizeof(n)) == sizeof(n));
+  };
+  auto expectGrowth = [&](uint64_t bytes) {
+    uint64_t record[2];
+    KJ_REQUIRE(pread(fd.get(), record, sizeof(record), 2 * stride) == sizeof(record));
+    KJ_EXPECT(record[0] == bytes, record[0], bytes);
+    KJ_EXPECT(record[1] == bytes, record[1], bytes);
+  };
+  ResourceBudget owner(256 * MiB, 128, 0, ResourceBudget::ReclaimMode::NONE);
+  owner.usage = std::make_unique<ExecutionUsage>(dup(fd.get()), 2);
+  KJ_REQUIRE(owner.baselineMemory > 0);
+  // A failed first preparation must leave room for the caller's response,
+  // even after switching sample banks.
+  put(2, MiB);
+  const char* refusal = nullptr;
+  KJ_EXPECT(!owner.registerPreparation(false, nullptr, &refusal));
+  KJ_REQUIRE(refusal != nullptr);
+  KJ_EXPECT(kj::StringPtr(refusal) == "copy-memory");
+  expectGrowth(0);
+  KJ_EXPECT(owner.usage->fits(4096));
+  put(3, MiB);
+  put(0, 4);
+  KJ_EXPECT(owner.usage->fits(4096));
+
+  put(2, 60 * MiB);
+  put(0, (nowNs() & ~uint64_t(7)) | ExecutionUsage::NO_ORDINARY);
+  KJ_REQUIRE(owner.registerPreparation(false, nullptr, &refusal));
+  constexpr auto prep = ResourceBudget::PREPARATION_MEMORY;
+  expectGrowth(prep);
+  KJ_EXPECT(!owner.change(prep, 61 * MiB, 0, 0));
+  expectGrowth(prep);
+  KJ_REQUIRE(owner.change(prep, 0, ResourceBudget::PREPARATION_HEAP, 0));
+  expectGrowth(0);
+  KJ_EXPECT(owner.memoryReserved.load() == owner.baselineMemory);
+}
+
 KJ_TEST("node admission distinguishes a new isolate from a warm call even without local RSS") {
   char path[] = "/tmp/coworkerd-level-XXXXXX";
   kj::AutoCloseFd fd(mkstemp(path));

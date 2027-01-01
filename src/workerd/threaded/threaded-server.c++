@@ -399,9 +399,9 @@ class ExecutionUsage {
 
   // Called under the local budget mutex. Publish before checking other
   // proposals. The sampler can only credit committed, previously seen bytes.
-  bool change(uint64_t before, uint64_t after, bool observe) {
+  bool change(uint64_t after, bool observe) {
+    const auto before = __atomic_exchange_n(cell(page), after, __ATOMIC_SEQ_CST);
     if (before == after) return true;
-    __atomic_store_n(cell(page), after, __ATOMIC_SEQ_CST);
     bool accepted = after < before || fits();
     if (accepted || observe) {
       __atomic_store_n(cell(page) + 1, after, __ATOMIC_SEQ_CST);
@@ -598,7 +598,7 @@ struct ResourceBudget {
       if (refusal != nullptr) *refusal = reason;
       return false;
     }
-    if (usage && !usage->change(memory, memory + PREPARATION_MEMORY, false)) {
+    if (!publishUsage(memory + PREPARATION_MEMORY, false)) {
       if (refusal != nullptr) *refusal = "copy-memory";
       return false;
     }
@@ -625,6 +625,13 @@ struct ResourceBudget {
   }
 
  private:
+  bool publishUsage(uint64_t reserved, bool observe) {
+    // The explicit local ceiling includes a runtime allowance. The node already
+    // measures the runtime and the shared proposal starts at zero.
+    KJ_DASSERT(reserved >= baselineMemory);
+    return !usage || usage->change(reserved - baselineMemory, observe);
+  }
+
   bool changeLocked(uint64_t oldMemory,
       uint64_t newMemory,
       uint64_t oldAddress,
@@ -641,8 +648,9 @@ struct ResourceBudget {
     auto ceiling = admission ? admissionMaximum : memoryMaximum;
     bool accepted = (!admission && newMemory <= oldMemory && newAddress <= oldAddress) ||
         fits(memory, newMemory, address, newAddress, ceiling);
-    if (usage && newMemory != oldMemory && (accepted || observe)) {
-      if (!usage->change(reserved, memory + newMemory, observe)) accepted = false;
+    if (newMemory != oldMemory && (accepted || observe) &&
+        !publishUsage(memory + newMemory, observe)) {
+      accepted = false;
     }
     if (!accepted && !observe) {
       if (refusal != nullptr) {
