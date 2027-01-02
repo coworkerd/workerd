@@ -3783,7 +3783,9 @@ class Invocation final: public kj::HttpService {
   PlanCall* installedCall=nullptr;
   // A direct call has no CONTROL attempt to confirm on refusal.
   uint64_t* directStarts = nullptr;
-  bool refusedBeforeEntry = false;
+  using HttpOutcome = coworkerd::resident_http::Outcome;
+  HttpOutcome httpOutcome = HttpOutcome::UNCERTAIN;
+  LimitCause httpCause = LimitCause::NONE;
   kj::Maybe<RequestEnd> attemptEnd;
 
   Invocation(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
@@ -13804,7 +13806,8 @@ class LimitedResponse final: public kj::HttpService::Response {
 // signal last through the real Worker result, including on cancellation.
 static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& background,
     PreparedInvocation prepared, kj::HttpMethod method, kj::StringPtr url,
-    const kj::HttpHeaders& headers, kj::AsyncInputStream& body, LimitedResponse& checkedResponse) {
+    const kj::HttpHeaders& headers, kj::AsyncInputStream& body, LimitedResponse& checkedResponse,
+    LimitCause* httpCause = nullptr) {
   auto &invocation = prepared.invocation;
   auto &entry = prepared.entry;
   kj::Maybe<kj::Exception> failure;
@@ -13816,6 +13819,10 @@ static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& backgroun
     co_await entry->request(method, url, headers, body, checkedResponse);
   } catch (const kj::Exception &error) {
     failure = error.clone();
+  }
+  if (httpCause) {
+    *httpCause = invocation->slot->limits->memoryState->load() == LimitCause::MEMORY
+        ? LimitCause::MEMORY : invocation->measurement.limitCause.load();
   }
   KJ_IF_SOME(error, failure) {
     // The library converts native refusals to JS errors. Preserve the refusal
@@ -13857,6 +13864,10 @@ struct ResidentHttpReply final : kj::HttpService::Response {
     });
     putNumber(uint16_t(0));
     sent = true;
+    framePrefix(0);
+    // Commit headers before the next I/O wait, even if an SSE producer
+    // waits for the client to see them before producing its first chunk.
+    deferFlush();
     return kj::heap<Body>(*this);
   }
 
@@ -13869,33 +13880,38 @@ struct ResidentHttpReply final : kj::HttpService::Response {
     KJ_REQUIRE(expected == UINT64_MAX || written == expected, "short wire response");
     finished = true;
     if (held) {
-      // The foreground completed in the same turn. Cancel the unused flush.
       flush = kj::none;
-    } else
-      KJ_IF_SOME(started, flush) {
-        // Once a write starts, await it (and propagate any error) before the footer.
-        co_await kj::mv(started);
-      }
-    else if (prefix.size() > FRAME_HEADER) {
-      auto head = framePrefix(0);
-      if (expected == 0) {
-        held = true;
-      } else {
-        co_await stream.write(head);
-      }
+    } else {
+      KJ_IF_SOME(started, flush) { co_await kj::mv(started); }
+      flush = kj::none;
     }
   }
 
   kj::Promise<void> terminal(kj::ArrayPtr<const kj::byte> footer) {
     if (held) {
-      KJ_REQUIRE(finished && !writing && footer[0] != 'X');
-      prefix.addAll(footer);
-      footer = prefix.asPtr();
+      flush = kj::none;
+      held = false;
+      if (prefix.size() + footer.size() <= coworkerd::resident_http::MAX_PART) {
+        prefix.addAll(footer);
+        co_return co_await stream.write(prefix.asPtr());
+      }
+      co_await stream.write(prefix.asPtr());
+    } else {
+      KJ_IF_SOME(started, flush) { co_await kj::mv(started); }
     }
-    return stream.write(footer);
+    co_await stream.write(footer);
   }
 
  private:
+  void deferFlush() {
+    held = true;
+    flush = kj::evalLast([this]() -> kj::Promise<void> {
+      held = false;
+      co_await stream.write(prefix.asPtr());
+      prefix.resize(FRAME_HEADER);
+    }).eagerlyEvaluate(nullptr);
+  }
+
   using Bytes = kj::ArrayPtr<const kj::byte>;
   using Pieces = kj::ArrayPtr<const Bytes>;
   static constexpr size_t FRAME_HEADER = 5;
@@ -13938,7 +13954,20 @@ struct ResidentHttpReply final : kj::HttpService::Response {
     KJ_REQUIRE(!writing && !finished, "invalid wire write");
     // A canceled or failed write leaves the frame boundary uncertain. Keep
     // writing set in that case so even a caught error prevents a clean finish.
+    while (!bytes.size() && pieces.size()) {
+      bytes = pieces[0];
+      pieces = pieces.slice(1);
+    }
+    if (!bytes.size()) co_return;
     writing = true;
+    if (held) {
+      KJ_REQUIRE(written == 0, "extra bytes after complete response");
+      held = false;
+      flush = kj::none;
+    } else {
+      KJ_IF_SOME(started, flush) { co_await kj::mv(started); }
+      flush = kj::none;
+    }
     while (bytes.size() || pieces.size()) {
       // Gather the prefix and first body slices in one write without waiting
       // for future chunks. Both the payload and the iovec count are bounded.
@@ -13946,6 +13975,12 @@ struct ResidentHttpReply final : kj::HttpService::Response {
       size_t count = 1;
       size_t size = 0;
       const auto room = MAX_PAYLOAD - (prefix.size() - FRAME_HEADER);
+      if (room == 0) {
+        // No part of the input has been consumed yet.
+        co_await stream.write(framePrefix(0));
+        prefix.resize(FRAME_HEADER);
+        continue;
+      }
       while (count < 16 && size < room) {
         if (!bytes.size()) {
           if (!pieces.size()) break;
@@ -13968,13 +14003,7 @@ struct ResidentHttpReply final : kj::HttpService::Response {
         for (auto remaining : pieces) KJ_REQUIRE(remaining.size() == 0);
         for (size_t i = 1; i < count; ++i) prefix.addAll(parts[i]);
         written = size;
-        held = true;
-        // A fixed-length stream can leave its writer open after its final
-        // byte. Flush before waiting for I/O even if request() has not ended.
-        flush = kj::evalLast([this]() {
-                  held = false;
-                  return stream.write(prefix.asPtr());
-                }).eagerlyEvaluate(nullptr);
+        deferFlush();
         break;
       }
       co_await stream.write(kj::arrayPtr(parts, count));
@@ -14003,6 +14032,12 @@ struct WireShape {
 static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner& owner,
                                   uint64_t generation, uint64_t instance, uint64_t nodeOwner, WireShape& shape,
                                   kj::AsyncIoStream& stream, kj::ArrayPtr<char> packet) {
+  using Outcome = coworkerd::resident_http::Outcome;
+  auto refuse = [&](Outcome reason) -> kj::Promise<void> {
+    ++shape.refused;
+    const kj::byte no[] = {static_cast<kj::byte>(reason), 0, 0, 0, 0};
+    co_await stream.write(kj::arrayPtr(no, 5));
+  };
   auto p = packet.begin();
   auto end = packet.end();
   auto next = [&]() -> kj::StringPtr {
@@ -14053,12 +14088,9 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
         plan.instance != instance || plan.copy != copy || resident.get() == nullptr ||
         !resident->reusableOrdinary() || resident->instance != instance ||
         resident->planRevision != plan.revision || resident->worker == kj::none ||
-        resident->ordinaryBindings == kj::none || call.deadline <= nowNs() / 1000000 ||
+        resident->ordinaryBindings == kj::none ||
         call.limit != plan.installedLimit || !PlanCall::lowerHex(hex) || hex.substr(0, 32) == hex.substr(32)) {
-      ++shape.refused;
-      char no[] = {'N', 0, 0, 0, 0};
-      co_await stream.write(kj::arrayPtr(no, 5).asBytes());
-      co_return;
+      co_return co_await refuse(Outcome::RETIRED);
     }
     call.plan = &plan;
     std::memcpy(call.tokens.data(), hex.data(), call.tokens.size());
@@ -14074,20 +14106,18 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
   };
   const uint64_t bytes = packet.size() + sizeof(ExecutionStart) + ThreadedServer::waitingOpenRecordBytes();
   // One RUN. Join and local retirement are serialized. No wait for ingress approval.
-  bool entered = false;
-  if (!server.ordinaryRssRefusal()) {
+  Outcome admission = Outcome::CAPACITY;
+  const bool pressure = server.ordinaryRssRefusal();
+  {
     std::lock_guard lock(owner.mailboxMutex);
-    if (usable() && call.deadline > nowNs() / 1000000 && server.reserveOrdinaryBytes(bytes)) {
+    if (!usable()) admission = Outcome::RETIRED;
+    else if (call.deadline <= nowNs() / 1000000) admission = Outcome::EXPIRED;
+    else if (!pressure && server.reserveOrdinaryBytes(bytes)) {
       server.claimOrdinaryAttemptLocked(owner);
-      entered = true;
+      admission = Outcome::COMPLETE;
     }
   }
-  if (!entered) {
-    ++shape.refused;
-    char no[] = {'N', 0, 0, 0, 0};
-    co_await stream.write(kj::arrayPtr(no, 5).asBytes());
-    co_return;
-  }
+  if (coworkerd::resident_http::refused(admission)) co_return co_await refuse(admission);
   KJ_DEFER({
     std::lock_guard lock(owner.mailboxMutex);
     server.resources->change(bytes, 0, 0, 0);
@@ -14096,7 +14126,7 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
   kj::TaskSet background(state.errors);
   kj::NullStream body;
   ResidentHttpReply reply(stream, shape.starts);
-  bool failed = false;
+  Outcome outcome = Outcome::COMPLETE;
   bool cancelled = false;
   {
     auto start = std::make_shared<ExecutionStart>();
@@ -14119,32 +14149,37 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
         return kj::Promise<void>(KJ_EXCEPTION(DISCONNECTED, "wire peer gone"));
       });
       co_await invocation.request(kj::HttpMethod::GET, url, headers, body, reply).exclusiveJoin(kj::mv(abort));
-      if (invocation.refusedBeforeEntry) {
-        ++shape.refused;
-        const char no[] = {'N', 0, 0, 0, 0};
-        co_await stream.write(kj::arrayPtr(no, 5).asBytes());
-        co_return;
+      if (coworkerd::resident_http::refused(invocation.httpOutcome)) {
+        co_return co_await refuse(invocation.httpOutcome);
       }
       co_await reply.finish();
     } catch (const kj::Exception&) {
-      if (reply.sent && !cancelled) throw;
-      failed = true;
+      // Only native measurements may attest a limit. Never parse JS exception text.
+      switch (invocation.httpCause) {
+        case LimitCause::CPU: outcome = Outcome::CPU; break;
+        case LimitCause::MEMORY: outcome = Outcome::MEMORY; break;
+        case LimitCause::PROCESS_MEMORY: outcome = Outcome::PRESSURE; break;
+        default: outcome = Outcome::UNCERTAIN; break;
+      }
     }
   }
-  if (cancelled) {
-    co_await kj::evalLater([] {});
-    if (!background.isEmpty()) co_await settleBackground(state.io.provider->getTimer(), background);
-    co_return;
+  const auto ended = kj::systemPreciseMonotonicClock().now();
+  const bool pending = !background.isEmpty();
+  if (pending && outcome == Outcome::COMPLETE) outcome = Outcome::DRAINING;
+  // Notify ingress promptly, including on a body error. Keep the task set
+  // and its execution owner alive even if delivery of the footer fails.
+  kj::Maybe<kj::Exception> deliveryError;
+  if (!cancelled) {
+    const kj::byte footer[] = {static_cast<kj::byte>(outcome), 0, 0, 0, 0};
+    try {
+      co_await reply.terminal(kj::arrayPtr(footer, 5));
+    } catch (const kj::Exception& e) {
+      deliveryError = e.clone();
+    }
   }
-  bool pending = !background.isEmpty();
-  if (failed && pending) {
-    co_await settleBackground(state.io.provider->getTimer(), background);
-    pending = false;
-  }
-  char footer[] = {failed ? 'X' : pending ? 'W' : 'Z', 0, 0, 0, 0};
-  co_await reply.terminal(kj::arrayPtr(footer, 5).asBytes());
-  if (pending) {
-    co_await settleBackground(state.io.provider->getTimer(), background);
+  if (pending) co_await settleBackground(state.io.provider->getTimer(), background, ended);
+  KJ_IF_SOME(error, deliveryError) { kj::throwRecoverableException(kj::mv(error)); }
+  if (!cancelled && outcome == Outcome::DRAINING) {
     char done = 'F';
     co_await stream.write(kj::arrayPtr(&done, 1).asBytes());
   }
@@ -14158,6 +14193,7 @@ static kj::Promise<void> serveResidentLane(ThreadedServer& server, ThreadState& 
   auto& plan = *shape->installed;
   char buf[16384];
   for (;;) {
+    static_cast<streams::Lane&>(*peer).releaseIdleBuffer();
     auto n = co_await peer->tryRead(buf, 4, sizeof(buf));
     if (!n) co_return;
     uint32_t length;
@@ -14180,7 +14216,7 @@ static kj::Promise<void> serveResidentHttp(ThreadedServer& server, ThreadState& 
   bus->wire = kj::mv(socket);
   bus->accept = [&server, &state, &owner, shape](streams::Stream lane) {
     state.tasks.add(serveResidentLane(server, state, owner, shape, kj::mv(lane)).catch_([](kj::Exception&& e) {
-      if (e.getType() != kj::Exception::Type::DISCONNECTED) KJ_LOG(ERROR, e);
+      if (e.getType() != kj::Exception::Type::DISCONNECTED) { KJ_LOG(ERROR, e); }
     }));
   };
   bus->sample = [shape]() {
@@ -14248,7 +14284,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   }
   if (directStarts) {
     if (capacity || loadError != kj::none) {
-      refusedBeforeEntry = true;
+      httpOutcome = capacity ? HttpOutcome::CAPACITY : HttpOutcome::RETIRED;
       co_return;
     }
     ++*directStarts;
@@ -14373,7 +14409,8 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
     co_return;
   }
   LimitedResponse checkedResponse(response, *prepared.invocation, nullptr, execution.get());
-  co_await runHttpEntry(state, background, kj::mv(prepared), method, url, headers, body, checkedResponse);
+  co_await runHttpEntry(state, background, kj::mv(prepared), method, url, headers, body, checkedResponse,
+      directStarts ? &httpCause : nullptr);
 }
 
 // The child settles before the node's lease deadline so it can deliver a
