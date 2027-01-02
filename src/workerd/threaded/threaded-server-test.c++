@@ -30,6 +30,117 @@ extern char** environ;
 namespace workerd {
 namespace {
 
+KJ_TEST("resident HTTP splits large heads across bounded frames without splitting the response") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::HttpHeaderTable table;
+  using namespace coworkerd::resident_http;
+  for (size_t meta : {32769u, 34850u, 65536u, 82981u, 98304u}) {
+    auto pipe = kj::newTwoWayPipe();
+    uint64_t starts = 1;
+    ResidentHttpReply reply(*pipe.ends[0], starts);
+    kj::HttpHeaders headers(table);
+    const std::string x(17408, 'a');
+    const bool wide = meta >= 82981;
+    const std::string y(meta - 34 - x.size() - (wide ? 4 : 0), 'b');
+    headers.addPtrPtr("x", x.c_str());
+    headers.addPtrPtr("y", y.c_str());
+    auto body = reply.send(200, "OK", headers, uint64_t{10});
+    kj::Vector<kj::byte> bytes;
+    while (bytes.size() < meta) {
+      kj::byte header[5];
+      pipe.ends[1]->read(kj::arrayPtr(header, 5)).wait(wait);
+      uint32_t n;
+      memcpy(&n, header + 1, sizeof(n));
+      KJ_REQUIRE(n == kj::min(FRAME_PAYLOAD, meta - bytes.size()));
+      KJ_REQUIRE(header[0] == (bytes.size() + n == meta ? 'H' : 'h'));
+      size_t pos = bytes.size();
+      bytes.resize(pos + n);
+      pipe.ends[1]->read(bytes.asPtr().slice(pos)).wait(wait);
+    }
+    // The complete header must be observable before the first body write.
+    KJ_EXPECT(memcmp(bytes.begin() + 27, x.data(), x.size()) == 0);
+    KJ_EXPECT(memcmp(bytes.begin() + meta - y.size() - 2, y.data(), y.size()) == 0);
+    auto writing = body->write("helloworld"_kj.asBytes()).eagerlyEvaluate(nullptr);
+    kj::byte data[15];
+    pipe.ends[1]->read(kj::arrayPtr(data, 15)).wait(wait);
+    writing.wait(wait);
+    KJ_EXPECT(data[0] == 'B' && memcmp(data + 5, "helloworld", 10) == 0);
+    reply.finish().wait(wait);
+    const kj::byte footer[] = {'Z', 0, 0, 0, 0};
+    auto ending = reply.terminal(kj::arrayPtr(footer, 5)).eagerlyEvaluate(nullptr);
+    pipe.ends[1]->read(kj::arrayPtr(data, 5)).wait(wait);
+    ending.wait(wait);
+    KJ_EXPECT(memcmp(data, footer, 5) == 0);
+  }
+}
+
+KJ_TEST("resident HTTP sends full metadata and preserves the following body and terminal bytes") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::HttpHeaderTable table;
+  using namespace coworkerd::resident_http;
+  for (size_t meta: {32763u, 32764u, 32767u, 32768u, 128u}) {
+    auto bus = std::make_shared<Bus>();
+    auto remote = std::make_shared<Bus>();
+    auto pipe = kj::newTwoWayPipe();
+    bus->wire = kj::mv(pipe.ends[0]);
+    remote->wire = kj::mv(pipe.ends[1]);
+    auto opened = kj::newPromiseAndFulfiller<Stream>();
+    remote->accept = [&](Stream input) { opened.fulfiller->fulfill(kj::mv(input)); };
+    auto reading = remote->readLoop().eagerlyEvaluate(nullptr);
+    auto lane = bus->open();
+    uint64_t starts = 1;
+    ResidentHttpReply reply(*lane, starts);
+    kj::HttpHeaders headers(table);
+    std::string value(meta - 29, 'a');
+    headers.addPtrPtr("x", value.c_str());
+    const bool empty = meta == 32763 || meta == 32764;
+    kj::Maybe<uint64_t> length;
+    if (empty) length = uint64_t{0};
+    auto body = reply.send(200, "OK", headers, length);
+    Stream input;
+    auto readFrame = [&](char expected) {
+      if (input.get() == nullptr) input = opened.promise.wait(wait);
+      kj::byte head[5];
+      input->read(kj::arrayPtr(head, 5)).wait(wait);
+      KJ_REQUIRE(head[0] == expected);
+      uint32_t n;
+      memcpy(&n, head + 1, 4);
+      KJ_REQUIRE(n <= 32768);
+      auto bytes = kj::heapArray<kj::byte>(n);
+      if (n) input->read(bytes.asPtr()).wait(wait);
+      return bytes;
+    };
+    const bool delayed = meta == 128;
+    if (delayed) {
+      // The producer cannot emit an event before the consumer sees H.
+      KJ_REQUIRE(opened.promise.poll(wait));
+      KJ_REQUIRE(readFrame('H').size() == meta);
+    }
+    if (!empty) {
+      body->write(kj::StringPtr("hello").asBytes()).wait(wait);
+      body->write(kj::StringPtr("world").asBytes()).wait(wait);
+    }
+    reply.finish().wait(wait);
+    const kj::byte footer[] = {'Z', 0, 0, 0, 0};
+    reply.terminal(kj::arrayPtr(footer, 5)).wait(wait);
+    std::string received;
+    if (!delayed) {
+      auto head = readFrame('H');
+      KJ_REQUIRE(head.size() >= meta);
+      received.append(reinterpret_cast<const char*>(head.begin() + meta), head.size() - meta);
+    }
+    while (!empty && received.size() < 10) {
+      auto part = readFrame('B');
+      KJ_REQUIRE(part.size() > 0);
+      received.append(reinterpret_cast<const char*>(part.begin()), part.size());
+    }
+    KJ_EXPECT(received == (empty ? "" : "helloworld"));
+    KJ_EXPECT(readFrame('Z').size() == 0);
+  }
+}
+
 struct TestPlatform {
   kj::Own<v8::Platform> base = jsg::defaultPlatform(2);
   server::WorkerdPlatform platform{*base};

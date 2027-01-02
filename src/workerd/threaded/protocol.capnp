@@ -162,6 +162,9 @@ struct NativeExecutionRegistration @0xa2c9d9ce837cae8d {
   reuseRegisteredSession @5 :Bool;
   excludedOrdinaryOwner @6 :UInt64;
   excludedOrdinaryIncarnation @7 :UInt64;
+  # An optional second stream for a confirmed ordinary session. The full
+  # endpoint must match. This never selects a copy or opens an invocation.
+  residentHttp @8 :UInt64;
 }
 
 enum NativeRegistrationUnavailableCause @0xcad9e210a517fd41 {
@@ -246,6 +249,8 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
       # Both ends of this socket offer can deliver a complete message directly.
       directMessages @9 :Bool;
+      # A resident instance alone does not authorize the extra data stream.
+      residentHttpReady @10 :Bool;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -283,7 +288,9 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
            # Only the authenticated, one-shot socketUpgrade route.
            directMessages :Bool,
            # The reply accepts a fixed response and body in a single call.
-           directResponse :Bool)
+           directResponse :Bool,
+           # Allow this warm, public HTTP Open to install a local GET plan.
+           installResidentHttp :Bool)
       -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
   # An absent or expired attempt record supplies no proof of non-execution.
   cancel @1 (attempt :NativeExecutionAttempt)
