@@ -5978,6 +5978,120 @@ KJ_TEST("the thirty-third subrequest waits for its own invocation") {
   KJ_EXPECT(invocation->active == 0 && neighbor->active == 1);
 }
 
+KJ_TEST("an ordinary binding dial belongs to the channel, each event to its own caller") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  std::shared_ptr<Slot> resident;
+  state.ordinaryResident = &resident;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  const auto before = server.resources->memoryReserved.load();
+  auto start = [&] {
+    return openBinding(state, kj::str("127.0.0.1:", listener->getPort()),
+        kj::str("test-event"), {}, &server).eagerlyEvaluate(nullptr);
+  };
+  auto accept = [&] {
+    auto socket = listener->accept().wait(wait);
+    kj::byte buffer[1024];
+    KJ_REQUIRE(socket->tryRead(buffer, 1, sizeof(buffer)).wait(wait) > 0);
+    return socket;
+  };
+  // Cancel a lone waiter while CONNECT is pending. It must not leave an
+  // entry, consume a slot, or retain an fd for a request that no longer exists.
+  {
+    auto only = start();
+    auto peer = accept();
+    KJ_EXPECT(state.bindingChannels.size() == 1 && server.ordinaryDescriptorsReserved == 1);
+    only = nullptr;
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+  {
+    auto first = start();
+    auto second = start();
+    auto peer = accept();
+    KJ_REQUIRE(state.bindingChannels.size() == 1);
+    KJ_EXPECT(state.bindingChannels.begin()->second->waiters == 2);
+    first = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    auto response = "HTTP/1.1 200 Connection Established\r\n\r\n"_kj;
+    peer->write(response.asBytes()).wait(wait);
+    auto call = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(second)).wait(wait);
+    auto other = timer.timeoutAfter(2 * kj::SECONDS, start()).wait(wait);
+    KJ_EXPECT(call.get() != other.get() && server.ordinaryDescriptorsReserved == 1);
+    // Idle expiry drops only the directory reference. Both live requests
+    // still have a valid transport and its memory is still charged.
+    timer.timeoutAfter(3 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() > before);
+    call = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    other = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+  {
+    auto pending = start();
+    auto peer = accept();
+    auto rejected = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"_kj;
+    peer->write(rejected.asBytes()).wait(wait);
+    KJ_EXPECT_THROW_MESSAGE("node binding CONNECT failed", pending.wait(wait));
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+}
+
+KJ_TEST("a dispatched JS session returns the caller's own stream and releases its grant") {
+  using Pusher = rpc::JsValue::ExternalPusher;
+  using Source = Pusher::InputStream;
+  struct Input final: Source::Server {};
+  struct Caller final: Pusher::Server {
+    explicit Caller(capnp::CapabilityServerSet<Source>& sources): sources(sources) {}
+    capnp::CapabilityServerSet<Source>& sources;
+    kj::Promise<void> pushByteStream(PushByteStreamContext context) override {
+      context.getResults().setSource(sources.add(kj::heap<Input>()));
+      return kj::READY_NOW;
+    }
+  };
+  struct Method final: rpc::JsRpcTarget::Server {
+    kj::Promise<void> call(CallContext context) override {
+      auto pusher = context.getParams().getResultsStreamHandler().getExternalPusher();
+      auto source = pusher.pushByteStreamRequest().sendForPipeline().getSource();
+      context.getResults().initResult().initExternals(1)[0].initReadableStream().setStream(kj::mv(source));
+      return kj::READY_NOW;
+    }
+  };
+  struct Dispatch final: rpc::EventDispatcher::Server {
+    kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+      context.getResults().setTopLevel(kj::heap<Method>());
+      return kj::READY_NOW;
+    }
+  };
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  uint released = 0;
+  capnp::CapabilityServerSet<Source> sources;
+  Source::Client returned(nullptr);
+  {
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->start = std::make_shared<ExecutionStart>();
+    work->completion->settle = [&] { ++released; };
+    auto service = capnp::membrane(rpc::EventDispatcher::Client(kj::heap<Dispatch>()),
+        kj::refcounted<DispatchExports>(kj::mv(work)));
+    auto session = service.jsRpcSessionRequest().send();
+    auto req = session.getTopLevel().callRequest();
+    req.getResultsStreamHandler().setExternalPusher(kj::heap<Caller>(sources));
+    auto answer = req.send().wait(wait);
+    returned = answer.getResult().getExternals()[0].getReadableStream().getStream();
+    KJ_EXPECT(sources.getLocalServer(returned).wait(wait) != kj::none);
+    KJ_EXPECT(released == 0);
+  }
+  // Keeping this local source alive cannot pin a remote execution.
+  if (!state.tasks.isEmpty()) state.tasks.onEmpty().wait(wait);
+  KJ_EXPECT(released == 1);
+}
+
 KJ_TEST("child subrequest memory and descriptors admit recursive calls and return credit") {
   ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
   ThreadState state;

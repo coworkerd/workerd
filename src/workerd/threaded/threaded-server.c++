@@ -3085,6 +3085,8 @@ struct ExecutionPeer {
   kj::ForkedPromise<bool> published;
 };
 
+struct BindingChannel;
+
 struct ThreadState {
   kj::AsyncIoContext io = kj::setupAsyncIo();
   Entropy entropy;
@@ -3108,6 +3110,9 @@ struct ThreadState {
   std::atomic<bool>* ordinaryLoaded = nullptr;
   kj::Maybe<kj::ForkedPromise<void>> ownerDrain;
   bool ownerDraining = false;
+  // Local to this resident copy's event loop. The key comes from the trusted,
+  // fixed binding address table, never from an application's request.
+  std::map<std::string, std::shared_ptr<BindingChannel>, std::less<>> bindingChannels;
   kj::Maybe<kj::Function<void(uint64_t)>> publishOrdinaryWorker;
 #ifdef COWORKERD_ORDINARY_TEST_BUILD
   kj::Maybe<CompilerAllocation::TestPoint> refuseCompilerArenaForTest;
@@ -9059,6 +9064,9 @@ class NodeBindingDispatcher final: public rpc::EventDispatcher::Server {
 };
 
 struct BindingConnection {
+  // Keep the charge until the final user drops the transport, even after
+  // retirement from the directory. The stream owns the descriptor credit.
+  kj::Own<void> retainedMemory;
   kj::Own<kj::NetworkAddress> address;
   kj::Own<kj::HttpClient> connector;
   kj::Own<kj::AsyncIoStream> stream;
@@ -9096,10 +9104,27 @@ private:
   kj::Own<kj::NetworkAddress> address;
 };
 
-kj::Promise<kj::Own<WorkerInterface>> openBinding(
-    ThreadState &state, kj::String addressText, kj::String envelope, PropsMessage props = {},
-    ThreadedServer* subrequestServer = nullptr) {
-  KJ_REQUIRE(addressText.size() != 0, "missing node binding socket");
+// Only the underlying connection and its stateless entry point are shared.
+// EventDispatcher, props, parent identity, subrequest slots and cancellation
+// belong to each call. In particular a lost reply never causes a new send.
+struct BindingChannel {
+  explicit BindingChannel(kj::Promise<std::shared_ptr<BindingConnection>> connecting)
+      : opening(connecting.fork()) {}
+  kj::ForkedPromise<std::shared_ptr<BindingConnection>> opening;
+  std::shared_ptr<BindingConnection> live;
+  size_t waiters = 0;
+  kj::TimePoint lastUse = kj::origin<kj::TimePoint>();
+  capnp::Capability::Client bootstrap{nullptr};
+
+  kj::Promise<void> expire(kj::Timer& timer) {
+    while (timer.now() < lastUse + kj::SECONDS) {
+      co_await timer.atTime(lastUse + kj::SECONDS);
+    }
+  }
+};
+
+kj::Promise<std::shared_ptr<BindingConnection>> connectBinding(ThreadState& state,
+    kj::String addressText, ThreadedServer* subrequestServer, kj::Own<void> memory = {}) {
   auto address = co_await state.io.provider->getNetwork().parseAddress(addressText);
   if (subrequestServer)
     address = kj::heap<SubrequestAddress>(*subrequestServer, kj::mv(address));
@@ -9107,10 +9132,64 @@ kj::Promise<kj::Own<WorkerInterface>> openBinding(
   auto tunnel = connector->connect("coworkerd-server", kj::HttpHeaders(*state.headers), {});
   auto status = co_await tunnel.status;
   KJ_REQUIRE(status.statusCode == 200, "node binding CONNECT failed");
-  auto connection =
-      kj::heap<BindingConnection>(kj::mv(address), kj::mv(connector), kj::mv(tunnel.connection));
+  auto connection = std::make_shared<BindingConnection>(
+      kj::mv(address), kj::mv(connector), kj::mv(tunnel.connection));
+  connection->retainedMemory = kj::mv(memory);
+  co_return connection;
+}
+
+kj::Promise<kj::Own<WorkerInterface>> openBinding(
+    ThreadState &state, kj::String addressText, kj::String envelope, PropsMessage props = {},
+    ThreadedServer* subrequestServer = nullptr) {
+  KJ_REQUIRE(addressText.size() != 0, "missing node binding socket");
+  auto& timer = state.io.provider->getTimer();
+  std::shared_ptr<BindingConnection> connection;
+  rpc::WorkerdBootstrap::Client bootstrap(nullptr);
+  // Durable homes may host multiple tenants. Their control and actor-owned
+  // transports stay separate from the ordinary copy's binding directory.
+  if (subrequestServer && state.ordinaryResident && !state.ownerDraining && !state.stopping) {
+    auto& channels = state.bindingChannels;
+    const std::string_view key(addressText.begin(), addressText.size());
+    auto at = channels.find(key);
+    if (at == channels.end()) {
+      // A bounded reserve for an idle RPC connection, independent of the
+      // outstanding subrequests. Without it only use a per-call connection.
+      auto memory = subrequestServer->reserveSubrequestMemory(64u << 10);
+      if (memory.get() != nullptr) {
+        auto pending = connectBinding(state, kj::str(addressText), subrequestServer, kj::mv(memory));
+        at = channels.emplace(std::string(key), std::make_shared<BindingChannel>(kj::mv(pending))).first;
+      }
+    }
+    if (at != channels.end()) {
+      auto channel = at->second;
+      if (!channel->live) {
+        // Join a concurrent dial. Cancellation of the last waiter drops an
+        // unfinished dial. No cancellation can remove a published channel.
+        ++channel->waiters;
+        KJ_DEFER(if (--channel->waiters == 0 && !channel->live) channels.erase(at));
+        auto opened = co_await channel->opening.addBranch();
+        if (!channel->live) {
+          auto root = opened->rpc.bootstrap();
+          channel->lastUse = timer.now();
+          auto done = opened->rpc.onDisconnect().exclusiveJoin(channel->expire(timer));
+          state.tasks.add(kj::mv(done).then([&channels, at] { channels.erase(at); },
+              [&channels, at](kj::Exception&&) { channels.erase(at); }));
+          channel->bootstrap = kj::mv(root);
+          channel->live = std::move(opened);
+          channel->opening = nullptr;
+        }
+      }
+      connection = channel->live;
+      bootstrap = channel->bootstrap.castAs<rpc::WorkerdBootstrap>();
+      channel->lastUse = timer.now();
+    }
+  }
+  if (!connection) {
+    connection = co_await connectBinding(state, kj::mv(addressText), subrequestServer);
+    bootstrap = connection->rpc.bootstrap().castAs<rpc::WorkerdBootstrap>();
+  }
   rpc::EventDispatcher::Client dispatcher = kj::heap<NodeBindingDispatcher>(
-      connection->rpc.bootstrap().castAs<rpc::WorkerdBootstrap>(), kj::mv(envelope), kj::mv(props));
+      kj::mv(bootstrap), kj::mv(envelope), kj::mv(props));
   kj::Own<WorkerInterface> result = kj::heap<RpcWorkerInterface>(
       state.http, state.bytes, getUnsupportedFrankenvalueHandler(), kj::mv(dispatcher));
   co_return result.attach(kj::mv(connection));
@@ -12376,11 +12455,36 @@ public:
 };
 
 class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted {
+  class JsSession final: public capnp::MembranePolicy, public kj::Refcounted {
+   public:
+    explicit JsSession(kj::Own<capnp::MembranePolicy> owner): owner(kj::mv(owner)) {}
+    kj::Maybe<capnp::Capability::Client> inboundCall(
+        uint64_t, uint16_t, capnp::Capability::Client) override {
+      return kj::none;
+    }
+    kj::Maybe<capnp::Capability::Client> outboundCall(
+        uint64_t, uint16_t, capnp::Capability::Client) override {
+      return kj::none;
+    }
+    kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
+
+   private:
+    kj::Own<capnp::MembranePolicy> owner;
+  };
+
 public:
   explicit DispatchExports(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
     this->work->start->exports = this;
   }
-  kj::Maybe<capnp::Capability::Client> inboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
+  kj::Maybe<capnp::Capability::Client> inboundCall(
+      uint64_t interfaceId, uint16_t methodId, capnp::Capability::Client target) override {
+    // jsRpcSession @9 exports a target that can return capabilities created
+    // by the caller's ExternalPusher. Both directions must cross the *same*
+    // reversible boundary. The one-way lifetime of HTTP imports would leave
+    // the caller with a proxy for its own input stream on the return trip.
+    if (interfaceId == capnp::typeId<rpc::EventDispatcher>() && methodId == 9) {
+      return capnp::membrane(kj::mv(target), kj::refcounted<JsSession>(addRef()));
+    }
     return kj::none;
   }
   kj::Maybe<capnp::Capability::Client> outboundCall(uint64_t, uint16_t, capnp::Capability::Client) override {
