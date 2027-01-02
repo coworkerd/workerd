@@ -186,12 +186,50 @@ fn cpp_method_returns_the_rust_resource_it_was_given() {
     assert!(eval::<bool>("holder.hold(h); holder.getHeld() === h"));
 }
 
+/// As C++ JSG does for a C++ resource, a C++ method takes an object inheriting from the Rust
+/// resource's wrapper as the resource, and holds the wrapper itself.
+#[test]
+fn cpp_method_takes_an_object_inheriting_from_the_rust_resource() {
+    for argument in [
+        "Object.create(h)",
+        "Object.create(Object.create(h))",
+        // The search passes the wrapper of a C++ resource.
+        "Object.setPrototypeOf(greeter, h)",
+    ] {
+        assert!(
+            eval::<bool>(&format!("holder.hold({argument}); holder.getHeld() === h")),
+            "{argument}"
+        );
+    }
+    assert_eq!(
+        eval::<String>(
+            "[holder.which(Object.create(h)), holder.which(Object.create(greeter))].join()"
+        ),
+        "Host,TestCppGreeter"
+    );
+}
+
 #[test]
 fn cpp_method_rejects_another_type_for_the_rust_resource() {
-    for argument in ["greeter", "({})", "1"] {
+    for argument in [
+        "greeter",
+        "({})",
+        "1",
+        "Object.create(null)",
+        "new Proxy(h, {})",
+        "Object.create(greeter)",
+    ] {
         let (name, message) = eval_error(&format!("holder.hold({argument})"));
         assert_eq!(name, "TypeError", "{argument}: {message}");
     }
+}
+
+/// As for a Rust argument (`resource_prototype_chain.rs`), C++'s search for the Rust resource
+/// runs no `getPrototypeOf` trap.
+#[test]
+fn cpp_method_search_runs_no_get_prototype_of_trap() {
+    let code = super::resource_prototype_chain::proxy_trap_probe("holder.hold", "h");
+    assert_eq!(eval::<String>(&code), "TypeError,TypeError,0");
 }
 
 #[test]
@@ -210,6 +248,36 @@ fn cpp_union_tells_the_rust_resource_from_a_cpp_one() {
     );
     let (name, _) = eval_error("holder.which(holder)");
     assert_eq!(name, "TypeError");
+}
+
+/// A union tries a C++ resource before a struct, even one declared before it, as C++ JSG tries a
+/// `jsg::Ref<T>` before a `JSG_STRUCT`, which would take the resource as any object.
+#[test]
+fn rust_union_takes_a_cpp_resource_before_a_struct() {
+    assert_eq!(
+        eval::<String>("[h.greetOrDescribe(greeter), h.greetOrDescribe({ name: 'x' })].join()"),
+        "Hello, union,options:x"
+    );
+}
+
+/// A `jsg_cpp::Ref` has the union kind of C++ JSG's `jsg::Ref<T>`: a resource, tried before a
+/// struct, and an interface-like type named by its C++ class. The `jsg` crate's table of kinds
+/// can't name it, since `jsg` does not depend on `jsg_cpp`.
+#[test]
+fn cpp_ref_has_the_union_kind_of_a_cpp_ref() {
+    type Greeter = jsg_cpp::Ref<ffi::TestCppGreeter>;
+    assert_eq!(
+        <Greeter as jsg::FromJS<'static>>::UNION_MEMBER,
+        jsg::UnionMember::Resource
+    );
+    assert_eq!(
+        <Greeter as jsg::UnionVariant>::UNION_TYPES,
+        jsg::UnionTypes::INTERFACE_LIKE
+    );
+    assert_eq!(
+        <Greeter as jsg::UnionVariant>::UNION_NAMES,
+        ["workerd::cpp_interop_test::TestCppGreeter"]
+    );
 }
 
 #[test]

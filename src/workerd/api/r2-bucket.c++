@@ -4,6 +4,7 @@
 
 #include "r2-bucket.h"
 
+#include "r2-json.h"
 #include "r2-multipart.h"
 #include "r2-rpc.h"
 #include "util.h"
@@ -13,7 +14,6 @@
 #include <workerd/api/streams/identity-transform-stream.h>
 #include <workerd/api/streams/readable.h>
 #include <workerd/io/features.h>
-#include <workerd/io/io-channels.h>
 
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
@@ -25,48 +25,9 @@
 #include <regex>
 
 namespace workerd::api::public_beta {
-kj::Own<kj::HttpClient> r2GetClient(
-    IoContext& context, uint subrequestChannel, R2UserTracing user) {
-  TraceContext traceContext = context.makeUserTraceSpan(user.op);
-  traceContext.setTag("rpc.service"_kjc, "r2"_kjc);
-  traceContext.setTag(user.method.key, user.method.value);
-  KJ_IF_SOME(b, user.bucket) {
-    traceContext.setTag("cloudflare.r2.bucket"_kjc, b);
-  }
-  KJ_IF_SOME(tag, user.extraTag) {
-    traceContext.setTag(tag.key, tag.value);
-  }
-
-  // TODO(o11y): Attach trace context to awaitIo call to match operation lifetime better?
-  // Until then it lives as long as the client, so no awaitIo() may adopt it.
-  traceContext.detachAsync();
-  return context.getHttpClient(subrequestChannel, true, kj::none, traceContext)
-      .attach(kj::mv(traceContext));
-}
 
 kj::Own<kj::HttpClient> R2Bucket::getHttpClient(IoContext& context, TraceContext& traceContext) {
-  KJ_SWITCH_ONEOF(clientChannel) {
-    KJ_CASE_ONEOF(channel, uint) {
-      return context.getHttpClient(channel, true, kj::none, traceContext);
-    }
-    KJ_CASE_ONEOF(channel, IoOwn<IoChannelFactory::SubrequestChannel>) {
-      auto worker = context.getSubrequest(
-          [&](TraceContext& tracing, IoChannelFactory&) {
-        return channel->startRequest({
-          .cfBlobJson = kj::none,
-          .parentSpan = tracing.getInternalSpanParent(),
-          .userSpanParent = tracing.getUserSpanParent(),
-        });
-      },
-          {
-            .inHouse = true,
-            .wrapMetrics = false,
-            .existingTraceContext = traceContext,
-          });
-      return asHttpClient(kj::mv(worker));
-    }
-  }
-  KJ_UNREACHABLE;
+  return clientChannel.getHttpClient(context, traceContext);
 }
 
 TraceContext R2Bucket::makeR2TraceContext(kj::LiteralStringConst spanName,
@@ -132,9 +93,21 @@ enum class OptionalMetadata : uint16_t {
 template <typename T>
 concept HeadResultT = std::is_base_of_v<R2Bucket::HeadResult, T>;
 
+// The Cap'n Proto reader already exposes the bytes as a KJ view.
+static kj::Array<kj::byte> copyChecksum(capnp::Data::Reader checksum) {
+  return kj::heapArray(checksum);
+}
+
+// The Rust slice borrows from the parsed response, which is freed after the callback.
+static kj::Array<kj::byte> copyChecksum(::rust::Slice<const uint8_t> checksum) {
+  return checksum.as<kj_rs::KjCopy>();
+}
+
+// Both decoders expose the same metadata getters. Copy the selected metadata into JS-owned
+// objects while the response reader's backing storage is alive.
 template <HeadResultT T, typename... Args>
 static jsg::Ref<T> parseObjectMetadata(jsg::Lock& js,
-    R2HeadResponse::Reader responseReader,
+    const auto& responseReader,
     kj::ArrayPtr<const OptionalMetadata> expectedOptionalFields,
     Args&&... args) {
   // optionalFieldsExpected is initialized by default to HTTP + CUSTOM if the user doesn't specify
@@ -146,7 +119,7 @@ static jsg::Ref<T> parseObjectMetadata(jsg::Lock& js,
   if (responseReader.hasHttpFields()) {
     R2Bucket::HttpMetadata m;
 
-    auto httpFields = responseReader.getHttpFields();
+    const auto& httpFields = responseReader.getHttpFields();
     if (httpFields.hasContentType()) {
       m.contentType = kj::str(httpFields.getContentType());
     }
@@ -191,10 +164,10 @@ static jsg::Ref<T> parseObjectMetadata(jsg::Lock& js,
   jsg::Optional<R2Bucket::Range> range;
 
   if (responseReader.hasRange()) {
-    auto rangeBuilder = responseReader.getRange();
+    const auto& rangeReader = responseReader.getRange();
     range = R2Bucket::Range{
-      .offset = static_cast<double>(rangeBuilder.getOffset()),
-      .length = static_cast<double>(rangeBuilder.getLength()),
+      .offset = static_cast<double>(rangeReader.getOffset()),
+      .length = static_cast<double>(rangeReader.getLength()),
     };
   }
 
@@ -202,33 +175,32 @@ static jsg::Ref<T> parseObjectMetadata(jsg::Lock& js,
       js.alloc<R2Bucket::Checksums>(kj::none, kj::none, kj::none, kj::none, kj::none);
 
   if (responseReader.hasChecksums()) {
-    R2Checksums::Reader checksumsBuilder = responseReader.getChecksums();
-    if (checksumsBuilder.hasMd5()) {
+    const auto& checksumsReader = responseReader.getChecksums();
+    if (checksumsReader.hasMd5()) {
       // Note that we don't check the length of checksums in here. We know
       // that some artifact were stored with truncated checksums (e.g. 8 bytes
       // instead of 16 for some). We're not validating the checksum lengths
       // here and instead we're just passing them through.
-      checksums->md5 = kj::heapArray(checksumsBuilder.getMd5());
+      checksums->md5 = copyChecksum(checksumsReader.getMd5());
     }
-    if (checksumsBuilder.hasSha1()) {
-      checksums->sha1 = kj::heapArray(checksumsBuilder.getSha1());
+    if (checksumsReader.hasSha1()) {
+      checksums->sha1 = copyChecksum(checksumsReader.getSha1());
     }
-    if (checksumsBuilder.hasSha256()) {
-      checksums->sha256 = kj::heapArray(checksumsBuilder.getSha256());
+    if (checksumsReader.hasSha256()) {
+      checksums->sha256 = copyChecksum(checksumsReader.getSha256());
     }
-    if (checksumsBuilder.hasSha384()) {
-      checksums->sha384 = kj::heapArray(checksumsBuilder.getSha384());
+    if (checksumsReader.hasSha384()) {
+      checksums->sha384 = copyChecksum(checksumsReader.getSha384());
     }
-    if (checksumsBuilder.hasSha512()) {
-      checksums->sha512 = kj::heapArray(checksumsBuilder.getSha512());
+    if (checksumsReader.hasSha512()) {
+      checksums->sha512 = copyChecksum(checksumsReader.getSha512());
     }
   }
 
   jsg::Optional<kj::String> ssecKeyMd5;
 
   if (responseReader.hasSsec()) {
-    auto ssecBuilder = responseReader.getSsec();
-    ssecKeyMd5 = kj::str(ssecBuilder.getKeyMd5());
+    ssecKeyMd5 = kj::str(responseReader.getSsec().getKeyMd5());
   }
 
   return js.alloc<T>(kj::str(responseReader.getName()), kj::str(responseReader.getVersion()),
@@ -237,6 +209,7 @@ static jsg::Ref<T> parseObjectMetadata(jsg::Lock& js,
       kj::str(responseReader.getStorageClass()), kj::mv(ssecKeyMd5), kj::fwd<Args>(args)...);
 }
 
+// A precondition failure can still carry object metadata for the caller.
 template <HeadResultT T, typename... Args>
 static kj::Maybe<jsg::Ref<T>> parseObjectMetadata(jsg::Lock& js,
     kj::StringPtr action,
@@ -255,14 +228,10 @@ static kj::Maybe<jsg::Ref<T>> parseObjectMetadata(jsg::Lock& js,
   kj::ArrayPtr<OptionalMetadata> expectedFields = {
     expectedFieldsOwned.data(), expectedFieldsOwned.size()};
 
-  capnp::MallocMessageBuilder responseMessage;
-  capnp::JsonCodec json;
-  // Annoyingly our R2GetResponse alias isn't emitted.
-  json.handleByAnnotation<R2HeadResponse>();
-  auto responseBuilder = responseMessage.initRoot<R2HeadResponse>();
-  json.decode(KJ_ASSERT_NONNULL(r2Result.metadataPayload), responseBuilder);
-
-  return parseObjectMetadata<T>(js, responseBuilder, expectedFields, kj::fwd<Args>(args)...);
+  return withR2JsonResponse<R2HeadResponse>(KJ_ASSERT_NONNULL(r2Result.metadataPayload),
+      serde::parseR2HeadResponse, [&](const auto& response) {
+    return parseObjectMetadata<T>(js, response, expectedFields, kj::fwd<Args>(args)...);
+  });
 }
 
 namespace {
@@ -575,25 +544,13 @@ jsg::Promise<kj::Maybe<jsg::Ref<R2Bucket::HeadResult>>> R2Bucket::head(jsg::Lock
 
 // Retrieves the RPC method with name methodName.
 jsg::Ref<JsRpcProperty> R2Bucket::getRpcMethod(jsg::Lock& js, kj::StringPtr methodName) {
-  auto fetcher = [&]() -> jsg::Ref<Fetcher> {
-    KJ_SWITCH_ONEOF(clientChannel) {
-      KJ_CASE_ONEOF(channel, uint) {
-        return js.alloc<Fetcher>(
-            channel, Fetcher::RequiresHostAndProtocol::NO, true /* isInHouse */);
-      }
-      KJ_CASE_ONEOF(channel, IoOwn<IoChannelFactory::SubrequestChannel>) {
-        return js.alloc<Fetcher>(IoContext::current().addObject(kj::addRef(*channel)),
-            Fetcher::RequiresHostAndProtocol::NO, true /* isInHouse */);
-      }
-    }
-    KJ_UNREACHABLE;
-  }();
+  auto fetcher = clientChannel.newServiceStub(js);
 
   // getRpcMethodInternal skips the `rpc` compatibility gate, which matters because R2 bindings must
   // keep working on compat dates older than that flag. The lookup is lazy and never fails for a
   // real method name -- whether the entrypoint actually implements it is only discovered when the
   // call reaches the far side.
-  return KJ_ASSERT_NONNULL(fetcher->getRpcMethodInternal(js, kj::str(methodName)));
+  return KJ_ASSERT_NONNULL(fetcher.getRpcMethodInternal(js, kj::str(methodName)));
 }
 
 // Validates HeadResult shape from JSRPC call.
@@ -804,14 +761,8 @@ jsg::Ref<R2Bucket> R2Bucket::deserialize(
   auto& cap = KJ_REQUIRE_NONNULL(frankenvalueHandler.get(deserializer.readRawUint32()),
       "serialized R2Bucket had invalid cap table index");
 
-  KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::SubrequestChannel>(cap)) {
-    // Decoding dynamic ctx.props: the cap is a live subrequest channel.
-    return js.alloc<R2Bucket>(FeatureFlags(workerd::FeatureFlags::get(js)),
-        IoContext::current().addObject(channel.addRef()));
-  } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelCapTableEntry>(cap)) {
-    // Decoding dynamic isolate env: the cap is a numbered I/O channel.
-    return js.alloc<R2Bucket>(workerd::FeatureFlags::get(js),
-        channel.getChannelNumber(IoChannelCapTableEntry::Type::SUBREQUEST));
+  KJ_IF_SOME(channel, BindingChannel::tryFromCap(cap)) {
+    return js.alloc<R2Bucket>(FeatureFlags(workerd::FeatureFlags::get(js)), kj::mv(channel));
   } else {
     KJ_FAIL_REQUIRE("R2Bucket capability in Frankenvalue is not a SubrequestChannel?");
   }
@@ -1134,8 +1085,8 @@ jsg::Promise<kj::Maybe<jsg::Ref<R2Bucket::HeadResult>>> R2Bucket::put(jsg::Lock&
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise = doR2HTTPPutRequest(
-        js, kj::mv(client), kj::mv(value), kj::none, kj::mv(requestJson), path, jwt);
+    auto promise =
+        doR2HTTPPutRequest(js, kj::mv(client), kj::mv(value), kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [sentHttpMetadata = kj::mv(sentHttpMetadata),
@@ -1246,8 +1197,7 @@ jsg::Promise<jsg::Ref<R2MultipartUpload>> R2Bucket::createMultipartUpload(jsg::L
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise =
-        doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::none, kj::mv(requestJson), path, jwt);
+    auto promise = doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [&errorType, key = kj::mv(key), weakThis = JSG_THIS_WEAK(js),
@@ -1255,17 +1205,15 @@ jsg::Promise<jsg::Ref<R2MultipartUpload>> R2Bucket::createMultipartUpload(jsg::L
       addR2ResponseSpanTags(traceContext, r2Result);
       r2Result.throwIfError("createMultipartUpload", errorType);
 
-      capnp::MallocMessageBuilder responseMessage;
-      capnp::JsonCodec json;
-      json.handleByAnnotation<R2CreateMultipartUploadResponse>();
-      auto responseBuilder = responseMessage.initRoot<R2CreateMultipartUploadResponse>();
-
-      json.decode(KJ_ASSERT_NONNULL(r2Result.metadataPayload), responseBuilder);
-      kj::StringPtr uploadId = responseBuilder.getUploadId();
-      traceContext.setTag("cloudflare.r2.response.upload_id"_kjc, uploadId);
-      return js.alloc<R2MultipartUpload>(kj::mv(key), kj::str(uploadId),
-          KJ_REQUIRE_NONNULL(
-              weakThis.tryAddRef(js), "R2Bucket destroyed before createMultipartUpload returned"));
+      return withR2JsonResponse<R2CreateMultipartUploadResponse>(
+          KJ_ASSERT_NONNULL(r2Result.metadataPayload), serde::parseR2CreateMultipartUploadResponse,
+          [&](const auto& response) {
+        auto uploadId = kj::str(response.getUploadId());
+        traceContext.setTag("cloudflare.r2.response.upload_id"_kjc, uploadId.asPtr());
+        return js.alloc<R2MultipartUpload>(kj::mv(key), kj::mv(uploadId),
+            KJ_REQUIRE_NONNULL(weakThis.tryAddRef(js),
+                "R2Bucket destroyed before createMultipartUpload returned"));
+      });
     });
   });
 }
@@ -1311,8 +1259,7 @@ jsg::Promise<void> R2Bucket::delete_(jsg::Lock& js,
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise =
-        doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::none, kj::mv(requestJson), path, jwt);
+    auto promise = doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [&errorType, traceContext = kj::mv(traceContext)](
@@ -1482,28 +1429,24 @@ jsg::Promise<R2Bucket::ListResult> R2Bucket::list(jsg::Lock& js,
       addR2ResponseSpanTags(traceContext, r2Result);
       r2Result.throwIfError("list", errorType);
 
-      R2Bucket::ListResult result;
-      capnp::MallocMessageBuilder responseMessage;
-      capnp::JsonCodec json;
-      json.handleByAnnotation<R2ListResponse>();
-      auto responseBuilder = responseMessage.initRoot<R2ListResponse>();
+      return withR2JsonResponse<R2ListResponse>(KJ_ASSERT_NONNULL(r2Result.metadataPayload),
+          serde::parseR2ListResponse, [&](const auto& response) {
+        R2Bucket::ListResult result;
+        result.objects = KJ_MAP(o, response.getObjects()) {
+          return parseObjectMetadata<HeadResult>(js, o, expectedOptionalFields);
+        };
+        result.truncated = response.getTruncated();
+        if (response.hasCursor()) {
+          result.cursor = kj::str(response.getCursor());
+        }
+        if (response.hasDelimitedPrefixes()) {
+          result.delimitedPrefixes =
+            KJ_MAP(e, response.getDelimitedPrefixes()) { return kj::str(e); };
+        }
 
-      json.decode(KJ_ASSERT_NONNULL(r2Result.metadataPayload), responseBuilder);
-
-      result.objects = KJ_MAP(o, responseBuilder.getObjects()) {
-        return parseObjectMetadata<HeadResult>(js, o, expectedOptionalFields);
-      };
-      result.truncated = responseBuilder.getTruncated();
-      if (responseBuilder.hasCursor()) {
-        result.cursor = kj::str(responseBuilder.getCursor());
-      }
-      if (responseBuilder.hasDelimitedPrefixes()) {
-        result.delimitedPrefixes =
-          KJ_MAP(e, responseBuilder.getDelimitedPrefixes()) { return kj::str(e); };
-      }
-
-      addListResultSpanTags(traceContext, result);
-      return kj::mv(result);
+        addListResultSpanTags(traceContext, result);
+        return result;
+      });
     });
   });
 }
@@ -1933,8 +1876,8 @@ kj::ArrayPtr<kj::StringPtr> fillR2Path(
 }
 
 kj::Maybe<kj::Own<jsg::Wrappable>> R2Bucket::snapshotClone() const {
-  KJ_IF_SOME(channel, clientChannel.tryGet<uint>()) {
-    return ownAsWrappable(kj::refcounted<R2Bucket>(snapshot_clone_tag_t{}, *this, channel));
+  KJ_IF_SOME(number, clientChannel.tryGetNumber()) {
+    return ownAsWrappable(kj::refcounted<R2Bucket>(snapshot_clone_tag_t{}, *this, number));
   }
   return kj::none;
 }

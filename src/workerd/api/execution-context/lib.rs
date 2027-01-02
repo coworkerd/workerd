@@ -14,7 +14,7 @@ mod ffi;
 
 use channel_interop::Fetcher;
 use ffi::bridge;
-use io_context::IoContext;
+use io_context::IoContextRef;
 use jsg::MemberRegistry;
 use jsg::PropertyPlacement;
 use jsg::Resource;
@@ -68,13 +68,13 @@ impl ExecutionContext {
         lock: &mut jsg::Lock<'s>,
         promise: v8::VoidPromise<'s>,
     ) -> jsg::Result<()> {
-        IoContext::current(lock)?.add_wait_until(lock, promise)
+        IoContextRef::current(lock)?.add_wait_until(lock, promise)
     }
 
     /// Has the request fail open.
     #[jsg_method]
     pub fn pass_through_on_exception(&self, lock: &mut jsg::Lock<'_>) -> jsg::Result<()> {
-        IoContext::current(lock)?.set_fail_open()
+        IoContextRef::current(lock)?.set_fail_open()
     }
 
     #[jsg_property(lazy_instance)]
@@ -98,8 +98,8 @@ impl ExecutionContext {
         ffi::restore_current_entrypoint(lock, params)
     }
 
-    /// The embedder's `CacheContext` for the current request, if it provides one, of either
-    /// implementation (`api::currentCacheContext()`).
+    /// The embedder's `CacheContext` for the current request, if it provides one
+    /// (`api::currentCacheContext()`).
     #[jsg_property(lazy_instance)]
     pub fn get_cache<'s>(&self, lock: &mut jsg::Lock<'s>) -> jsg::Result<v8::Local<'s, v8::Value>> {
         ffi::current_cache_context(lock)
@@ -152,7 +152,7 @@ impl ExecutionContext {
         lock: &mut jsg::Lock<'s>,
         reason: Option<v8::Local<'s, v8::Value>>,
     ) -> jsg::Result<()> {
-        Err(IoContext::current(lock)?.abort(lock, reason))
+        Err(IoContextRef::current(lock)?.abort(lock, reason))
     }
 }
 

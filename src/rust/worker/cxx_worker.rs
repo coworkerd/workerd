@@ -29,6 +29,7 @@ use kj_rs::KjDate;
 use kj_rs::KjOwn;
 use outcome_capnp::EventOutcome;
 
+use crate::AlarmOutcome;
 use crate::AlarmResult;
 use crate::CustomEvent;
 use crate::CustomEventResult;
@@ -63,7 +64,7 @@ impl Service for CxxWorkerInterface {
         unsafe {
             bridge::worker_request(
                 self.inner.as_mut(),
-                method,
+                method.into(),
                 url,
                 headers.as_ffi(),
                 request_body,
@@ -173,6 +174,17 @@ impl From<bridge::AlarmResult> for AlarmResult {
             retry_counts_against_limit: value.retry_counts_against_limit,
             outcome: value.outcome.into(),
             error_description: value.error_description.into(),
+            deduplicated: value.deduplicated,
+        }
+    }
+}
+
+impl From<bridge::AlarmOutcome> for AlarmOutcome {
+    fn from(value: bridge::AlarmOutcome) -> Self {
+        Self {
+            retry: value.retry,
+            retry_counts_against_limit: value.retry_counts_against_limit,
+            outcome: value.outcome.into(),
         }
     }
 }

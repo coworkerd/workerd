@@ -8,13 +8,13 @@
 #include <workerd/io/io-context.h>
 #include <workerd/io/on-hibernate-event.h>
 #include <workerd/io/trace-stream.h>
+#include <workerd/io/tracer-test-util.h>
 #include <workerd/io/tracer.h>
 #include <workerd/io/worker.h>
 #include <workerd/tests/test-fixture.h>
 
 #include <capnp/compat/byte-stream.h>
 #include <capnp/compat/http-over-capnp.h>
-#include <capnp/message.h>
 #include <kj/async.h>
 #include <kj/test.h>
 
@@ -97,12 +97,12 @@ KJ_TEST("request trace scopes capture both roots and restore enclosing tracing a
           kj::Array<kj::String>(), kj::none, ExecutionModel::STATELESS);
       auto workerTracer =
           kj::rc<WorkerTracer>(kj::none, kj::mv(trace), PipelineLogLevel::NONE, kj::none, kj::none);
-      workerTracer->setMakeUserRequestSpanFunc(
-          [](tracing::TraceId, kj::Maybe<tracing::TraceFlags>) { return traceScopeParent(22); });
+      workerTracer->setUserSpanSubmitter(kj::refcounted<NullSpanSubmitter>(tracing::SpanId(0x77)));
       tracer = kj::Rc<BaseTracer>(kj::mv(workerTracer));
     }
     auto request = fixture.newUndeliveredIncomingRequest(*context, kj::mv(tracer));
     request->delivered();
+    auto expectedUserSpanId = request->getInvocationSpanContext().getSpanId().getId();
     fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
       auto key = kj::arc<jsg::AsyncContextFrame::StorageKey>();
       jsg::AsyncContextFrame::StorageScope storageScope(
@@ -116,7 +116,7 @@ KJ_TEST("request trace scopes capture both roots and restore enclosing tracing a
         auto userParent = context->getCurrentUserTraceSpan();
         KJ_EXPECT(userParent.isObserved() == observeUser);
         if (observeUser) {
-          KJ_EXPECT(traceScopeSpanId(kj::mv(userParent)) == 22);
+          KJ_EXPECT(traceScopeSpanId(kj::mv(userParent)) == expectedUserSpanId);
         }
         auto& current = KJ_ASSERT_NONNULL(jsg::AsyncContextFrame::current(env.js));
         auto value = KJ_ASSERT_NONNULL(current.get(*key)).getHandle(env.js);
@@ -473,6 +473,42 @@ KJ_TEST("final request completes cleanup after cancellation throws") {
   KJ_EXPECT(taskWasCanceledWhileRequestWasCurrent);
 }
 
+KJ_TEST("external references are detached when IoContext cancellation throws") {
+  TestFixture fixture;
+  auto context = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  auto event = context->registerPendingEvent();
+  auto weakRef = context->getWeakRef();
+  auto reverseOwned = context->addObjectReverse(kj::heap<uint>(42));
+  kj::Promise<void> inFlight = nullptr;
+  {
+    auto callback = context
+                        ->run([](Worker::Lock&, IoContext& ctx) {
+      return ctx.makeReentryCallbackWeak([](Worker::Lock&, IoContext&) {
+        return kj::Promise<void>(kj::NEVER_DONE).attach(kj::heap<ThrowOnDestruction>());
+      });
+    }).wait(fixture.getWaitScope());
+    inFlight = callback();
+    KJ_ASSERT(!inFlight.poll(fixture.getWaitScope()));
+  }
+
+  kj::Maybe<bool> reverseValidDuringTaskTeardown;
+  context->addTask(kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&]() {
+    reverseValidDuringTaskTeardown = reverseOwned.tryGet() != kj::none;
+  })));
+
+  // The separate context owner keeps request teardown from canceling the callback or task.
+  // Cancellation and task teardown happen in ~IoContext(), with external references still held.
+  fixture.drainAndDestroy(kj::mv(request));
+  KJ_EXPECT(reverseValidDuringTaskTeardown == kj::none);
+  KJ_EXPECT_THROW_MESSAGE("test cancellation failure", [&]() { context = nullptr; }());
+  KJ_EXPECT(KJ_ASSERT_NONNULL(reverseValidDuringTaskTeardown) == false);
+  KJ_EXPECT(weakRef->tryGet() == kj::none);
+  KJ_EXPECT(reverseOwned.tryGet() == kj::none);
+  reverseOwned = nullptr;
+  event = nullptr;
+}
+
 KJ_TEST("request on an aborted shared context completes cleanup after cancellation throws") {
   TestFixture fixture;
   auto& waitScope = fixture.getWaitScope();
@@ -563,18 +599,15 @@ uint channelFactoryNumber(IoContext& context) {
   return kj::downcast<NumberedChannelFactory>(context.getIoChannelFactory()).number;
 }
 
-// Delivers two requests to one actor, the older numbered 0 and the newer 1, and has the newer
-// return while the actor has background work, so that it stays current. Calls `body` with the
-// actor's context and a function that has the older request return too.
-void withReturnedNewerRequest(TestFixture::SetupParams params,
-    kj::FunctionParam<void(IoContext&, kj::FunctionParam<void()> returnOlder)> body) {
+KJ_TEST("an actor's calls use the channels of its newest running request") {
   uint created = 0;
-  params.actorId = Worker::Actor::Id(kj::str("io-channels-test"));
-  params.ioChannelFactory = kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>(
-      [&created](TimerChannel& timer) -> kj::Rc<IoChannelFactory> {
+  TestFixture fixture({
+    .actorId = Worker::Actor::Id(kj::str("io-channels-test")),
+    .ioChannelFactory = kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>(
+        [&created](TimerChannel& timer) -> kj::Rc<IoChannelFactory> {
     return kj::rc<NumberedChannelFactory>(timer, created++);
+  }),
   });
-  TestFixture fixture(kj::mv(params));
   auto context = fixture.newIoContext();
   auto older = fixture.newIncomingRequest(*context);
   auto newer = fixture.newIncomingRequest(*context);
@@ -584,31 +617,11 @@ void withReturnedNewerRequest(TestFixture::SetupParams params,
   kj::TaskSet waitUntilTasks(errorHandler);
   newer->drain(waitUntilTasks, kj::mv(newer));
 
-  auto returnOlder = [&]() {
-    if (older.get() != nullptr) older->drain(waitUntilTasks, kj::mv(older));
-  };
-  body(*context, returnOlder);
-  returnOlder();
-}
+  KJ_EXPECT(channelFactoryNumber(*context) == 0);
 
-KJ_TEST("an actor's calls use the channels of its newest running request") {
-  withReturnedNewerRequest(
-      {.autogateKeys = kj::arr(util::AutogateKey::IO_CHANNELS_FROM_RUNNING_REQUEST)},
-      [](IoContext& context, kj::FunctionParam<void()> returnOlder) {
-    KJ_EXPECT(channelFactoryNumber(context) == 0);
-
-    // Once every request has returned, the calls use the current request's channels.
-    returnOlder();
-    KJ_EXPECT(channelFactoryNumber(context) == 1);
-  });
-}
-
-KJ_TEST("without IO_CHANNELS_FROM_RUNNING_REQUEST, an actor's calls use its current request's "
-        "channels") {
-  withReturnedNewerRequest(
-      {.ignoreAllAutogatesEnv = true}, [](IoContext& context, kj::FunctionParam<void()>) {
-    KJ_EXPECT(channelFactoryNumber(context) == 1);
-  });
+  // Once every request has returned, the calls use the current request's channels.
+  older->drain(waitUntilTasks, kj::mv(older));
+  KJ_EXPECT(channelFactoryNumber(*context) == 1);
 }
 
 KJ_TEST("cancelPendingWorkForHibernation() cancels pending work but keeps abort watchers armed") {
@@ -705,15 +718,11 @@ KJ_TEST("cancelPendingWorkForHibernation() logs a throwing destructor and keeps 
 
 // Constructs the fixture's actor from `source`, a Durable Object class with an onHibernate
 // handler that appends to `globalThis.events`, then calls `body`. The fixture is set up with
-// `params`, apart from its feature flags, module and actor, which this sets.
+// `params`, apart from its module and actor, which this sets.
 void withOnHibernateActor(kj::StringPtr source,
     kj::StringPtr actorId,
     kj::FunctionParam<void(TestFixture&, IoContext&, Worker::Actor&)> body,
     TestFixture::SetupParams params = {}) {
-  capnp::MallocMessageBuilder flagsMessage;
-  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
-  flags.setWorkerdExperimental(true);
-  params.featureFlags = flags.asReader();
   params.mainModuleSource = source;
   params.actorId = Worker::Actor::Id(kj::str(actorId));
   params.actorClassName = "default"_kj;
@@ -1012,6 +1021,39 @@ KJ_TEST("flushAfterOnHibernate() rejects if the actor was aborted while a flush 
   }, {.flushActorStorage = true, .blockActorStoragePuts = true});
 }
 
+KJ_TEST("flushAfterOnHibernate() drains pending WebSocket pump tasks") {
+  constexpr kj::StringPtr source = R"SCRIPT(
+    import { DurableObject } from "cloudflare:workers";
+    import { onHibernate } from "cloudflare:durable-objects";
+    globalThis.events = "";
+    export default class extends DurableObject {
+      async [onHibernate]() {}
+    }
+  )SCRIPT"_kj;
+  bool pumpCanceled = false;
+  withOnHibernateActor(source, "on-hibernate-ws-drain-test"_kj,
+      [&](TestFixture& fixture, IoContext& context, Worker::Actor& actor) {
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    context.addWebSocketPumpTask(
+        kj::mv(paf.promise).attach(kj::defer([&]() { pumpCanceled = true; })));
+    KJ_EXPECT(context.hasPendingWebSocketPumps());
+
+    auto outcome = runOnHibernate(fixture, actor).wait(fixture.getWaitScope());
+    KJ_EXPECT(outcome == EventOutcome::OK);
+    // cancelPendingWorkForHibernation() must preserve pending WebSocket pumps so
+    // flushAfterOnHibernate() can drain them.
+    KJ_EXPECT(!pumpCanceled);
+    KJ_EXPECT(context.hasPendingWebSocketPumps());
+
+    auto flush = actor.flushAfterOnHibernate();
+    KJ_EXPECT(!flush.poll(fixture.getWaitScope()));
+
+    paf.fulfiller->fulfill();
+    flush.wait(fixture.getWaitScope());
+    KJ_EXPECT(!context.hasPendingWebSocketPumps());
+  });
+}
+
 KJ_TEST("canceling runOnHibernate() cancels pending work but keeps abort watchers armed") {
   // These outlive the fixture, whose actor owns the context that holds the task and watcher.
   bool taskCanceled = false;
@@ -1033,13 +1075,20 @@ KJ_TEST("canceling runOnHibernate() cancels pending work but keeps abort watcher
 }
 
 KJ_TEST("aborting the actor cancels a pending runOnHibernate()") {
+  bool pumpCanceled = false;
   withPendingOnHibernate("on-hibernate-abort-test"_kj,
-      [](TestFixture& fixture, IoContext& context, Worker::Actor& actor,
+      [&](TestFixture& fixture, IoContext& context, Worker::Actor& actor,
           kj::Promise<EventOutcome>& promise) {
+    context.addWebSocketPumpTask(
+        kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&]() { pumpCanceled = true; })));
+    KJ_EXPECT(context.hasPendingWebSocketPumps());
+
     actor.abort(KJ_EXCEPTION(FAILED, "test abort"));
     // abort() destroys the handler's IncomingRequest synchronously, so it can tear down the
     // IoContext.
     KJ_EXPECT(!context.hasCurrentIncomingRequest());
+    KJ_EXPECT(pumpCanceled);
+    KJ_EXPECT(!context.hasPendingWebSocketPumps());
     KJ_EXPECT_THROW_MESSAGE("test abort", promise.wait(fixture.getWaitScope()));
     // Without its IoContext, the actor can't run the handler again.
     KJ_EXPECT(!actor.hasOnHibernateHandler());
@@ -1344,6 +1393,112 @@ KJ_TEST("OnHibernateCustomEvent::sendRpc() delivers the reason, outcome and canc
 
   pending = nullptr;
   KJ_EXPECT(canceled);
+}
+
+KJ_TEST("prepareForOnHibernate() invalidates old reentry callbacks while allowing new ones") {
+  constexpr kj::StringPtr source = R"SCRIPT(
+    import { DurableObject } from "cloudflare:workers";
+    import { onHibernate } from "cloudflare:durable-objects";
+    globalThis.events = "";
+    export default class extends DurableObject {
+      async [onHibernate](info) {
+        globalThis.events += `onHibernate-start:${info.reason};`;
+        await new Promise((resolve) => { globalThis.finishHook = resolve; });
+        globalThis.events += "onHibernate-end;";
+      }
+    }
+  )SCRIPT"_kj;
+
+  // Declared before fixture so they outlive the IoContext that holds the task and watcher.
+  bool taskCanceled = false;
+  bool watcherCanceled = false;
+  withOnHibernateActor(source, "prepare-reentry-test"_kj,
+      [&](TestFixture& fixture, IoContext& context, Worker::Actor& actor) {
+    auto& waitScope = fixture.getWaitScope();
+    auto req = fixture.newIncomingRequest(context);
+
+    context.addWaitUntil(
+        kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&]() { taskCanceled = true; })));
+    context.abortWhen(
+        kj::Promise<void>(kj::NEVER_DONE).attach(kj::defer([&]() { watcherCanceled = true; })));
+
+    kj::Function<kj::Promise<void>()> oldInFlight;
+    kj::Function<kj::Promise<void>()> oldStrong;
+    kj::Function<kj::Promise<void>()> oldWeak;
+    context
+        .run([&](Worker::Lock&, IoContext& ctx) {
+      oldInFlight = ctx.makeReentryCallback(
+          [](Worker::Lock&, IoContext&) { return kj::Promise<void>(kj::NEVER_DONE); });
+      auto unexpected = [](Worker::Lock&, IoContext&) {
+        KJ_FAIL_EXPECT("pre-retirement callback ran during onHibernate");
+      };
+      oldStrong = ctx.makeReentryCallback(unexpected);
+      oldWeak = ctx.makeReentryCallbackWeak(unexpected);
+    }).wait(waitScope);
+
+    auto pendingOld = oldInFlight();
+    KJ_EXPECT(!pendingOld.poll(waitScope));
+
+    // Keep the active request inside abortCanceler (as WorkerEntrypoint does) and queue a
+    // cross-context action right before prepareForOnHibernate().
+    auto inFlightReq =
+        actor.getAbortCanceler().wrap(kj::Promise<void>(kj::NEVER_DONE).attach(kj::mv(req)));
+    KJ_EXPECT(!inFlightReq.poll(waitScope));
+
+    bool prePrepareActionRan = false;
+    auto executor = context.getCrossContextExecutor();
+    KJ_ASSERT(executor.tryExecute([&](jsg::Lock&) { prePrepareActionRan = true; }));
+
+    KJ_ASSERT(actor.prepareForOnHibernate(KJ_EXCEPTION(DISCONNECTED, "jsg.Error: superseded")));
+    KJ_EXPECT(taskCanceled);
+    KJ_EXPECT(!watcherCanceled);
+    KJ_EXPECT(kj::runCatchingExceptions([&]() { inFlightReq.wait(waitScope); }) != kj::none);
+    KJ_EXPECT_THROW_MESSAGE("The Durable Object is hibernating.", pendingOld.wait(waitScope));
+
+    // Start onHibernate (using CODE_UPDATED) and suspend inside it.
+    auto hookReq = fixture.newUndeliveredIncomingRequest(context);
+    auto hookPromise = actor.getAbortCanceler().wrap(
+        actor.runOnHibernate(kj::mv(hookReq), Worker::Actor::HibernationReason::CODE_UPDATED));
+    KJ_EXPECT(!hookPromise.poll(waitScope));
+    KJ_EXPECT(readEvents(fixture) == "onHibernate-start:codeUpdated;");
+    KJ_EXPECT(!prePrepareActionRan);
+
+    // Pre-retirement retained callbacks and cross-context executors must be rejected during
+    // onHibernate.
+    KJ_EXPECT_THROW_MESSAGE("The Durable Object is hibernating.", oldStrong());
+    KJ_EXPECT_THROW_MESSAGE("The Durable Object is hibernating.", oldWeak());
+    bool staleActionRan = false;
+    KJ_EXPECT(!executor.tryExecute([&](jsg::Lock&) { staleActionRan = true; }));
+
+    // New callbacks and cross-context actions created during onHibernate must still work.
+    kj::Function<kj::Promise<bool>()> hookCallback;
+    context
+        .run([&](Worker::Lock&, IoContext& ctx) {
+      hookCallback = ctx.makeReentryCallback([](Worker::Lock&, IoContext&) { return true; });
+    }).wait(waitScope);
+    KJ_EXPECT(hookCallback().wait(waitScope));
+
+    bool hookActionRan = false;
+    auto hookExecutor = context.getCrossContextExecutor();
+    KJ_ASSERT(hookExecutor.tryExecute([&](jsg::Lock&) { hookActionRan = true; }));
+    fixture.pollEventLoop();
+    KJ_EXPECT(hookActionRan);
+    KJ_EXPECT(!staleActionRan);
+
+    // Finish onHibernate and verify the hook's own callback is now rejected too.
+    context
+        .run([](Worker::Lock& lock) {
+      jsg::Lock& js = lock;
+      js.withinHandleScope([&]() {
+        KJ_ASSERT_NONNULL(js.global().get(js, "finishHook"_kj).tryCast<jsg::JsFunction>())
+            .call(js, js.undefined());
+      });
+    }).wait(waitScope);
+    KJ_EXPECT(hookPromise.wait(waitScope) == EventOutcome::OK);
+    KJ_EXPECT(readEvents(fixture) == "onHibernate-start:codeUpdated;onHibernate-end;");
+    KJ_EXPECT_THROW_MESSAGE("The Durable Object is hibernating.", hookCallback());
+    actor.flushAfterOnHibernate().wait(waitScope);
+  });
 }
 
 }  // namespace

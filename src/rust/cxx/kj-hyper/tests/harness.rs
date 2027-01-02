@@ -204,6 +204,8 @@ pub unsafe fn start_server(
         table,
         settings: Rc::new(ServerSettings {
             websocket_compression: compression(manual_compression),
+            // The tests also send methods outside kj's list.
+            allow_other_methods: true,
             ..ServerSettings::default()
         }),
         handler: Rc::new(Forwarding { service }),
@@ -387,12 +389,13 @@ impl TestClient {
 
     pub async fn request(
         &self,
-        method: Method,
+        method: kj::http::ffi::HttpMethod,
         url: &[u8],
         headers: &ffi::HttpHeaders,
         request_body: Pin<&mut AsyncInputStream>,
         response: Pin<&mut ffi::HttpServiceResponse>,
     ) -> ServiceResult {
+        let method = Method::from(method);
         self.client
             .clone()
             .request(

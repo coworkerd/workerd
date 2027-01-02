@@ -49,6 +49,7 @@ import {
   arrayBufferToUnsignedBigInt,
   getArrayBufferOrView,
   kHandle,
+  viewSharedArrayBuffer,
 } from 'node-internal:crypto_util';
 
 import {
@@ -703,9 +704,13 @@ export function generateKey(
 
 export function generateKeyPair(
   _type: AsymmetricKeyType,
-  _options: GenerateKeyPairOptions,
-  callback: GenerateKeyPairCallback
+  _options: GenerateKeyPairOptions | GenerateKeyPairCallback | undefined,
+  callback?: GenerateKeyPairCallback
 ): void {
+  if (typeof _options === 'function') {
+    callback = _options;
+    _options = undefined;
+  }
   validateFunction(callback, 'callback');
   try {
     // Unlike Node.js, which implements async crypto functions using the
@@ -987,7 +992,7 @@ export function generateKeyPairSync(
       if (prime) {
         return handleKeyEncoding(
           cryptoImpl.generateDhKeyPair({
-            primeOrGroup: prime as BufferSource,
+            primeOrGroup: viewSharedArrayBuffer(prime) as BufferSource,
             generator: generator as number,
           })
         ) as KeyObjectPair;

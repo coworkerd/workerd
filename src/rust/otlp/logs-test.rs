@@ -13,6 +13,7 @@ fn buffer() -> LogBuffer {
             trace_id: (1..=16).collect(),
             trace_flags: 1,
             omit_timestamps: false,
+            redact_query_string: false,
         },
         resource,
         defaults,
@@ -95,6 +96,93 @@ fn logs_are_batched_until_flushed() {
     let records = decode(&late.unwrap());
     assert_eq!(records[0].severity_number(), proto::SeverityNumber::Debug);
     assert!(buffer.flush().is_none());
+}
+
+/// The attributes of a log added to `buffer` now, which is handed out on its own.
+fn log_attributes(buffer: &mut LogBuffer) -> Vec<proto::KeyValue> {
+    buffer.flush();
+    let batch = buffer.add_log(SPAN, T0, Level::Log, r#"["hi"]"#, false, Vec::new());
+    decode(&batch.unwrap()).remove(0).attributes
+}
+
+#[test]
+fn default_attributes_can_be_set_later() {
+    let mut buffer = buffer();
+    let entrypoint = key_value("cloudflare.entrypoint", "MyEntrypoint");
+    assert_eq!(log_attributes(&mut buffer), vec![entrypoint.clone()]);
+
+    let mut trigger = Attributes::default();
+    trigger.push("cloudflare.handler_type", "jsrpc");
+    trigger.push("jsrpc.method", "first");
+    buffer.set_default_attributes(trigger);
+    let mut method = Attributes::default();
+    method.push("jsrpc.method", "second");
+    buffer.set_default_attributes(method);
+    let expected = vec![
+        entrypoint,
+        key_value("cloudflare.handler_type", "jsrpc"),
+        key_value("jsrpc.method", "second"),
+    ];
+    assert_eq!(log_attributes(&mut buffer), expected);
+
+    // An exception gets them after its own.
+    let batch = buffer.add_exception(SPAN, T0, "Error".to_owned(), String::new(), None);
+    let attributes = decode(&batch.unwrap()).remove(0).attributes;
+    assert_eq!(attributes[0], key_value("exception.type", "Error"));
+    assert_eq!(attributes[1..], expected);
+}
+
+/// The `url.full` of a log whose buffer was given `url` when it was made, or later.
+fn logged_url(redact_query_string: bool, url: &str, later: bool) -> proto::KeyValue {
+    let mut defaults = Attributes::default();
+    defaults.push("url.full", url);
+    let (initial, set_later) = if later {
+        (Attributes::default(), Some(defaults))
+    } else {
+        (defaults, None)
+    };
+    let mut resource = Attributes::default();
+    resource.push("service.name", "my-worker");
+    let options = Options {
+        trace_id: (1..=16).collect(),
+        trace_flags: 1,
+        omit_timestamps: false,
+        redact_query_string,
+    };
+    let mut buffer = LogBuffer::new(options, resource, initial);
+    if let Some(defaults) = set_later {
+        buffer.set_default_attributes(defaults);
+    }
+    log_attributes(&mut buffer).remove(0)
+}
+
+#[test]
+fn default_url_is_redacted_when_asked() {
+    let url = "https://user:pw@example.com/path?token=secret#top";
+    for later in [false, true] {
+        assert_eq!(logged_url(false, url, later), key_value("url.full", url));
+        assert_eq!(
+            logged_url(true, url, later),
+            key_value("url.full", "https://example.com/path")
+        );
+    }
+}
+
+#[test]
+fn long_default_strings_are_cut_after_redaction() {
+    let long = "x".repeat(MAX_DEFAULT_STRING_BYTES);
+    let url = format!("https://example.com/path?{long}");
+    for later in [false, true] {
+        assert_eq!(
+            logged_url(false, &url, later),
+            key_value("url.full", &url[..MAX_DEFAULT_STRING_BYTES])
+        );
+        // The query is what made it long.
+        assert_eq!(
+            logged_url(true, &url, later),
+            key_value("url.full", "https://example.com/path")
+        );
+    }
 }
 
 #[test]
@@ -269,6 +357,44 @@ fn an_invocation_is_a_record_of_its_root_span() {
 }
 
 #[test]
+fn an_invocation_gets_the_defaults_its_root_span_lacks() {
+    // A log-only attribute, such as the logs' sample interval, is a default the spans don't get.
+    let mut resource = Attributes::default();
+    resource.push("service.name", "my-worker");
+    let mut defaults = Attributes::default();
+    defaults.push("cloudflare.entrypoint", "MyEntrypoint");
+    defaults.push("cloudflare.sample_interval", 4.0);
+    let mut buffer = LogBuffer::new(
+        Options {
+            trace_id: (1..=16).collect(),
+            trace_flags: 1,
+            omit_timestamps: false,
+            redact_query_string: false,
+        },
+        resource,
+        defaults,
+    );
+    let root = proto::Span {
+        span_id: SPAN.to_be_bytes().to_vec(),
+        attributes: vec![
+            key_value("cloudflare.outcome", "ok"),
+            key_value("cloudflare.entrypoint", "MyEntrypoint"),
+        ],
+        ..Default::default()
+    };
+    buffer.add_invocation(root);
+    let records = decode(&buffer.flush().unwrap());
+    assert_eq!(
+        records[0].attributes,
+        vec![
+            key_value("cloudflare.outcome", "ok"),
+            key_value("cloudflare.entrypoint", "MyEntrypoint"),
+            key_value("cloudflare.sample_interval", 4.0),
+        ]
+    );
+}
+
+#[test]
 fn exceptions_are_exception_events() {
     let mut buffer = buffer();
     buffer.add_exception(
@@ -292,6 +418,33 @@ fn exceptions_are_exception_events() {
             key_value("exception.stacktrace", "at x"),
             key_value("cloudflare.entrypoint", "MyEntrypoint"),
         ]
+    );
+}
+
+#[test]
+fn empty_exception_log_attributes_are_omitted() {
+    let mut buffer = buffer();
+    buffer.add_exception(
+        SPAN,
+        T0,
+        String::new(),
+        "only message".to_owned(),
+        Some(String::new()),
+    );
+    buffer.add_exception(SPAN, T0 + 1, String::new(), String::new(), None);
+    let records = decode(&buffer.flush().unwrap());
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0].attributes,
+        vec![
+            key_value("exception.message", "only message"),
+            key_value("cloudflare.entrypoint", "MyEntrypoint"),
+        ]
+    );
+    assert_eq!(*body(&records[1]), Value::String(String::new()));
+    assert_eq!(
+        records[1].attributes,
+        vec![key_value("cloudflare.entrypoint", "MyEntrypoint")]
     );
 }
 
@@ -326,6 +479,7 @@ fn timestamps_can_be_omitted() {
             trace_id: vec![0; 16],
             trace_flags: 0,
             omit_timestamps: true,
+            redact_query_string: false,
         },
         Attributes::default(),
         Attributes::default(),
@@ -339,4 +493,74 @@ fn timestamps_can_be_omitted() {
     assert_eq!(record.time_unix_nano, 0);
     assert_eq!(record.observed_time_unix_nano, 0);
     assert!(record.span_id.is_empty());
+}
+
+/// A log of `depth` nested JSON arrays, as a batch of its own.
+fn nested_arrays(depth: usize) -> Batch {
+    let mut buffer = buffer();
+    let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    assert!(
+        buffer
+            .add_log(SPAN, T0, Level::Log, &text, false, Vec::new())
+            .is_none()
+    );
+    buffer.flush().unwrap()
+}
+
+#[test]
+fn deeply_nested_json_is_kept_as_a_string() {
+    // Each array adds an `ArrayValue` and an `AnyValue`, under the body's own `AnyValue` and the
+    // three messages above it: 48 arrays put the innermost `ArrayValue` 99 deep.
+    let deepest = nested_arrays(48);
+    assert!(matches!(body(&decode(&deepest)[0]), Value::Array(_)));
+
+    // 49 would put it 101 deep, which the decoder refuses...
+    let mut value = Value::Array(proto::ArrayValue { values: Vec::new() });
+    for _ in 1..49 {
+        value = Value::Array(proto::ArrayValue {
+            values: vec![any_value(Some(value))],
+        });
+    }
+    let too_deep = proto::ExportLogsServiceRequest {
+        resource_logs: vec![proto::ResourceLogs {
+            resource: None,
+            scope_logs: vec![proto::ScopeLogs {
+                scope: None,
+                log_records: vec![proto::LogRecord {
+                    body: Some(any_value(Some(value))),
+                    ..Default::default()
+                }],
+            }],
+        }],
+    };
+    assert!(proto::ExportLogsServiceRequest::decode(too_deep.encode_to_vec().as_slice()).is_err());
+
+    // ...so the body stays the text it was.
+    let records = decode(&nested_arrays(49));
+    assert_eq!(
+        body(&records[0]),
+        &Value::String(format!("{}{}", "[".repeat(49), "]".repeat(49)))
+    );
+}
+
+#[test]
+fn nesting_counts_every_message() {
+    assert_eq!(1, nesting(None));
+    assert_eq!(1, nesting(Some(&Value::Int(1))));
+    // `[]`: the `AnyValue` and its `ArrayValue`.
+    let empty = Value::Array(proto::ArrayValue { values: Vec::new() });
+    assert_eq!(2, nesting(Some(&empty)));
+    // `[null]`: an element is an `AnyValue` even when it holds nothing.
+    let null = Value::Array(proto::ArrayValue {
+        values: vec![any_value(None)],
+    });
+    assert_eq!(3, nesting(Some(&null)));
+    // `{"a": []}`: a `KeyValueList`, a `KeyValue`, then the `[]` it holds.
+    let object = Value::KvList(proto::KeyValueList {
+        values: vec![proto::KeyValue {
+            key: "a".to_owned(),
+            value: Some(any_value(Some(empty))),
+        }],
+    });
+    assert_eq!(5, nesting(Some(&object)));
 }

@@ -28,6 +28,7 @@ fn a_renewal_whose_answer_was_lost_is_not_a_fence() {
             instance: a.instance,
             draining: false,
             write: 0,
+            namespaces: None,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -148,6 +149,7 @@ fn two_late_renewals_of_ours_are_not_a_fence() {
                 instance: a.instance,
                 draining: false,
                 write: 0,
+                namespaces: None,
             };
             serde_json::to_vec(&record).unwrap()
         };
@@ -193,6 +195,7 @@ fn a_deregistration_outlasts_a_renewal_of_ours_that_landed_first() {
             instance: a.instance,
             draining: false,
             write: 0,
+            namespaces: None,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -225,6 +228,73 @@ fn a_draining_node_serves_no_more_in_its_peers_listings() {
         // Still live, so what it leads routes there, but chosen for nothing.
         assert!(b.listed_live("a", 3));
         assert_eq!(b.serving_nodes(3), ["b"]);
+    });
+}
+
+#[test]
+fn a_shared_registry_sees_listings_and_draining_from_the_coordinator() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let coord = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        let peer = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        let shard = Registry::from_shared(bucket, "a", "a:1", 10_000, coord.shared());
+
+        coord.renew(0).await.unwrap();
+        peer.renew(0).await.unwrap();
+        coord.peers(1).await.unwrap();
+
+        assert!(shard.listed_live("b", 1));
+        let mut serving = shard.serving_nodes(1);
+        serving.sort();
+        assert_eq!(serving, ["a", "b"]);
+        assert!(!shard.is_draining());
+
+        coord.start_draining();
+        assert!(shard.is_draining());
+    });
+}
+
+#[test]
+fn a_stale_listing_or_fetch_does_not_overwrite_newer_peer_state() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        let b = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        a.renew(10).await.unwrap();
+        b.renew(10).await.unwrap();
+
+        // Newer listing at t = 100 sees `a` draining after its renewal at t = 50.
+        a.start_draining();
+        a.renew(50).await.unwrap();
+        b.peers(100).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
+
+        // An older listing (`t = 20 < 100`) must not mutate `listed` (even if `a` were not yet
+        // draining in a delayed GET) or overwrite `listing`.
+        let old_record = NodeRecord {
+            node: "a".to_owned(),
+            address: "a:1".to_owned(),
+            expires_ms: 10_010,
+            instance: 0,
+            draining: false,
+            write: 0,
+            namespaces: None,
+        };
+        bucket
+            .put(
+                "nodes/a.json",
+                serde_json::to_vec(&old_record).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+        b.peers(20).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
+
+        // A standalone `live_now` with an older timestamp (`t = 20 < 100`) also leaves the newer
+        // cached draining record untouched.
+        b.live_now("a", 20).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
     });
 }
 
@@ -309,7 +379,7 @@ fn sent((status, etag, body): Answer, delivery: Delivery) -> crate::fake_http::A
     let headers = if etag.is_empty() {
         Vec::new()
     } else {
-        vec![("etag", etag)]
+        vec![("etag".to_owned(), etag)]
     };
     let body = String::from_utf8(body).unwrap();
     let reply = crate::fake_http::Answer::Reply {
@@ -349,7 +419,10 @@ impl FakeState {
                 let keys = self.objects.keys().filter(|k| k.starts_with(prefix));
                 let mut xml = "<ListBucketResult>".to_owned();
                 for key in keys {
-                    xml += &format!("<Contents><Key>{key}</Key></Contents>");
+                    xml += &format!(
+                        "<Contents><Key>{key}</Key><Size>0</Size>\
+                         <LastModified>2026-10-12T23:10:55.123Z</LastModified></Contents>"
+                    );
                 }
                 xml += "</ListBucketResult>";
                 (200, String::new(), xml.into_bytes())
@@ -701,5 +774,141 @@ fn a_write_whose_copy_is_refused_waits_for_its_own_answer() {
         assert_eq!(record.expires_ms, 11_000);
         assert_eq!(renew_round(&a, 2_000, ROUND).await, Some(12_000));
         assert_eq!(fake.log(), [PUT]);
+    });
+}
+
+#[test]
+fn node_record_namespaces_serde_distinguishes_absent_empty_and_populated() {
+    let base = NodeRecord {
+        node: "a".into(),
+        address: "a:1".into(),
+        expires_ms: 10_000,
+        instance: 1,
+        draining: false,
+        write: 1,
+        namespaces: None,
+    };
+
+    let absent_json = serde_json::to_string(&base).unwrap();
+    assert!(!absent_json.contains("namespaces"), "{absent_json}");
+    let decoded_absent: NodeRecord = serde_json::from_str(&absent_json).unwrap();
+    assert_eq!(decoded_absent.namespaces, None);
+
+    let empty = NodeRecord {
+        namespaces: Some(Vec::new()),
+        ..base.clone()
+    };
+    let empty_json = serde_json::to_string(&empty).unwrap();
+    assert!(empty_json.contains(r#""namespaces":[]"#), "{empty_json}");
+    let decoded_empty: NodeRecord = serde_json::from_str(&empty_json).unwrap();
+    assert_eq!(decoded_empty.namespaces, Some(Vec::new()));
+
+    let populated = NodeRecord {
+        namespaces: Some(vec!["ns1".into(), "ns2".into()]),
+        ..base
+    };
+    let populated_json = serde_json::to_string(&populated).unwrap();
+    let decoded_populated: NodeRecord = serde_json::from_str(&populated_json).unwrap();
+    assert_eq!(
+        decoded_populated.namespaces,
+        Some(vec!["ns1".to_owned(), "ns2".to_owned()])
+    );
+}
+
+#[test]
+fn serving_nodes_for_filters_by_configured_namespaces_and_keeps_legacy() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let observer = Registry::new(bucket.clone(), "observer", "o:1", 10_000);
+        let empty = Registry::new(bucket.clone(), "empty", "e:1", 10_000);
+        let has_w =
+            Registry::new(bucket.clone(), "has-w", "w:1", 10_000).with_namespaces(vec!["w".into()]);
+        let has_both = Registry::new(bucket.clone(), "has-both", "b:1", 10_000);
+        assert!(has_both.set_namespaces(vec!["x".into(), "w".into(), "w".into()]));
+        assert!(!has_both.set_namespaces(vec!["w".into(), "x".into()]));
+        assert_eq!(
+            has_both.namespaces(),
+            Some(vec!["w".to_owned(), "x".to_owned()])
+        );
+        let legacy = Registry::new(bucket.clone(), "legacy", "l:1", 10_000).without_namespaces();
+        let draining = Registry::new(bucket.clone(), "draining", "d:1", 10_000)
+            .with_namespaces(vec!["w".into()]);
+        draining.start_draining();
+        let expired = Registry::new(bucket.clone(), "expired", "x:1", 10_000)
+            .with_namespaces(vec!["w".into()]);
+
+        expired.renew(0).await.unwrap();
+        observer.renew(10_000).await.unwrap();
+        empty.renew(10_000).await.unwrap();
+        has_w.renew(10_000).await.unwrap();
+        has_both.renew(10_000).await.unwrap();
+        legacy.renew(10_000).await.unwrap();
+        draining.renew(10_000).await.unwrap();
+
+        observer.peers(15_000).await.unwrap();
+        assert_eq!(
+            observer.serving_nodes_for("w", 15_000),
+            ["has-both", "has-w", "legacy"]
+        );
+        assert_eq!(
+            observer.serving_nodes_for("x", 15_000),
+            ["has-both", "legacy"]
+        );
+        assert_eq!(observer.serving_nodes_for("z", 15_000), ["legacy"]);
+    });
+}
+
+#[test]
+fn served_namespaces_listed_serving_and_membership_notifications() {
+    block_on(async {
+        let bucket = Bucket::memory("cluster");
+        let obs = Registry::new(bucket.clone(), "obs", "o:1", 10_000).with_namespaces(vec![]);
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000)
+            .with_namespaces(vec!["ns-b".into(), "ns-a".into()]);
+        let b =
+            Registry::new(bucket.clone(), "b", "b:1", 10_000).with_namespaces(vec!["ns-c".into()]);
+        let draining = Registry::new(bucket.clone(), "draining", "d:1", 10_000)
+            .with_namespaces(vec!["ns-draining".into()]);
+        draining.start_draining();
+
+        let mut rx = obs.subscribe_membership();
+        obs.renew(1_000).await.unwrap();
+        a.renew(1_000).await.unwrap();
+        draining.renew(1_000).await.unwrap();
+
+        obs.peers(2_000).await.unwrap();
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        assert!(obs.listed_serving("a", 2_000));
+        assert!(!obs.listed_serving("draining", 2_000));
+        assert_eq!(obs.serving_address("a", 2_000).as_deref(), Some("a:1"));
+        assert_eq!(obs.serving_address("draining", 2_000), None);
+        assert_eq!(
+            obs.served_namespaces(2_000),
+            ServedNamespaces::Only(vec!["ns-a".into(), "ns-b".into()])
+        );
+
+        // Routine lease renewal without topology change does not trigger membership notification.
+        a.renew(3_000).await.unwrap();
+        obs.peers(3_000).await.unwrap();
+        assert!(!rx.has_changed().unwrap());
+
+        // Adding a new serving node with a new namespace notifies and expands union.
+        b.renew(4_000).await.unwrap();
+        obs.peers(4_000).await.unwrap();
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+        assert_eq!(
+            obs.served_namespaces(4_000),
+            ServedNamespaces::Only(vec!["ns-a".into(), "ns-b".into(), "ns-c".into()])
+        );
+
+        // A live legacy node (no `namespaces` field) widens served_namespaces to All.
+        let legacy = Registry::new(bucket.clone(), "legacy", "l:1", 10_000).without_namespaces();
+        legacy.renew(5_000).await.unwrap();
+        obs.peers(5_000).await.unwrap();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(obs.served_namespaces(5_000), ServedNamespaces::All);
     });
 }

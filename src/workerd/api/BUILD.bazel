@@ -10,6 +10,7 @@ filegroup(
     # Only add files here when needed: Where possible, new src/header files should be defined in
     # their own targets, modularizing bazel targets makes incremental rebuilds faster.
     srcs = [
+        "abort-signal-handle.c++",
         "actor.c++",
         "actor-call-retry.c++",
         "actor-state.c++",
@@ -18,6 +19,7 @@ filegroup(
         "bootstrap-utils.c++",
         "cache.c++",
         "container.c++",
+        "entrypoints-bootstrap.c++",
         "event-target-bootstrap.c++",
         "events.c++",
         "export-loopback.c++",
@@ -29,16 +31,22 @@ filegroup(
         "hibernatable-adapter.c++",
         "hibernatable-web-socket.c++",
         "http.c++",
+        "js-abort-signal.c++",
+        "js-event-target.c++",
         "js-readable-stream.c++",
         "js-streams-bridge.c++",
         "js-writable-stream.c++",
         "messagechannel.c++",
         "per-isolate-bootstrap.c++",
+        "per-isolate-native-ops.c++",
         "performance.c++",
         "queue.c++",
         "request-io.c++",
         "restore.c++",
         "scheduled.c++",
+        "scheduler.c++",
+        "service-stub.c++",
+        "service-target.c++",
         "snapshot.c++",
         "sockets.c++",
         "sql.c++",
@@ -48,7 +56,6 @@ filegroup(
         "tracing.c++",
         "unsafe.c++",
         "url-bridge.c++",
-        "url-standard.c++",
         "web-socket.c++",
         "worker-rpc.c++",
     ] + glob(
@@ -59,7 +66,6 @@ filegroup(
         exclude = [
             "**/*test*.c++",
             "crypto/crc-impl.c++",
-            "crypto/endianness.c++",
             "streams/compression.c++",
             "streams/encoding.c++",
         ],
@@ -71,6 +77,7 @@ filegroup(
     name = "hdrs",
     srcs = [
         "abort-bootstrap.h",
+        "abort-signal-handle.h",
         "actor.h",
         "actor-call-retry.h",
         "actor-state.h",
@@ -80,6 +87,7 @@ filegroup(
         "cache.h",
         "cache-context-ref.h",
         "container.h",
+        "entrypoints-bootstrap.h",
         "event-target-bootstrap.h",
         "events.h",
         "export-loopback.h",
@@ -92,17 +100,25 @@ filegroup(
         "hibernatable-adapter.h",
         "hibernatable-web-socket.h",
         "http.h",
+        "js-abort-signal.h",
+        "js-event-target.h",
         "js-readable-stream.h",
         "js-streams-bridge.h",
         "js-writable-stream.h",
         "messagechannel.h",
+        "navigator-bootstrap.h",
         "per-isolate-bootstrap.h",
+        "per-isolate-native-ops.h",
         "performance.h",
         "performance-bootstrap.h",
         "queue.h",
         "request-io.h",
         "restore.h",
         "scheduled.h",
+        "scheduler.h",
+        "scheduler-bootstrap.h",
+        "service-stub.h",
+        "service-target.h",
         "snapshot.h",
         "sockets.h",
         "sql.h",
@@ -112,7 +128,6 @@ filegroup(
         "tracing.h",
         "unsafe.h",
         "url-bridge.h",
-        "url-standard.h",
         "web-socket.h",
         "worker-rpc.h",
     ] + glob(
@@ -122,7 +137,6 @@ filegroup(
         ],
         exclude = [
             "crypto/crc-impl.h",
-            "crypto/endianness.h",
             "streams/compression.h",
             "streams/encoding.h",
         ],
@@ -130,20 +144,15 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Analytics Engine's data point limits and message setters in C++, for edgeworker's Ready
+# Analytics and Ready Aggregates bindings. The Analytics Engine binding itself is Rust
+# (analytics-engine-api/).
 wd_cc_library(
-    name = "analytics-engine",
-    srcs = [
-        "analytics-engine.c++",
-        "analytics-engine-impl.c++",
-    ],
-    hdrs = [
-        "analytics-engine.h",
-        "analytics-engine-impl.h",
-    ],
+    name = "analytics-engine-impl",
+    srcs = ["analytics-engine-impl.c++"],
+    hdrs = ["analytics-engine-impl.h"],
     visibility = ["//visibility:public"],
-    deps = [
-        "//src/workerd/io",
-    ],
+    deps = ["//src/workerd/jsg"],
 )
 
 kj_test(
@@ -247,17 +256,6 @@ wd_cc_library(
 )
 
 wd_cc_library(
-    name = "crypto-endianness",
-    srcs = [
-        "crypto/endianness.c++",
-    ],
-    hdrs = [
-        "crypto/endianness.h",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-wd_cc_library(
     name = "wrapped-binding",
     srcs = [
         "wrapped-binding.c++",
@@ -290,6 +288,31 @@ wd_cc_library(
 )
 
 wd_cc_library(
+    name = "binding-channel",
+    srcs = ["binding-channel.c++"],
+    hdrs = ["binding-channel.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/workerd/io",
+    ],
+)
+
+wd_cc_library(
+    name = "kv-io",
+    srcs = ["kv-io.c++"],
+    hdrs = ["kv-io.h"],
+    implementation_deps = [
+        "//src/workerd/util:http-util",
+        "//src/workerd/util:mimetype",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":binding-channel",
+        "//src/workerd/io",
+    ],
+)
+
+wd_cc_library(
     name = "kv",
     srcs = [
         "kv.c++",
@@ -298,11 +321,13 @@ wd_cc_library(
         "kv.h",
     ],
     implementation_deps = [
-        "//src/workerd/util:http-util",
-        "//src/workerd/util:mimetype",
+        "//src/workerd/api/kv-handle",
+        "//src/workerd/api/kv-handle:ffi",
+        "//src/workerd/util:autogate",
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":kv-io",
         "//src/workerd/io",
     ],
 )
@@ -334,8 +359,6 @@ wd_cc_library(
     srcs = ["mimetype-js.c++"],
     hdrs = ["mimetype-js.h"],
     implementation_deps = [
-        "//src/workerd/util:autogate",
-        "//src/workerd/util:mimetype",
         "//src/workerd/util:mimetype-rs",
         "//src/workerd/util:mimetype/ffi.rs@cxx",
     ],
@@ -352,8 +375,10 @@ wd_cc_library(
     hdrs = ["compression.h"],
     visibility = ["//visibility:public"],
     deps = [
+        "//src/rust/compression-codec",
         "//src/workerd/io:features",
         "//src/workerd/jsg",
+        "//src/workerd/util:autogate",
         "//src/workerd/util:ring-buffer",
         "@capnp-cpp//src/kj/compat:kj-brotli",
         "@capnp-cpp//src/kj/compat:kj-gzip",
@@ -367,6 +392,7 @@ kj_test(
     deps = [
         ":compression",
         "//src/workerd/io",
+        "//src/workerd/util:autogate",
     ],
 )
 
@@ -403,15 +429,46 @@ wd_cc_library(
 
 wd_cc_library(
     name = "r2",
-    srcs = glob(["r2*.c++"]),
-    hdrs = glob(["r2*.h"]),
+    srcs = glob(
+        ["r2*.c++"],
+        exclude = [
+            "r2-json.c++",
+            "r2-json-test.c++",
+        ],
+    ),
+    hdrs = glob(
+        ["r2*.h"],
+        exclude = ["r2-json.h"],
+    ),
     implementation_deps = [
         ":r2-api_capnp",
+        ":r2-json",
     ],
     visibility = ["//visibility:public"],
     deps = [
+        ":binding-channel",
         "//src/workerd/io",
     ],
+)
+
+wd_cc_library(
+    name = "r2-json",
+    srcs = ["r2-json.c++"],
+    hdrs = ["r2-json.h"],
+    deps = [
+        ":r2-api-serde-json",
+        ":r2-api_capnp",
+        "//src/rust/cxx/kj-rs",
+        "//src/workerd/util:autogate",
+        "//src/workerd/util:sentry",
+        "@capnp-cpp//src/capnp/compat:json",
+    ],
+)
+
+kj_test(
+    src = "r2-json-test.c++",
+    generate_all_autogates_variant = False,
+    deps = [":r2-json"],
 )
 
 wd_cc_library(
@@ -420,14 +477,11 @@ wd_cc_library(
     hdrs = ["memory-cache.h"],
     implementation_deps = [
         "//src/rust/memory-cache/ffi:memory-cache-ffi",
-        "//src/workerd/io",
-        "//src/workerd/util:thread-scopes",
     ],
     visibility = ["//visibility:public"],
     deps = [
         "//src/rust/cxx",
-        "//src/workerd/io:compatibility-date_capnp",
-        "//src/workerd/jsg",
+        "@capnp-cpp//src/kj",
     ],
 )
 
@@ -442,15 +496,14 @@ wd_cc_library(
         "rtti.h",
     ],
     implementation_deps = [
-        ":analytics-engine",
         ":kv",
         ":pyodide",
         ":streams",
         ":streams-compression",
         ":streams-encoding",
-        ":urlpattern",
-        ":urlpattern-standard",
         ":worker-loader",
+        "//src/workerd/api/memory-cache-api",
+        "//src/workerd/api/memory-cache-api:ffi.rs@cxx",
         "//src/workerd/jsg:rtti",
     ],
     visibility = ["//visibility:public"],
@@ -458,7 +511,6 @@ wd_cc_library(
         ":base64",
         ":html-rewriter",
         ":hyperdrive",
-        ":memory-cache",
         ":r2",
         ":workers-module",
         ":wrapped-binding",
@@ -514,7 +566,6 @@ wd_cc_library(
     hdrs = [
         "pyodide/pyodide.h",
         "//src/pyodide:generated/pyodide_extra.capnp.h",
-        "//src/pyodide:pyodide_static.capnp.h",
     ],
     implementation_deps = [
         "//src/workerd/io",
@@ -535,7 +586,11 @@ wd_cc_library(
 
 kj_test(
     src = "pyodide/pyodide-test.c++",
-    deps = [":pyodide"],
+    deps = [
+        ":pyodide",
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
 )
 
 kj_test(
@@ -641,10 +696,20 @@ wd_cc_library(
     implementation_deps = [":util"],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/workerd/io:compatibility-date_capnp",
         "//src/workerd/jsg",
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj/compat:kj-http",
+    ],
+)
+
+wd_cc_library(
+    name = "per-isolate-bootstrap-audit",
+    srcs = ["per-isolate-bootstrap-audit.c++"],
+    hdrs = ["per-isolate-bootstrap-audit.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/workerd/jsg",
+        "@capnp-cpp//src/kj",
     ],
 )
 
@@ -659,31 +724,6 @@ wd_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/workerd/jsg",
-        "@capnp-cpp//src/kj",
-    ],
-)
-
-wd_cc_library(
-    name = "urlpattern",
-    srcs = ["urlpattern.c++"],
-    hdrs = ["urlpattern.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":url",
-        "//src/workerd/jsg",
-        "@capnp-cpp//src/kj",
-    ],
-)
-
-wd_cc_library(
-    name = "urlpattern-standard",
-    srcs = ["urlpattern-standard.c++"],
-    hdrs = ["urlpattern-standard.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":urlpattern-regex",
-        "//src/workerd/jsg",
-        "@ada-url",
         "@capnp-cpp//src/kj",
     ],
 )
@@ -730,12 +770,22 @@ wd_cc_library(
         "streams/pendingabort-gc-uaf-test.c++",
         "actor-state-test.c++",
         "alarm-retry-test.c++",
-        "basics-test.c++",
         "crypto/aes-test.c++",
         "crypto/impl-test.c++",
         "crypto/prime-test.c++",
     ]
 ]
+
+# The C++ EventTarget and AbortSignal, without the per-isolate bootstrap, which
+# TS_EVENT_TARGET needs.
+kj_test(
+    src = "basics-test.c++",
+    all_autogates_variant_excludes = ["ts-event-target"],
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:promise-wrapper",
+    ],
+)
 
 [
     kj_test(
@@ -747,10 +797,27 @@ wd_cc_library(
         ],
     )
     for f in [
+        "headers-test.c++",
         "streams/draining-read-uaf-test.c++",
+        "streams/streams-native-source-ownership-test.c++",
+    ]
+]
+
+[
+    kj_test(
+        # Over fifty cases, each with a fixture of its own: about 10s of a medium test's 15s in a
+        # debug build with all autogates, and the whole 15s on a loaded machine.
+        size = "large",
+        src = f,
+        deps = [
+            "//src/workerd/io",
+            "//src/workerd/io:promise-wrapper",
+            "//src/workerd/tests:test-fixture",
+        ],
+    )
+    for f in [
         "streams/queue-test.c++",
         "streams/standard-test.c++",
-        "streams/streams-native-source-ownership-test.c++",
     ]
 ]
 
@@ -822,7 +889,27 @@ kj_test(
 )
 
 kj_test(
+    src = "per-isolate-bootstrap-audit-test.c++",
+    deps = [
+        ":per-isolate-bootstrap-audit",
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
     src = "per-isolate-bootstrap-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+# Its events ops are tested on the C++ EventTarget and events, which
+# TS_EVENT_TARGET replaces.
+kj_test(
+    src = "per-isolate-native-ops-test.c++",
+    all_autogates_variant_excludes = ["ts-event-target"],
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -840,6 +927,10 @@ kj_test(
 
 kj_test(
     src = "streams/internal-test.c++",
+    # 32 of the 49 cases each start a fresh TestFixture isolate; compiling the per-isolate
+    # bootstrap from source on a loaded ARM64 debug executor with all autogates on can exceed the
+    # 15s medium timeout when run unsharded.
+    shard_count = 8,
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -847,7 +938,48 @@ kj_test(
 )
 
 kj_test(
+    src = "web-socket-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:forwarding-web-socket",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+# The C++ arm of events/event-target-internals.ts, which TS_EVENT_TARGET
+# replaces.
+kj_test(
     src = "event-target-bootstrap-test.c++",
+    all_autogates_variant_excludes = ["ts-event-target"],
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "js-event-target-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "event-target-internals-test.c++",
+    # Each case constructs multiple TestFixture isolates (both C++ and TS EventTarget arms). Four
+    # shards keep each process well within the 15s medium-test timeout on loaded ARM64 debug
+    # executors with all autogates enabled.
+    shard_count = 4,
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "events-cpp-exports-test.c++",
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -897,6 +1029,14 @@ kj_test(
 )
 
 kj_test(
+    src = "jsg-sequence-bootstrap-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
     src = "messagechannel-bootstrap-test.c++",
     deps = [
         "//src/workerd/io",
@@ -928,6 +1068,7 @@ kj_test(
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
+        "//src/workerd/util:strong-bool",
     ],
 )
 
@@ -970,8 +1111,12 @@ kj_test(
 
 kj_test(
     src = "container-test.c++",
+    # 45 cases each start an isolate; on a loaded ARM64 machine with all autogates on they can
+    # exceed 15s in a single process.
+    shard_count = 4,
     deps = [
         "//src/workerd/io",
+        "//src/workerd/tests:guarded-response",
         "//src/workerd/tests:test-fixture",
         "//src/workerd/util:stream-utils",
     ],
@@ -1000,7 +1145,7 @@ wd_cc_benchmark(
 )
 
 kj_test(
-    src = "sql-toarray-oom-test.c++",
+    src = "sql-storage-test.c++",
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -1016,11 +1161,27 @@ kj_test(
 )
 
 kj_test(
-    src = "sockets-test.c++",
+    src = "restore-test.c++",
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
         "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    # Multiple cases construct several TestFixture isolates; compiling the per-isolate bootstrap
+    # from source on a loaded ARM64 debug executor with all autogates on can exceed the 15s
+    # medium timeout.
+    size = "large",
+    src = "sockets-test.c++",
+    shard_count = 4,
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:test-fixture-expose-gc",
+        "//src/workerd/util:strong-bool",
+        "@capnp-cpp//src/capnp:capnp-rpc",
     ],
 )
 
@@ -1040,8 +1201,6 @@ kj_test(
         ":html-rewriter",
         ":rtti",
         ":streams",
-        ":urlpattern",
-        ":urlpattern-standard",
         "//src/rust/jsg-cpp:ffi",
         "//src/workerd/io",
         "//src/workerd/jsg:rtti",
@@ -1076,7 +1235,27 @@ kj_test(
 )
 
 kj_test(
+    src = "extended-fetcher-shape-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
     src = "abort-signal-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    # It makes about 30 fixtures, three per case, and with every autogate on a fixture can take up
+    # to a second on a loaded ARM64 machine.
+    size = "large",
+    src = "js-abort-signal-test.c++",
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1093,6 +1272,9 @@ kj_test(
 
 kj_test(
     src = "actor-fetch-retry-test.c++",
+    # The 40 cases start 46 isolates total, which can exceed the 15s medium timeout in one process
+    # on a loaded ARM64 debug executor with all autogates on.
+    shard_count = 3,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1120,6 +1302,10 @@ kj_test(
 
 kj_test(
     src = "jsrpc-call-plan-test.c++",
+    # Most cases start one or two TestFixture isolates, and round-robin sharding can concentrate
+    # multi-isolate cases in one shard. Eight shards keep each run well within the 15s medium-test
+    # timeout on loaded ARM64 debug executors with all autogates enabled.
+    shard_count = 8,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1136,11 +1322,57 @@ kj_test(
 )
 
 kj_test(
+    # Most cases start two isolates, and with all autogates on in debug builds compiling the
+    # per-isolate bootstrap from source can push a shard past the 15s medium timeout on a loaded
+    # ARM64 executor.
+    size = "large",
     src = "jsrpc-call-retry-test.c++",
+    shard_count = 3,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
         "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    # A case that makes every short sequence of events takes up to 9s in a debug build on a
+    # busy executor, of the 15s "medium" timeout.
+    size = "large",
+    src = "jsrpc-session-order-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/util:stream-utils",
+    ],
+)
+
+kj_test(
+    src = "jsrpc-transient-target-reentry-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "jsrpc-entrypoint-session-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/jsg",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "jsrpc-session-hang-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:test-fixture",
+        "//src/workerd/util:stream-utils",
     ],
 )
 
@@ -1158,11 +1390,20 @@ wd_test(
     data = ["streams/body-read-operation-test.js"],
 )
 
+wd_test(
+    src = "streams/writable-pipe-gc-test.wd-test",
+    # Exercises the C++ streams implementation directly even under @all-autogates.
+    all_autogates_variant_excludes = ["ts-web-streams"],
+    args = ["--experimental"],
+    data = ["streams/writable-pipe-gc-test.js"],
+)
+
 kj_test(
     src = "worker-loader-source-test.c++",
     deps = [
         ":worker-loader",
         "//src/workerd/io",
+        "//src/workerd/io:bundle-fs",
         "//src/workerd/tests:test-fixture",
     ],
 )

@@ -31,6 +31,7 @@ use kj_rs::KjRc;
 use crate::Result;
 use crate::actor::ActorContainer;
 use crate::actor::ActorNamespace;
+use crate::alarm_store::AlarmStore;
 use crate::bindings::SPECIAL_SUBREQUEST_CHANNEL_COUNT;
 use crate::bindings::len_u32;
 use crate::bridge::ffi;
@@ -101,13 +102,41 @@ pub struct WorkerEntrypoint<'a> {
     pub props: Option<&'a Frankenvalue>,
 }
 
+/// Opaque pin keeping a worker's compiled isolate from being evicted while an async caller
+/// prepares to dispatch to it (for example across actor storage preparation).
+#[derive(Clone)]
+pub struct CompiledPin {
+    _worker: Rc<KjOwn<ffi::CompiledWorker>>,
+}
+
+impl CompiledPin {
+    pub(crate) fn new(worker: Rc<KjOwn<ffi::CompiledWorker>>) -> Self {
+        Self { _worker: worker }
+    }
+}
+
 /// A Durable Object class, from which actors are made. The runtime's
 /// `IoChannelFactory::ActorClassChannel`.
 pub trait ActorClass {
+    fn start_recycle(&self) {}
+
     /// Resolves once the class can make actors (a dynamic worker's class waits for its worker to
-    /// start).
-    fn when_ready(&self) -> LocalBoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
+    /// start). Returns a pin that keeps the compiled isolate alive until the caller constructs the
+    /// actor, preventing idle eviction across intermediate awaits.
+    fn when_ready(&self) -> LocalBoxFuture<'_, Result<Option<CompiledPin>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Whether this class currently has a ready, non-condemned compiled isolate. Checked by
+    /// `ActorContainer::get_actor` after intermediate awaits in case the worker was condemned,
+    /// recycled, and evicted while the caller only held a pin to the previous isolate.
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    /// Whether the worker implementing this class cannot handle requests.
+    fn is_broken(&self) -> bool {
+        false
     }
 
     /// Constructs an actor of this class.
@@ -154,6 +183,8 @@ pub struct NewActor<'a> {
     pub hooks: Box<ActorHooks>,
     /// Where the config has the class's `container` options, if it has any.
     pub container: Option<&'a ffi::ContainerRef>,
+    /// The client of the actor's container, with `container`.
+    pub container_client: Option<container_capnp::container::Client>,
     /// The hibernation manager of the actor this one replaces after an eviction, with the
     /// WebSockets it kept alive.
     pub hibernation_manager: Option<kj_rs::KjRc<ffi::HibernationManager>>,
@@ -180,17 +211,24 @@ pub enum ActorClassChannel {
     Cxx(io_channels::ActorClassChannel),
 }
 
-/// A dynamic worker's channels from its source, numbered as its `env` refers to them.
+/// A worker's channel tables as they are filled, each channel numbered as it is added.
 ///
-/// `indexDynamicChannels()` (worker-factory.c++) adds them as it rewrites the capabilities in
-/// the `env` into channel numbers. The worker's `ctx.exports` is numbered after them. Empty for a
-/// config worker, whose bindings the server resolves itself.
+/// Compiling a worker gets one. For a dynamic worker, the factory adds the channels its source
+/// supplies as it rewrites the capabilities in its `env` into channel numbers
+/// (`indexDynamicChannels()` in worker-factory.c++). The server then adds the worker's own: a
+/// config worker's global outbound and bindings, and every worker's `ctx.exports`.
 #[derive(Default)]
-pub struct DynamicChannels {
-    /// The source's global outbound, or a channel that refuses every request when it gave none,
-    /// so that the worker may not reach the internet.
-    pub global_outbound: Option<SubrequestChannel>,
+pub struct ChannelTable {
+    /// What both special channels ("next" and "null") reach.
+    global_outbound: Option<SubrequestChannel>,
     /// Numbered after the global outbound's `SPECIAL_SUBREQUEST_CHANNEL_COUNT` slots.
+    subrequest: Vec<SubrequestChannel>,
+    actor_class: Vec<ActorClassChannel>,
+    rpc: Vec<io_channels::RpcChannel>,
+}
+
+/// A linked worker's channel tables, indexed by channel number.
+pub struct Tables {
     pub subrequest: Vec<SubrequestChannel>,
     pub actor_class: Vec<ActorClassChannel>,
     pub rpc: Vec<io_channels::RpcChannel>,
@@ -208,9 +246,53 @@ pub struct WorkerStub(pub Rc<crate::loader::WorkerStub>);
 /// the server back.
 pub struct ServerHandle(pub Weak<Server>);
 
-/// A Durable Object namespace, as its alarm scheduler sees it. Weak: the scheduler lives in the
-/// namespace's storage, which the namespace owns.
+/// A Durable Object namespace, as its storage sees it. Weak: the namespace owns its storage.
 pub struct ActorNamespaceHandle(pub Weak<ActorNamespace>);
+
+#[must_use]
+pub fn empty_actor_namespace_handle_for_test() -> Box<ActorNamespaceHandle> {
+    Box::new(ActorNamespaceHandle(Weak::new()))
+}
+
+/// Where a root actor's alarm schedule updates go: locally into this thread's `AlarmStore`, or
+/// forwarded to the coordinator's `AlarmHub` in multithreaded mode.
+pub enum AlarmTarget {
+    Local {
+        namespace: Weak<ActorNamespace>,
+        store: Rc<AlarmStore>,
+    },
+    Forwarded {
+        unique_key: String,
+        hub: std::sync::Arc<crate::multithread::AlarmHub>,
+    },
+}
+
+/// A namespace's alarms, as a root actor's storage sets them.
+///
+/// Weak to the namespace, which the actor can outlive. In single-threaded mode it holds the store,
+/// so that an alarm set after the namespace is gone is still kept for the next run.
+pub struct ActorAlarms {
+    pub target: AlarmTarget,
+}
+
+impl ActorAlarms {
+    #[must_use]
+    pub fn local(namespace: Weak<ActorNamespace>, store: Rc<AlarmStore>) -> Self {
+        Self {
+            target: AlarmTarget::Local { namespace, store },
+        }
+    }
+
+    #[must_use]
+    pub fn forwarded(
+        unique_key: String,
+        hub: std::sync::Arc<crate::multithread::AlarmHub>,
+    ) -> Self {
+        Self {
+            target: AlarmTarget::Forwarded { unique_key, hub },
+        }
+    }
+}
 
 /// An actor's way back to its container: the requests it raises for itself (alarms, hibernated
 /// WebSocket events), its facets, and its transitions between idle and active.
@@ -222,6 +304,11 @@ pub struct ActorNamespaceHandle(pub Weak<ActorNamespace>);
 /// as much as the actor's pending `waitUntil()` work, and no longer: the interface the request
 /// was started through may live on with an open WebSocket.
 pub struct ActorHooks(pub Weak<ActorContainer>);
+
+#[must_use]
+pub fn empty_actor_hooks_for_test() -> Box<ActorHooks> {
+    Box::new(ActorHooks(Weak::new()))
+}
 
 /// What a request keeps alive until its interface is dropped.
 pub struct KeepAlive {
@@ -279,6 +366,13 @@ impl SubrequestChannel {
                 "bug: a C++ channel reached the server's handle; C++ takes it back as itself"
             )),
         }
+    }
+    /// This channel as the runtime holds it, for Rust code that hands it to C++, such as a
+    /// `Fetcher`: a C++ channel as itself, and the server's own in a C++ handle, whose
+    /// `tryUnwrap()` gives it back (`subrequest_channel_into_kj()`).
+    #[must_use]
+    pub fn into_io_channel(self) -> io_channels::SubrequestChannel {
+        io_channels::SubrequestChannel::from_kj(ffi::subrequest_channel_into_kj(Box::new(self)))
     }
     pub(crate) fn start_request(
         &self,
@@ -362,26 +456,47 @@ pub fn actor_class_channel_from_cxx(
     ))
 }
 
-#[expect(
-    clippy::boxed_local,
-    reason = "cxx passes a Rust type by value in a Box"
-)]
-impl DynamicChannels {
-    pub(crate) fn set_global_outbound(&mut self, channel: Box<SubrequestChannel>) {
+#[expect(clippy::boxed_local, reason = "cxx passes a Rust type in a Box")]
+impl ChannelTable {
+    /// Sets the channel both special channels reach, replacing any set before.
+    pub fn set_global_outbound(&mut self, channel: Box<SubrequestChannel>) {
         self.global_outbound = Some(*channel);
     }
-    /// Adds a channel of the `env`, returning its number.
-    pub(crate) fn add_subrequest(&mut self, channel: Box<SubrequestChannel>) -> u32 {
+    /// Adds a subrequest channel, returning its number.
+    pub fn add_subrequest(&mut self, channel: Box<SubrequestChannel>) -> u32 {
         self.subrequest.push(*channel);
         len_u32(&self.subrequest) - 1 + SPECIAL_SUBREQUEST_CHANNEL_COUNT
     }
-    pub(crate) fn add_actor_class(&mut self, channel: Box<ActorClassChannel>) -> u32 {
+    pub fn add_actor_class(&mut self, channel: Box<ActorClassChannel>) -> u32 {
         self.actor_class.push(*channel);
         len_u32(&self.actor_class) - 1
     }
-    pub(crate) fn add_rpc(&mut self, channel: KjRc<ffi::CxxRpcChannel>) -> u32 {
+    pub fn add_rpc(&mut self, channel: KjRc<ffi::CxxRpcChannel>) -> u32 {
         self.rpc.push(io_channels::RpcChannel::from_kj(channel));
         len_u32(&self.rpc) - 1
+    }
+}
+
+impl ChannelTable {
+    /// How many subrequest channels there are past the special ones.
+    pub fn subrequest_len(&self) -> u32 {
+        len_u32(&self.subrequest)
+    }
+    pub fn actor_class_len(&self) -> u32 {
+        len_u32(&self.actor_class)
+    }
+    /// The tables of the channels added, numbered as they were added.
+    pub fn finish(self) -> Result<Tables> {
+        let global = self
+            .global_outbound
+            .ok_or_else(|| kj::failed!("the channel table has no global outbound"))?;
+        let mut subrequest = vec![global; SPECIAL_SUBREQUEST_CHANNEL_COUNT as usize];
+        subrequest.extend(self.subrequest);
+        Ok(Tables {
+            subrequest,
+            actor_class: self.actor_class,
+            rpc: self.rpc,
+        })
     }
 }
 
@@ -415,3 +530,7 @@ impl WorkerInterfaceList {
             .ok_or_else(|| kj::failed!("tail worker {index} already taken"))
     }
 }
+
+#[cfg(test)]
+#[path = "channels-test.rs"]
+mod tests;

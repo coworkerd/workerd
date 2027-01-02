@@ -17,10 +17,9 @@ use std::slice;
 pub use bridge::AsyncInputStream;
 pub use bridge::AsyncIoStream;
 pub use bridge::ConnectResponse;
-pub use bridge::Ecdsa;
 pub use bridge::HttpHeaderTable;
 pub use bridge::HttpHeaders;
-pub use bridge::HttpMethod;
+pub use bridge::HttpMethodId;
 pub use bridge::HttpServiceResponse;
 pub use bridge::TlsStarterCallback;
 pub use bridge::WebSocket;
@@ -28,13 +27,11 @@ pub use bridge::WebSocketCompression;
 pub use bridge::WebSocketErrorHandler;
 pub use bridge::WsCompression;
 pub use bridge::WsOffer;
-pub use bridge::ecdsa_verify;
 pub use bridge::for_each_header;
 pub use bridge::new_body_stream;
 pub use bridge::new_connect_response;
 pub use bridge::new_rust_io_stream;
 pub use bridge::new_tls_starter;
-pub use bridge::parse_method;
 pub use bridge::pump_tunnel;
 pub use bridge::tls_starter_set;
 pub use bridge::websocket_agreement;
@@ -91,18 +88,6 @@ mod bridge {
         AUTOMATIC,
     }
 
-    /// An ECDSA signature algorithm ring has no verifier for: the key's curve and the hash
-    /// signed.
-    #[derive(Debug, PartialEq, Eq, Copy, Clone)]
-    #[repr(u8)]
-    enum Ecdsa {
-        P256_SHA512,
-        P384_SHA512,
-        P521_SHA256,
-        P521_SHA384,
-        P521_SHA512,
-    }
-
     // kj's types, as the `kj` crate's bridges declare them.
     #[namespace = "kj::rust"]
     unsafe extern "C++" {
@@ -110,7 +95,7 @@ mod bridge {
 
         type HttpHeaders = kj::http::ffi::HttpHeaders;
         type HttpHeaderTable = kj::http::ffi::HttpHeaderTable;
-        type HttpMethod = kj::http::ffi::HttpMethod;
+        type HttpMethodId = kj::http::ffi::HttpMethodId;
         type HttpServiceResponse = kj::http::ffi::HttpServiceResponse;
         type ConnectResponse = kj::http::ffi::ConnectResponse;
         type WebSocket = kj::http::ffi::WebSocket;
@@ -128,30 +113,32 @@ mod bridge {
 
         // --- Headers and methods.
 
+        /// A C++-allocated byte arena that becomes the storage of a `kj::HttpHeaders`.
+        type HeaderArena;
+
         /// Every header, in kj's order, appended to `head`.
         fn for_each_header(headers: &HttpHeaders, head: &mut Head);
-        /// `kj::HttpHeaders` from a packed block (body.rs's `HeaderBlock`), checked against the
-        /// block's bounds.
+        /// An empty `kj::HttpHeaders` over `table`.
         ///
         /// # Safety
         ///
-        /// The headers keep a reference to `table`, which the `KjOwn` does not carry: the
-        /// caller keeps `table` alive for as long as they exist ([`Borrowing`] does).
-        unsafe fn headers_from_block(
-            table: &HttpHeaderTable,
-            arena: &[u8],
+        /// The headers keep a reference to `table`; the caller keeps `table` alive for as long
+        /// as they exist ([`Borrowing`] does).
+        unsafe fn empty_headers(table: &HttpHeaderTable) -> KjOwn<HttpHeaders>;
+        /// Allocates a `HeaderArena` of `size` bytes over `table` for Rust to write directly into.
+        ///
+        /// # Safety
+        ///
+        /// The arena keeps a reference to `table`; the caller keeps `table` alive for as long as
+        /// the arena or the resulting headers exist.
+        unsafe fn new_header_arena(table: &HttpHeaderTable, size: usize) -> KjOwn<HeaderArena>;
+        /// Mutable view of the arena's bytes.
+        fn arena_bytes<'a>(arena: Pin<&'a mut HeaderArena>) -> &'a mut [u8];
+        /// Builds `kj::HttpHeaders` pointing into `arena`'s storage, checked against `lens`.
+        fn finish_header_arena(
+            arena: KjOwn<HeaderArena>,
             lens: &[u32],
         ) -> Result<KjOwn<HttpHeaders>>;
-        /// kj's parse of a request method; false for one kj has no name for.
-        fn parse_method(name: &[u8], method: &mut HttpMethod) -> bool;
-        /// `BoringSSL`'s check of a DER `signature` over `message` by `public_key`, an encoded
-        /// point on the algorithm's curve (a `subjectPublicKey`'s contents).
-        fn ecdsa_verify(
-            algorithm: Ecdsa,
-            public_key: &[u8],
-            message: &[u8],
-            signature: &[u8],
-        ) -> bool;
 
         // --- Rust objects behind kj interfaces.
 
@@ -167,7 +154,7 @@ mod bridge {
         /// ([`Borrowing`] does).
         unsafe fn new_server_response(
             response: Box<ServerResponse>,
-            method: HttpMethod,
+            method: HttpMethodId,
             headers: &HttpHeaders,
             compression: WebSocketCompression,
             errors: KjMaybe<&WebSocketErrorHandler>,
@@ -215,6 +202,8 @@ mod bridge {
 
     extern "Rust" {
         type Head;
+        fn reserve(self: &mut Head, headers: usize, bytes: usize);
+        /// One of kj's headers, appended to `head`.
         fn append(self: &mut Head, name: &[u8], value: &[u8]);
 
         type RustIo;
@@ -315,18 +304,37 @@ impl<T: OwnTarget> Deref for Borrowing<'_, T> {
     }
 }
 
-/// `kj::HttpHeaders` over `table` from a packed block ([`crate::body::HeaderBlock`]).
+/// An empty `kj::HttpHeaders` over `table`, which it borrows.
+pub fn empty_headers(table: &HttpHeaderTable) -> Borrowing<'_, HttpHeaders> {
+    // SAFETY: the result is bounded by `'t`, the borrow of `table` the headers keep.
+    let own = unsafe { bridge::empty_headers(table) };
+    Borrowing {
+        own,
+        borrow: PhantomData,
+    }
+}
+
+/// Builds `kj::HttpHeaders` over `table` inside a C++-allocated `kj::Array<char>` arena.
+///
+/// `fill` writes NUL-terminated names and values directly into the arena, avoiding both an
+/// intermediate copy and cross-allocator raw-pointer ownership.
 ///
 /// # Errors
 ///
-/// A block whose lengths do not describe its bytes.
-pub fn headers_from_block<'t>(
+/// A block whose lengths do not describe its bytes or contain invalid header bytes.
+pub fn headers_from_arena<'t, F>(
     table: &'t HttpHeaderTable,
-    arena: &[u8],
+    size: usize,
     lens: &[u32],
-) -> Result<Borrowing<'t, HttpHeaders>> {
-    // SAFETY: the result is bounded by `'t`, the borrow of `table` the headers keep.
-    let own = unsafe { bridge::headers_from_block(table, arena, lens) }?;
+    fill: F,
+) -> Result<Borrowing<'t, HttpHeaders>>
+where
+    F: FnOnce(&mut [u8]),
+{
+    // SAFETY: `arena` and the headers it turns into are bounded by `'t`, the borrow of `table`.
+    let mut arena = unsafe { bridge::new_header_arena(table, size) };
+    fill(bridge::arena_bytes(arena.as_mut()));
+    let own = bridge::finish_header_arena(arena, lens)?;
     Ok(Borrowing {
         own,
         borrow: PhantomData,
@@ -339,7 +347,7 @@ pub fn headers_from_block<'t>(
 /// acceptable. A WebSocket the response accepts reports protocol errors through `errors`.
 pub fn new_server_response<'e>(
     response: Box<ServerResponse>,
-    method: HttpMethod,
+    method: HttpMethodId,
     headers: &HttpHeaders,
     compression: WebSocketCompression,
     errors: KjMaybe<&'e WebSocketErrorHandler>,

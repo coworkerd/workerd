@@ -12,6 +12,8 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 use workerd_server::bench;
+use workerd_server::entry;
+use workerd_server::entry::Multithreaded;
 use workerd_server::process as server;
 
 use crate::help;
@@ -48,6 +50,8 @@ pub struct GlobalArgs {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     #[command(override_help = help::SERVE)]
+    #[command(mut_arg("config_file", |arg| arg.index(1).required(false).default_value(".")))]
+    #[command(mut_arg("const_name", |arg| arg.index(2)))]
     Serve {
         #[command(flatten)]
         config: ConfigFileArgs,
@@ -219,6 +223,71 @@ pub struct ServeArgs {
 
     #[arg(long, value_name = "addr")]
     pub debug_port: Option<String>,
+
+    #[arg(long = "env-file", value_name = "path")]
+    pub env_files: Vec<String>,
+
+    #[arg(
+        long,
+        value_name = "on|off|auto",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        value_parser = parse_multithreaded
+    )]
+    pub multithreaded: Option<Multithreaded>,
+
+    #[arg(
+        long,
+        hide = true,
+        value_name = "count",
+        requires = "multithreaded",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LOOPS))
+    )]
+    pub loops: Option<u32>,
+}
+
+/// Upper bound accepted by `--loops`.
+pub const MAX_LOOPS: u32 = 256;
+
+fn parse_multithreaded(param: &str) -> Result<Multithreaded, &'static str> {
+    match param {
+        "auto" => Ok(Multithreaded::Auto),
+        "on" => Ok(Multithreaded::On { loops: None }),
+        "off" => Ok(Multithreaded::Off),
+        _ => Err("expected one of: auto, on, off"),
+    }
+}
+
+impl ServeArgs {
+    /// Validates `--multithreaded[=on|off|auto]` and `--loops` into the CLI threading setting.
+    pub fn multithreaded(&self, serve_or_test: &ServeOrTestArgs) -> Result<Multithreaded, String> {
+        match (
+            self.multithreaded.unwrap_or(Multithreaded::Auto),
+            self.loops,
+        ) {
+            (Multithreaded::Off, Some(_)) => {
+                Err("--loops cannot be used with --multithreaded=off.".to_owned())
+            }
+            (Multithreaded::Auto, Some(_)) => {
+                Err("--loops cannot be used with --multithreaded=auto.".to_owned())
+            }
+            (Multithreaded::On { .. }, Some(1)) => Ok(Multithreaded::Off),
+            (Multithreaded::On { .. }, loops) => {
+                let options = server::ServeOrTestOptions::from(serve_or_test);
+                if let Some(reason) = entry::unsupported_multithreaded_flag(
+                    serve_or_test.inspector_addr.is_some(),
+                    &options,
+                ) {
+                    return Err(format!("--multithreaded: {reason}"));
+                }
+                Ok(Multithreaded::On {
+                    loops: loops.map(|n| n as usize),
+                })
+            }
+            (setting, None) => Ok(setting),
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -277,16 +346,21 @@ pub struct ReplArgs {
 
 impl DeployArgs {
     /// Build the bucket options used by the instances' `cluster.bucketOptions` setting. A gs://
-    /// bucket takes none, so it refuses `--endpoint` and `--region`.
+    /// or az:// bucket takes neither `--endpoint` nor `--region`: an az:// bucket's endpoint and
+    /// account come from the environment, as for `serve`.
     pub fn bucket_options(&self) -> Result<Vec<String>, String> {
-        if self.bucket.starts_with("gs://") {
+        let scheme = self
+            .bucket
+            .split_once("://")
+            .map_or("", |(scheme, _)| scheme);
+        if scheme != "s3" {
             let set = [
                 ("--endpoint", self.endpoint.is_some()),
                 ("--region", self.region.is_some()),
             ];
             if let Some((flag, _)) = set.iter().find(|(_, set)| *set) {
                 return Err(format!(
-                    "{flag} is for an s3:// bucket. Remove it for the gs:// bucket."
+                    "{flag} is for an s3:// bucket. Remove it for the {scheme}:// bucket."
                 ));
             }
         }
@@ -306,40 +380,22 @@ fn parse_seconds(param: &str) -> Result<Duration, &'static str> {
     }
 }
 
-/// Parse `--bucket` as `s3://<bucket>[/<prefix>]` or `gs://<bucket>[/<prefix>]`. The bucket
-/// client uses the same format for `cluster.bucket`.
-fn parse_bucket(param: &str) -> Result<String, &'static str> {
-    let rest = param
-        .strip_prefix("s3://")
-        .or_else(|| param.strip_prefix("gs://"))
-        .ok_or("expected s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]")?;
-    let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
-    if bucket.is_empty() || bucket.contains(char::is_whitespace) {
-        return Err(
-            "expected a bucket name in s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]",
-        );
-    }
+/// Parse `--bucket` as a bucket URL of one of `cluster::BUCKET_SCHEMES`, such as
+/// `s3://<bucket>[/<prefix>]`. The bucket client uses the same format for `cluster.bucket`.
+fn parse_bucket(param: &str) -> Result<String, String> {
+    let scheme = param.split_once("://").map_or("", |(scheme, _)| scheme);
+    let Some((scheme, noun)) = cluster::BUCKET_SCHEMES.iter().find(|(s, _)| *s == scheme) else {
+        return Err(format!("expected {}", cluster::bucket_url_forms()));
+    };
+    cluster::split_bucket_url(param, scheme, noun)?;
     Ok(param.to_owned())
 }
 
-/// Parse `--endpoint` as an HTTP or HTTPS URL with a host and no path. The bucket client signs
-/// request paths that start with the bucket name.
-fn parse_endpoint(param: &str) -> Result<String, &'static str> {
-    const EXPECTED: &str =
-        "expected http://<host>[:<port>] or https://<host>[:<port>], with no path";
-    let rest = param
-        .strip_prefix("https://")
-        .or_else(|| param.strip_prefix("http://"))
-        .ok_or(EXPECTED)?;
-    let (authority, path) = rest
-        .find(['/', '?', '#'])
-        .map_or((rest, ""), |at| rest.split_at(at));
-    if authority.is_empty()
-        || authority.contains(|c: char| c.is_whitespace() || c == '@')
-        || !matches!(path, "" | "/")
-    {
-        return Err(EXPECTED);
-    }
+/// Parse `--endpoint` as the bucket client parses `aws_endpoint`, which it becomes: an absolute
+/// http or https URL without a user name, a password, a query or a fragment. A path, if any,
+/// comes before the bucket's, and is signed with it.
+fn parse_endpoint(param: &str) -> Result<String, String> {
+    cluster::parse_endpoint(param)?;
     Ok(param.to_owned())
 }
 

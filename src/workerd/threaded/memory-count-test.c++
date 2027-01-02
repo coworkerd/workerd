@@ -113,8 +113,10 @@ CallEnd runCall(kj::StringPtr label,
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1, reclaimMode);
   auto reservation = std::make_shared<ResourceReservation>(budget, limitMiB);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, limitMiB, kj::str("\"workerId\":\"a/memory-count\","), reservation,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, limitMiB,
+      kj::str("\"workerId\":\"a/memory-count\","), reservation,
       KJ_ASSERT_NONNULL(server::tryNewIsolateGroup()));
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   {
@@ -250,8 +252,10 @@ KJ_TEST("a settle asked for outside a call does not keep the next call on anothe
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, LIMIT_MIB);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, LIMIT_MIB, kj::str("\"workerId\":\"a/memory-count\","), reservation,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, LIMIT_MIB,
+      kj::str("\"workerId\":\"a/memory-count\","), reservation,
       KJ_ASSERT_NONNULL(server::tryNewIsolateGroup()));
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   v8::Global<v8::Context> kept;
@@ -341,8 +345,10 @@ KJ_TEST("collections outside a call that find a settle unanswered decide nothing
   auto budget = std::make_shared<ResourceBudget>(1ull << 30, 4, 1);
   auto reservation = std::make_shared<ResourceReservation>(budget, LIMIT_MIB);
   KJ_ASSERT(reservation->registerPreparation());
-  IsolateLimits limits(10000, LIMIT_MIB, kj::str("\"workerId\":\"a/memory-count\","), reservation,
+  auto limitsOwner = kj::refcounted<IsolateLimits>(10000, LIMIT_MIB,
+      kj::str("\"workerId\":\"a/memory-count\","), reservation,
       KJ_ASSERT_NONNULL(server::tryNewIsolateGroup()));
+  auto& limits = *limitsOwner;
   auto* isolate = v8::Isolate::New(limits.group, limits.getCreateParams());
   KJ_DEFER(isolate->Dispose());
   v8::Locker locker(isolate);

@@ -1,5 +1,6 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("//:build/wd_js_test.bzl", "wd_js_test")
+load("//:build/wd_test.bzl", "wd_test")
 
 js_library(
     name = "server-harness_js_lib",
@@ -19,4 +20,21 @@ wd_js_test(
     data = [":server-harness_js_lib"],
     entry_point = "server-harness-test.mjs",
     tags = ["js-test"],
+)
+
+wd_js_test(
+    name = "proxy-test",
+    data = [
+        ":wrangler-serve_js_lib",
+        "//src/workerd/server:workerd",
+    ],
+    entry_point = "proxy-test.mjs",
+    env = {"WORKERD_BINARY": "$(rootpath //src/workerd/server:workerd)"},
+    tags = ["js-test"],
+)
+
+wd_test(
+    src = "shared-test-clock.wd-test",
+    args = ["--experimental"],
+    data = ["shared-test-clock.js"],
 )

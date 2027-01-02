@@ -10,6 +10,10 @@
 //! session from a snapshot of the restored databases. Whatever a seed
 //! does, a restore must be every lane exactly as of the last frame the
 //! bucket holds contiguously.
+//!
+//! The frames are written by hand, so that a seed controls how they split
+//! and where a rolled-back transaction's spill lands. `log_tests.rs` checks
+//! the same write patterns against SQLite itself.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -399,8 +403,8 @@ impl Sim {
     /// A takeover: restore, check, and open the next session from a
     /// snapshot of what was restored.
     fn take_over(&mut self) -> Result<(), String> {
-        // A dormant takeover snapshots the captured databases: every live
-        // lane must be one, started or not.
+        // A same-epoch dormant resume captures the databases recorded here:
+        // every live lane must be one, started or not.
         let captured = self.capture.databases();
         if let Some(d) =
             (self.dbs.iter()).find(|d| d.committed && !captured.iter().any(|(l, _)| *l == d.lane))
@@ -408,8 +412,13 @@ impl Sim {
             return Err(format!("{} is live but not captured", d.lane));
         }
         let spool = self.dir.join(format!("restore-{}", self.session));
-        let (end, lanes) = block(crate::log::restore(&self.log, self.session, &spool))
-            .map_err(|e| format!("restore: {e}"))?;
+        let (end, lanes) = block(crate::log::restore(
+            &self.log,
+            self.session,
+            &spool,
+            &crate::leader::Share::none(),
+        ))
+        .map_err(|e| format!("restore: {e}"))?;
         let got: BTreeMap<_, _> = lanes
             .iter()
             .map(|(lane, path)| (lane.clone(), std::fs::read(path).unwrap()))

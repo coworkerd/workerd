@@ -515,7 +515,7 @@ class Performance: public EventTarget {
  public:
   static jsg::Ref<Performance> constructor() = delete;
 
-  explicit Performance(const IsolateLimitEnforcer& isolateLimitEnforcer)
+  explicit Performance(jsg::Lock&, const IsolateLimitEnforcer& isolateLimitEnforcer)
       : isolateLimitEnforcer(isolateLimitEnforcer) {}
 
   // Clonable while no entry has been recorded and no listener registered (both are JavaScript
@@ -594,8 +594,9 @@ class Performance: public EventTarget {
   jsg::Function<void()> timerify(jsg::Lock& js, jsg::Function<void()> fn);
 
   JSG_RESOURCE_TYPE(Performance, CompatibilityFlags::Reader flags) {
-    JSG_READONLY_PROTOTYPE_PROPERTY(timeOrigin, getTimeOrigin);
-    JSG_METHOD(now);
+    // now() and the timeOrigin getter are the per-isolate bootstrap's
+    // (src/per_isolate/performance/now.ts), which calls now() above through
+    // performance-bootstrap.h. The override below declares them.
 
     // The following are provided as non-ops to ensure availability
     // of the APIS but we are currently not planning to provide
@@ -624,8 +625,16 @@ class Performance: public EventTarget {
     }
 
     JSG_TS_OVERRIDE({
+      get timeOrigin(): number;
+      now(): number;
       toJSON(): object;
     });
+
+    // The per-isolate bootstrap installs the `performance` global (src/per_isolate/main.ts),
+    // which the global scope's TypeScript override declares. The global scope registers
+    // Performance as a nested type only under some flags, so this keeps its declaration in the
+    // generated types at every compatibility date.
+    JSG_TS_ROOT();
   }
 
  private:

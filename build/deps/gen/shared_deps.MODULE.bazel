@@ -120,28 +120,25 @@ http.archive(
         "@workerd//:patches/sqlite/0003-sqlite-complete-early-exit.patch",
         "@workerd//:patches/sqlite/0004-authorizer-rename-to-destination-name.patch",
         "@workerd//:patches/sqlite/0005-legacy-subquery-subtypes.patch",
-        "@workerd//:patches/sqlite/0006-cte-nesting-depth.patch",
+        "@workerd//:patches/sqlite/0007-wal-header-first.patch",
+        "@workerd//:patches/sqlite/0008-legacy-printf-padding.patch",
+        "@workerd//:patches/sqlite/0009-legacy-new-row-subtypes.patch",
+        "@workerd//:patches/sqlite/0010-legacy-virtual-column-subtypes.patch",
         "@workerd//:patches/sqlite/0007-wal-admission.patch",
         "@workerd//:patches/sqlite/0008-read-snapshot-page.patch",
     ],
-    sha256 = "e5e6d096b07b0b7316b10d847afdd5b248b1c78724a4e21ac6c0f768d7619326",
-    strip_prefix = "sqlite-sqlite-5752022",
+    sha256 = "bf2f5f85e40d2b83c33a621438790733669388e4e4e3e3362114764a208b8b1a",
+    strip_prefix = "sqlite-sqlite-02256fd",
     type = "tgz",
-    url = "https://github.com/sqlite/sqlite/tarball/refs/tags/version-3.54.1",
+    url = "https://github.com/sqlite/sqlite/tarball/02256fd631f3d8f823ba171a495ff4cf472153b5",
 )
 use_repo(http, "sqlite3")
 
 # wpt
-http.archive(
+http.file(
     name = "wpt",
-    build_file = "@workerd//:build/BUILD.wpt",
-    patch_strip = 1,
-    patches = [
-        "@workerd//:patches/wpt/0001-disable-virtualenv-for-serve-command.patch",
-    ],
-    sha256 = "6357537fa2c19a3c00b9504810d0b466e991ae4a6b8523e14fae6365fef18fa6",
-    strip_prefix = "wpt-8ae17e423",
-    type = "tgz",
-    url = "https://github.com/cloudflare/workerd-tools/releases/download/wpt-8ae17e423/wpt-8ae17e423.tar.gz",
+    downloaded_file_path = "wpt.tar.gz",
+    sha256 = "ab7d5fd2a34f86338a2f4ab7ef516ac1f3620dfb8264b16c4204181020e90725",
+    url = "https://github.com/cloudflare/workerd-tools/releases/download/wpt-c906cf5f8/wpt-c906cf5f8.tar.gz",
 )
 use_repo(http, "wpt")

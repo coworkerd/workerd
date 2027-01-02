@@ -49,6 +49,10 @@ kj::Maybe<v8::Local<v8::Promise>> instantiateModule(jsg::Lock& js,
     v8::Local<v8::Module>& module,
     InstantiateModuleOptions options = InstantiateModuleOptions::DEFAULT);
 
+// Rejects import.defer() and import.source(), which the original registry supports neither of.
+v8::MaybeLocal<v8::Promise> rejectDynamicImportWithPhase(
+    v8::Local<v8::Context> context, v8::ModuleImportPhase phase);
+
 // Returns the address of the synthetic-module SyntheticModuleEvaluationSteps callback so it can
 // be registered in the V8 external_references array for snapshot SAVE/LOAD. The callback itself
 // lives in an anonymous namespace in modules.c++, hence this accessor.
@@ -72,6 +76,11 @@ v8::Local<v8::WasmModuleObject> compileWasmModule(jsg::Lock& js,
     kj::ArrayPtr<const uint8_t> code,
     const CompilationObserver& observer,
     kj::Maybe<kj::ArrayPtr<const char>> sourceUrl = kj::none);
+
+// A module object for this isolate that shares `compiled`'s code. Like compileWasmModule(), it
+// throws in a zygote (Lock::requireWasmObjectAllowed()).
+v8::Local<v8::WasmModuleObject> wasmModuleFromCompiled(
+    jsg::Lock& js, const v8::CompiledWasmModule& compiled);
 
 // Holds the compiled code of one Wasm module so that any isolate in the process can instantiate
 // it without recompiling. V8 shares compiled modules between isolates on its own, but only while
@@ -246,32 +255,35 @@ class ModuleRegistry {
     // so it only needs to outlive this call. The isolate's code cache is used if it has one (see
     // IsolateBase::setCodeCacheStore()).
     //
-    // `compileHints` lists the source positions of functions that V8 should compile together
-    // with the module, because they are expected to run soon, instead of preparsing them now and
-    // compiling them on their first call. A position is where V8 considers a function to start
-    // (SharedFunctionInfo::StartPosition(); for most functions the opening parenthesis of the
-    // parameter list), in UTF-16 code units of the source, as reported by
-    // v8::CompileHintsCollector for a compilation with kProduceCompileHints.
-    // Hints are read only during this call and need not be sorted. Positions at which no function
-    // starts are ignored. The isolate's code cache takes precedence when installed, since V8
-    // cannot consume a code cache and compile hints in one compilation.
+    // `compileHints` carries optional eager function start positions and cold function skip spans:
+    // - `positions` lists the source positions of functions that V8 should compile together with
+    //   the module, because they are expected to run soon, instead of preparsing them now and
+    //   compiling them on their first call. A position is where V8 considers a function to start
+    //   (SharedFunctionInfo::StartPosition(); for most functions the opening parenthesis of the
+    //   parameter list), in UTF-16 code units of the source, as reported by
+    //   v8::CompileHintsCollector for a compilation with kProduceCompileHints.
+    // - `spans` lists V8-version-independent UTF-16 code-unit spans of cold top-level non-arrow
+    //   functions and eligible object-literal methods that V8 can skip without preparsing.
+    // Hints and spans are read only during this call and need not be sorted. Positions at which
+    // no function starts are ignored, and spans that fail validation fall back to preparsing.
+    // Store misses and entries that fail the compatibility check compile with hints/spans. V8
+    // attempts to consume compatible entries without hints.
     //
     // IsolateBase::enableCompileHints() records hints instead of consuming bytecode or hints.
     ModuleInfo(jsg::Lock& js,
         kj::StringPtr name,
         kj::ArrayPtr<const char> content,
         const CompilationObserver& observer,
-        kj::ArrayPtr<const int> compileHints = nullptr);
+        ConsumedCompileHints compileHints = {});
 
-    // Compiles UTF-8 source with an embedded cache, read only during this call. An empty cache
-    // uses the isolate's code cache store, if installed. `compileHints` is used only when neither
-    // cache is present, with the same semantics as the bundle constructor above.
+    // Compiles UTF-8 source with an embedded cache, read only during this call. An empty embedded
+    // cache follows the same store and compile hint policy as the bundle constructor above.
     ModuleInfo(jsg::Lock& js,
         kj::StringPtr name,
         kj::ArrayPtr<const char> content,
         kj::ArrayPtr<const kj::byte> compileCache,
         const CompilationObserver& observer,
-        kj::ArrayPtr<const int> compileHints = nullptr);
+        ConsumedCompileHints compileHints = {});
 
     // The builtin ESM constructors below only read `compileCache` during the call.
 
@@ -446,6 +458,14 @@ v8::MaybeLocal<v8::Promise> dynamicImportCallback(v8::Local<v8::Context> context
     v8::Local<v8::String> specifier,
     v8::Local<v8::FixedArray> import_attributes);
 
+template <typename TypeWrapper>
+v8::MaybeLocal<v8::Promise> dynamicImportWithPhaseCallback(v8::Local<v8::Context> context,
+    v8::Local<v8::Data> host_defined_options,
+    v8::Local<v8::Value> resource_name,
+    v8::Local<v8::String> specifier,
+    v8::ModuleImportPhase phase,
+    v8::Local<v8::FixedArray> import_attributes);
+
 kj::Maybe<kj::OneOf<kj::String, ModuleRegistry::ModuleInfo>> tryResolveFromFallbackService(Lock& js,
     const kj::Path& specifier,
     kj::Maybe<const kj::Path&>& referrer,
@@ -485,6 +505,10 @@ class ModuleRegistryImpl final: public ModuleRegistry {
     jsg::setAlignedPointerInEmbedderData(
         context, jsg::ContextPointerSlot::MODULE_REGISTRY, registry.get());
     isolate->SetHostImportModuleDynamicallyCallback(dynamicImportCallback<TypeWrapper>);
+    // Without a phase callback, V8 passes import.defer() to the phaseless one, which would import
+    // the module eagerly. With one, V8 passes it every dynamic import.
+    isolate->SetHostImportModuleWithPhaseDynamicallyCallback(
+        dynamicImportWithPhaseCallback<TypeWrapper>);
     return kj::mv(registry);
   }
 
@@ -1362,6 +1386,20 @@ v8::MaybeLocal<v8::Promise> dynamicImportCallback(v8::Local<v8::Context> context
     return makeRejected(exceptionToJs(js.v8Isolate, kj::mv(ex)));
   }
   KJ_UNREACHABLE;
+}
+
+template <typename TypeWrapper>
+v8::MaybeLocal<v8::Promise> dynamicImportWithPhaseCallback(v8::Local<v8::Context> context,
+    v8::Local<v8::Data> host_defined_options,
+    v8::Local<v8::Value> resource_name,
+    v8::Local<v8::String> specifier,
+    v8::ModuleImportPhase phase,
+    v8::Local<v8::FixedArray> import_attributes) {
+  if (phase == v8::ModuleImportPhase::kEvaluation) {
+    return dynamicImportCallback<TypeWrapper>(
+        context, host_defined_options, resource_name, specifier, import_attributes);
+  }
+  return rejectDynamicImportWithPhase(context, phase);
 }
 
 ModuleRegistry* getModulesForResolveCallback(v8::Isolate* isolate);

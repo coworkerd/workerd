@@ -217,7 +217,7 @@ class EsModule final: public Module {
       kj::ArrayPtr<const char> source,
       kj::ArrayPtr<const kj::byte> compileCache = nullptr,
       kj::Maybe<kj::String> bundleModuleName = kj::none,
-      kj::Array<int> compileHints = nullptr)
+      OwnedCompileHints compileHints = {})
       : Module(kj::mv(id), type, flags | Flags::ESM | Flags::EVAL),
         source(source),
         staticCompileCache(compileCache),
@@ -235,16 +235,16 @@ class EsModule final: public Module {
         staticCompileCache(compileCache) {
     KJ_DASSERT(isEsm());
   }
-  // Source owned by this module (e.g. transpiled TypeScript or fallback-service
-  // responses, where the original buffer is transient). A module with a
-  // `codeCacheKey` uses the code cache of isolates that have one.
+  // Source owned by this module (e.g. fallback-service responses, where the
+  // original buffer is transient). A module with a `codeCacheKey` uses the code
+  // cache of isolates that have one.
   explicit EsModule(Url id,
       Type type,
       Flags flags,
       kj::Arc<OwnedAscii> code,
       kj::Maybe<CodeCacheKey> codeCacheKey,
       kj::Maybe<kj::String> bundleModuleName = kj::none,
-      kj::Array<int> compileHints = nullptr)
+      OwnedCompileHints compileHints = {})
       : Module(kj::mv(id), type, flags | Flags::ESM | Flags::EVAL),
         source(kj::mv(code)),
         codeCacheKey(codeCacheKey),
@@ -270,15 +270,16 @@ class EsModule final: public Module {
         resourceIsSharedCrossOrigin, scriptId, {}, resourceIsOpaque, isWasm, true);
 
     return compileModule(js, sourceString(js, getEncodedSource().repr), origin, observer,
-        [&](IsolateCodeCache&) -> kj::Maybe<CodeCacheKey> {
+        [&](IsolateCodeCache& cache) -> kj::Maybe<CodeCacheKey> {
       if (type() == Type::BUNDLE) return codeCacheKey;
+      if (!cache.cachesBuiltins()) return kj::none;
       // Memoize the encoded source's key with the definition, independently of cache policy.
       return builtinCodeCacheKey.get([this](kj::SpaceFor<CodeCacheKey>& space) {
         return space.construct(codeCacheKeyForModule(getEncodedSource().repr));
       });
     },
         {.embeddedCache = staticCompileCache,
-          .compileHints = compileHints,
+          .compileHints = compileHints.asPtr(),
           .bundleModuleName = bundleModuleName,
           .sharedCache = sharedCompileCache});
   }
@@ -287,31 +288,6 @@ class EsModule final: public Module {
   v8::MaybeLocal<v8::Value> actuallyEvaluate(
       Lock& js, v8::Local<v8::Module> module, const CompilationObserver& observer) const override {
     return module->Evaluate(js.v8Context());
-  }
-
-  v8::MaybeLocal<v8::Value> evaluate(Lock& js,
-      v8::Local<v8::Module> module,
-      const CompilationObserver& observer,
-      const Evaluator& maybeEvaluate) const override {
-    if (!ensureInstantiated(js, module, observer, *this)) {
-      if (!js.v8Isolate->HasPendingException()) {
-        js.v8Isolate->ThrowError(js.str("Failed to instantiate module"_kj));
-      }
-      return {};
-    }
-
-    // The scope must cover the eval callback too, not just actuallyEvaluate(): the callback
-    // registered in worker-modules.h calls Evaluate() itself, and if it ran outside the scope
-    // the evaluation depth would stay 0 and a nested require() would drain the microtask queue
-    // under a still-kEvaluating ancestor.
-    Lock::ModuleEvaluationScope moduleEvaluationScope(js);
-
-    KJ_IF_SOME(result, maybeEvaluate(js, *this, module, observer)) {
-      v8::Local<v8::Value> val = result;
-      return val;
-    }
-
-    return actuallyEvaluate(js, module, observer);
   }
 
   // Encodes the UTF-8 source into a V8-compatible external representation,
@@ -369,8 +345,9 @@ class EsModule final: public Module {
   // Kept separately from the normalized URL so reports preserve the uploaded bundle name.
   kj::Maybe<kj::String> bundleModuleName;
 
-  // Owned positions remain valid after releasing the source bundle, across isolate replicas.
-  kj::Array<int> compileHints;
+  // Owned positions and spans remain valid after releasing the source bundle, across isolate
+  // replicas.
+  OwnedCompileHints compileHints;
 
   // Replica-local compilation uses this slot when no process-wide store applies.
   SharedModuleCompilationCache sharedCompileCache;
@@ -437,28 +414,6 @@ class SyntheticModule final: public Module {
     return resolver->GetPromise();
   }
 
-  v8::MaybeLocal<v8::Value> evaluate(Lock& js,
-      v8::Local<v8::Module> module,
-      const CompilationObserver& observer,
-      const Evaluator& maybeEvaluate) const override {
-    if (!ensureInstantiated(js, module, observer, *this)) {
-      if (!js.v8Isolate->HasPendingException()) {
-        js.v8Isolate->ThrowError(js.str("Failed to instantiate module"_kj));
-      }
-      return {};
-    }
-    Lock::ModuleEvaluationScope moduleEvaluationScope(js);
-    // If this synthetic module is marked with Flags::EVAL, and the evalCallback
-    // is specified, then we defer evaluation to the given callback.
-    if (isEval()) {
-      KJ_IF_SOME(result, maybeEvaluate(js, *this, module, observer)) {
-        v8::Local<v8::Value> val = result;
-        return val;
-      }
-    }
-    return module->Evaluate(js.v8Context());
-  }
-
   // Marked mutable because kj::Function::operator() is non-const, but evaluation
   // callbacks are conceptually const — they produce new JS objects each time without
   // modifying the module's logical state. A shared registry serves multiple isolates,
@@ -468,11 +423,6 @@ class SyntheticModule final: public Module {
   mutable ModuleBundle::BundleBuilder::EvaluateCallback callback;
   kj::Array<kj::String> namedExports;
 };
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-function"
-WD_STRONG_BOOL(SourcePhase);
-#pragma clang diagnostic pop
 
 // V8 hands import attributes to the embedder in two different FixedArray layouts,
 // and the stride must match the callsite or we will read a value as if it were a
@@ -674,42 +624,44 @@ class IsolateModuleRegistry final {
       Url normalizedSpecifier,
       Url referrer,
       kj::StringPtr rawSpecifier,
-      SourcePhase sourcePhase,
+      v8::ModuleImportPhase phase,
       kj::Maybe<kj::StringPtr> importType = kj::none) {
     // Note: Takes v8::Local<v8::Module> and const Module& directly rather than
     // Entry& for the same reason as require()'s evaluate lambda — the lookupCache
     // table may rehash during evaluate(), invalidating Entry& references.
-    static constexpr auto evaluate = [](Lock& js, v8::Local<v8::Module> module,
-                                         const Module& moduleDef,
-                                         const CompilationObserver& observer,
-                                         const Module::Evaluator& maybeEvaluate) -> Promise<Value> {
+    // `phase` is kEvaluation or kDefer; a source phase import evaluates the module too.
+    static constexpr auto evaluate =
+        [](Lock& js, v8::Local<v8::Module> module, const Module& moduleDef,
+            const CompilationObserver& observer, const Module::Evaluator& maybeEvaluate,
+            v8::ModuleImportPhase phase) -> Promise<Value> {
       // A module is still kEvaluating when it is reached from its own evaluation, as when a
       // chain of dynamic imports in top-level code imports an ancestor back. V8 aborts the
       // process if asked to evaluate it again, so resolve to its namespace now, as the original
       // registry does. Its bindings are read later, once the evaluation in progress has unwound,
       // since nested evaluation never drains the microtask queue.
       if (module->GetStatus() == v8::Module::kEvaluating) {
-        return js.resolvedPromise(js.v8Ref(module->GetModuleNamespace()));
+        return js.resolvedPromise(js.v8Ref(module->GetModuleNamespace(phase)));
       }
       return js
-          .toPromise(
-              check(moduleDef.evaluate(js, module, observer, maybeEvaluate)).As<v8::Promise>())
-          .then(js, [module = js.v8Ref(module)](Lock& js, Value) mutable -> Promise<Value> {
-        return js.resolvedPromise(js.v8Ref(module.getHandle(js)->GetModuleNamespace()));
+          .toPromise(check(moduleDef.evaluate(js, module, observer, maybeEvaluate, phase))
+                         .As<v8::Promise>())
+          .then(js, [module = js.v8Ref(module), phase](Lock& js, Value) mutable -> Promise<Value> {
+        return js.resolvedPromise(js.v8Ref(module.getHandle(js)->GetModuleNamespace(phase)));
       });
     };
 
-    // Retries a failed link after the current evaluation stack unwinds. Nested evaluation
-    // never drains the microtask queue. Capture only the module handle: nothing borrowed
-    // from the registry may outlive this call.
-    static constexpr auto evaluateDeferred = [](Lock& js, v8::Local<v8::Module> module) {
+    // Links and evaluates the module after the current evaluation stack unwinds. Nested
+    // evaluation never drains the microtask queue. Capture only the module handle: nothing
+    // borrowed from the registry may outlive this call.
+    static constexpr auto evaluateDeferred = [](Lock& js, v8::Local<v8::Module> module,
+                                                 v8::ModuleImportPhase phase) {
       return js.resolvedPromise().then(
-          js, [module = js.v8Ref(module)](Lock& js) mutable -> Promise<Value> {
+          js, [module = js.v8Ref(module), phase](Lock& js) mutable -> Promise<Value> {
         auto handle = module.getHandle(js);
         auto& registry = IsolateModuleRegistry::from(js.v8Isolate);
         auto& entry = KJ_ASSERT_NONNULL(registry.lookup(js, handle));
         return evaluate(
-            js, handle, entry.module, registry.getObserver(), registry.inner.getEvaluator());
+            js, handle, entry.module, registry.getObserver(), registry.inner.getEvaluator(), phase);
       });
     };
 
@@ -772,7 +724,14 @@ class IsolateModuleRegistry final {
         }
 
         bool deferEvaluation = false;
-        if (v8Module->GetStatus() == v8::Module::kUninstantiated && js.isEvaluatingModule()) {
+        if (js.isImportDeferEnabled()) {
+          // V8 may be evaluating a module we didn't start, and a graph that has not finished
+          // evaluating can reach it through modules linked earlier or now. V8 requires every
+          // evaluating module to be on the evaluation stack, so link and evaluate the target once
+          // the stack has unwound, as the spec does.
+          deferEvaluation = v8Module->GetStatus() < v8::Module::kEvaluating;
+        } else if (v8Module->GetStatus() == v8::Module::kUninstantiated &&
+            js.isEvaluatingModule()) {
           // Linking can reach an evaluating dependency even when the target is not evaluating.
           // Preserve inline evaluation for graphs that link now. Retry failed links once from
           // a microtask; permanent link errors then reject the import with their own exception.
@@ -786,12 +745,15 @@ class IsolateModuleRegistry final {
             deferEvaluation = true;
           }
         }
-        auto evaluatePromise = deferEvaluation
-            ? evaluateDeferred(js, v8Module)
-            : evaluate(js, v8Module, moduleDef, getObserver(), inner.getEvaluator());
+        auto evaluationPhase = phase == v8::ModuleImportPhase::kDefer
+            ? v8::ModuleImportPhase::kDefer
+            : v8::ModuleImportPhase::kEvaluation;
+        auto evaluatePromise = deferEvaluation ? evaluateDeferred(js, v8Module, evaluationPhase)
+                                               : evaluate(js, v8Module, moduleDef, getObserver(),
+                                                     inner.getEvaluator(), evaluationPhase);
         auto isWasm = moduleDef.isWasm();
 
-        if (!sourcePhase) {
+        if (phase != v8::ModuleImportPhase::kSource) {
           return evaluatePromise;
         } else {
           // We only support source phase imports for Wasm modules.
@@ -889,6 +851,8 @@ class IsolateModuleRegistry final {
     // must always be ESM. The error type and message match the legacy registry's
     // check so behavior does not fork between the two implementations.
     REQUIRE_ESM = 1 << 3,
+    // See jsg::SettleTopLevelAwait.
+    SETTLE_TOP_LEVEL_AWAIT = 1 << 4,
   };
 
   friend constexpr RequireOption operator|(RequireOption a, RequireOption b) {
@@ -1032,6 +996,15 @@ class IsolateModuleRegistry final {
             "Top-level await is not supported in this context for module: ", id);
       }
 
+      // With import defer, V8 may be evaluating a module we didn't start. require() cannot wait
+      // for it, and V8 requires every evaluating module that a graph reaches to be on the
+      // evaluation stack. A graph with top-level await is handled above, or settles below.
+      if (js.isImportDeferEnabled() && moduleDef.isEsm() &&
+          module->GetStatus() == v8::Module::kInstantiated && !module->IsGraphAsync()) {
+        JSG_REQUIRE(module->IsReadyForSyncExecution(), Error,
+            "Circular dependency when resolving module: ", id);
+      }
+
       // Evaluate the module and grab the default export from the module namespace.
       auto promise =
           check(moduleDef.evaluate(js, module, observer, maybeEvaluate)).As<v8::Promise>();
@@ -1073,7 +1046,10 @@ class IsolateModuleRegistry final {
       // fulfillment callback early and trip a fatal V8 CHECK (status() >= kEvaluatingAsync),
       // so when nested we must not drain. A synchronous graph is already settled and needs no
       // drain; a pending top-level await is reported as unsettled instead.
-      if (js.isEvaluatingModule()) {
+      if (js.isEvaluatingModule() ||
+          (js.isImportDeferEnabled() &&
+              (option & RequireOption::SETTLE_TOP_LEVEL_AWAIT) !=
+                  RequireOption::SETTLE_TOP_LEVEL_AWAIT)) {
         return finishOrThrow();
       }
 
@@ -1528,7 +1504,7 @@ v8::MaybeLocal<v8::Promise> dynamicImportModuleCallback(v8::Local<v8::Context> c
     v8::Local<v8::Data> host_defined_options,
     v8::Local<v8::Value> resource_name,
     v8::Local<v8::String> specifier,
-    SourcePhase isSourcePhase,
+    v8::ModuleImportPhase phase,
     v8::Local<v8::FixedArray> import_attributes) {
   auto& js = Lock::current();
 
@@ -1547,6 +1523,9 @@ v8::MaybeLocal<v8::Promise> dynamicImportModuleCallback(v8::Local<v8::Context> c
   auto& registry = IsolateModuleRegistry::from(js.v8Isolate);
   KJ_TRY {
     return js.tryCatch([&]() -> v8::MaybeLocal<v8::Promise> {
+      if (phase == v8::ModuleImportPhase::kDefer && !js.isImportDeferEnabled()) {
+        return rejected(js, JsValue(importDeferNotEnabledError(js)));
+      }
       auto spec = js.toString(specifier);
 
       // Parse import attributes. Throws for unrecognized attribute keys.
@@ -1586,7 +1565,7 @@ v8::MaybeLocal<v8::Promise> dynamicImportModuleCallback(v8::Local<v8::Context> c
 
       KJ_IF_SOME(url, referrer.tryResolve(spec.asPtr())) {
         return registry.dynamicResolve(js, url.clone(Url::EquivalenceOption::NORMALIZE_PATH),
-            kj::mv(referrer), spec, isSourcePhase, importType);
+            kj::mv(referrer), spec, phase, importType);
       }
 
       // We were not able to parse the specifier. We'll return a rejected promise.
@@ -1618,8 +1597,8 @@ v8::MaybeLocal<v8::Promise> dynamicImport(v8::Local<v8::Context> context,
     v8::Local<v8::Value> resource_name,
     v8::Local<v8::String> specifier,
     v8::Local<v8::FixedArray> import_attributes) {
-  return dynamicImportModuleCallback(
-      context, host_defined_options, resource_name, specifier, SourcePhase::NO, import_attributes);
+  return dynamicImportModuleCallback(context, host_defined_options, resource_name, specifier,
+      v8::ModuleImportPhase::kEvaluation, import_attributes);
 }
 
 v8::MaybeLocal<v8::Promise> dynamicImportWithPhase(v8::Local<v8::Context> context,
@@ -1628,10 +1607,8 @@ v8::MaybeLocal<v8::Promise> dynamicImportWithPhase(v8::Local<v8::Context> contex
     v8::Local<v8::String> specifier,
     v8::ModuleImportPhase phase,
     v8::Local<v8::FixedArray> import_attributes) {
-  SourcePhase sourcePhase =
-      (phase == v8::ModuleImportPhase::kSource) ? SourcePhase::YES : SourcePhase::NO;
   return dynamicImportModuleCallback(
-      context, host_defined_options, resource_name, specifier, sourcePhase, import_attributes);
+      context, host_defined_options, resource_name, specifier, phase, import_attributes);
 }
 
 IsolateModuleRegistry::IsolateModuleRegistry(
@@ -2169,11 +2146,11 @@ ModuleBundle::BundleBuilder& ModuleBundle::BundleBuilder::addSyntheticModule(kj:
 ModuleBundle::BundleBuilder& ModuleBundle::BundleBuilder::addEsmModule(kj::StringPtr name,
     kj::ArrayPtr<const char> source,
     Module::Flags flags,
-    kj::ArrayPtr<const int> compileHints) {
+    ConsumedCompileHints compileHints) {
   const auto url = processModuleName(name, bundleBase);
   add(url,
       [url = url.clone(), name = kj::str(name), source, flags, type = type(),
-          compileHints = kj::heapArray(compileHints)](const ResolveContext& context) mutable
+          compileHints = OwnedCompileHints(compileHints)](const ResolveContext& context) mutable
       -> kj::Maybe<kj::OneOf<kj::String, kj::Own<Module>>> {
     kj::Own<Module> mod = kj::heap<EsModule>(
         kj::mv(url), type, flags, source, nullptr, kj::mv(name), kj::mv(compileHints));
@@ -2186,12 +2163,12 @@ ModuleBundle::BundleBuilder& ModuleBundle::BundleBuilder::addEsmModule(kj::Strin
     kj::Arc<OwnedAscii> source,
     Module::Flags flags,
     kj::Maybe<CodeCacheKey> codeCacheKey,
-    kj::ArrayPtr<const int> compileHints) {
+    ConsumedCompileHints compileHints) {
   const auto url = processModuleName(name, bundleBase);
   add(url,
       [url = url.clone(), name = kj::str(name), source = kj::mv(source), flags, type = type(),
           codeCacheKey,
-          compileHints = kj::heapArray(compileHints)](const ResolveContext& context) mutable
+          compileHints = OwnedCompileHints(compileHints)](const ResolveContext& context) mutable
       -> kj::Maybe<kj::OneOf<kj::String, kj::Own<Module>>> {
     kj::Own<Module> mod = kj::heap<EsModule>(
         kj::mv(url), type, flags, kj::mv(source), codeCacheKey, kj::mv(name), kj::mv(compileHints));
@@ -2332,9 +2309,10 @@ ModuleRegistry::ModuleRegistry(ModuleRegistry::Builder* builder)
 kj::Maybe<jsg::JsPromise> ModuleRegistry::evaluateImpl(jsg::Lock& js,
     const Module& module,
     v8::Local<v8::Module> v8Module,
-    const CompilationObserver& observer) const {
+    const CompilationObserver& observer,
+    v8::ModuleImportPhase phase) const {
   KJ_IF_SOME(callback, maybeEvalCallback) {
-    return callback(js, module, v8Module, observer);
+    return callback(js, module, v8Module, observer, phase);
   }
   return kj::none;
 }
@@ -2492,7 +2470,8 @@ kj::Maybe<JsValue> ModuleRegistry::tryResolveModuleNamespace(Lock& js,
     ResolveContext::Source source,
     kj::Maybe<const Url&> maybeReferrer,
     UnwrapDefault unwrapDefault,
-    RequireEsm requireEsm) {
+    RequireEsm requireEsm,
+    SettleTopLevelAwait settle) {
   auto& bound = IsolateModuleRegistry::from(js.v8Isolate);
   const Url& base = maybeReferrer.orDefault(bound.getBundleBase());
   // The specifier arrives straight from user code on the require() paths (CommonJS
@@ -2529,6 +2508,9 @@ kj::Maybe<JsValue> ModuleRegistry::tryResolveModuleNamespace(Lock& js,
   if (requireEsm == RequireEsm::YES) {
     option = option | IsolateModuleRegistry::RequireOption::REQUIRE_ESM;
   }
+  if (settle == SettleTopLevelAwait::YES) {
+    option = option | IsolateModuleRegistry::RequireOption::SETTLE_TOP_LEVEL_AWAIT;
+  }
 
   auto ns = bound.require(js, context, option);
   if (tryCatch.HasCaught()) {
@@ -2563,8 +2545,35 @@ Module::Module(Url id, Type type, Flags flags, ContentType contentType)
 kj::Maybe<jsg::JsPromise> Module::Evaluator::operator()(jsg::Lock& js,
     const Module& module,
     v8::Local<v8::Module> v8Module,
-    const CompilationObserver& observer) const {
-  return registry.evaluateImpl(js, module, v8Module, observer);
+    const CompilationObserver& observer,
+    v8::ModuleImportPhase phase) const {
+  return registry.evaluateImpl(js, module, v8Module, observer, phase);
+}
+
+v8::MaybeLocal<v8::Value> Module::evaluate(Lock& js,
+    v8::Local<v8::Module> module,
+    const CompilationObserver& observer,
+    const Evaluator& maybeEvaluate,
+    v8::ModuleImportPhase phase) const {
+  if (!ensureInstantiated(js, module, observer, *this)) {
+    if (!js.v8Isolate->HasPendingException()) {
+      js.v8Isolate->ThrowError(js.str("Failed to instantiate module"_kj));
+    }
+    return {};
+  }
+
+  // The scope must cover the eval callback too: the callback registered in worker-modules.h
+  // calls Evaluate() itself, and if it ran outside the scope the evaluation depth would stay 0
+  // and a nested require() would drain the microtask queue under a still-kEvaluating ancestor.
+  Lock::ModuleEvaluationScope moduleEvaluationScope(js);
+  if (isEval()) {
+    KJ_IF_SOME(result, maybeEvaluate(js, *this, module, observer, phase)) {
+      v8::Local<v8::Value> val = result;
+      return val;
+    }
+  }
+  return phase == v8::ModuleImportPhase::kDefer ? module->EvaluateForImportDefer(js.v8Context())
+                                                : module->Evaluate(js.v8Context());
 }
 
 bool Module::instantiate(
@@ -2738,8 +2747,7 @@ Module::EvaluateCallback Module::newWasmModuleHandler(
         auto lock = cache->mutex.lockShared();
         KJ_IF_SOME(compiled, *lock) {
           auto metrics = observer.onWasmCompilationFromCacheStart(js.v8Isolate);
-          auto result =
-              JsValue(check(v8::WasmModuleObject::FromCompiledModule(js.v8Isolate, compiled)));
+          auto result = JsValue(wasmModuleFromCompiled(js, compiled));
           return ns.setDefault(js, result);
         }
       }

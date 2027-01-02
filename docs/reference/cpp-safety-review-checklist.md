@@ -72,6 +72,11 @@ These checkists are to be used when performing code reviews for memory safety, t
   strong references (`jsg::Ref<T>` or `kj::Own<T>`) to each other without GC tracing via `JSG_TRACE`.
   Causes memory leaks invisible to V8's GC. This includes transitive cycles (e.g., A holds B, B
   holds C, C holds A) and cycles involving more than two objects.
+- **Deep recursive-destruction chain (`kj::Promise` or linked ownership)**: Chaining a stored
+  `kj::Promise`/`kj::ForkedPromise` per queued item, linking owned objects (`kj::Own`/`kj::Rc`)
+  without an iterative destructor, or raising a queue/concurrency limit on an existing chain.
+  Teardown recurses down the stack and overflows it (`SIGSEGV`); use a flat queue + coroutine
+  loop, `kj::TaskSet`, or an iterative destructor (see `detail/async-patterns.md`).
 
 **MEDIUM (safety-related):**
 
@@ -125,7 +130,7 @@ a `deserialize()` is safe by walking it statically:
        a prototype;
      - converting an object to a string or number (`toString(js)` of a value not known to be a
        string, `TypeHandler<kj::String>`, numbers and their arrays and dictionaries);
-     - JSON (`serializeJson()`, `jsg::deepClone()`, `V8Ref::deepClone()`,
+     - JSON (`serializeJson()`, `JsValue::toJson()`, `CfProperty::cloneFrom()`,
        `CfProperty::deepClone()`: `JSON.stringify()` looks up `toJSON`);
      - `js.exceptionToKj()`, which reads the value's properties and serializes it;
      - calling a function (`jsg::Function`, `JsFunction::call()`), resolving a promise, and

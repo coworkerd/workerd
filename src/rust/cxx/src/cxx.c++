@@ -565,6 +565,14 @@ const char *cxxbridge1$kjException$getDescription(kj::Exception *err) noexcept {
   return err->getDescription().cStr();
 }
 
+// get description of kj::Exception with its length, which counts any embedded NUL bytes.
+const char *cxxbridge1$kjException$getDescriptionBytes(
+    const kj::Exception *err, std::size_t *len) noexcept {
+  auto description = err->getDescription();
+  *len = description.size();
+  return description.begin();
+}
+
 // get type of kj::Exception
 int32_t cxxbridge1$kjException$getType(kj::Exception *err) noexcept {
   return static_cast<int32_t>(err->getType());
@@ -587,6 +595,33 @@ void cxxbridge1$kjException$getDetails(
     output[i].data_len = detail.value.size();
     output[i].data_ptr = detail.value.begin();
   }
+}
+
+// find a detail of kj::Exception by id; its bytes stay owned by the exception.
+bool cxxbridge1$kjException$getDetail(
+    const kj::Exception *err, uint64_t typeId, const uint8_t **ptr, std::size_t *len) noexcept {
+  KJ_IF_SOME(value, err->getDetail(typeId)) {
+    *ptr = value.begin();
+    *len = value.size();
+    return true;
+  }
+  return false;
+}
+
+// set a detail of kj::Exception, replacing any detail with the same id.
+void cxxbridge1$kjException$setDetail(
+    kj::Exception *err, uint64_t typeId, const uint8_t *ptr, std::size_t len) noexcept {
+  auto data = kj::heapArray<kj::byte>(len);
+  if (len > 0) {
+    data.asPtr().copyFrom(kj::arrayPtr(ptr, len));
+  }
+  err->setDetail(typeId, kj::mv(data));
+}
+
+// replace the description of kj::Exception, keeping everything else it holds.
+void cxxbridge1$kjException$setDescription(
+    kj::Exception *err, const char *ptr, std::size_t len) noexcept {
+  err->setDescription(kj::str(kj::ArrayPtr(ptr, len)));
 }
 
 // copy a kj::Exception into a new one allocated by new.

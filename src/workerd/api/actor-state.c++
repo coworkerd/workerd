@@ -12,12 +12,13 @@
 #include "sync-kv.h"
 #include "util.h"
 
+#include <workerd/api/per-isolate-bootstrap.h>
 #include <workerd/api/web-socket.h>
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/actor-id.h>
 #include <workerd/io/actor-sqlite.h>
 #include <workerd/io/features.h>
-#include <workerd/io/legacy-hibernation-manager.h>
+#include <workerd/io/hibernation-manager.h>
 #include <workerd/io/stored-value.h>
 #include <workerd/jsg/coworkerd-rpc-code.h>
 #include <workerd/jsg/jsg.h>
@@ -30,9 +31,8 @@ namespace workerd::api {
 
 jsg::Promise<jsg::Value> DurableObjectState::restore(jsg::Lock& js,
     jsg::JsObject params,
-    const jsg::TypeHandler<jsg::Ref<Fetcher>>& fetcherHandler,
     const jsg::TypeHandler<jsg::Ref<JsRpcStub>>& rpcStubHandler) {
-  return restoreCurrentEntrypoint(js, params, fetcherHandler, rpcStubHandler);
+  return restoreCurrentEntrypoint(js, params, rpcStubHandler);
 }
 
 namespace {
@@ -243,8 +243,9 @@ DurableObjectStorage::DurableObjectStorage(jsg::Lock& js,
       ? Fetcher::RequiresHostAndProtocol::YES
       : Fetcher::RequiresHostAndProtocol::NO;
 
-  this->maybePrimary = js.alloc<DurableObject>(
-      js.alloc<DurableObjectId>(kj::mv(primaryActorId)), kj::mv(outgoingFactory), requiresHost);
+  this->maybePrimary =
+      newServiceStub(js, ServiceTarget(kj::mv(outgoingFactory), requiresHost, InHouse::YES),
+          stubkind::DurableObject{js.alloc<DurableObjectId>(kj::mv(primaryActorId))});
 }
 
 jsg::Promise<jsg::JsRef<jsg::JsValue>> DurableObjectStorageOperations::get(jsg::Lock& js,
@@ -737,12 +738,15 @@ jsg::Promise<DurableObjectStorage::AsyncTxnResult> DurableObjectStorage::asyncTr
     // custom Promise and then resolved in from some other context). So let's be safe and grab
     // IoContext::current() again here, rather than capture it in the lambda.
     auto& context = IoContext::current();
-    return context.awaitIoWithInputLock(
-        js, txn->maybeCommit(), [value = kj::mv(value)](jsg::Lock&) mutable {
-      return AsyncTxnResult{kj::mv(value), false};
-    });
-  },
-          [txn = txn.addRef()](jsg::Lock& js, jsg::Value exception) mutable {
+    KJ_IF_SOME(pending, txn->maybeCommit()) {
+      return context.awaitIoWithInputLock(
+          js, kj::mv(pending), [value = kj::mv(value)](jsg::Lock&) mutable {
+        return AsyncTxnResult{kj::mv(value), false};
+      });
+    }
+    // The critical section still owns the input lock. Only a pending commit needs an I/O turn.
+    return js.resolvedPromise(AsyncTxnResult{kj::mv(value), false});
+  }, [txn = txn.addRef()](jsg::Lock& js, jsg::Value exception) mutable {
     // The transaction callback threw an exception. We don't actually want to reset the object,
     // we only want to roll back the transaction and propagate the exception. So, we carefully
     // pack the exception away into a value.
@@ -977,8 +981,12 @@ SqliteKv& DurableObjectStorage::getSqliteKv(jsg::Lock& js) {
   }
 }
 
-jsg::Ref<SqlStorage> DurableObjectStorage::getSql(jsg::Lock& js) {
-  return js.alloc<SqlStorage>(JSG_THIS);
+jsg::JsObject DurableObjectStorage::getSql(jsg::Lock& js) {
+  auto module =
+      KJ_ASSERT_NONNULL(requireBootstrapExport(js, "storage/sql"_kj).tryCast<jsg::JsObject>());
+  auto create = KJ_ASSERT_NONNULL(module.get(js, "createSqlStorage"_kj).tryCast<jsg::JsFunction>());
+  auto native = js.allocWrapped<SqlStorage>(JSG_THIS);
+  return KJ_ASSERT_NONNULL(create.call(js, js.undefined(), native).tryCast<jsg::JsObject>());
 }
 
 jsg::Ref<SyncKvStorage> DurableObjectStorage::getKv(jsg::Lock& js) {
@@ -1114,16 +1122,14 @@ void DurableObjectTransaction::rollback() {
   rolledBack = true;
 }
 
-kj::Promise<void> DurableObjectTransaction::maybeCommit() {
+kj::Maybe<kj::Promise<void>> DurableObjectTransaction::maybeCommit() {
   // cacheTxn is null if rollback() was called, in which case we don't want to commit anything.
   KJ_IF_SOME(t, cacheTxn) {
     auto maybePromise = t->commit();
     cacheTxn = kj::none;
-    KJ_IF_SOME(promise, maybePromise) {
-      return kj::mv(promise);
-    }
+    return maybePromise;
   }
-  return kj::READY_NOW;
+  return kj::none;
 }
 
 void DurableObjectTransaction::maybeRollback() {
@@ -1206,7 +1212,7 @@ class FacetOutgoingFactory final: public Fetcher::OutgoingFactory {
   }
 };
 
-jsg::Ref<Fetcher> DurableObjectFacets::get(jsg::Lock& js,
+ServiceStub DurableObjectFacets::get(jsg::Lock& js,
     kj::String name,
     jsg::Function<jsg::Promise<StartupOptions>()> getStartupOptions) {
   requireValidFacetName(name);
@@ -1222,16 +1228,12 @@ jsg::Ref<Fetcher> DurableObjectFacets::get(jsg::Lock& js,
   kj::Function<kj::Promise<Worker::Actor::FacetManager::StartInfo>()> getStartInfo =
       ioCtx.makeReentryCallbackWeak(
           [getStartupOptions = kj::mv(getStartupOptions)](jsg::Lock& js, IoContext& ioCtx) mutable {
-    // Note: We reference the original context via a weak ref rather than `IoContext::current()`.
-    // `getStartupOptions` is application-provided and may resolve its promise from a *different*
-    // context, in which case `IoContext::current()` inside this continuation would not be the
-    // context we want. Unlike the outer callback's captures, this weak ref is created (and
-    // destroyed) on the context's own thread as part of the promise chain, so it does not
-    // participate in the cross-thread destruction race.
-    return getStartupOptions(js).then(
-        js, [weakIoctx = ioCtx.getWeakRef()](jsg::Lock& js, StartupOptions options) {
-      auto& ioCtx = JSG_REQUIRE_NONNULL(weakIoctx->tryGet(), Error,
-          "The request which initiated this facet startup has already completed.");
+    // Pass the conversion directly to `ioCtx.awaitJs()` so the returned `StartInfo` (with its
+    // `ActorClassChannel`) is handed straight to KJ rather than parked in an `OpaqueWrappable` on
+    // the V8 heap across microtasks. `awaitJs()` holds its fulfiller in an `IoOwn` belonging to
+    // `ioCtx`, so this continuation only runs inside `ioCtx`.
+    return ioCtx.awaitJs(js, getStartupOptions(js), [](jsg::Lock& js, StartupOptions options) {
+      auto& ioCtx = IoContext::current();
       Worker::Actor::Id id;
       KJ_IF_SOME(i, options.id) {
         KJ_SWITCH_ONEOF(i) {
@@ -1278,7 +1280,8 @@ jsg::Ref<Fetcher> DurableObjectFacets::get(jsg::Lock& js,
 
   // We return a plain Fetcher, not a DurableObject, because we don't want the stub to have
   // `name` or `id` properties.
-  return js.alloc<Fetcher>(ioCtx.addObject(kj::mv(factory)), requiresHost, true /* isInHouse */);
+  return newServiceStub(
+      js, ServiceTarget(ioCtx.addObject(kj::mv(factory)), requiresHost, InHouse::YES));
 }
 
 void DurableObjectFacets::abort(jsg::Lock& js, kj::String name, jsg::JsValue reason) {
@@ -1286,15 +1289,34 @@ void DurableObjectFacets::abort(jsg::Lock& js, kj::String name, jsg::JsValue rea
   getFacetManager().abortFacet(name, js.exceptionToKj(reason));
 }
 
+namespace {
+
+// Keeps anything from leaving the actor until a change to its facets is durable.
+void lockOutputWhileCommitting(kj::Promise<void> commit) {
+  auto& context = IoContext::current();
+  context.addTask(context.lockOutputWhile(kj::mv(commit)).catch_([](kj::Exception&&) {
+    // A failed commit has already broken the output gate, which breaks the actor.
+  }));
+}
+
+}  // namespace
+
+void DurableObjectFacets::requireNotReplica(kj::StringPtr method) {
+  JSG_REQUIRE(
+      !isReplica.toBool(), Error, "Replica Durable Objects cannot call facets.", method, "().");
+}
+
 void DurableObjectFacets::delete_(jsg::Lock& js, kj::String name) {
+  requireNotReplica("delete"_kj);
   requireValidFacetName(name);
-  getFacetManager().deleteFacet(name);
+  lockOutputWhileCommitting(getFacetManager().deleteFacet(name));
 }
 
 void DurableObjectFacets::clone(jsg::Lock& js, kj::String src, kj::String dst) {
+  requireNotReplica("clone"_kj);
   requireValidFacetName(src);
   requireValidFacetName(dst);
-  getFacetManager().cloneFacet(src, dst);
+  lockOutputWhileCommitting(getFacetManager().cloneFacet(src, dst));
 }
 
 ActorState::ActorState(Worker::Actor::Id actorId,
@@ -1391,12 +1413,9 @@ void DurableObjectState::abort(
 kj::Rc<Worker::Actor::HibernationManager> DurableObjectState::maybeInitHibernationManager(
     Worker::Actor& actor) {
   if (actor.getHibernationManager() == kj::none) {
-    // TODO(EW-10817): When the new HibernationManagerImpl path is functional, gate this
-    // construction on `util::Autogate::isEnabled(util::AutogateKey::HIBERNATABLE_WEBSOCKET_REFACTOR)`
-    // and dispatch to either LegacyHibernationManagerImpl (autogate off) or the new
-    // HibernationManagerImpl (autogate on). For now the autogate is unconsulted and only the
-    // legacy path is reachable.
-    actor.setHibernationManager(kj::rc<LegacyHibernationManagerImpl>(
+    // TODO(EW-10994): Configure HibernationManagerImpl here to use NativeConnection when
+    // HIBERNATABLE_WEBSOCKET_REFACTOR is enabled and LegacyConnection otherwise.
+    actor.setHibernationManager(kj::rc<HibernationManagerImpl>(
         actor.getLoopback(), KJ_REQUIRE_NONNULL(actor.getHibernationEventType())));
   }
   return KJ_REQUIRE_NONNULL(actor.getHibernationManager());
@@ -1515,6 +1534,11 @@ kj::Maybe<uint32_t> DurableObjectState::getHibernatableWebSocketEventTimeout() {
     }
   }
   return kj::none;
+}
+
+void DurableObjectState::setMaxNonHibernatableWebSocketsForTest(uint32_t limit) {
+  auto& a = KJ_REQUIRE_NONNULL(IoContext::current().getActor());
+  a.getNonHibernatableWebSocketCount()->limitForTest = limit;
 }
 
 kj::Array<kj::StringPtr> DurableObjectState::getTags(jsg::Lock& js, jsg::Ref<api::WebSocket> ws) {

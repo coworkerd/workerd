@@ -502,6 +502,14 @@ class SqliteDatabase {
   // the connection, its WAL, its admission hook and its replication position.
   void clearInTransaction();
 
+  // Makes every query fail with `reason` from now on, including one that is between two rows and
+  // those of an open transaction. A later call replaces the reason.
+  //
+  // Without this, the queries on a database whose files have become unusable can still succeed as
+  // long as SQLite has every page that they need in its cache. Unlike after close(), the connection
+  // stays open, so this can be called at any time, even while a query is executing.
+  void setBroken(kj::Exception reason);
+
   // Closes the underlying SQLite connection without reopening it. Every subsequent attempt to
   // use the database, including through existing Statements and Queries, throws. Any open
   // transaction is rolled back (never committed). Idempotent.
@@ -643,8 +651,9 @@ class SqliteDatabase {
 
   // Set by close(). Distinguishes the closed state from a failed reset() in error messages.
   bool closed = false;
-  // A failed afterReset callback can leave a replacement handle to close.
-  bool resetFailed = false;
+
+  // Set by setBroken().
+  kj::Maybe<kj::Exception> brokenReason;
 
   // Set while a query is compiling.
   kj::Maybe<StaticRegulator> currentRegulator;
@@ -717,6 +726,11 @@ class SqliteDatabase {
   WalHook walHook = nullptr;
   void* walHookContext = nullptr;
 
+  // Closes the connection that a failed reset() has opened, if any.
+  void abortReset();
+
+  void requireNotBroken();
+
   // Describes various kinds of interesting state changes which a statement might apply, which we
   // need to track to implement the SqliteDatabse interface. In particular, we must track
   // transactions to implement the onRollback() method.
@@ -738,7 +752,9 @@ class SqliteDatabase {
   void clearRolledBackTransaction();
   [[noreturn]] void failWalConnection(kj::Exception failure);
 
-  void handleCriticalError(kj::Maybe<int> errorCode,
+  // Called for every error that SQLite returns. If it made SQLite roll back the transaction, records
+  // that and calls the onCriticalError() callback.
+  void handleCriticalError(int code,
       kj::StringPtr errorMessage,
       kj::Maybe<const kj::Exception&> exception);
 
@@ -1110,10 +1126,10 @@ class SqliteDatabase::Query final: private ResetListener {
   void bind(uint column, double value);
   void bind(uint column, decltype(nullptr));
 
-  void handleCriticalError(kj::Maybe<int> errorCode,
+  void handleCriticalError(int code,
       kj::StringPtr errorMessage,
       kj::Maybe<const kj::Exception&> maybeException) {
-    db.handleCriticalError(errorCode, errorMessage, maybeException);
+    db.handleCriticalError(code, errorMessage, maybeException);
   }
 
   kj::Maybe<kj::StringPtr> getErrorContext() {
@@ -1275,6 +1291,8 @@ class SqliteDatabase::WalTransactionLimit {
 
 // Options affecting SqliteDatabase::Vfs onstructor.
 struct SqliteDatabase::VfsOptions {
+  // Add this flag to deviceCharacteristics when capturing WAL commits from sequential writes.
+  static const int WAL_HEADER_FIRST;
 
   // Value that should be returned by the SQLite VFS's xDeviceCharacteristics method. This is
   // a combination of SQLITE_IOCAP_* flags which can improve performance if the device is known

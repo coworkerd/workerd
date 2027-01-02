@@ -89,11 +89,9 @@ macro_rules! cpp_resource {
     ($type:ident, $class_name:literal, $try_unwrap:ident, $wrap:ident) => {
         // SAFETY: the shims instantiate cppRefTryUnwrap and cppRefWrap with the class.
         unsafe impl jsg_cpp::CppResource for bridge::$type {
+            const FULLY_QUALIFIED_NAME: &'static str = concat!("workerd::api::", $class_name);
             fn class_name() -> &'static str {
                 $class_name
-            }
-            fn fully_qualified_name() -> &'static str {
-                concat!("workerd::api::", $class_name)
             }
             unsafe fn try_unwrap(
                 isolate: *mut v8::ffi::Isolate,
@@ -132,8 +130,8 @@ impl bridge::Tracing {
     }
 }
 
-/// The `ctx.cache` of the current request: the embedder's `CacheContext`, of either
-/// implementation, or `undefined`, as outside a request.
+/// The `ctx.cache` of the current request: the embedder's `CacheContext`, or `undefined`, as
+/// outside a request.
 pub fn current_cache_context<'s>(
     lock: &mut jsg::Lock<'s>,
 ) -> jsg::Result<v8::Local<'s, v8::Value>> {

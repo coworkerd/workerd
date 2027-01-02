@@ -22,7 +22,10 @@ mod bridge {
     #[namespace = "workerd::rust::jsg"]
     unsafe extern "C++" {
         include!("workerd/rust/jsg/ffi.h");
+        include!("workerd/rust/jsg/v8.rs.h");
         type GcVisitor = jsg::v8::ffi::GcVisitor;
+        type Isolate = jsg::v8::ffi::Isolate;
+        type MaybeLocal = jsg::v8::ffi::MaybeLocal;
         type MemoryTracker = jsg::v8::ffi::MemoryTracker;
     }
 
@@ -58,6 +61,20 @@ mod bridge {
         /// Makes the reference strong again and forgets its parent, as moving a C++ `jsg::Ref`
         /// does; see `jsg::GcVisitor::is_detaching`. Requires the isolate lock.
         fn cpp_ref_detach(cpp_ref: &CppRef);
+
+        /// Runs `jsg::Lock::resolveInternalModule(specifier)` in `callCpp()`, storing the
+        /// namespace in `module`, which stays empty if the new registry has no such module (the
+        /// legacy registry throws instead). Returns whether the C++ completed.
+        ///
+        /// # Safety
+        ///
+        /// The isolate is locked by this thread with a context entered and a `HandleScope` open,
+        /// in which `module` receives a handle.
+        unsafe fn resolve_internal_module(
+            isolate: *mut Isolate,
+            specifier: &str,
+            module: &mut MaybeLocal,
+        ) -> bool;
     }
 
     impl KjOwn<CppRef> {}
@@ -90,12 +107,13 @@ pub use bridge::CppRef;
 /// `try_unwrap` only returns references made for the C++ class `Self` stands for, and `wrap`
 /// instantiates `cppRefWrap` with that class: [`Ref::get`] lends the object as `Self`.
 pub unsafe trait CppResource: Sized + 'static {
+    /// The C++ class's name as `jsg::fullyQualifiedTypeName()` gives it, such as
+    /// `workerd::api::Fetcher`. The RTTI export refers to the C++ class's description by it, and
+    /// a `#[jsg_oneof]` union identifies the class by it, as by a resource's name.
+    const FULLY_QUALIFIED_NAME: &'static str;
+
     /// The JavaScript class name, for error messages.
     fn class_name() -> &'static str;
-
-    /// The C++ class's name as `jsg::fullyQualifiedTypeName()` gives it, such as
-    /// `workerd::api::Fetcher`. The RTTI export refers to the C++ class's description by it.
-    fn fully_qualified_name() -> &'static str;
 
     /// A reference to the object that `value` wraps, if it wraps an instance of the class or of
     /// a subclass. Fails only if the class is not registered with the isolate.
@@ -164,6 +182,40 @@ pub unsafe fn call_cpp_for_ref<T: CppResource>(
     Ok(Option::from(slot).map(|inner| unsafe { Ref::from_cpp(lock, inner) }))
 }
 
+/// The namespace of the built-in module `specifier`, as C++ `jsg::Lock::resolveInternalModule()`
+/// resolves it.
+///
+/// It finds only internal modules, which JavaScript cannot import, such as
+/// `node-internal:internal_inspect`, not public built-in modules such as `node:buffer`. The
+/// module registry the isolate uses decides what a missing module gives:
+///
+/// - The new registry has `None`.
+/// - The legacy registry fails, with an internal error that it also logs.
+///
+/// So don't probe: pass only a specifier that exists, and treat `None` as a bug, as C++ callers
+/// do.
+///
+/// Resolving a module for the first time evaluates it, which can run JavaScript: the module's
+/// own and, under the legacy registry, the microtasks already queued.
+///
+/// # Errors
+///
+/// A pending error, as for [`call_cpp`]: if resolving or evaluating the module throws, the
+/// legacy registry has no such module, or execution is terminating.
+pub fn resolve_internal_module<'s>(
+    lock: &mut jsg::Lock<'s>,
+    specifier: &str,
+) -> Result<Option<v8::Local<'s, v8::Object>>, jsg::Error> {
+    let mut module = v8::ffi::MaybeLocal::default();
+    call_cpp(lock, |isolate| {
+        // SAFETY: `call_cpp` calls the shim with the lock's isolate, which `lock` proves is locked
+        // with a context entered and the HandleScope `'s` open.
+        unsafe { bridge::resolve_internal_module(isolate, specifier, &mut module) }
+    })?;
+    // SAFETY: a non-empty `module` is a handle that the shim created in the scope `'s`.
+    Ok(unsafe { v8::Local::from_ffi_maybe(module) })
+}
+
 /// A strong reference from Rust to a C++ JSG resource, like a `jsg::Ref<T>` field of a C++
 /// resource.
 ///
@@ -175,7 +227,7 @@ pub unsafe fn call_cpp_for_ref<T: CppResource>(
 /// - To JavaScript, it is the object's existing wrapper, or a new one for its dynamic type.
 /// - A resource field holding one is traced like a C++ `jsg::Ref` field. As for a `jsg::Rc`, a
 ///   `Ref` moved out of a field lives in a `jsg::Cell` or `jsg::RefCell`, which make it strong
-///   on the way out; see `src/rust/jsg/README.md` §Safety rules, rule 2.
+///   on the way out; see `src/rust/jsg/safety.md`, rule 2.
 ///
 /// Only the lock of the object's isolate guards its reference count and the object, so the
 /// reference is a [`jsg::LockGuarded`]: everything but dropping takes a `Lock` of that isolate and
@@ -267,6 +319,10 @@ impl<T: CppResource> jsg::MemoryInfo for Ref<T> {
 }
 
 impl<T: CppResource> jsg::Type for Ref<T> {
+    // A Web IDL non-callback interface type, as a `jsg::Rc` is and C++ JSG's `jsg::Ref<T>`.
+    const UNION_TYPES: jsg::UnionTypes = jsg::UnionTypes::INTERFACE_LIKE;
+    const UNION_NAMES: &'static [&'static str] = &[T::FULLY_QUALIFIED_NAME];
+
     fn class_name() -> &'static str {
         T::class_name()
     }
@@ -276,7 +332,7 @@ impl<T: CppResource> jsg::TypeInfo for Ref<T> {
     fn describe(_cx: &mut jsg::rtti::Context) -> jsg::rtti::Type {
         jsg::rtti::Type::CppStructure {
             name: T::class_name(),
-            fully_qualified_name: T::fully_qualified_name(),
+            fully_qualified_name: T::FULLY_QUALIFIED_NAME,
         }
     }
 }
@@ -299,7 +355,8 @@ impl<'s, T: CppResource> jsg::ToJS<'s> for Ref<T> {
 impl<'s, T: CppResource> jsg::FromJS<'s> for Ref<T> {
     type ResultType = Self;
 
-    const OBJECT_CONVERSION_MAY_RUN_SCRIPT: bool = false;
+    // A C++ resource is tried before a struct in a union, as C++ JSG tries a `jsg::Ref<T>`.
+    const UNION_MEMBER: jsg::UnionMember = jsg::UnionMember::Resource;
 
     fn type_name() -> String {
         T::class_name().to_owned()

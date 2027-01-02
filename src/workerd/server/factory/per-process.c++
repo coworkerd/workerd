@@ -6,16 +6,21 @@
 
 #include "loop-io.h"
 
+#include <workerd/api/memory-cache.h>
+#include <workerd/api/pyodide/pyodide.h>
 #include <workerd/io/async-trace.h>
 #include <workerd/io/release-version.embed.h>
 #include <workerd/jsg/setup.h>
+#include <workerd/server/bundled-process.h>
 #include <workerd/server/v8-platform-impl.h>
 #include <workerd/util/autogate.h>
+#include <workerd/util/entropy.h>
 #include <workerd/util/perfetto-tracing.h>
 #include <workerd/util/thread-scopes.h>
 #include <workerd/util/use-perfetto-categories.h>
 
 #include <kj/debug.h>
+#include <kj/encoding.h>
 #include <kj/mutex.h>
 
 #include <mutex>
@@ -32,9 +37,9 @@ namespace {
 // tcmalloc sizes its per-CPU slabs and transfer caches at startup, and only
 // ProcessBackgroundActions() grows them toward the size classes that miss. Without that thread,
 // the caches keep their startup sizes, and a server's allocation-heavy request loop keeps falling
-// through to the central free lists and the page heap. edgeworker runs the same thread
-// (setupBackgroundTcmalloc()). ProcessBackgroundActions() never returns, so the thread is detached
-// and lives as long as the process. A start that failed and is tried again does not start another.
+// through to the central free lists and the page heap. ProcessBackgroundActions() never returns,
+// so the thread is detached and lives as long as the process. A start that failed and is tried
+// again does not start another.
 void startTcmallocBackgroundThread() {
 #ifdef WORKERD_USE_TCMALLOC
   static std::once_flag once;
@@ -102,11 +107,18 @@ class ProcessState::Impl {
       util::Autogate::initAllAutogates();
     }
 
-    platform = jsg::defaultPlatform(0);
+    platform = jsg::defaultPlatform(options.v8BackgroundThreads);
     v8Platform = kj::heap<WorkerdPlatform>(*platform);
     v8System = kj::heap<jsg::V8System>(
         *v8Platform,
         KJ_MAP(flag, options.v8Flags) -> kj::StringPtr { return flag; }, platform.get());
+
+    kj::byte keyBytes[32]{};
+    getEntropy(keyBytes);
+    channelTokenKey = kj::encodeHex(keyBytes);
+    memoryCacheProvider = kj::heap<api::MemoryCacheProvider>();
+    bundledProcessState = kj::heap<BundledProcessState>();
+    pyodideBundleManager = kj::heap<api::pyodide::PyodideBundleManager>();
   }
 
   // Ends the --async-trace file. Every factory is gone, ending every context, so the exit line
@@ -126,6 +138,12 @@ class ProcessState::Impl {
   kj::Own<v8::Platform> platform;
   kj::Own<WorkerdPlatform> v8Platform;
   kj::Own<jsg::V8System> v8System;
+  kj::String channelTokenKey;
+  kj::Own<api::MemoryCacheProvider> memoryCacheProvider;
+  kj::Own<BundledProcessState> bundledProcessState;
+  // Declared after `v8System` so cached `v8::CompiledWasmModule`s are destroyed before V8 tears
+  // down.
+  kj::Own<api::pyodide::PyodideBundleManager> pyodideBundleManager;
 };
 
 kj::Arc<ProcessState> ProcessState::start(const Options& options) {
@@ -138,7 +156,10 @@ kj::Arc<ProcessState> ProcessState::start(const Options& options) {
 
 ProcessState::ProcessState(kj::Own<Impl> implParam)
     : impl(kj::mv(implParam)),
-      v8System(*impl->v8System) {}
+      v8System(*impl->v8System),
+      memoryCacheProvider(*impl->memoryCacheProvider),
+      bundledProcessState(*impl->bundledProcessState),
+      pyodideBundleManager(*impl->pyodideBundleManager) {}
 
 ProcessState::~ProcessState() noexcept(false) {}
 
@@ -147,10 +168,14 @@ kj::Maybe<const AsyncTraceWriter&> ProcessState::getAsyncTraceWriter() const {
       [](const kj::Own<AsyncTraceWriter>& writer) -> const AsyncTraceWriter& { return *writer; });
 }
 
+kj::StringPtr ProcessState::getChannelTokenKey() const {
+  return impl->channelTokenKey;
+}
+
 kj::Own<WorkerFactory> newWorkerFactory(const ProcessState& process,
     kj::Rc<LoopIo> io,
     kj::Own<WorkerFactory::Options> options,
-    ::rust::Vec<uint64_t> config) {
+    kj::Arc<const EncodedConfig> config) {
   KJ_IF_SOME(writer, process.getAsyncTraceWriter()) {
     options->asyncTraceWriter = writer;
   }

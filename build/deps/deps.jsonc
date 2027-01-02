@@ -14,13 +14,11 @@
     },
     {
       "name": "boringssl",
-      "type": "github_release",
-      "use_bazel_dep": true,
-      "owner": "google",
-      "repo": "boringssl",
+      "type": "bazel_dep",
       "repo_name": "ssl",
       "patches": [
-        "//:patches/boringssl/0001-Expose-libdecrepit-so-NodeJS-can-use-it-for-ncrypto.patch"
+        "//:patches/boringssl/0001-Expose-libdecrepit-so-NodeJS-can-use-it-for-ncrypto.patch",
+        "//:patches/boringssl/0002-Export-include-for-bindgen.patch"
       ]
     },
     {
@@ -33,7 +31,8 @@
     },
     {
       "name": "tcmalloc",
-      "type": "bazel_dep"
+      "type": "bazel_dep",
+      "patches": ["//:patches/tcmalloc/0001-Use-40-address-bits-on-AArch64-Linux.patch"]
     },
     {
       "name": "capnp-cpp",
@@ -54,7 +53,7 @@
       "url": "https://chromium.googlesource.com/chromium/deps/icu.git",
       "branch": "main",
       "build_file": "@v8//:bazel/BUILD.icu",
-      "freeze_commit": "b09986242cfb165b9111ade98be6b042ef973b86",
+      "freeze_commit": "d3c612f4414600bd06a68db89944df130b5bc248",
       "patch_cmds": [
         "find source -name BUILD.bazel | xargs rm"
       ],
@@ -80,7 +79,7 @@
       "owner": "fastfloat",
       "repo": "fast_float",
       "branch": "main",
-      "freeze_commit": "dbeabeeb3e6791cb96994c2a7a084c36e62ccfb2",
+      "freeze_commit": "7b546290044a3ad1f44ca7a36f42356048cc4f57",
       "build_file_content": "load(\"@rules_cc//cc:cc_library.bzl\", \"cc_library\")\ncc_library(name = 'fast_float', hdrs = glob(['include/fast_float/*.h']), visibility = ['//visibility:public'], include_prefix = 'third_party/fast_float/src')"
     },
     // We want to avoid version skew with v8, so we use identical versions.
@@ -119,7 +118,6 @@
     {
       "name": "perfetto",
       "type": "github_release",
-      "use_bazel_dep": true,
       "owner": "google",
       "repo": "perfetto",
       "freeze_version": "v58.2",

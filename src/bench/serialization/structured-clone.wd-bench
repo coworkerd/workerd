@@ -1,0 +1,19 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+# Runs the structuredClone() benchmarks against the per-isolate bootstrap's
+# implementation (src/per_isolate/structured-clone.ts).
+
+const unitTests :Workerd.Config = (
+  services = [
+    ( name = "structured-clone",
+      worker = (
+        modules = [(name = "worker", esModule = embed "structured-clone.js")],
+      )
+    ),
+    ( name = "structured-clone-cold",
+      worker = (
+        modules = [(name = "worker", esModule = embed "structured-clone-cold.js")],
+      )
+    ),
+  ],
+);

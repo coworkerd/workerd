@@ -33,16 +33,27 @@ kj::Promise<ScheduledResult> worker_run_scheduled(
 kj::Promise<AlarmResult> worker_run_alarm(
     WorkerInterface& worker, int64_t scheduledTimeNanos, uint32_t retryCount) {
   auto result = co_await worker.runAlarm(kj_rs::repr::fromNanos(scheduledTimeNanos), retryCount);
+  // A description need not be UTF-8 (a JS exception's message with a lone surrogate), so what is
+  // not becomes U+FFFD, rather than throwing and losing the result.
   kj::Maybe<::rust::String> errorDescription;
   KJ_IF_SOME(desc, result.errorDescription) {
-    errorDescription = ::rust::String(desc.begin(), desc.size());
+    errorDescription = ::rust::String::lossy(desc.begin(), desc.size());
   }
   co_return AlarmResult{
     .retry = result.retry,
     .retry_counts_against_limit = result.retryCountsAgainstLimit,
     .outcome = toRustOutcome(result.outcome),
     .error_description = kj::mv(errorDescription),
+    .deduplicated = result.deduplicated,
   };
+}
+
+void alarm_fulfiller_fulfill(AlarmFulfiller& fulfiller, AlarmOutcome outcome) {
+  fulfiller.fulfill(outcome.as<kj_rs::Kj>());
+}
+
+AlarmOutcome schedule_alarm_result_outcome(const ScheduleAlarmResult& result) {
+  return toRustAlarmOutcome(result.get<WorkerInterface::AlarmOutcome>());
 }
 
 kj::Promise<CustomEventResult> worker_custom_event(
@@ -101,10 +112,18 @@ kj::Promise<void> RustWorkerInterface::bench(
 
 kj::Promise<CustomEventResult> custom_event_not_supported(kj::Own<CustomEvent> event) {
   // `event` is a coroutine parameter, so it stays alive until the returned promise settles.
-  auto result = co_await event->notSupported();
-  co_return CustomEventResult{
-    .outcome = toRustOutcome(result.outcome),
-  };
+  try {
+    auto result = co_await event->notSupported();
+    co_return CustomEventResult{
+      .outcome = toRustOutcome(result.outcome),
+    };
+  } catch (...) {
+    // An event may throw rather than answer, as that of a JS RPC session does. Nothing may be
+    // watching the promise that this returns, so the event has to be told why it is discarded.
+    auto exception = kj::getCaughtExceptionAsKj();
+    event->failed(exception);
+    kj::throwException(kj::mv(exception));
+  }
 }
 
 void custom_event_failed(kj::Own<CustomEvent> event, kj::Exception exception) {

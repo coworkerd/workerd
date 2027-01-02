@@ -8,6 +8,7 @@
 #include <workerd/io/worker.h>
 #include <workerd/jsg/modules-new.h>
 #include <workerd/jsg/snapshot.h>
+#include <workerd/server/bundled-process.h>
 #include <workerd/server/compiled-bindings.capnp.h>
 #include <workerd/server/workerd.capnp.h>
 
@@ -35,8 +36,6 @@ namespace workerd::server {
 
 using api::pyodide::PythonConfig;
 
-class ReplControl;
-
 // A Worker::Api implementation with support for all the APIs supported by the OSS runtime.
 class WorkerdApi final: public Worker::Api {
  public:
@@ -51,6 +50,7 @@ class WorkerdApi final: public Worker::Api {
       kj::Array<Worker::Api::InboundListener> inboundListeners = nullptr,
       kj::Maybe<jsg::SnapshotConfig> snapshotConfig = kj::none,
       kj::Maybe<const EmbedderBootstrap&> embedderBootstrap = kj::none,
+      kj::Maybe<BundledProcessConfig> bundledProcess = kj::none,
       kj::Own<jsg::ExternalStringAllocator> externalStringAllocator =
           jsg::defaultExternalStringAllocator());
   ~WorkerdApi() noexcept(false);
@@ -84,14 +84,11 @@ class WorkerdApi final: public Worker::Api {
       kj::Maybe<Worker::VersionInfo> versionInfo,
       kj::Maybe<IncomingRequestAccess> access) const override;
   bool isRustExecutionContext(jsg::Lock& js, v8::Local<v8::Value> value) const override;
-  // The `workerd` global of `workerd repl` (server/repl/), which only the REPL's isolate has.
-  jsg::JsObject wrapReplControl(jsg::Lock& lock, jsg::Ref<ReplControl> ref) const;
   const jsg::IsolateObserver& getObserver() const override;
   void setIsolateObserver(IsolateObserver&) override;
 
   static Worker::Script::Source extractSource(kj::StringPtr name,
       config::Worker::Reader conf,
-      CompatibilityFlags::Reader featureFlags,
       Worker::ValidationErrorReporter& errorReporter);
 
   void compileModules(jsg::Lock& lock,
@@ -114,9 +111,10 @@ class WorkerdApi final: public Worker::Api {
       v8::Local<v8::Object> target,
       kj::FunctionParam<kj::Own<ActorIdFactory>(kj::StringPtr)> actorIds) const;
 
-  // Whether a binding of this kind can be created in the startup-snapshot zygote and transferred
-  // to the Worker started from the snapshot. A Worker with a binding of any other kind starts
-  // without a snapshot. See the definition for the kinds and why.
+  // Whether a binding of this kind (for a wrapped binding: of the kinds of its inner bindings) can
+  // be created in the startup-snapshot zygote and transferred to the Worker started from the
+  // snapshot. A Worker with a binding of any other kind starts without a snapshot. See the
+  // definition for the kinds and why.
   static bool isBindingTransferableThroughSnapshot(Global::Reader global);
 
   // Part of the original module registry API.
@@ -128,7 +126,6 @@ class WorkerdApi final: public Worker::Api {
   // Convert a module definition from workerd config to a Worker::Script::Module (which may contain
   // string pointers into the config).
   static Worker::Script::Module readModuleConf(config::Worker::Module::Reader conf,
-      CompatibilityFlags::Reader featureFlags,
       kj::Maybe<Worker::ValidationErrorReporter&> errorReporter = kj::none);
 
   using Worker::Api::ModuleFallbackCallback;
@@ -144,7 +141,8 @@ class WorkerdApi final: public Worker::Api {
       kj::Maybe<kj::String> fallbackService = kj::none,
       kj::Maybe<kj::Own<api::pyodide::ArtifactBundler_State>> artifacts = kj::none,
       jsg::modules::ModuleRegistry::Builder::Options options =
-          jsg::modules::ModuleRegistry::Builder::Options::NONE);
+          jsg::modules::ModuleRegistry::Builder::Options::NONE,
+      kj::Maybe<BundledProcessConfig> bundledProcess = kj::none);
 
  private:
   struct Impl;

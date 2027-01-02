@@ -18,9 +18,9 @@ v8_archive = use_repo_rule("//build/deps:v8_archive.bzl", "v8_archive")
 
 git_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
 
-VERSION = "15.9.128.39"
+VERSION = "16.1.169.4"
 
-INTEGRITY = "sha256-yS4vPdON15Ps014dpZfPFHcmRgz4FevdoXcDOe7KW/w="
+INTEGRITY = "sha256-I6XUypRfPTBuSrVhg3Xm6flukr0QHR8Jj9YdiE8oto8="
 
 v8_archive(
     name = "v8",
@@ -47,17 +47,18 @@ v8_archive(
 git_repository(
     name = "llvm-libc",
     build_file = "//:build/BUILD.llvm-libc",
-    commit = "885e2a900ba002ef0ba7b4757da90b0f3aa309e8",
+    commit = "a2c6266803b7208fa36f443bac0fd40279ea35c8",
     remote = "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libc.git",
 )
 
 # For use with perfetto, see https://github.com/google/perfetto/blob/main/bazel/standalone/README.md
+bazel_dep(name = "perfetto_cfg")
 local_path_override(
     module_name = "perfetto_cfg",
     path = "build/perfetto",
 )
 
-# perfetto is managed in deps.jsonc with use_bazel_dep: true
+# perfetto is managed in deps.jsonc as a lazy http.archive.
 
 bazel_dep(name = "workerd-v8")
 

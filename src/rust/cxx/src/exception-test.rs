@@ -284,7 +284,6 @@ fn test_std_error_into_kj_exception_chained() {
 }
 
 #[test]
-#[expect(clippy::std_instead_of_core, reason = "core::io is unstable")]
 fn test_std_error_into_kj_exception_io_error() {
     // Test converting a std::io::Error to kj::Exception
     let kind = std::io::ErrorKind::NotFound;
@@ -389,4 +388,77 @@ fn test_kj_exception_clone() {
     assert_eq!(copy.file(), c"kept.rs");
     assert_eq!(copy.line(), 11);
     assert_eq!(copy.details(), exception.details());
+}
+
+#[test]
+fn test_kj_exception_set_detail() {
+    let mut exception = detailed_exception();
+    exception.set_detail(8, b"added");
+    exception.set_detail(9, b"");
+    assert_eq!(
+        exception.details(),
+        Some(vec![
+            (7, b"detail".to_vec()),
+            (8, b"added".to_vec()),
+            (9, Vec::new()),
+        ])
+    );
+    assert_eq!(exception.what(), "kept");
+    assert_eq!(exception.r#type(), repr::KjExceptionType::Overloaded);
+    assert_eq!(exception.file(), c"kept.rs");
+    assert_eq!(exception.line(), 11);
+}
+
+#[test]
+fn test_kj_exception_set_detail_replaces() {
+    let mut exception = detailed_exception();
+    exception.set_detail(7, b"replaced");
+    assert_eq!(exception.details(), Some(vec![(7, b"replaced".to_vec())]));
+}
+
+#[test]
+fn test_kj_exception_detail() {
+    let mut exception = detailed_exception();
+    assert_eq!(exception.detail(7), Some(&b"detail"[..]));
+    assert_eq!(exception.detail(8), None);
+    exception.set_detail(8, b"");
+    assert_eq!(exception.detail(8), Some(&b""[..]));
+}
+
+#[test]
+fn test_kj_exception_description_bytes() {
+    let exception = KjException::new(
+        repr::KjExceptionType::Failed,
+        "before\0after",
+        "test.rs",
+        1,
+        None,
+    );
+    assert_eq!(exception.description_bytes(), b"before\0after");
+    assert_eq!(exception.what(), "before");
+
+    let empty = KjException::new(repr::KjExceptionType::Failed, "", "test.rs", 1, None);
+    assert_eq!(empty.description_bytes(), b"");
+}
+
+#[test]
+fn test_kj_exception_set_description() {
+    let mut exception = detailed_exception();
+    exception.set_description("replaced");
+    assert_eq!(exception.what(), "replaced");
+    assert_eq!(exception.r#type(), repr::KjExceptionType::Overloaded);
+    assert_eq!(exception.file(), c"kept.rs");
+    assert_eq!(exception.line(), 11);
+    assert_eq!(exception.details(), Some(vec![(7, b"detail".to_vec())]));
+}
+
+#[test]
+fn test_kj_exception_set_description_bytes() {
+    let mut exception = detailed_exception();
+    // An embedded NUL byte, and a byte that isn't UTF-8, are kept as they are.
+    exception.set_description(b"before\0after\xff");
+    assert_eq!(exception.description_bytes(), b"before\0after\xff");
+    exception.set_description(String::new());
+    assert_eq!(exception.description_bytes(), b"");
+    assert_eq!(exception.what(), "");
 }

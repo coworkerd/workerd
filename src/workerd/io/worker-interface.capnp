@@ -25,6 +25,14 @@ struct TraceId {
   low @1 :UInt64;
 }
 
+# TLS metadata associated with a logical socket. Presence of this struct indicates that the
+# transport reported TLS, even when none of its optional fields are set (e.g. a ClientHello
+# without SNI).
+struct SocketTlsInfo {
+  sni @0 :Text;
+  # Unverified server name offered in the client's TLS ClientHello.
+}
+
 # W3C trace flags from an upstream traceparent.
 # Bit 0 = sampled. Only meaningful when set to a value.
 # When the field is missing or the union is unset, no upstream sampling decision
@@ -164,6 +172,8 @@ struct Trace @0x8e8d911203762d34 {
       name @0 :Text;
       value @1 :Text;
     }
+    methodName @4 :Text;
+    # The method's name, if `method` is `other`. Null otherwise.
   }
 
   struct JsRpcEventInfo {
@@ -433,6 +443,10 @@ struct AlarmRun @0xfa8ea4e97e23b03d {
   retry @1 :Bool;
   retryCountsAgainstLimit @2 :Bool = true;
   errorDescription @3 :Text;
+
+  deduplicated @4 :Bool;
+  # True if this delivery waited for another delivery of the alarm for the same scheduled time,
+  # rather than running the handler itself.
 }
 
 struct QueueMessage @0x944adb18c0352295 {
@@ -528,9 +542,9 @@ enum SerializationTag {
 
   domException @7;
   domExceptionV2 @8;
-  # Keep this value in sync with the DOMException::SERIALIZATION_TAG in
-  # /src/workerd/jsg/dom-exception (but we can't actually change this value
-  # without breaking things).
+  # Written by the C++ DOMException class that V8's has replaced, and still read, since values
+  # written with them may persist. Keep in sync with SERIALIZATION_TAG_DOM_EXCEPTION_V1 and
+  # SERIALIZATION_TAG_DOM_EXCEPTION_V2 in /src/workerd/jsg/ser.h.
 
   abortSignal @9;
 
@@ -748,14 +762,17 @@ struct JsValue {
         # Whether the socket allows the read and write sides to close independently. When false, the
         # runtime auto-closes the write side once the read side reaches EOF, so this must be carried
         # across transfer to preserve the origin socket's half-open semantics.
+
+        tls @26 :SocketTlsInfo;
+        # TLS metadata associated with the logical socket. Presence is independent of SNI.
       }
 
       durableObjectSnapshot @22 :DurableObjectSnapshot;
       # Opaque capability for a Durable Object storage snapshot.
 
       emailFwdr @25 :EmailFwdr;
-      # The capability an inbound email event carries for forward() and reply(). Defined in
-      # edgeworker, so the capability is opaque here.
+      # The capability an inbound email event carries for forward() and reply(). Defined by the
+      # embedder, so the capability is opaque here.
 
       # TODO(soon): WebSocket, Request, Response
     }
@@ -995,6 +1012,9 @@ interface DatagramStream $Cxx.allowCancellation {
 
   end @1 ();
   # Signals that no more datagrams will be sent and reports errors from previous send() calls.
+
+  abort @2 ();
+  # The receive path of an outbound session failed; pending reads must reject.
 }
 
 interface TraceCompletion {
@@ -1118,6 +1138,15 @@ interface EventDispatcher @0xf20697475ec1752d {
   # runtime sends this, for an instance that is retiring. In C++, we use
   # `WorkerInterface::customEvent()` with an OnHibernateCustomEvent to dispatch this event.
 
+  openUdp @16 (host :Text, received :DatagramStream)
+      -> (send :DatagramStream, maxDatagramSize :UInt32 = 65507)
+      $Cxx.allowCancellation;
+  # Opens an outbound UDP session. Success means the egress session is ready, not
+  # that the peer has acknowledged anything. `send` owns the session; dropping it cancels
+  # incoming delivery and releases the socket. Each send() is one packet, including empty Data.
+  # The callee retains `received` until EOF, abort, or session teardown. Releasing it without
+  # end() or abort() fails the caller's pending receives.
+
   # Other methods might be added to handle other kinds of events, e.g. TCP connections, or maybe
   # even native Cap'n Proto RPC eventually.
 }
@@ -1126,7 +1155,8 @@ interface WorkerdBootstrap {
   # Bootstrap interface exposed by workerd when serving Cap'n Proto RPC.
 
   startEvent @0 (cfBlobJson :Text, fromPersistentStub :Bool, fromHandoff :Bool,
-                 forwardedBy :Text, causedBy :List(Text), budgetLifetime :Capability, budgetTicket :UInt64)
+                 forwardedBy :Text, causedBy :List(Text), budgetLifetime :Capability,
+                 budgetTicket :UInt64, userSpanContext :SpanContext, actorRetryWithinNs :UInt64)
       -> (dispatcher :EventDispatcher, budgetAccepted :Bool);
   # Start a new event. Exactly one event should be delivered to the returned EventDispatcher.
   #
@@ -1144,6 +1174,16 @@ interface WorkerdBootstrap {
   #
   # `forwardedBy` names the cluster node that sent the request on, as
   # `SubrequestMetadata::forwardedBy`.
+  #
+  # `userSpanContext`, if set, is the caller's user span and sampling decision, as
+  # `SubrequestMetadata::userSpanParent`: the target's spans continue its trace. Only accepted
+  # from trusted internal peers (cluster peers and intra-process multithreaded loop sessions);
+  # other bootstraps ignore it.
+  #
+  # `actorRetryWithinNs`, if not zero, is the time in nanoseconds from when the request is sent
+  # within which its caller sends it again if it fails before it reaches the actor, as
+  # `SubrequestMetadata::actorRetryBy`. It is a duration rather than a point in time because the
+  # two ends' clocks differ. Zero means the caller does not send it again.
 }
 
 interface WorkerdDebugPort {
@@ -1158,7 +1198,10 @@ interface WorkerdDebugPort {
               -> (entrypoint :WorkerdBootstrap);
   # Get direct access to a stateless entrypoint.
 
-  getActor @1 (service :Text, entrypoint :Text, actorId :Text) -> (actor :WorkerdBootstrap);
+  getActor @1 (service :Text, entrypoint :Text, actorId :Text, actorName :Text)
+           -> (actor :WorkerdBootstrap);
   # Get an actor (Durable Object) stub.
   # The actorId should be a hex string for Durable Objects or a plain string for ephemeral actors.
+  # A cluster peer also sends the name `idFromName()` was given, if any, as `ctx.id.name`. The
+  # receiver keeps it only if it gives `actorId`, and takes an empty name as none.
 }

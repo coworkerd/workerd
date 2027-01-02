@@ -74,6 +74,8 @@ import {
 
 import { Buffer } from 'node-internal:internal_buffer';
 
+import { viewSharedArrayBuffer } from 'node-internal:crypto_util';
+
 export interface AADOptions {
   plaintextLength?: number;
   encoding?: string;
@@ -157,7 +159,7 @@ function getIv(
     // such as ECB modes.
     return new Uint8Array(0);
   } else if (isAnyArrayBuffer(iv) || isArrayBufferView(iv)) {
-    return iv;
+    return viewSharedArrayBuffer(iv);
   } else if (typeof iv === 'string') {
     return Buffer.from(iv, 'utf8');
   }
@@ -174,11 +176,15 @@ export const Cipheriv = function (
   algorithm: string,
   key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
   iv: string | ArrayBuffer | ArrayBufferView | null,
-  options: CipherOptions = {}
+  options?: CipherOptions | null
 ) {
+  if (!(this instanceof Cipheriv)) {
+    return new Cipheriv(algorithm, key, iv, options);
+  }
   validateString(algorithm, 'algorithm');
   const secretKey = getSecretKey(key);
   const ivBuf = getIv(iv);
+  options ??= {};
 
   if (options.authLengthTag !== undefined) {
     validateUint32(options.authLengthTag, 'options.authLengthTag');
@@ -192,12 +198,13 @@ export const Cipheriv = function (
   );
 
   Transform.call(this, options as TransformOptions);
+  return this;
 } as unknown as {
   new (
     algorithm: string,
     key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
     iv: string | ArrayBuffer | ArrayBufferView | null,
-    options?: TransformOptions
+    options?: CipherOptions | null
   ): Cipheriv;
 };
 Object.setPrototypeOf(Cipheriv.prototype, Transform.prototype);
@@ -221,7 +228,7 @@ Cipheriv.prototype.update = function (
     }
     ret = this[kHandle].update(Buffer.from(data, inputEncoding));
   } else if (isAnyArrayBuffer(data)) {
-    ret = this[kHandle].update(data);
+    ret = this[kHandle].update(viewSharedArrayBuffer(data));
   } else if (isArrayBufferView(data)) {
     ret = this[kHandle].update(data);
   } else {
@@ -269,7 +276,7 @@ Cipheriv.prototype.setAAD = function (
   if (typeof buffer === 'string') {
     this[kHandle].setAAD(Buffer.from(buffer, encoding), plaintextLength);
   } else if (isAnyArrayBuffer(buffer) || isArrayBufferView(buffer)) {
-    this[kHandle].setAAD(buffer, plaintextLength);
+    this[kHandle].setAAD(viewSharedArrayBuffer(buffer), plaintextLength);
   }
   return this;
 };
@@ -318,11 +325,15 @@ export const Decipheriv = function (
   algorithm: string,
   key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
   iv: string | ArrayBuffer | ArrayBufferView | null,
-  options: CipherOptions = {}
+  options?: CipherOptions | null
 ) {
+  if (!(this instanceof Decipheriv)) {
+    return new Decipheriv(algorithm, key, iv, options);
+  }
   validateString(algorithm, 'algorithm');
   const secretKey = getSecretKey(key);
   const ivBuf = getIv(iv);
+  options ??= {};
 
   if (options.authLengthTag !== undefined) {
     validateUint32(options.authLengthTag, 'options.authLengthTag');
@@ -343,7 +354,7 @@ export const Decipheriv = function (
     algorithm: string,
     key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
     iv: string | ArrayBuffer | ArrayBufferView | null,
-    options?: TransformOptions
+    options?: CipherOptions | null
   ): Decipheriv;
 };
 
@@ -368,7 +379,7 @@ Decipheriv.prototype.update = function (
     }
     ret = this[kHandle].update(Buffer.from(data, inputEncoding));
   } else if (isAnyArrayBuffer(data)) {
-    ret = this[kHandle].update(data);
+    ret = this[kHandle].update(viewSharedArrayBuffer(data));
   } else if (isArrayBufferView(data)) {
     ret = this[kHandle].update(data);
   } else {
@@ -416,7 +427,7 @@ Decipheriv.prototype.setAAD = function (
   if (typeof buffer === 'string') {
     this[kHandle].setAAD(Buffer.from(buffer, encoding), plaintextLength);
   } else if (isAnyArrayBuffer(buffer) || isArrayBufferView(buffer)) {
-    this[kHandle].setAAD(buffer, plaintextLength);
+    this[kHandle].setAAD(viewSharedArrayBuffer(buffer), plaintextLength);
   }
   return this;
 };
@@ -466,7 +477,7 @@ export function createCipheriv(
   algorithm: string,
   key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
   iv: string | ArrayBuffer | ArrayBufferView | null,
-  options: TransformOptions = {}
+  options?: CipherOptions | null
 ): Cipheriv {
   return new Cipheriv(algorithm, key, iv, options);
 }
@@ -475,7 +486,7 @@ export function createDecipheriv(
   algorithm: string,
   key: string | ArrayBuffer | ArrayBufferView | KeyObject | CryptoKey,
   iv: string | ArrayBuffer | ArrayBufferView | null,
-  options: TransformOptions = {}
+  options?: CipherOptions | null
 ): Decipheriv {
   return new Decipheriv(algorithm, key, iv, options);
 }
@@ -509,7 +520,7 @@ function getPaddingAndHash(options: HashOptions): PublicPrivateCipherOptions {
     if (typeof oaepLabel === 'string') {
       label = Buffer.from(oaepLabel, encoding);
     } else if (isAnyArrayBuffer(oaepLabel) || isArrayBufferView(oaepLabel)) {
-      label = oaepLabel;
+      label = viewSharedArrayBuffer(oaepLabel);
     } else {
       throw new ERR_INVALID_ARG_TYPE(
         'options.oaepLabel',
@@ -677,4 +688,6 @@ export function getCipherInfo(
   return cryptoImpl.getCipherInfo(nameOrId, options);
 }
 
-export const getCiphers = cryptoImpl.getCiphers.bind(cryptoImpl);
+export function getCiphers(): string[] {
+  return cryptoImpl.getCiphers();
+}

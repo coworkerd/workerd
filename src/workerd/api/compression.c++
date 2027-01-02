@@ -6,8 +6,14 @@
 
 #include <workerd/io/features.h>
 #include <workerd/jsg/util.h>
+#include <workerd/rust/compression-codec/lib.rs.h>
+#include <workerd/rust/jsg/ffi-inl.h>
+#include <workerd/util/autogate.h>
 
 #include <nbytes.h>
+// Needed for ZSTD_customMem and ZSTD_create{C,D}Ctx_advanced().
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
 
 #include <kj/compat/brotli.h>
 
@@ -16,6 +22,17 @@ namespace workerd::api {
 CompressionAllocator::CompressionAllocator(
     kj::Arc<const jsg::ExternalMemoryTarget>&& externalMemoryTarget)
     : externalMemoryTarget(kj::mv(externalMemoryTarget)) {}
+
+bool CompressionAllocator::isIsolateTerminating() {
+  auto* current = v8::Isolate::TryGetCurrent();
+  return KJ_UNLIKELY(current != nullptr && current->IsExecutionTerminating());
+}
+
+void CompressionAllocator::throwIfIsolateTerminating() {
+  if (KJ_UNLIKELY(isIsolateTerminating())) {
+    throw jsg::JsExceptionThrown();
+  }
+}
 
 void CompressionAllocator::visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
   size_t total = 0;
@@ -28,27 +45,35 @@ void CompressionAllocator::visitForMemoryInfo(jsg::MemoryTracker& tracker) const
 void* CompressionAllocator::AllocForZlib(void* data, uInt items, uInt size) {
   size_t real_size =
       nbytes::MultiplyWithOverflowCheck(static_cast<size_t>(items), static_cast<size_t>(size));
-  return AllocForBrotli(data, real_size);
+  return Alloc(data, real_size);
 }
 
-void* CompressionAllocator::AllocForBrotli(void* opaque, size_t size) {
+void* CompressionAllocator::Alloc(void* opaque, size_t size) {
+  if (KJ_UNLIKELY(size == 0)) return nullptr;
   auto* allocator = static_cast<CompressionAllocator*>(opaque);
+  // Account the allocation against V8's external memory before committing host memory so V8 can
+  // collect garbage first and the adjustment rolls back automatically if allocation fails or
+  // execution is already terminating.
+  auto memoryAdjustment = allocator->externalMemoryTarget->getAdjustment(size);
+  if (KJ_UNLIKELY(isIsolateTerminating())) {
+    return nullptr;
+  }
   auto data = kj::heapArray<kj::byte>(size);
   auto begin = data.begin();
 
-  allocator->allocations.insert(begin,
-      {.data = kj::mv(data),
-        .memoryAdjustment = allocator->externalMemoryTarget->getAdjustment(size)});
+  allocator->allocations.insert(
+      begin, {.data = kj::mv(data), .memoryAdjustment = kj::mv(memoryAdjustment)});
   return begin;
 }
 
-void CompressionAllocator::FreeForZlib(void* opaque, void* pointer) {
+void CompressionAllocator::Free(void* opaque, void* pointer) {
   if (KJ_UNLIKELY(pointer == nullptr)) return;
   auto* allocator = static_cast<CompressionAllocator*>(opaque);
   // No need to destroy memoryAdjustment here.
   // Dropping the allocation from the hashmap will defer the adjustment
   // until the isolate lock is held.
-  JSG_REQUIRE(allocator->allocations.erase(pointer), Error, "Zlib allocation should exist"_kj);
+  JSG_REQUIRE(
+      allocator->allocations.erase(pointer), Error, "Compression allocation should exist"_kj);
 }
 
 // =======================================================================================
@@ -56,7 +81,7 @@ void CompressionAllocator::FreeForZlib(void* opaque, void* pointer) {
 
 ZlibStream::ZlibStream(CompressionAllocator& allocator) {
   stream.zalloc = CompressionAllocator::AllocForZlib;
-  stream.zfree = CompressionAllocator::FreeForZlib;
+  stream.zfree = CompressionAllocator::Free;
   stream.opaque = &allocator;
 }
 
@@ -192,8 +217,11 @@ BrotliStream::BrotliStream(CompressionAllocator& allocator, Mode mode) {
   switch (mode) {
     case Mode::COMPRESS: {
       auto instance = BrotliEncoderCreateInstance(
-          CompressionAllocator::AllocForBrotli, CompressionAllocator::FreeForZlib, &allocator);
-      JSG_REQUIRE(instance != nullptr, Error, "Failed to initialize compression context."_kj);
+          CompressionAllocator::Alloc, CompressionAllocator::Free, &allocator);
+      if (KJ_UNLIKELY(instance == nullptr)) {
+        CompressionAllocator::throwIfIsolateTerminating();
+        JSG_FAIL_REQUIRE(Error, "Failed to initialize compression context."_kj);
+      }
       auto encoder = kj::disposeWith<BrotliEncoderDestroyInstance>(instance);
       KJ_ASSERT(BrotliEncoderSetParameter(
           encoder.get(), BROTLI_PARAM_QUALITY, kj::KJ_BROTLI_DEFAULT_QUALITY));
@@ -204,8 +232,11 @@ BrotliStream::BrotliStream(CompressionAllocator& allocator, Mode mode) {
     }
     case Mode::DECOMPRESS: {
       auto instance = BrotliDecoderCreateInstance(
-          CompressionAllocator::AllocForBrotli, CompressionAllocator::FreeForZlib, &allocator);
-      JSG_REQUIRE(instance != nullptr, Error, "Failed to initialize compression context."_kj);
+          CompressionAllocator::Alloc, CompressionAllocator::Free, &allocator);
+      if (KJ_UNLIKELY(instance == nullptr)) {
+        CompressionAllocator::throwIfIsolateTerminating();
+        JSG_FAIL_REQUIRE(Error, "Failed to initialize compression context."_kj);
+      }
       state = kj::disposeWith<BrotliDecoderDestroyInstance>(instance);
       break;
     }
@@ -281,8 +312,10 @@ CodecStage::Context::Context(Mode mode,
   } else {
     auto windowBits = KJ_ASSERT_NONNULL(ZlibStream::windowBitsForWebFormat(format));
     auto& zlib = engine.init<ZlibStream>(allocator);
-    JSG_REQUIRE(zlib.init(mode, ZlibStream::Options{.windowBits = windowBits}) == kj::none, Error,
-        "Failed to initialize compression context."_kj);
+    if (KJ_UNLIKELY(zlib.init(mode, ZlibStream::Options{.windowBits = windowBits}) != kj::none)) {
+      CompressionAllocator::throwIfIsolateTerminating();
+      JSG_FAIL_REQUIRE(Error, "Failed to initialize compression context."_kj);
+    }
   }
 }
 
@@ -303,15 +336,14 @@ CodecStage::Context::Result CodecStage::Context::pumpOnce(int flush) {
     return Step{result, stream.availOut()};
   });
 
-  switch (mode) {
-    case Mode::COMPRESS:
-      JSG_REQUIRE(result == Z_OK || result == Z_BUF_ERROR || result == Z_STREAM_END, TypeError,
-          "Compression failed.");
-      break;
-    case Mode::DECOMPRESS:
-      JSG_REQUIRE(result == Z_OK || result == Z_BUF_ERROR || result == Z_STREAM_END, TypeError,
-          "Decompression failed.");
-      break;
+  if (KJ_UNLIKELY(result != Z_OK && result != Z_BUF_ERROR && result != Z_STREAM_END)) {
+    CompressionAllocator::throwIfIsolateTerminating();
+    switch (mode) {
+      case Mode::COMPRESS:
+        JSG_FAIL_REQUIRE(TypeError, "Compression failed.");
+      case Mode::DECOMPRESS:
+        JSG_FAIL_REQUIRE(TypeError, "Decompression failed.");
+    }
   }
 
   return Result{
@@ -340,7 +372,17 @@ void CodecStage::Context::enforceStrictChecks(int flush, const Result& result) {
 
 void CodecStage::OutputBuffer::write(kj::ArrayPtr<const kj::byte> chunk) {
   if (chunk.size() == 0) return;
-  blocks.push_back(kj::heapArray(chunk));
+  KJ_IF_SOME(adjustment, memoryAdjustment) {
+    // Account against V8 external memory before committing host memory so V8 can
+    // collect garbage or terminate the isolate if an expansion exceeds its limit.
+    auto delta = static_cast<ssize_t>(chunk.size());
+    adjustment.adjust(delta);
+    KJ_ON_SCOPE_FAILURE(adjustment.adjust(-delta));
+    CompressionAllocator::throwIfIsolateTerminating();
+    blocks.push_back(kj::heapArray(chunk));
+  } else {
+    blocks.push_back(kj::heapArray(chunk));
+  }
   total += chunk.size();
 }
 
@@ -357,6 +399,11 @@ size_t CodecStage::OutputBuffer::pull(kj::ArrayPtr<kj::byte> dest) {
     headOffset = 0;
   }
   total -= copied;
+  KJ_IF_SOME(adjustment, memoryAdjustment) {
+    // Report the total allocated bytes across live blocks (including any
+    // already-read prefix of blocks.front() that is still allocated).
+    adjustment.set(total + headOffset);
+  }
   if (blocks.empty()) blocks.shrinkToInitial();
   return copied;
 }
@@ -366,13 +413,19 @@ void CodecStage::OutputBuffer::clear() {
   blocks.shrinkToInitial();
   headOffset = 0;
   total = 0;
+  KJ_IF_SOME(adjustment, memoryAdjustment) {
+    adjustment.set(0);
+  }
 }
 
 CodecStage::CodecStage(Mode mode,
     kj::StringPtr format,
     Flags flags,
     kj::Arc<const jsg::ExternalMemoryTarget>&& externalMemoryTarget)
-    : context(mode, format, flags, kj::mv(externalMemoryTarget)) {}
+    : context(mode, format, flags, externalMemoryTarget.addRef()),
+      output(util::Autogate::isEnabled(util::AutogateKey::COMPRESSION_OUTPUT_EXTERNAL_MEMORY)
+              ? kj::Maybe<jsg::ExternalMemoryAdjustment>(externalMemoryTarget->getAdjustment(0))
+              : kj::none) {}
 
 void CodecStage::push(kj::ArrayPtr<const kj::byte> input) {
   context.setInput(input.begin(), input.size());
@@ -486,6 +539,19 @@ void newCompressionCodecCallback(const v8::FunctionCallbackInfo<v8::Value>& info
       JSG_FAIL_REQUIRE(TypeError, "The codec mode must be either 'compress' or 'decompress'.");
     }
 
+    if (util::Autogate::isEnabled(util::AutogateKey::COMPRESSION_CODEC_RUST)) {
+      v8::Local<v8::Value> codec;
+      if (!::workerd::rust::jsg::maybe_local_from_ffi<v8::Value>(
+              ::workerd::rust::compression_codec::new_compression_codec(js.v8Isolate,
+                  codecMode == CodecStage::Mode::COMPRESS,
+                  ::rust::Str(format.begin(), format.size()),
+                  codecFlags == CodecStage::Flags::STRICT))
+               .ToLocal(&codec)) {
+        throw jsg::JsExceptionThrown();
+      }
+      return codec;
+    }
+
     auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<CompressionCodec>>());
     return handler.wrap(js,
         js.alloc<CompressionCodec>(codecMode, format, codecFlags, js.getExternalMemoryTarget()));
@@ -547,7 +613,7 @@ void BrotliEncoderContext::work() {
 
 kj::Maybe<CompressionError> BrotliEncoderContext::initialize() {
   auto instance = BrotliEncoderCreateInstance(
-      CompressionAllocator::AllocForBrotli, CompressionAllocator::FreeForZlib, &allocator);
+      CompressionAllocator::Alloc, CompressionAllocator::Free, &allocator);
   state = kj::disposeWith<BrotliEncoderDestroyInstance>(kj::mv(instance));
 
   if (state.get() == nullptr) {
@@ -592,7 +658,7 @@ BrotliDecoderContext::BrotliDecoderContext(CompressionAllocator& allocator, Zlib
 
 kj::Maybe<CompressionError> BrotliDecoderContext::initialize() {
   auto instance = BrotliDecoderCreateInstance(
-      CompressionAllocator::AllocForBrotli, CompressionAllocator::FreeForZlib, &allocator);
+      CompressionAllocator::Alloc, CompressionAllocator::Free, &allocator);
   state = kj::disposeWith<BrotliDecoderDestroyInstance>(kj::mv(instance));
 
   if (state.get() == nullptr) {
@@ -700,11 +766,20 @@ void zstdFreeCCtx(ZSTD_CCtx* cctx) {
 void zstdFreeDCtx(ZSTD_DCtx* dctx) {
   ZSTD_freeDCtx(dctx);
 }
+
+ZSTD_customMem makeZstdCustomMem(CompressionAllocator& allocator) {
+  return {
+    .customAlloc = CompressionAllocator::Alloc,
+    .customFree = CompressionAllocator::Free,
+    .opaque = &allocator,
+  };
+}
 }  // namespace
 
-ZstdEncoderContext::ZstdEncoderContext(ZlibMode _mode)
+ZstdEncoderContext::ZstdEncoderContext(CompressionAllocator& allocator, ZlibMode _mode)
     : ZstdContext(_mode),
-      cctx_(kj::disposeWith<zstdFreeCCtx>(ZSTD_createCCtx())) {}
+      cctx_(kj::disposeWith<zstdFreeCCtx>(ZSTD_createCCtx_advanced(makeZstdCustomMem(allocator)))) {
+}
 
 kj::Maybe<CompressionError> ZstdEncoderContext::initialize(uint64_t pledgedSrcSize) {
   if (cctx_.get() == nullptr) {
@@ -754,6 +829,10 @@ kj::Maybe<CompressionError> ZstdEncoderContext::resetStream() {
 }
 
 kj::Maybe<CompressionError> ZstdEncoderContext::setParams(int key, int value) {
+  if (cctx_.get() == nullptr) {
+    return CompressionError(
+        "Could not initialize Zstd instance"_kj, "ERR_ZLIB_INITIALIZATION_FAILED"_kj, -1);
+  }
   // Experimental parameters can require stable input/output buffers across writes or change
   // the frame format. Only permit parameters supported by this streaming interface.
   switch (key) {
@@ -808,12 +887,13 @@ bool ZstdEncoderContext::isStreamEnd() const {
   return !ZSTD_isError(lastResult) && lastResult == 0;
 }
 
-ZstdDecoderContext::ZstdDecoderContext(ZlibMode _mode)
+ZstdDecoderContext::ZstdDecoderContext(CompressionAllocator& allocator, ZlibMode _mode)
     : ZstdContext(_mode),
-      dctx_(kj::disposeWith<zstdFreeDCtx>(ZSTD_createDCtx())) {}
+      dctx_(kj::disposeWith<zstdFreeDCtx>(ZSTD_createDCtx_advanced(makeZstdCustomMem(allocator)))) {
+}
 
 kj::Maybe<CompressionError> ZstdDecoderContext::initialize() {
-  // dctx_ is created in the constructor. It can only be nullptr if ZSTD_createDCtx()
+  // dctx_ is created in the constructor. It can only be nullptr if ZSTD_createDCtx_advanced()
   // failed due to memory allocation failure.
   if (dctx_.get() == nullptr) {
     return CompressionError(
@@ -902,7 +982,10 @@ kj::Maybe<CompressionError> ZstdDecoderContext::resetStream() {
 }
 
 kj::Maybe<CompressionError> ZstdDecoderContext::setParams(int key, int value) {
-  KJ_DASSERT(dctx_.get() != nullptr, "Zstd decompression context should not be null");
+  if (dctx_.get() == nullptr) {
+    return CompressionError(
+        "Could not initialize Zstd instance"_kj, "ERR_ZLIB_INITIALIZATION_FAILED"_kj, -1);
+  }
   if (key != ZSTD_d_windowLogMax) {
     return CompressionError(kj::str("Unsupported Zstd decompression parameter: ", key),
         "ERR_ZSTD_PARAM_SET_FAILED"_kj, -1);

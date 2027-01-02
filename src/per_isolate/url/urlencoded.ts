@@ -7,25 +7,32 @@
 // Both take USVStrings, so encoding to UTF-8 never meets a lone surrogate.
 
 import type { SearchParamsEntry } from './backend';
-import type { InternalArrayHelpers } from './internal-array';
+import type { InternalArrayHelpers } from '../internal-array';
 
 const {
   StringPrototypeCharCodeAt,
   StringPrototypeIndexOf,
   StringPrototypeSlice,
-  TextDecoder,
-  TextDecoderDecode,
-  TextEncoder,
-  TextEncoderEncode,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteOffset,
   TypedArrayPrototypeGetLength,
   Uint8Array,
+  uncurryThis,
 } = primordials;
 
-const { internalArray } = require('url/internal-array') as InternalArrayHelpers;
+const { encode: encodeUtf8 } = nativeOps('encoding').TextEncoderUtil;
 
-const kEncoder = new TextEncoder();
+// Whichever TextDecoder main-post.ts installed before loading url/url.ts,
+// captured before any user code can patch it.
+const TextDecoder = globalThis.TextDecoder;
+const TextDecoderDecode: (
+  decoder: TextDecoder,
+  input?: AllowSharedBufferSource,
+  options?: TextDecodeOptions
+) => string = uncurryThis(TextDecoder.prototype.decode);
+
+const { internalArray } = require('internal-array') as InternalArrayHelpers;
+
 // UTF-8 decode without BOM: a leading U+FEFF is kept.
 const kDecoder = new TextDecoder('utf-8', {
   __proto__: null,
@@ -66,7 +73,7 @@ function decodeComponent(input: string): string {
       ? input
       : replacePlus(input);
   }
-  const bytes = TextEncoderEncode(kEncoder, input);
+  const bytes = encodeUtf8(input);
   const length = TypedArrayPrototypeGetLength(bytes);
   let out = 0;
   for (let i = 0; i < length; i++) {
@@ -137,28 +144,32 @@ function parseUrlencoded(input: string): SearchParamsEntry[] {
 
 // Each byte as the serializer writes it: itself if it is outside the
 // application/x-www-form-urlencoded percent-encode set, '+' for a space, else
-// percent-encoded. Built while the bootstrap runs, before any user code, so
-// String.fromCharCode is the built-in.
+// percent-encoded. Capture the built-in before user code runs, but only
+// build the lookup tables for isolates which actually serialize a non-empty list.
+const fromCharCode = String.fromCharCode;
 const kHexDigits = '0123456789ABCDEF';
-const kByteEncodings: string[] = [];
-const kUnencoded: boolean[] = [];
-for (let byte = 0; byte < 256; byte++) {
-  const unencoded =
-    (byte >= 0x30 && byte <= 0x39) ||
-    (byte >= 0x41 && byte <= 0x5a) ||
-    (byte >= 0x61 && byte <= 0x7a) ||
-    byte === 0x2a ||
-    byte === 0x2d ||
-    byte === 0x2e ||
-    byte === 0x5f;
-  kUnencoded[byte] = unencoded;
-  if (unencoded) {
-    kByteEncodings[byte] = String.fromCharCode(byte);
-  } else if (byte === kSpace) {
-    kByteEncodings[byte] = '+';
-  } else {
-    kByteEncodings[byte] =
-      `%${kHexDigits[byte >> 4] as string}${kHexDigits[byte & 15] as string}`;
+const kByteEncodings = internalArray<string>();
+const kUnencoded = internalArray<boolean>();
+
+function initializeEncodings(): void {
+  for (let byte = 0; byte < 256; byte++) {
+    const unencoded =
+      (byte >= 0x30 && byte <= 0x39) ||
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      byte === 0x2a ||
+      byte === 0x2d ||
+      byte === 0x2e ||
+      byte === 0x5f;
+    kUnencoded[byte] = unencoded;
+    if (unencoded) {
+      kByteEncodings[byte] = fromCharCode(byte);
+    } else if (byte === kSpace) {
+      kByteEncodings[byte] = '+';
+    } else {
+      kByteEncodings[byte] =
+        `%${kHexDigits[byte >> 4] as string}${kHexDigits[byte & 15] as string}`;
+    }
   }
 }
 
@@ -181,7 +192,7 @@ function serializeComponent(input: string): string {
     i++;
   }
   if (i === length) return result;
-  const bytes = TextEncoderEncode(kEncoder, StringPrototypeSlice(input, i));
+  const bytes = encodeUtf8(StringPrototypeSlice(input, i));
   const byteLength = TypedArrayPrototypeGetLength(bytes);
   for (let b = 0; b < byteLength; b++) {
     result += kByteEncodings[bytes[b] as number] as string;
@@ -191,6 +202,7 @@ function serializeComponent(input: string): string {
 
 // https://url.spec.whatwg.org/#concept-urlencoded-serializer
 function serializeUrlencoded(list: readonly SearchParamsEntry[]): string {
+  if (list.length !== 0 && kByteEncodings.length !== 256) initializeEncodings();
   let result = '';
   for (let i = 0; i < list.length; i++) {
     const entry = list[i] as SearchParamsEntry;

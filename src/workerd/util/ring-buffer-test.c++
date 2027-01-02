@@ -75,7 +75,6 @@ KJ_TEST("RingBuffer push_back with copy") {
 KJ_TEST("RingBuffer emplace_back") {
   struct TestStruct {
     int a = 0;
-    TestStruct() = default;
     TestStruct(int a): a(a) {}
     TestStruct(const TestStruct&) = default;
     TestStruct& operator=(const TestStruct&) = default;
@@ -320,9 +319,6 @@ KJ_TEST("RingBuffer with non-trivial types") {
       vec.add(2);
     }
 
-    ComplexType(ComplexType&& other) = default;
-    ComplexType& operator=(ComplexType&& other) = default;
-
     KJ_DISALLOW_COPY(ComplexType);
   };
 
@@ -448,6 +444,20 @@ KJ_TEST("RingBuffer empty buffer iterators") {
   for ([[maybe_unused]] auto& value: buffer) {
     KJ_FAIL_EXPECT("Should not iterate over empty buffer");
   }
+}
+
+KJ_TEST("RingBuffer enforces preconditions in all builds") {
+  RingBuffer<int, 4> buffer;
+  KJ_EXPECT_THROW(FAILED, buffer.pop_front());
+  KJ_EXPECT_THROW(FAILED, buffer.front());
+  KJ_EXPECT_THROW(FAILED, buffer.back());
+  KJ_EXPECT(buffer.empty());
+  KJ_EXPECT(buffer.size() == 0);
+
+  buffer.push_back(1);
+  KJ_EXPECT_THROW(FAILED, buffer.shrinkToInitial());
+  KJ_EXPECT(buffer.size() == 1);
+  KJ_EXPECT(buffer.front() == 1);
 }
 
 KJ_TEST("RingBuffer single element") {

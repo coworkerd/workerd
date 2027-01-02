@@ -659,8 +659,11 @@ export class ERR_INVALID_FILE_URL_HOST extends NodeTypeError {
 }
 
 export class ERR_INVALID_FILE_URL_PATH extends NodeTypeError {
-  constructor(input: string) {
-    super('ERR_INVALID_FILE_URL_PATH', `File URL path ${input}`);
+  input: URL | undefined;
+
+  constructor(reason: string, input?: URL) {
+    super('ERR_INVALID_FILE_URL_PATH', `File URL path ${reason}`);
+    this.input = input;
   }
 }
 
@@ -705,7 +708,7 @@ export class ERR_OPTION_NOT_IMPLEMENTED extends NodeError {
   }
 }
 
-export class ERR_SOCKET_BAD_PORT extends NodeError {
+export class ERR_SOCKET_BAD_PORT extends NodeRangeError {
   constructor(name: string, port: unknown, allowZero: boolean) {
     const operator = allowZero ? '>=' : '>';
     super(
@@ -747,12 +750,17 @@ export class EPIPE extends NodeError {
 
 // libuv's errno values on Linux, which Node.js reports there.
 const UV_ERRNO: Record<string, number> = {
-  ECONNREFUSED: -111,
-  ECONNRESET: -104,
+  EBADF: -9,
+  EINVAL: -22,
   EPIPE: -32,
-  ETIMEDOUT: -110,
-  EHOSTUNREACH: -113,
+  EMSGSIZE: -90,
+  EADDRINUSE: -98,
+  EADDRNOTAVAIL: -99,
   ENETUNREACH: -101,
+  ECONNRESET: -104,
+  ETIMEDOUT: -110,
+  ECONNREFUSED: -111,
+  EHOSTUNREACH: -113,
 };
 
 // A failed connect(2), as Node reports it (its exceptionWithHostPort). Node's
@@ -774,18 +782,34 @@ export class ConnectException extends Error {
   }
 }
 
-// A failed read or write on a connected socket, as Node reports it (its
-// errnoException): `Error: read ECONNRESET`.
+// A failed socket syscall, as Node reports it (its errnoException /
+// exceptionWithHostPort): `Error: read ECONNRESET` or
+// `Error: bind EADDRINUSE 127.0.0.1:8080`.
 export class SocketErrnoException extends Error {
   code: string;
   errno: number | undefined;
   syscall: string;
+  address?: string;
+  port?: number;
 
-  constructor(code: string, syscall: string) {
-    super(`${syscall} ${code}`);
+  constructor(code: string, syscall: string, address?: string, port?: number) {
+    let message = `${syscall} ${code}`;
+    if (address !== undefined) {
+      message += ` ${address}`;
+      if (port !== undefined && port > 0) {
+        message += `:${port}`;
+      }
+    }
+    super(message);
     this.code = code;
     this.errno = UV_ERRNO[code];
     this.syscall = syscall;
+    if (address !== undefined) {
+      this.address = address;
+    }
+    if (port !== undefined && port > 0) {
+      this.port = port;
+    }
   }
 }
 
@@ -867,6 +891,74 @@ export class ERR_SOCKET_HANDLE_ADOPTED extends NodeError {
       'ERR_SOCKET_HANDLE_ADOPTED',
       'The bound socket has already been adopted by a server or socket'
     );
+  }
+}
+
+export class ERR_SOCKET_BAD_TYPE extends NodeTypeError {
+  constructor() {
+    super(
+      'ERR_SOCKET_BAD_TYPE',
+      'Bad socket type specified. Valid types are: udp4, udp6'
+    );
+  }
+}
+
+export class ERR_SOCKET_ALREADY_BOUND extends NodeError {
+  constructor() {
+    super('ERR_SOCKET_ALREADY_BOUND', 'Socket is already bound');
+  }
+}
+
+export class ERR_SOCKET_DGRAM_IS_CONNECTED extends NodeError {
+  constructor() {
+    super('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+  }
+}
+
+export class ERR_SOCKET_DGRAM_NOT_CONNECTED extends NodeError {
+  constructor() {
+    super('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+  }
+}
+
+export class ERR_SOCKET_DGRAM_NOT_RUNNING extends NodeError {
+  constructor() {
+    super('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+  }
+}
+
+export class ERR_SOCKET_BAD_BUFFER_SIZE extends NodeTypeError {
+  constructor() {
+    super(
+      'ERR_SOCKET_BAD_BUFFER_SIZE',
+      'Buffer size must be a positive integer'
+    );
+  }
+}
+
+export class ERR_SOCKET_BUFFER_SIZE extends NodeError {
+  errno: number | undefined;
+  syscall: string;
+
+  constructor(syscall: string, code: string) {
+    super(
+      'ERR_SOCKET_BUFFER_SIZE',
+      `Could not get or set buffer size: ${syscall} returned ${code}`
+    );
+    this.errno = UV_ERRNO[code];
+    this.syscall = syscall;
+  }
+}
+
+export class ERR_IP_BLOCKED extends NodeError {
+  constructor(ip: string) {
+    super('ERR_IP_BLOCKED', `IP(${ip}) is blocked by net.BlockList`);
+  }
+}
+
+export class ERR_INVALID_FD_TYPE extends NodeTypeError {
+  constructor(type: string) {
+    super('ERR_INVALID_FD_TYPE', `Unsupported fd type: ${type}`);
   }
 }
 
@@ -1051,6 +1143,19 @@ export class ERR_ENOENT extends NodeSyscallError {
   }
 }
 
+export class ERR_EACCES extends NodeSyscallError {
+  path: string;
+  constructor(path: string, options: { syscall: string }) {
+    super(
+      'EACCES',
+      `permission denied, ${options.syscall} '${path}'`,
+      options.syscall
+    );
+    this.path = path;
+    this.errno = -13; // EACCES
+  }
+}
+
 export class ERR_EBADF extends NodeSyscallError {
   constructor(options: { syscall: string }) {
     super('EBADF', 'Bad file descriptor', options.syscall);
@@ -1109,6 +1214,15 @@ export class ERR_EPERM extends NodeSyscallError {
 export class ERR_DIR_CLOSED extends NodeError {
   constructor() {
     super('ERR_DIR_CLOSED', 'Directory is closed');
+  }
+}
+
+export class ERR_HTTP_SOCKET_ASSIGNED extends NodeError {
+  constructor() {
+    super(
+      'ERR_HTTP_SOCKET_ASSIGNED',
+      'ServerResponse has an already assigned socket'
+    );
   }
 }
 

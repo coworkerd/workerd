@@ -98,6 +98,47 @@ export const rsaSignVerifyOneshot = {
   },
 };
 
+export const rsaSignVerifyDss1Alias = {
+  test(_, env) {
+    // Sign and Verify accept Node's 'dss1' alias of SHA-1.
+    const key = createPrivateKey(env['rsa_private.pem']);
+    const data = Buffer.from('hello world');
+    const sig = sign('dss1', data, key);
+    strictEqual(sig.toString('hex'), sign('sha1', data, key).toString('hex'));
+    strictEqual(verify('DSS1', data, env['rsa_public.pem'], sig), true);
+    const objSig = createSign('DSS1').update(data).sign(key);
+    strictEqual(
+      createVerify('dss1').update(data).verify(env['rsa_public.pem'], objSig),
+      true
+    );
+  },
+};
+
+export const rsaSignVerifyOpenSslShaAliases = {
+  test(_, env) {
+    // Sign and Verify accept the SHA names Node (OpenSSL 3) does.
+    const key = createPrivateKey(env['rsa_private.pem']);
+    const data = Buffer.from('hello world');
+    const cases = {
+      sha1: ['SHA-1', 'ssl3-sha1'],
+      sha256: ['sha-256', 'SHA2-256', 'rsa-sha256'],
+      sha512: ['sha-512', 'SHA2-512'],
+    };
+    for (const [canonical, aliases] of Object.entries(cases)) {
+      const expected = sign(canonical, data, key).toString('hex');
+      for (const name of aliases) {
+        const sig = createSign(name).update(data).sign(key);
+        strictEqual(sig.toString('hex'), expected, name);
+        strictEqual(
+          createVerify(name).update(data).verify(env['rsa_public.pem'], sig),
+          true,
+          name
+        );
+      }
+    }
+  },
+};
+
 export const ed25519SignVerifyObjects = {
   test(_, env) {
     // Sign object is not allowed with ed25519

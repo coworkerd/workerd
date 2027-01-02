@@ -5,6 +5,7 @@ import { default as urlUtil } from 'node-internal:url';
 import { ERR_MISSING_ARGS } from 'node-internal:internal_errors';
 import {
   fileURLToPath,
+  fileURLToPathBuffer,
   pathToFileURL,
   toPathIfFileURL,
   urlToHttpOptions,
@@ -17,7 +18,7 @@ import {
   Url,
 } from 'node-internal:legacy_url';
 
-const { URL, URLSearchParams } = globalThis;
+const { URL, URLPattern, URLSearchParams } = globalThis;
 
 export function domainToASCII(domain?: unknown): string {
   if (arguments.length < 1) {
@@ -37,6 +38,7 @@ export function domainToUnicode(domain?: unknown): string {
 
 export {
   fileURLToPath,
+  fileURLToPathBuffer,
   pathToFileURL,
   toPathIfFileURL,
   urlToHttpOptions,
@@ -48,14 +50,16 @@ export {
   resolveObject,
   Url,
 } from 'node-internal:legacy_url';
-export { URL, URLSearchParams };
+export { URL, URLPattern, URLSearchParams };
 
 export default {
   domainToASCII,
   domainToUnicode,
   URL,
+  URLPattern,
   URLSearchParams,
   fileURLToPath,
+  fileURLToPathBuffer,
   pathToFileURL,
   toPathIfFileURL,
   urlToHttpOptions,

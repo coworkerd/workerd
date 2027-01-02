@@ -275,6 +275,12 @@ wd_test(
 )
 
 wd_test(
+    src = "zlib-no-new-warning-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["zlib-no-new-warning-nodejs-test.js"],
+)
+
+wd_test(
     src = "gc-tracing-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["gc-tracing-nodejs-test.js"],
@@ -303,6 +309,12 @@ wd_test(
     src = "zlib-invalid-mode-test.wd-test",
     args = ["--experimental"],
     data = ["zlib-invalid-mode-test.js"],
+)
+
+wd_test(
+    src = "zlib-string-utf8-legacy-test.wd-test",
+    args = ["--experimental"],
+    data = ["zlib-string-utf8-legacy-test.js"],
 )
 
 wd_test(
@@ -354,6 +366,16 @@ wd_test(
 )
 
 wd_test(
+    src = "process-internal-module-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "process-internal-module-extension.capnp",
+        "process-internal-module-extension.js",
+        "process-internal-module-test.js",
+    ],
+)
+
+wd_test(
     src = "node-proto-descriptor-pollution-test.wd-test",
     args = ["--experimental"],
     data = ["node-proto-descriptor-pollution-test.js"],
@@ -363,6 +385,16 @@ wd_test(
     src = "process-stdio-proto-pollution-test.wd-test",
     args = ["--experimental"],
     data = ["process-stdio-proto-pollution-test.js"],
+)
+
+wd_test(
+    size = "large",
+    src = "node-globals-reentrant-test.wd-test",
+    data = [
+        "node-globals-async-override.js",
+        "node-globals-reentrant-test.js",
+        "node-globals-sync-reentrant-test.js",
+    ],
 )
 
 wd_test(
@@ -514,9 +546,10 @@ wd_test(
 wd_test(
     src = "dns-nodejs-test.wd-test",
     args = ["--experimental"],
-    data = ["dns-nodejs-test.js"],
-    # Resolves names on the internet.
-    tags = ["requires-network"],
+    data = [
+        "dns-nodejs-doh-mock.js",
+        "dns-nodejs-test.js",
+    ],
 )
 
 js_binary(
@@ -647,8 +680,6 @@ wd_test(
         "HELLO_WORLD_SERVER_PORT",
         "HEADER_VALIDATION_SERVER_PORT",
     ],
-    # Looks up names on the internet.
-    tags = ["requires-network"],
 )
 
 js_binary(
@@ -672,6 +703,11 @@ wd_test(
     src = "http-incoming-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["http-incoming-nodejs-test.js"],
+)
+
+wd_test(
+    src = "http-server-assign-socket-test.wd-test",
+    data = ["http-server-assign-socket-test.js"],
 )
 
 js_binary(
@@ -699,19 +735,20 @@ wd_test(
     data = ["http-client-path-ssrf-test.js"],
 )
 
-js_binary(
-    name = "http-server-nodejs-server",
-    entry_point = "http-server-nodejs-server.js",
+wd_test(
+    src = "bind-hijack-no-leak-test.wd-test",
+    args = ["--experimental"],
+    data = ["bind-hijack-no-leak-test.js"],
 )
 
 wd_test(
+    # Runs 26 sequential HTTP server test cases; under arm64 debug @all-autogates
+    # (where --predictable compiles the TypeScript bootstrap from source), total
+    # runtime can exceed the 15s medium timeout.
+    size = "large",
     src = "http-server-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["http-server-nodejs-test.js"],
-    sidecar = "http-server-nodejs-server",
-    sidecar_port_bindings = [
-        "PONG_SERVER_PORT",
-    ],
 )
 
 js_binary(
@@ -796,9 +833,33 @@ wd_test(
 )
 
 wd_test(
+    src = "fs-position-test.wd-test",
+    args = ["--experimental"],
+    data = ["fs-position-test.js"],
+)
+
+wd_test(
+    src = "fs-flag-test.wd-test",
+    args = ["--experimental"],
+    data = ["fs-flag-test.js"],
+)
+
+wd_test(
     src = "fs-link-test.wd-test",
     args = ["--experimental"],
     data = ["fs-link-test.js"],
+)
+
+wd_test(
+    src = "fs-symlink-paths-test.wd-test",
+    args = ["--experimental"],
+    data = ["fs-symlink-paths-test.js"],
+)
+
+wd_test(
+    src = "fs-null-options-test.wd-test",
+    args = ["--experimental"],
+    data = ["fs-null-options-test.js"],
 )
 
 wd_test(
@@ -886,6 +947,18 @@ wd_test(
 )
 
 wd_test(
+    src = "events-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["events-nodejs-test.js"],
+)
+
+wd_test(
+    src = "events-validate-args-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["events-validate-args-nodejs-test.js"],
+)
+
+wd_test(
     src = "domain-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["domain-nodejs-test.js"],
@@ -925,6 +998,32 @@ wd_test(
     src = "dgram-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["dgram-nodejs-test.js"],
+)
+
+js_binary(
+    name = "dgram-nodejs-udp-server",
+    entry_point = "dgram-nodejs-udp-server.js",
+)
+
+wd_test(
+    src = "dgram-egress-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["dgram-egress-nodejs-test.js"],
+    sidecar = "dgram-nodejs-udp-server",
+    sidecar_port_bindings = [
+        "ECHO_IPV4_PORT",
+        "ECHO_IPV4_2_PORT",
+        "REPLY_TAG_PORT",
+        "MULTI_REPLY_PORT",
+        "BLACKHOLE_PORT",
+        "ECHO_IPV6_PORT",
+    ],
+)
+
+wd_test(
+    src = "dgram-server-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["dgram-server-nodejs-test.js"],
 )
 
 wd_test(

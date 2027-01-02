@@ -1,7 +1,7 @@
 'use strict';
 
 // The standard (url_standard) backend: a URL is its href and the offsets of
-// its components within it, which utils.urlParse() and utils.urlUpdate()
+// its components within it, which nativeOps('url').urlParse() and urlUpdate()
 // (api/url-bootstrap.h) write. The getters slice the href, as ada's
 // url_aggregator getters do; a setter is one native call. A serialized URL
 // is ASCII, so ada's byte offsets are string indices.
@@ -20,7 +20,7 @@ import type {
   UrlAttributes,
   UrlBackend,
 } from './backend';
-import type { InternalArrayHelpers } from './internal-array';
+import type { InternalArrayHelpers } from '../internal-array';
 import type { UrlencodedHelpers } from './urlencoded';
 
 const {
@@ -33,7 +33,7 @@ const {
   TypedArrayCtorByName,
 } = primordials;
 
-const { urlCanParse, urlOrigin, urlParse, urlUpdate } = utils;
+const { urlCanParse, urlOrigin, urlParse, urlUpdate } = nativeOps('url');
 
 const {
   HREF,
@@ -50,7 +50,7 @@ const {
 const { parseUrlencoded, serializeUrlencoded } =
   require('url/urlencoded') as UrlencodedHelpers;
 const { internalArray, toUserArray } =
-  require('url/internal-array') as InternalArrayHelpers;
+  require('internal-array') as InternalArrayHelpers;
 
 const kOmitted = 0xffffffff;
 const kAt = 0x40;

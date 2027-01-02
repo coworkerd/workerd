@@ -13,8 +13,6 @@
 
 #include <workerd/server/factory/worker-factory.h>
 
-#include <rust/cxx.h>
-
 #include <kj/array.h>
 #include <kj/memory.h>
 #include <kj/refcount.h>
@@ -24,12 +22,20 @@ namespace workerd {
 class AsyncTraceWriter;
 }  // namespace workerd
 
+namespace workerd::api {
+class MemoryCacheProvider;
+namespace pyodide {
+class PyodideBundleManager;
+}  // namespace pyodide
+}  // namespace workerd::api
+
 namespace workerd::jsg {
 class V8System;
 }  // namespace workerd::jsg
 
 namespace workerd::server {
 
+class BundledProcessState;
 class LoopIo;
 
 // The process's tracing, allocator, autogates, test and bench modes, and V8: everything that
@@ -57,6 +63,8 @@ class ProcessState final: public kj::AtomicRefcounted {
     bool predictable = false;
     bool gcStress = false;
     bool benchMode = false;
+    // Background worker thread count for V8's default platform (0 = V8 default from host CPUs).
+    uint v8BackgroundThreads = 0;
   };
 
   // Sets up the process as `options` say, in this order: the perfetto session, the async trace
@@ -76,6 +84,25 @@ class ProcessState final: public kj::AtomicRefcounted {
     return v8System;
   }
   kj::Maybe<const AsyncTraceWriter&> getAsyncTraceWriter() const;
+  // Process-wide channel token key for factories that opt into sharing state across threads of one
+  // serving config, so channel tokens encoded on one thread decode on another.
+  kj::StringPtr getChannelTokenKey() const;
+  // Process-wide `MemoryCacheProvider` for factories that opt into sharing state across threads of
+  // one serving config, so named `memoryCache` bindings share entries across threads.
+  api::MemoryCacheProvider& getMemoryCacheProvider() const {
+    return memoryCacheProvider;
+  }
+  // Process-wide `BundledProcessState` for factories that opt into sharing state across threads of
+  // one serving config, so bundled server Workers share a process UUID and shared test clock.
+  const BundledProcessState& getBundledProcessState() const {
+    return bundledProcessState;
+  }
+  // Process-wide `PyodideBundleManager` for factories that opt into sharing state across threads
+  // of one serving config, so Pyodide bundles and their compiled Wasm modules are loaded once per
+  // process instead of once per worker loop.
+  const api::pyodide::PyodideBundleManager& getPyodideBundleManager() const KJ_LIFETIMEBOUND {
+    return pyodideBundleManager;
+  }
 
   kj::Arc<ProcessState> addRef() const {
     return addRefToThis();
@@ -84,15 +111,18 @@ class ProcessState final: public kj::AtomicRefcounted {
  private:
   kj::Own<Impl> impl;
   jsg::V8System& v8System;
+  api::MemoryCacheProvider& memoryCacheProvider;
+  const BundledProcessState& bundledProcessState;
+  const api::pyodide::PyodideBundleManager& pyodideBundleManager;
 };
 
-// A worker factory over `config`, an encoded `Config` message the factory owns for its run, on
-// `process`'s V8 and `io` (loop-io.h). The factory holds a reference to both, dropping the
-// process's before the I/O's, and its workers write to the process's async trace file, if it has
-// one.
+// A worker factory over `config`, a shared encoded `Config` message the factory retains a
+// reference to for its run, on `process`'s V8 and `io` (loop-io.h). The factory holds a reference
+// to both, dropping the process's before the I/O's, and its workers write to the process's async
+// trace file, if it has one.
 kj::Own<WorkerFactory> newWorkerFactory(const ProcessState& process,
     kj::Rc<LoopIo> io,
     kj::Own<WorkerFactory::Options> options,
-    ::rust::Vec<uint64_t> config);
+    kj::Arc<const EncodedConfig> config);
 
 }  // namespace workerd::server

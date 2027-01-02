@@ -19,9 +19,6 @@
 #include <workerd/api/streams/standard.h>
 #include <workerd/api/sync-kv.h>
 #include <workerd/api/trace.h>
-#include <workerd/api/url-standard.h>
-#include <workerd/api/urlpattern-standard.h>
-#include <workerd/api/urlpattern.h>
 #include <workerd/io/compatibility-date.h>
 #include <workerd/jsg/rtti.h>
 #include <workerd/rust/jsg-cpp/jsg-cpp.h>
@@ -44,6 +41,13 @@ KJ_TEST("WorkerGlobalScope") {
 KJ_TEST("ServiceWorkerGlobalScope") {
   jsg::rtti::Builder builder((CompatibilityFlags::Reader()));
   builder.structure<ServiceWorkerGlobalScope>();
+  // fetch() returns a Response.
+  KJ_EXPECT(builder.structure("workerd::api::Response"_kj) != kj::none);
+}
+
+KJ_TEST("GlobalNestedTypes") {
+  jsg::rtti::Builder builder((CompatibilityFlags::Reader()));
+  builder.structure<GlobalNestedTypes>();
   KJ_EXPECT(builder.structure("workerd::api::DurableObjectId"_kj) != kj::none);
 }
 
@@ -91,9 +95,9 @@ KJ_TEST("RustRef delegates its RTTI to the tag's JavaScript type") {
   KJ_EXPECT(builder.structure("workerd::api::ReadableStream"_kj) != kj::none);
 }
 
-KJ_TEST("ctx.cache retains its CacheContext RTTI with either backend") {
+KJ_TEST("ctx.cache has the RTTI of CacheContext") {
   jsg::rtti::Builder builder((CompatibilityFlags::Reader()));
-  auto type = builder.type<CacheContextRef>();
+  auto type = builder.type<RustCacheContext>();
   KJ_ASSERT(type.isStructure());
   KJ_EXPECT(type.getStructure().getFullyQualifiedName() == "workerd::api::CacheContext"_kj);
   KJ_EXPECT(builder.structure("workerd::api::CacheContext"_kj) != kj::none);
@@ -157,6 +161,30 @@ KJ_TEST("RTTI export discovers Rust modules and their referenced structs without
   }
   KJ_EXPECT(foundRecord);
   KJ_EXPECT(foundModule);
+}
+
+KJ_TEST("RTTI export describes the Rust MemoryCache, which no module exports") {
+  auto module = jsg::alloc<RTTIModule>();
+  auto bytes = module->exportTypes(kj::str("2026-01-01"), kj::heapArray<kj::String>(0));
+  auto words = kj::heapArray<capnp::word>(bytes.size() / sizeof(capnp::word));
+  words.asBytes().copyFrom(bytes);
+  capnp::FlatArrayMessageReader reader(words);
+  auto root = reader.getRoot<jsg::rtti::StructureGroups>();
+
+  bool foundCache = false;
+  for (auto group: root.getGroups()) {
+    for (auto structure: group.getStructures()) {
+      if (structure.getTsName() != "MemoryCache") continue;
+      foundCache = true;
+      KJ_EXPECT(!structure.getTsRoot());
+      bool foundRead = false;
+      for (auto member: structure.getMembers()) {
+        if (member.isMethod() && member.getMethod().getName() == "read") foundRead = true;
+      }
+      KJ_EXPECT(foundRead);
+    }
+  }
+  KJ_EXPECT(foundCache);
 }
 
 }  // namespace

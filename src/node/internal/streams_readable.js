@@ -56,7 +56,7 @@ import {
 } from 'node-internal:streams_state';
 import { addAbortSignal } from 'node-internal:streams_add_abort_signal';
 import { EventEmitter } from 'node-internal:events';
-import { Stream } from 'node-internal:streams_legacy';
+import { Stream, prependListener } from 'node-internal:streams_legacy';
 import { Buffer } from 'node-internal:internal_buffer';
 
 import {
@@ -1044,7 +1044,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
   }
 
   // Make sure our error handler is attached before userland ones.
-  dest.prependListener('error', onerror);
+  prependListener(dest, 'error', onerror);
 
   // Both close and finish should trigger unpipe, but only once.
   function onclose() {
@@ -1735,7 +1735,11 @@ export function fromWeb(readableStream, options) {
 }
 
 export function toWeb(streamReadable, options) {
-  return newReadableStreamFromStreamReadable(streamReadable, options);
+  return newReadableStreamFromStreamReadable(
+    streamReadable,
+    options,
+    options?.type === 'bytes'
+  );
 }
 
 export function wrap(src, options) {
@@ -2354,7 +2358,9 @@ export function newReadableStreamFromStreamReadable(
   }
 
   if (isDestroyed(streamReadable) || !isReadable(streamReadable)) {
-    const readable = new globalThis.ReadableStream();
+    const readable = new globalThis.ReadableStream(
+      createTypeBytes ? { type: 'bytes' } : {}
+    );
     readable.cancel();
     return readable;
   }

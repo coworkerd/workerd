@@ -1616,8 +1616,8 @@ KJ_TEST("execution cancellation follows the first owner, attempt or session to d
   auto first = std::make_shared<ExecutionAbort>();
   auto next = std::make_shared<ExecutionAbort>();
   auto owner = std::make_shared<ExecutionAbort>();
-  auto a = kj::refcounted<ExecutionRevocation>(session, first);
-  auto b = kj::refcounted<ExecutionRevocation>(session, next);
+  auto a = kj::rc<ExecutionRevocation>(session, first);
+  auto b = kj::rc<ExecutionRevocation>(session, next);
   { auto abandoned = a->whenRevoked(owner); }
   auto socket = a->whenRevoked(owner);
   auto request = a->whenRevoked();
@@ -1798,13 +1798,13 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
     completion.ordinaryBytes = held;
     KJ_REQUIRE(resources.change(0, held, 0, 0));
     completion.ordinaryLease = Lease::Client(kj::heap<Receiver>(record));
-    work->endpointRevocation = kj::refcounted<ExecutionRevocation>(session, attempt);
+    work->endpointRevocation = kj::rc<ExecutionRevocation>(session, attempt);
     completion.settle = [&] {
       resources.change(std::exchange(completion.ordinaryBytes, 0), 0, 0, 0);
       ++record.releases;
       record.settled.fulfiller->fulfill();
     };
-    auto retention = kj::refcounted<DispatchExports>(kj::mv(work));
+    auto retention = kj::rc<DispatchExports>(kj::mv(work));
     auto endpoint = kj::newPromiseAndFulfiller<void>();
     auto background = kj::newPromiseAndFulfiller<void>();
     if (scenario == DELAYED_DRAIN) {
@@ -1831,8 +1831,8 @@ KJ_TEST("WebSocket adoption settles once across receipt loss, owner release and 
       KJ_EXPECT(resources.memoryReserved.load() == base + held - 32768);
       // An actual RPC export can outlive both the HTTP owner and the terminal
       // receipt. Other cases must settle without a surviving membrane.
-      kj::Own<DispatchExports> exported;
-      if (scenario == NORMAL) exported = kj::addRef(*retention);
+      kj::Rc<DispatchExports> exported;
+      if (scenario == NORMAL) exported = retention.addRef();
       KJ_EXPECT(!start.expired() && !registered.expired() && attempts->size() == 1);
       retention = nullptr;
       if (scenario != NORMAL) {
@@ -7088,7 +7088,7 @@ KJ_TEST("the buffer of an on-heap typed array asked for at the limit holds the a
     KJ_ASSERT(limits.memoryState->load() == LimitCause::NONE);
     {
       v8::HandleScope temporary(isolate);
-      auto buffer = view->Buffer();
+      auto buffer = view->GetBuffer();
       KJ_EXPECT(view->HasBuffer());
       KJ_EXPECT(buffer->ByteLength() == VIEW, buffer->ByteLength());
       auto* bytes = static_cast<const uint8_t*>(buffer->Data());
@@ -7770,14 +7770,21 @@ KJ_TEST("each call that makes a backing store is one the list names") {
   constexpr const char* FIXTURE[] = {
 #include "workerd/threaded/backing-store-sites-fixture.inc"
   };
-  // The wrap of an array for JavaScript: the call that takes memory it did not allocate.
+  // Both wrappers retain existing memory. The C++ wrapper takes an array, and the Rust wrapper
+  // takes a range of another JavaScript buffer's backing store.
   size_t wraps = 0;
+  size_t rangeWraps = 0;
   for (auto site: SITES) {
-    if (std::string(site).starts_with("src/workerd/jsg/value.h v8::ArrayBuffer::NewBackingStore(begin,")) {
+    if (std::string(site).starts_with(
+            "src/workerd/jsg/value.h v8::ArrayBuffer::NewBackingStore(begin,")) {
       wraps++;
+    } else if (std::string(site).starts_with(
+                   "src/rust/jsg/ffi.c++ v8::ArrayBuffer::NewBackingStore(begin,")) {
+      rangeWraps++;
     }
   }
   KJ_EXPECT(wraps == 1, wraps);
+  KJ_EXPECT(rangeWraps == 1, rangeWraps);
   KJ_EXPECT(std::size(FIXTURE) == 10, std::size(FIXTURE));
 }
 
@@ -13266,7 +13273,7 @@ KJ_TEST("neither registry has a code cache for a Worker's modules") {
     auto module = config.initModules(1)[0];
     module.setName("index.js");
     module.setEsModule("export default {};");
-    auto source = server::WorkerdApi::extractSource("test", config, flags.asReader(), reporter);
+    auto source = server::WorkerdApi::extractSource("test", config, reporter);
     reporter.requireValid();
     static const api::pyodide::PythonConfig python{
       .createSnapshot = false, .createBaselineSnapshot = false};

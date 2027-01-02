@@ -33,6 +33,7 @@ namespace workerd::rust::sqlite_rs {
 // Defined by the generated bridge header, which includes this one.
 enum class OpenMode : uint8_t;
 struct VfsSettings;
+struct WalObserverBox;
 
 using SqliteVfs = SqliteDatabase::Vfs;
 using Statement = SqliteDatabase::Statement;
@@ -48,6 +49,7 @@ class Bindings {
   void addInt64(int64_t value);
   void addDouble(double value);
   void addText(::rust::Str value);
+  void addTextBytes(::rust::Slice<const uint8_t> value);
   void addBlob(::rust::Slice<const uint8_t> value);
 
   kj::ArrayPtr<const SqliteDatabase::Query::ValuePtr> asPtr() const {
@@ -106,6 +108,10 @@ class Query {
 VfsSettings vfs_default_settings();
 kj::Own<SqliteVfs> vfs_new_in_memory(VfsSettings settings);
 kj::Own<SqliteVfs> vfs_new_on_disk(::rust::Str path, VfsSettings settings);
+// A VFS over the directory at `path` that reports each WAL write to `observer`, through the KJ VFS
+// (`newWalReportingDirectory()`).
+kj::Own<SqliteVfs> vfs_new_on_disk_observed(
+    ::rust::Str path, VfsSettings settings, ::rust::Box<WalObserverBox> observer);
 
 // Process
 // Sets SQLite's hard heap limit, 0 for none, and returns the one it replaces.
@@ -127,6 +133,7 @@ void bindings_add_null(Bindings& bindings);
 void bindings_add_i64(Bindings& bindings, int64_t value);
 void bindings_add_f64(Bindings& bindings, double value);
 void bindings_add_text(Bindings& bindings, ::rust::Str value);
+void bindings_add_text_bytes(Bindings& bindings, ::rust::Slice<const uint8_t> value);
 void bindings_add_blob(Bindings& bindings, ::rust::Slice<const uint8_t> value);
 
 // Query

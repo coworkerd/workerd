@@ -100,7 +100,10 @@ import { default as urlUtil } from 'node-internal:url';
 
 import { inspect } from 'node-internal:internal_inspect';
 import { isIP, isIPv4, isIPv6 } from 'node-internal:internal_net_ip';
-import type { FixedLengthArray } from 'node-internal:internal_utils';
+import {
+  constructCallableClass,
+  type FixedLengthArray,
+} from 'node-internal:internal_utils';
 
 export { isIP, isIPv4, isIPv6 };
 
@@ -316,6 +319,26 @@ export type LocalAddressInfo = Omit<AddressInfo, 'family'> & {
   family?: string;
 };
 
+// An entry of a lookup answer given in the `all: true` shape.
+interface LookupAddress {
+  address: unknown;
+  family: unknown;
+}
+
+// Reads an entry of an `all: true` answer. A non-object entry has neither
+// field, so it fails the checks the way a missing single answer does.
+function toLookupAddress(entry: unknown): LookupAddress {
+  if (typeof entry !== 'object' || entry === null) {
+    return { address: undefined, family: undefined };
+  }
+  const { address, family } = entry as Partial<LookupAddress>;
+  return { address, family };
+}
+
+function isLookupFamily(family: unknown): family is number | string {
+  return family === 4 || family === 6 || family === 'IPv4' || family === 'IPv6';
+}
+
 // Node's lookup converts a host name to ASCII (punycode); connect() accepts
 // only ASCII. A name with URL delimiters or '%', which the URL host parser
 // would cut or decode, or one that fails to convert, is left for connect().
@@ -375,7 +398,9 @@ type ListenOptions = {
 // by local port (see connectHandler in cloudflare:node) and wrapped as
 // net.Sockets; the platform owns the local endpoint, so nothing is released
 // per connection.
-export class Server extends EventEmitter {
+//
+// node:net exports the Server function below, which wraps this class.
+class ServerImpl extends EventEmitter {
   #address: LocalAddressInfo | null = null;
   #connections = 0;
   #closing = false;
@@ -482,8 +507,12 @@ export class Server extends EventEmitter {
           'only a net.BoundSocket handle is supported'
         );
       }
+      // listen(cb) leaves the callback in options.port; like listen() and
+      // listen(null), it means port 0.
       let port =
-        opts.port == null ? 0 : validatePort(opts.port, 'options.port');
+        opts.port == null || typeof args[0] === 'function'
+          ? 0
+          : validatePort(opts.port, 'options.port');
       const reusePort = opts.reusePort ?? false;
       validateBoolean(reusePort, 'options.reusePort');
       let host = opts.host;
@@ -679,6 +708,23 @@ export class Server extends EventEmitter {
     this.#maybeEmitClose();
   }
 }
+
+export declare class Server extends ServerImpl {}
+
+// As in Node.js, net.Server() can be called without `new`.
+export function Server(
+  this: unknown,
+  options?: ServerOptions | ((socket: Socket) => void),
+  connectionListener?: (socket: Socket) => void
+): Server {
+  return constructCallableClass(ServerImpl, Server, this, new.target, [
+    options,
+    connectionListener,
+  ]);
+}
+Server.prototype = ServerImpl.prototype;
+Server.prototype.constructor = Server;
+Object.setPrototypeOf(Server, EventEmitter);
 
 export type SocketWriteData = Array<{
   chunk: any; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -1994,27 +2040,57 @@ function initializeConnection(
     // The connection attempt will continue once the lookup function invokes the
     // given callback.
     const lookupOptions = { family: family || addressType, hints };
+    const connectToAddress = (address: unknown, family: unknown): void => {
+      if (isIP(address) === 0) {
+        throw new ERR_INVALID_IP_ADDRESS(address as string);
+      }
+      if (!isLookupFamily(family)) {
+        throw new ERR_INVALID_ARG_VALUE('family', family, 'must be 4 or 6');
+      }
+      continueConnection(address, port, family);
+    };
+    // A lookup that honours `all: true`, as Node passes it when
+    // autoSelectFamily is on, answers with a list of { address, family }.
+    // Each entry is reported through 'lookup', and the first usable one is
+    // connected to: connect() makes one attempt, so there is no fallback to
+    // the others.
+    const connectToFirst = (answer: unknown[]): void => {
+      const addresses = answer.map(toLookupAddress);
+      let usable: LookupAddress | undefined;
+      for (const entry of addresses) {
+        socket.emit('lookup', null, entry.address, entry.family, host);
+        if (socket.destroyed) return;
+        if (
+          usable === undefined &&
+          isIP(entry.address) !== 0 &&
+          isLookupFamily(entry.family)
+        ) {
+          usable = entry;
+        }
+      }
+      // With no usable entry, the first fails the checks a single answer gets.
+      const { address, family } = usable ?? (addresses[0] as LookupAddress);
+      connectToAddress(address, family);
+    };
     lookup(
       host,
       lookupOptions,
-      (err: Error | null, address: string, family: number | string): void => {
+      (err: Error | null, address: unknown, family: unknown): void => {
+        if (!err && Array.isArray(address)) {
+          if (address.length > 0) {
+            connectToFirst(address);
+            return;
+          }
+          // An empty answer is a name that doesn't resolve.
+          err = new GetAddrInfoException('ENOTFOUND', host);
+          address = family = undefined;
+        }
         socket.emit('lookup', err, address, family, host);
         if (err) {
           socket.destroy(err);
           return;
         }
-        if (isIP(address) === 0) {
-          throw new ERR_INVALID_IP_ADDRESS(address);
-        }
-        if (
-          family !== 4 &&
-          family !== 6 &&
-          family !== 'IPv4' &&
-          family !== 'IPv6'
-        ) {
-          throw new ERR_INVALID_ARG_VALUE('family', family, 'must be 4 or 6');
-        }
-        continueConnection(address, port, family);
+        connectToAddress(address, family);
       }
     );
   } else {

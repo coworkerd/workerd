@@ -2,8 +2,10 @@ using Workerd = import "/workerd/workerd.capnp";
 using SocketsModules = import "sockets-modules.capnp";
 
 # The SAME modules against the TypeScript implementation: socket
-# readable/writable pairs are internal streams, so this cell exercises
-# the TS wrapping of native socket streams end to end.
+# readable/writable pairs are internal streams, so this cell exercises the
+# TS wrapping of native socket streams end to end. Of the flags the C++ cell
+# pins, it pins only those the TypeScript implementation consults as C++
+# does, which ../AGENTS.md lists.
 
 const unitTests :Workerd.Config = (
   services = [
@@ -12,7 +14,13 @@ const unitTests :Workerd.Config = (
         modules = SocketsModules.modules,
         compatibilityFlags = [
           "nodejs_compat",
+          # Without it, the TypeScript implementation reproduces the C++ behaviors.
+          "spec_compliant_streams",
+          "streams_enable_constructors",
+          "transformstream_enable_standard_constructor",
           "experimental",
+          # For gc.js.
+          "enable_weak_ref",
         ],
         bindings = [
           (name = "SIDECAR_HOSTNAME", fromEnvironment = "SIDECAR_HOSTNAME"),
@@ -31,4 +39,6 @@ const unitTests :Workerd.Config = (
     ),
   ],
   autogates = ["workerd-autogate-ts-web-streams"],
+  # For gc.js.
+  v8Flags = ["--expose-gc"],
 );

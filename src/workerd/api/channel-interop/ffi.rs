@@ -12,8 +12,9 @@
 
 use std::marker::PhantomData;
 
-use io_context::IoContext;
+use io_context::IoContextRef;
 use jsg::v8;
+use kj_rs::KjFuture;
 use kj_rs::KjMaybe;
 use kj_rs::KjOwn;
 
@@ -34,6 +35,12 @@ pub mod bridge {
     unsafe extern "C++" {
         include!("workerd/rust/jsg-cpp/jsg-cpp.h");
         type CppRef = jsg_cpp::CppRef;
+    }
+
+    #[namespace = "workerd::io_context"]
+    unsafe extern "C++" {
+        include!("workerd/io/io-context/ffi.h");
+        type EvictWebSocketMode = io_context::EvictWebSocketMode;
     }
 
     #[namespace = "workerd::api"]
@@ -111,6 +118,13 @@ pub mod bridge {
             in_house: InHouse,
             result: &mut KjMaybe<KjOwn<CppRef>>,
         ) -> bool;
+        unsafe fn fetcher_call_rpc_method(
+            isolate: *mut Isolate,
+            fetcher: &Fetcher,
+            name: &str,
+            args: &[Local],
+            result: &mut MaybeLocal,
+        ) -> bool;
         unsafe fn fetcher_map_virtual_host(
             isolate: *mut Isolate,
             fetcher: &Fetcher,
@@ -121,6 +135,10 @@ pub mod bridge {
             isolate: *mut Isolate,
             channel: &SubrequestChannel,
         ) -> bool;
+        async fn subrequest_channel_evict_for_test(
+            channel: KjRc<SubrequestChannel>,
+            web_socket_mode: EvictWebSocketMode,
+        ) -> Result<()>;
         unsafe fn durable_object_class_channel(
             isolate: *mut Isolate,
             durable_object_class: &DurableObjectClass,
@@ -147,11 +165,9 @@ use io_channels::SubrequestChannel;
 
 // SAFETY: the shims instantiate cppRefTryUnwrap and cppRefWrap with api::Fetcher.
 unsafe impl jsg_cpp::CppResource for Fetcher {
+    const FULLY_QUALIFIED_NAME: &'static str = "workerd::api::Fetcher";
     fn class_name() -> &'static str {
         "Fetcher"
-    }
-    fn fully_qualified_name() -> &'static str {
-        "workerd::api::Fetcher"
     }
     unsafe fn try_unwrap(
         isolate: *mut v8::ffi::Isolate,
@@ -171,11 +187,9 @@ unsafe impl jsg_cpp::CppResource for Fetcher {
 
 // SAFETY: the shims instantiate cppRefTryUnwrap and cppRefWrap with api::DurableObjectClass.
 unsafe impl jsg_cpp::CppResource for DurableObjectClass {
+    const FULLY_QUALIFIED_NAME: &'static str = "workerd::api::DurableObjectClass";
     fn class_name() -> &'static str {
         "DurableObjectClass"
-    }
-    fn fully_qualified_name() -> &'static str {
-        "workerd::api::DurableObjectClass"
     }
     unsafe fn try_unwrap(
         isolate: *mut v8::ffi::Isolate,
@@ -260,7 +274,7 @@ impl<'s, C: Channel> ScopedChannel<'s, C> {
     /// [`require_allows_transfer`](Self::require_allows_transfer) returned, or one that C++ made
     /// for this request, such as a channel to a Worker Loader's dynamic Worker.
     #[must_use]
-    pub const fn new(_io_context: &IoContext<'s>, channel: C) -> Self {
+    pub const fn new(_io_context: &IoContextRef<'s>, channel: C) -> Self {
         Self {
             channel,
             _lock: PhantomData,
@@ -283,6 +297,21 @@ impl<'s, C: Channel> ScopedChannel<'s, C> {
 
     fn into_inner(self) -> C {
         self.channel
+    }
+}
+
+impl ScopedChannel<'_, SubrequestChannel> {
+    /// C++ `evictForTest()`: evicts the Durable Object that the channel reaches, as the runtime
+    /// does when it goes idle, keeping its storage, and returns a future for when it is evicted,
+    /// which can be waited for with `IoContext::await_io()`. The future fails with what C++
+    /// throws, as it does for a channel that reaches no Durable Object, or one that is not
+    /// running.
+    pub fn evict_for_test(
+        &self,
+        web_socket_mode: io_context::EvictWebSocketMode,
+    ) -> impl Future<Output = Result<(), cxx::KjException>> + Send + 'static + use<> {
+        let channel = self.channel.clone().into_kj();
+        bridge::subrequest_channel_evict_for_test(channel, web_socket_mode).into_send()
     }
 }
 
@@ -336,15 +365,14 @@ impl Fetcher {
     pub fn subrequest_channel<'s>(
         &self,
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
     ) -> jsg::Result<ScopedChannel<'s, SubrequestChannel>> {
         let mut slot = KjMaybe::None;
         // SAFETY: `call_cpp` calls the shim with the lock's isolate.
         jsg_cpp::call_cpp(lock, |isolate| unsafe {
             bridge::fetcher_subrequest_channel(isolate, self, io_context.as_ffi(), &mut slot)
         })?;
-        let channel = Option::from(slot)
-            .unwrap_or_else(|| unreachable!("a shim that completed sets its result"));
+        let channel = jsg_cpp::set_by_shim(Option::from(slot))?;
         Ok(ScopedChannel::new(
             io_context,
             SubrequestChannel::from_kj(channel),
@@ -359,7 +387,7 @@ impl Fetcher {
     /// Fails with an internal error unless `io_context` is the current `IoContext`.
     pub fn from_channel<'s>(
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
         channel: ScopedChannel<'s, SubrequestChannel>,
     ) -> jsg::Result<jsg_cpp::Ref<Self>> {
         let id = io_context.as_ffi();
@@ -371,7 +399,7 @@ impl Fetcher {
                 bridge::fetcher_new(isolate, id, channel, result)
             })
         }?;
-        Ok(fetcher.unwrap_or_else(|| unreachable!("a shim that completed sets its result")))
+        jsg_cpp::set_by_shim(fetcher)
     }
 
     /// A new `Fetcher` on the numbered channel `channel` of the Worker's `IoChannelFactory`, as
@@ -400,7 +428,34 @@ impl Fetcher {
                 )
             })
         }?;
-        Ok(fetcher.unwrap_or_else(|| unreachable!("a shim that completed sets its result")))
+        jsg_cpp::set_by_shim(fetcher)
+    }
+
+    /// C++ `callRpcMethodInternal(js, name, args)`: calls the RPC method `name` of the service
+    /// behind this `Fetcher` with `args`, as `fetcher[name](...args)` would, and returns the
+    /// `JsRpcPromise` of the call. Nothing user code sets on `Fetcher.prototype` intercepts it,
+    /// since it looks up no JavaScript property, and, as for bindings' calls in C++, no
+    /// compatibility flag gates it. An empty `args` is a call with no arguments.
+    ///
+    /// # Errors
+    /// Fails with what C++ throws, such as for the name `then`, which has no method. An argument
+    /// that can't be serialized rejects the promise instead, as for a call from JavaScript.
+    pub fn call_rpc_method<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+        name: &str,
+        args: &[v8::Local<'s, v8::Value>],
+    ) -> jsg::Result<v8::Local<'s, v8::Value>> {
+        // SAFETY: the copies are used only by the shim below, while `args` are alive.
+        let args: Vec<v8::ffi::Local> = args.iter().map(|arg| unsafe { *arg.as_ffi() }).collect();
+        let mut slot = v8::ffi::MaybeLocal::default();
+        // SAFETY: `call_cpp` calls the shim with the lock's isolate, and `args` are handles in
+        // the lock's scope.
+        jsg_cpp::call_cpp(lock, |isolate| unsafe {
+            bridge::fetcher_call_rpc_method(isolate, self, name, &args, &mut slot)
+        })?;
+        // SAFETY: `slot` is empty or a handle the shim set in the lock's scope `'s`.
+        jsg_cpp::set_by_shim(unsafe { v8::Local::from_ffi_maybe(slot) })
     }
 
     /// C++ `mapVirtualHost(js, port)`, as `ctx.mapVirtualHost(fetcher, port)` and the
@@ -431,15 +486,14 @@ impl DurableObjectClass {
     pub fn channel<'s>(
         &self,
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
     ) -> jsg::Result<ScopedChannel<'s, ActorClassChannel>> {
         let mut slot = KjMaybe::None;
         // SAFETY: `call_cpp` calls the shim with the lock's isolate.
         jsg_cpp::call_cpp(lock, |isolate| unsafe {
             bridge::durable_object_class_channel(isolate, self, io_context.as_ffi(), &mut slot)
         })?;
-        let channel = Option::from(slot)
-            .unwrap_or_else(|| unreachable!("a shim that completed sets its result"));
+        let channel = jsg_cpp::set_by_shim(Option::from(slot))?;
         Ok(ScopedChannel::new(
             io_context,
             ActorClassChannel::from_kj(channel),
@@ -455,7 +509,7 @@ impl DurableObjectClass {
     /// Fails with an internal error unless `io_context` is the current `IoContext`.
     pub fn from_channel<'s>(
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
         channel: ScopedChannel<'s, ActorClassChannel>,
     ) -> jsg::Result<jsg_cpp::Ref<Self>> {
         let id = io_context.as_ffi();
@@ -467,6 +521,6 @@ impl DurableObjectClass {
                 bridge::durable_object_class_new(isolate, id, channel, result)
             })
         }?;
-        Ok(class.unwrap_or_else(|| unreachable!("a shim that completed sets its result")))
+        jsg_cpp::set_by_shim(class)
     }
 }

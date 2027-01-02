@@ -1,0 +1,16 @@
+load("//:build/wd_js_test.bzl", "wd_js_test")
+
+# `workerd serve --env-file` of a wrangler.jsonc. Each case starts one or more
+# workerd processes, which can exceed the 15 s medium timeout on loaded arm64
+# debug executors when run sequentially in one action, so they run in shards.
+wd_js_test(
+    name = "env-files-test",
+    data = [
+        "//src/workerd/server:workerd",
+        "//src/workerd/server/tests:wrangler-serve_js_lib",
+    ],
+    entry_point = "env-files-test.mjs",
+    env = {"WORKERD_BINARY": "$(rootpath //src/workerd/server:workerd)"},
+    shard_count = 4,
+    tags = ["js-test"],
+)

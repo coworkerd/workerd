@@ -19,6 +19,8 @@ import {
   createDecipher,
   Cipher,
   Decipher,
+  Cipheriv,
+  Decipheriv,
   constants,
 } from 'node:crypto';
 
@@ -775,5 +777,114 @@ export const gcmSetAuthTagAfterUpdate = {
       missing.update(ct);
       throws(() => missing.final(), { message: 'No auth tag provided' });
     }
+  },
+};
+
+function toSharedArrayBuffer(bytes) {
+  const sab = new SharedArrayBuffer(bytes.length);
+  new Uint8Array(sab).set(bytes);
+  return sab;
+}
+
+export const cipherSharedArrayBuffer = {
+  test(_, env) {
+    // A SharedArrayBuffer is accepted wherever an ArrayBuffer is: the IV,
+    // update() data and setAAD().
+    const key = Buffer.alloc(32, 1);
+    const iv = Buffer.alloc(12, 2);
+    const data = Buffer.from('hello world');
+    const aad = Buffer.from('aad');
+
+    const encrypt = (iv, data, aad) => {
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      cipher.setAAD(aad);
+      const out = Buffer.concat([cipher.update(data), cipher.final()]);
+      return [out.toString('hex'), cipher.getAuthTag().toString('hex')];
+    };
+    deepStrictEqual(
+      encrypt(
+        toSharedArrayBuffer(iv),
+        toSharedArrayBuffer(data),
+        toSharedArrayBuffer(aad)
+      ),
+      encrypt(iv, data, aad)
+    );
+
+    const [ciphertext, tag] = encrypt(iv, data, aad);
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      key,
+      toSharedArrayBuffer(iv)
+    );
+    decipher.setAAD(toSharedArrayBuffer(aad));
+    decipher.setAuthTag(Buffer.from(tag, 'hex'));
+    const plain = Buffer.concat([
+      decipher.update(toSharedArrayBuffer(Buffer.from(ciphertext, 'hex'))),
+      decipher.final(),
+    ]);
+    strictEqual(plain.toString(), 'hello world');
+
+    // And as an RSA-OAEP label.
+    const pub = createPublicKey(env['rsa_public.pem']);
+    const pvt = createPrivateKey(env['rsa_private.pem']);
+    const encrypted = publicEncrypt(
+      {
+        key: pub,
+        padding: constants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: 'sha256',
+        oaepLabel: toSharedArrayBuffer(Buffer.from('test')),
+      },
+      Buffer.from('hello')
+    );
+    strictEqual(
+      privateDecrypt(
+        {
+          key: pvt,
+          padding: constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: 'sha256',
+          oaepLabel: 'test',
+        },
+        encrypted
+      ).toString(),
+      'hello'
+    );
+  },
+};
+
+export const cipherivNullOptions = {
+  test() {
+    const key = randomBytes(16);
+    const iv = randomBytes(12);
+    const plaintext = Buffer.from('hello world');
+
+    const cipher = createCipheriv('aes-128-gcm', key, iv, null);
+    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+
+    const decipher = createDecipheriv('aes-128-gcm', key, iv, null);
+    decipher.setAuthTag(tag);
+    deepStrictEqual(
+      Buffer.concat([decipher.update(ct), decipher.final()]),
+      plaintext
+    );
+  },
+};
+
+export const cipherivWithoutNew = {
+  test() {
+    const key = randomBytes(16);
+    const iv = randomBytes(16);
+    const plaintext = Buffer.from('hello world');
+
+    const cipher = Cipheriv('aes-128-cbc', key, iv);
+    ok(cipher instanceof Cipheriv);
+    const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+
+    const decipher = Decipheriv('aes-128-cbc', key, iv);
+    ok(decipher instanceof Decipheriv);
+    deepStrictEqual(
+      Buffer.concat([decipher.update(ct), decipher.final()]),
+      plaintext
+    );
   },
 };

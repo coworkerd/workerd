@@ -21,7 +21,12 @@ void fillCapnpFieldFromJs(capnp::DynamicStruct::Builder builder,
 capnp::Orphan<capnp::DynamicValue> capnpValueFromJs(
     jsg::Lock& js, capnp::Orphanage orphanage, capnp::Type type, v8::Local<v8::Value> jsValue);
 
-class CapnpServer final: public capnp::DynamicCapability::Server, public kj::PtrTarget {
+// Implements a Cap'n Proto interface with a JS object.
+//
+// The interface's schema belongs to the SchemaLoader of the Worker's script, which only the
+// IoContext keeps alive, but an RPC peer can hold on to this server for longer. So the server
+// refuses calls once its IoContext is gone, before anything reads the schema.
+class CapnpServer final: public capnp::Capability::Server, public kj::PtrTarget {
  public:
   CapnpServer(jsg::Lock& js,
       capnp::InterfaceSchema schema,
@@ -29,10 +34,31 @@ class CapnpServer final: public capnp::DynamicCapability::Server, public kj::Ptr
       CapnpTypeWrapperBase& wrapper);
   ~CapnpServer() noexcept(false);
 
-  kj::Promise<void> call(capnp::InterfaceSchema::Method method,
-      capnp::CallContext<capnp::DynamicStruct, capnp::DynamicStruct> context) override;
+  DispatchCallResult dispatchCall(uint64_t interfaceId,
+      uint16_t methodId,
+      capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) override;
 
  private:
+  // Looks up the method in the schema and converts the call, for CapnpServer::call().
+  class Dispatcher final: public capnp::DynamicCapability::Server {
+   public:
+    Dispatcher(capnp::InterfaceSchema schema, kj::Ptr<CapnpServer> server)
+        : capnp::DynamicCapability::Server(schema),
+          server(kj::mv(server)) {}
+
+    kj::Promise<void> call(capnp::InterfaceSchema::Method method,
+        capnp::CallContext<capnp::DynamicStruct, capnp::DynamicStruct> context) override {
+      return server->call(method, kj::mv(context));
+    }
+
+   private:
+    kj::Ptr<CapnpServer> server;
+  };
+
+  kj::Promise<void> call(capnp::InterfaceSchema::Method method,
+      capnp::CallContext<capnp::DynamicStruct, capnp::DynamicStruct> context);
+
+  Dispatcher dispatcher;
   kj::Own<IoContext::WeakRef> ioContext;
   jsg::V8Ref<v8::Object> object;
   kj::Maybe<jsg::V8Ref<v8::Function>> closeMethod;
@@ -224,8 +250,6 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
       auto prototype = constructor->PrototypeTemplate();
       auto signature = v8::Signature::New(js.v8Isolate, constructor);
 
-      auto instance = constructor->InstanceTemplate();
-
       constructor->SetClassName(jsg::v8StrIntern(js.v8Isolate, schema.getShortDisplayName()));
 
       auto& wrapper = static_cast<TypeWrapper&>(*this);
@@ -241,10 +265,6 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
           break;
 
         case capnp::schema::Node::INTERFACE: {
-          // As explained in ResourceWrapper, we must have 2 internal fields, where the first one is
-          // the GC visitation callback.
-          instance->SetInternalFieldCount(jsg::Wrappable::INTERNAL_FIELD_COUNT);
-
           constructor->Inherit(
               wrapper.getTemplate(js.v8Isolate, static_cast<CapnpCapability*>(nullptr)));
           kj::HashSet<uint64_t> seen;
@@ -330,7 +350,7 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
 
   static void constructorCallback(const v8::FunctionCallbackInfo<v8::Value>& args) {
     jsg::liftKj(args, [&]() {
-      auto data = args.DataV2().As<v8::Value>();
+      auto data = jsg::callbackData(args).As<v8::Value>();
       KJ_ASSERT(data->IsExternal());
       void* schemaAsPtr = data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault);
       capnp::Schema schema;
@@ -343,7 +363,6 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
 
       auto& js = jsg::Lock::from(args.GetIsolate());
       auto obj = args.This();
-      KJ_ASSERT(obj->InternalFieldCount() == jsg::Wrappable::INTERNAL_FIELD_COUNT);
 
       auto arg = args[0];
       JSG_REQUIRE(arg->IsObject(), TypeError, "Constructor argument for '",
@@ -353,8 +372,11 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
 
       CapnpTypeWrapperBase& wrapper = TypeWrapper::from(js.v8Isolate);
       capnp::DynamicCapability::Client client =
-          IoContext::current().getLocalCapSet().add(kj::heap<CapnpServer>(js, schema.asInterface(),
-              jsg::V8Ref<v8::Object>(js.v8Isolate, arg.As<v8::Object>()), wrapper));
+          IoContext::current()
+              .getLocalCapSet()
+              .add(kj::heap<CapnpServer>(js, schema.asInterface(),
+                  jsg::V8Ref<v8::Object>(js.v8Isolate, arg.As<v8::Object>()), wrapper))
+              .castAs<capnp::DynamicCapability>(schema.asInterface());
       auto ptr = js.alloc<CapnpCapability>(kj::mv(client));
 
       ptr.attachWrapper(js.v8Isolate, obj, TypeWrapper::template wrappableTag<CapnpCapability>());
@@ -363,7 +385,7 @@ class CapnpTypeWrapper: private CapnpTypeWrapperBase {
 
   static void methodCallback(const v8::FunctionCallbackInfo<v8::Value>& args) {
     jsg::liftKj(args, [&]() {
-      auto data = args.DataV2().As<v8::Value>();
+      auto data = jsg::callbackData(args).As<v8::Value>();
       KJ_ASSERT(data->IsExternal());
       auto& method = *reinterpret_cast<capnp::InterfaceSchema::Method*>(
           data.As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));

@@ -23,6 +23,7 @@
 namespace workerd::api::pyodide {
 
 WD_STRONG_BOOL(CreateBaselineSnapshot);
+WD_STRONG_BOOL(ForDynamicWorker);
 WD_STRONG_BOOL(IsTracing);
 WD_STRONG_BOOL(IsValidating);
 WD_STRONG_BOOL(IsWorkerd);
@@ -33,6 +34,11 @@ class PyodideBundleManager {
   // `data` is read in place for the manager's lifetime, including by V8, through external strings
   // over the bundle's module sources.
   void setPyodideBundleData(kj::String version, kj::Array<const kj::byte> data) const;
+
+  // Like `setPyodideBundleData()`, but returns false without modifying the manager if `version` is
+  // already loaded. Safe to call concurrently from multiple threads racing to load the same bundle.
+  bool setPyodideBundleDataIfAbsent(kj::String version, kj::Array<const kj::byte> data) const;
+
   const kj::Maybe<jsg::Bundle::Reader> getPyodideBundle(kj::StringPtr version) const;
 
   // Returns the holder for the compiled pyodide.asm.wasm of bundle `version`, or kj::none if that
@@ -53,6 +59,7 @@ class PyodideBundleManager {
     // because registries refer to the holder while the map may relocate its entries.
     kj::Own<jsg::CompiledWasmModuleHolder> wasmModuleHolder;
   };
+  static MessageBundlePair makeBundlePair(kj::Array<const kj::byte> data);
   const kj::MutexGuarded<kj::HashMap<kj::String, MessageBundlePair>> bundles;
 };
 
@@ -62,6 +69,16 @@ struct PythonConfig {
   bool createSnapshot;
   bool createBaselineSnapshot;
   kj::Maybe<kj::String> loadSnapshotFromDisk;
+  // When set, overrides `pyodideBundleManager` so multiple factories share one bundle store and
+  // compiled Wasm cache across threads. Must outlive the config and every isolate built from it.
+  kj::Maybe<const PyodideBundleManager&> sharedPyodideBundleManager;
+
+  const PyodideBundleManager& bundleManager() const KJ_LIFETIMEBOUND {
+    KJ_IF_SOME(shared, sharedPyodideBundleManager) {
+      return shared;
+    }
+    return pyodideBundleManager;
+  }
 };
 
 // A function to read a segment of a buffer (e.g. an embedded package file) into a target buffer.
@@ -268,7 +285,7 @@ class PyodideMetadataReader: public jsg::Object {
   // the flag to indicate whether signal handling is on or off. It sets up the isolate
   // CpuLimitNearlyExceeded callback to trigger a signal in Python.
   void setCpuLimitNearlyExceededCallback(
-      jsg::Lock& js, kj::Array<kj::byte> wasm_memory, int sig_clock, int sig_flag);
+      jsg::Lock& js, kj::Array<kj::byte> wasm_memory, uint32_t sig_clock, uint32_t sig_flag);
 
   // Similar to Cloudflare::::getCompatibilityFlags in global-scope.c++, but the key difference is
   // that it returns experimental flags even if `experimental` is not enabled. This avoids a gotcha
@@ -336,18 +353,18 @@ struct ArtifactBundler_State {
   bool isDynamicWorkerFlag;
 
   ArtifactBundler_State(kj::Maybe<kj::Array<const kj::byte>> existingSnapshot,
-      bool isValidating = false,
-      bool isDynamicWorker = false)
+      IsValidating isValidating = IsValidating::NO,
+      ForDynamicWorker forDynamicWorker = ForDynamicWorker::NO)
       : storedSnapshot(kj::none),
         existingSnapshot(kj::mv(existingSnapshot)),
-        isValidating(isValidating),
-        isDynamicWorkerFlag(isDynamicWorker) {};
+        isValidating(isValidating.toBool()),
+        isDynamicWorkerFlag(forDynamicWorker.toBool()) {};
 
   kj::Own<ArtifactBundler_State> clone() {
     return kj::heap<ArtifactBundler_State>(
         existingSnapshot.map(
             [](kj::Array<const kj::byte>& data) { return kj::heapArray<const kj::byte>(data); }),
-        isValidating, isDynamicWorkerFlag);
+        IsValidating(isValidating), ForDynamicWorker(isDynamicWorkerFlag));
   }
 };
 

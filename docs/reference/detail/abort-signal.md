@@ -17,7 +17,10 @@ An `AbortSignal` is a plain JS-heap object. Its abort state — `maybeAbortExcep
   synchronously in whichever context triggers it.
 
 What *does* involve I/O — cancelling KJ promises, notifying RPC peers — is handled through
-per-registration cells bound to the registering request, described below.
+per-registration cells bound to the registering request, described below. The cells, the RPC
+clones and a received signal's subscription are held by the signal's `AbortSignalHandle`
+(`src/workerd/api/abort-signal-handle.h`), which the signal makes the first time it needs one: a
+signal that only JavaScript uses has none.
 
 ## Choosing a primitive
 
@@ -70,9 +73,10 @@ isolate lock, always in the IoContext current at registration time:
   start a new instance, with a new context.
 
 Dropping the returned handle (safe from any thread) guarantees `fn` never runs again, so
-`fn` may capture plain references whose lifetime the holder ties to the handle. This is also
-the single point that arms the RPC abort subscription for deserialized signals — every
-native registration path funnels through it.
+`fn` may capture plain references whose lifetime the holder ties to the handle. Every native
+registration path funnels through it, so it is also where those paths arm the RPC abort
+subscription for deserialized signals. Listeners and re-serialization arm it too (see "Signals
+received over RPC").
 
 `ExecProcess`'s kill-on-abort is the canonical direct consumer.
 
@@ -97,9 +101,14 @@ signal, so a strong capture makes a long-lived signal retain the captured object
    any events fire anywhere.
 3. Run this signal's abort steps: abort algorithms (FIFO, then emptied) → native
    registrations (routed per owner as above) → RPC clones (reason serialized once) → fire
-   the `abort` event (listener exceptions are reported, not propagated; `abort()` cannot
-   throw) → drop all listeners.
+   the `abort` event → drop all listeners.
 4. Run each collected dependent's abort steps, unlinking it from any remaining sources.
+
+What a listener's exception does depends on the `spec_compliant_dispatch_exceptions` compat
+flag. Under it, as the spec requires, the exception is reported, the remaining listeners and
+steps still run, and `abort()` does not throw. Without it, the first listener exception ends
+the dispatch and propagates out of `abort()`: the listeners are still dropped, but the
+dependents' abort steps don't run, although step 2 has already marked them aborted.
 
 ## Lifetime and reclamation
 
@@ -122,21 +131,63 @@ event, so each copy counts as external memory until its last delivery is done (a
 
 ## Signals received over RPC
 
+`AbortSignal` is a DOM/Fetch API with no standard RPC specification. Under `enable_abortsignal_rpc`
+(on by default for compatibility dates from 2027-01-12; `disable_abortsignal_rpc` turns it off),
+passing one over JS RPC creates a linked clone on the receiver (in either direction, nested in
+values/`Request`s, or across hops) with standard local abort semantics, structured-cloned reasons
+(falling back to a fresh `DataCloneError` so `abort()` never throws), no session-lifetime
+extension, post-call delivery for actors, and no implicit abort on sender disconnect.
+
+The `DataCloneError` fallback covers aborts sent over an existing link. A signal that is already
+aborted when it is serialized carries its reason inline, written by the call's own serializer, so
+the reason follows the rules for any other RPC argument: a function or `RpcTarget` arrives as a
+stub, and a value RPC can't send, such as a Symbol, fails the call with a `DataCloneError`.
+
 A deserialized signal's pending abort reason arrives through a mutex-guarded, atomically
 refcounted box (`ExternalPusherImpl::PendingAbortReasonBox`) written by the receiving
 request's RPC machinery and readable from any context — so `getAborted()`/`getReason()`
 answer correctly even for signals that crossed request boundaries before the abort was
-processed. Actually *reacting* to the abort (running `triggerAbort`) requires the
-subscription armed via `subscribeToRpcAbort()`, which happens automatically when an `abort`
-listener, `onabort` handler, or any native registration is added. Only the receiving
-request's context can arm it — the underlying promise belongs to that context — so arming
-requested from any other context is routed there through the signal's
-`IoCrossContextExecutor` and takes effect on that context's next turn (for an idle actor, its
-next event); the signal queues at most one such request. If the receiving IoContext is
-destroyed, or its idle actor's onHibernate event starts, first, the routing is dropped: no
-delivery is possible anymore.
-Polling stays accurate regardless: the box holds any abort the peer delivered before the
-receiving request ended, and a signal whose trigger capability is dropped without an abort
-never aborts.
+processed. Deserializing a pending reason caches it on the signal's handle so repeated reads of
+`signal.reason` and `throwIfAborted()` preserve object identity. Actually *reacting* to the
+abort (running `triggerAbort`) requires the subscription armed via `subscribeToRpcAbort()`,
+which happens automatically when an `abort` listener, `onabort` handler, or any native
+registration is added, or when the signal is re-serialized for another RPC (so its new clone
+receives the abort). While an `awaitIo()` delivery is armed on an unaborted signal,
+`PendingAbortReasonBox::deliveryPending` hides the box from synchronous polling until the
+callback enters the receiving context (respecting its input gate, such as an actor's
+`blockConcurrencyWhile()` critical section) and runs `triggerAbort()`. That prevents JS from
+observing `signal.aborted === true` before registered listeners and abort algorithms run.
+Only the receiving request's context can arm the subscription — the underlying promise belongs
+to that context — so arming requested from any other context is routed there through the
+signal's `IoCrossContextExecutor` and takes effect on that context's next turn (for an idle
+actor, its next event); the signal queues at most one such request. If the receiving IoContext
+is destroyed, or its idle actor's onHibernate event starts, first, the routing is dropped and
+any armed continuation's RAII `DeliveryGuard` clears `deliveryPending` from any thread: no
+delivery is possible anymore, and polling resumes seeing any abort the peer delivered into the
+box (while a signal whose trigger capability is dropped without an abort never aborts).
 Registrations made after that point observe a delivered abort through the already-aborted
 pre-checks instead.
+
+A received signal that is re-serialized (echoed back as a result, or forwarded to another call)
+relays its abort to the new clone through the receiving context: its subscription delivers the
+abort there, and its own trigger for the new clone belongs to that context too. So the relay
+lasts as long as the receiving IoContext does. For an actor, that is the actor's lifetime, and an
+abort sent long after the call still reaches the echoed or forwarded clone. For a stateless
+request, it ends with the request: once a stateless callee has returned and its request has
+ended, its echoed or forwarded clones no longer follow later aborts, though they still report an
+abort the callee received before that. Keeping the relay after the request would mean holding
+trigger capabilities outside any IoContext.
+
+### Session membranes
+
+Serializing a signal calls `ExternalPusher.pushAbortSignal()` on the receiver, returning a
+`signal` capability (embedded in the serialized payload so the receiver recognizes it via
+`abortSignalSet.getLocalServer()`) and an `AbortTrigger` capability (kept by the sender to deliver
+a later abort). Every JS RPC membrane (`CompletionMembrane`, `RevokerMembrane`, and
+`AttachmentMembrane`) passes `redirectPushAbortSignal()` (`src/workerd/io/external-pusher.h`):
+
+- `trigger` crosses unwrapped, so holding it never keeps a session open and ending a session does
+  not revoke it.
+- `signal` is wrapped in `DetachedMembraneWrapper`, sharing the membrane's lazily allocated
+  `rootPolicy()` so Cap'n Proto still unwraps it on the way back in without holding a reference to
+  the session membrane.

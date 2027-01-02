@@ -54,7 +54,6 @@ const ArrayCtor = Array;
 const ArrayBufferCtor = ArrayBuffer;
 const BigIntCtor = BigInt;
 const BooleanCtor = Boolean;
-// V8's under the V8_DOM_EXCEPTION autogate, otherwise the C++ class.
 const DOMExceptionCtor = DOMException;
 const DataViewCtor = DataView;
 const DateCtor = Date;
@@ -71,6 +70,10 @@ const SetCtor = Set;
 const StringCtor = String;
 const SymbolCtor = Symbol;
 const TypeErrorCtor = TypeError;
+const EvalErrorCtor = EvalError;
+const ReferenceErrorCtor = ReferenceError;
+const SyntaxErrorCtor = SyntaxError;
+const URIErrorCtor = URIError;
 const Uint8ArrayCtor = Uint8Array;
 const WeakMapCtor = WeakMap;
 const WeakRefCtor = WeakRef;
@@ -94,6 +97,10 @@ const ObjectHasOwn = Object.hasOwn;
 const ObjectKeys = Object.keys;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
+
+// The global object itself, captured before user code can overwrite the
+// `globalThis` property.
+const GlobalThis = globalThis as object;
 
 // The global scope's prototype (ServiceWorkerGlobalScope.prototype), which
 // holds the global methods.
@@ -223,6 +230,7 @@ const ArrayPrototypeMap = uncurryThis(Array.prototype.map);
 const ArrayPrototypeFilter = uncurryThis(Array.prototype.filter);
 const ArrayPrototypeIncludes = uncurryThis(Array.prototype.includes);
 const ArrayPrototypeIndexOf = uncurryThis(Array.prototype.indexOf);
+const ArrayPrototypePop = uncurryThis(Array.prototype.pop);
 const ArrayPrototypePush = uncurryThis(Array.prototype.push);
 const ArrayPrototypeShift = uncurryThis(Array.prototype.shift);
 const ArrayPrototypeSlice = uncurryThis(Array.prototype.slice);
@@ -298,8 +306,11 @@ const FinalizationRegistryPrototypeUnregister = uncurryThis(
 );
 
 // Reflect
+const ReflectApply = Reflect.apply;
 const ReflectConstruct = Reflect.construct;
+const ReflectDeleteProperty = Reflect.deleteProperty;
 const ReflectOwnKeys = Reflect.ownKeys;
+const ReflectSet = Reflect.set;
 
 // Error
 const ErrorCaptureStackTrace = (
@@ -308,11 +319,14 @@ const ErrorCaptureStackTrace = (
   }
 ).captureStackTrace;
 
-// Math / Number (statics - plain value captures)
+// Math / Number / BigInt (statics - plain value captures)
 const MathMax = Math.max;
 const MathMin = Math.min;
+const MathTrunc = Math.trunc;
 const NumberIsFinite = Number.isFinite;
 const NumberIsNaN = Number.isNaN;
+const BigIntAsIntN = BigInt.asIntN;
+const BigIntAsUintN = BigInt.asUintN;
 
 // JSON
 const JSONParse = JSON.parse;
@@ -357,15 +371,22 @@ const SetIteratorPrototypeNext: (iter: any) => IteratorResult<any> =
 
 // ArrayBuffer
 const ArrayBufferPrototypeSlice = uncurryThis(ArrayBuffer.prototype.slice);
+const ArrayBufferPrototypeTransfer = uncurryThis(
+  ArrayBuffer.prototype.transfer
+);
 const ArrayBufferPrototypeTransferToFixedLength = uncurryThis(
   ArrayBuffer.prototype.transferToFixedLength
 );
+const ArrayBufferPrototypeResize = uncurryThis(ArrayBuffer.prototype.resize);
 const ArrayBufferPrototypeByteLengthGet = getProtoGetter<
   (buffer: ArrayBuffer) => number
 >(ArrayBuffer.prototype, 'byteLength');
 const ArrayBufferPrototypeDetachedGet = getProtoGetter<
   (buffer: ArrayBuffer) => boolean
 >(ArrayBuffer.prototype, 'detached');
+const ArrayBufferPrototypeResizableGet = getProtoGetter<
+  (buffer: ArrayBuffer) => boolean
+>(ArrayBuffer.prototype, 'resizable');
 
 // TypedArray - instance methods live on %TypedArray%.prototype, the shared
 // prototype of all typed array types. Capturing via Uint8Array.prototype
@@ -633,7 +654,10 @@ class SafeArrayIterator<T> {
   }
 }
 
-// Runtime built-ins that we also need to capture
+// Uncurries the getter of a JSG readonly property `name` of `proto`, typed as
+// T. Under compat dates without workers_api_getters_setters_on_prototype the
+// property is an own data property of each instance instead, which the result
+// then reads. runtime-primordials.ts captures the runtime's classes with it.
 function captureJsgGetter<T>(proto: object, name: string): T {
   const get = ObjectGetOwnPropertyDescriptor(proto, name)?.get;
   if (get !== undefined) {
@@ -642,95 +666,6 @@ function captureJsgGetter<T>(proto: object, name: string): T {
   return ((instance: Record<string, unknown>) =>
     instance[name]) as unknown as T;
 }
-
-const AbortControllerCtor = globalThis.AbortController;
-const AbortControllerAbort = uncurryThis(
-  AbortControllerCtor.prototype.abort
-) as (controller: AbortController, reason?: unknown) => void;
-const AbortControllerSignalGet = captureJsgGetter<
-  (controller: AbortController) => AbortSignal
->(AbortControllerCtor.prototype, 'signal');
-
-const AbortSignalCtor = globalThis.AbortSignal;
-const AbortSignalAbortedGet = captureJsgGetter<
-  (signal: AbortSignal) => boolean
->(AbortSignalCtor.prototype, 'aborted');
-const AbortSignalReasonGet = captureJsgGetter<(signal: AbortSignal) => unknown>(
-  AbortSignalCtor.prototype,
-  'reason'
-);
-
-const EventTargetCtor = globalThis.EventTarget;
-const EventTargetPrototype = EventTargetCtor.prototype;
-const EventTargetAddEventListener = uncurryThis(
-  EventTargetCtor.prototype.addEventListener
-) as (target: object, type: string, listener: () => void) => void;
-const EventTargetRemoveEventListener = uncurryThis(
-  EventTargetCtor.prototype.removeEventListener
-) as (target: object, type: string, listener: () => void) => void;
-
-// Throws for any receiver but a Blob (a File included): a brand check.
-const BlobPrototypeSlice = uncurryThis(globalThis.Blob.prototype.slice) as (
-  blob: Blob,
-  start?: number,
-  end?: number
-) => Blob;
-
-const TextDecoderCtor = globalThis.TextDecoder;
-const TextEncoderCtor = globalThis.TextEncoder;
-
-const TextEncoderEncode = uncurryThis(TextEncoderCtor.prototype.encode) as (
-  encoder: TextEncoder,
-  input: string
-) => Uint8Array;
-
-const TextDecoderDecode = uncurryThis(TextDecoderCtor.prototype.decode) as (
-  decoder: TextDecoder,
-  input?: BufferSource,
-  options?: { stream?: boolean }
-) => string;
-
-// TextDecoder readonly properties use the JSG layout trap: prototype
-// accessors under modern compat, own data properties under old dates.
-const TextDecoderEncodingGet = captureJsgGetter<
-  (decoder: TextDecoder) => string
->(TextDecoderCtor.prototype, 'encoding');
-const TextDecoderFatalGet = captureJsgGetter<(decoder: TextDecoder) => boolean>(
-  TextDecoderCtor.prototype,
-  'fatal'
-);
-const TextDecoderIgnoreBOMGet = captureJsgGetter<
-  (decoder: TextDecoder) => boolean
->(TextDecoderCtor.prototype, 'ignoreBOM');
-
-// Response's readonly properties use the same JSG layout. Each is captured
-// from the prototype that defines it: `body` is Body's, which
-// Response.prototype inherits.
-const ResponsePrototype = globalThis.Response.prototype;
-const BodyPrototype = ObjectGetPrototypeOf(ResponsePrototype) as object;
-const ResponseOkGet = captureJsgGetter<(response: Response) => boolean>(
-  ResponsePrototype,
-  'ok'
-);
-const ResponseStatusGet = captureJsgGetter<(response: Response) => number>(
-  ResponsePrototype,
-  'status'
-);
-const ResponseHeadersGet = captureJsgGetter<(response: Response) => Headers>(
-  ResponsePrototype,
-  'headers'
-);
-const ResponseRedirectedGet = captureJsgGetter<(response: Response) => boolean>(
-  ResponsePrototype,
-  'redirected'
-);
-const ResponseUrlGet = captureJsgGetter<(response: Response) => string>(
-  ResponsePrototype,
-  'url'
-);
-const ResponseBodyGet = captureJsgGetter<
-  (response: Response) => ReadableStream | null
->(BodyPrototype, 'body');
 
 // Freeze the exports object to prevent accidental mutation by bootstrap scripts.
 // Uses the captured ObjectFreeze, not the potentially-polluted global.
@@ -742,8 +677,6 @@ module.exports = ObjectFreeze({
   captureJsgGetter,
 
   // Global types
-  AbortController: AbortControllerCtor,
-  AbortSignal: AbortSignalCtor,
   AggregateError: AggregateErrorCtor,
   Array: ArrayCtor,
   ArrayBuffer: ArrayBufferCtor,
@@ -753,7 +686,6 @@ module.exports = ObjectFreeze({
   DataView: DataViewCtor,
   Date: DateCtor,
   Error: ErrorCtor,
-  EventTarget: EventTargetCtor,
   FinalizationRegistry: FinalizationRegistryCtor,
   Function: FunctionCtor,
   Map: MapCtor,
@@ -765,9 +697,11 @@ module.exports = ObjectFreeze({
   Set: SetCtor,
   String: StringCtor,
   Symbol: SymbolCtor,
-  TextDecoder: TextDecoderCtor,
-  TextEncoder: TextEncoderCtor,
   TypeError: TypeErrorCtor,
+  EvalError: EvalErrorCtor,
+  ReferenceError: ReferenceErrorCtor,
+  SyntaxError: SyntaxErrorCtor,
+  URIError: URIErrorCtor,
   Uint8Array: Uint8ArrayCtor,
   WeakMap: WeakMapCtor,
   WeakRef: WeakRefCtor,
@@ -789,6 +723,7 @@ module.exports = ObjectFreeze({
   ObjectKeys,
   ObjectGetPrototypeOf,
   ObjectSetPrototypeOf,
+  GlobalThis,
   GlobalScopePrototype,
 
   // %IteratorPrototype% / %AsyncIteratorPrototype%
@@ -809,6 +744,7 @@ module.exports = ObjectFreeze({
   // Array
   ArrayIsArray,
   ArrayFrom,
+  ArrayPrototypePop,
   ArrayPrototypeForEach,
   ArrayPrototypeMap,
   ArrayPrototypeFilter,
@@ -819,9 +755,6 @@ module.exports = ObjectFreeze({
   ArrayPrototypeSlice,
   ArrayPrototypeSplice,
   ArrayPrototypeSort,
-
-  // Blob
-  BlobPrototypeSlice,
 
   // Map
   MapPrototypeGet,
@@ -864,23 +797,32 @@ module.exports = ObjectFreeze({
   WeakSetPrototypeDelete,
 
   // Reflect
+  ReflectApply,
   ReflectConstruct,
+  ReflectDeleteProperty,
   ReflectOwnKeys,
+  ReflectSet,
 
   // Error
   ErrorCaptureStackTrace,
 
-  // Math / Number
+  // Math / Number / BigInt
   MathMax,
   MathMin,
+  MathTrunc,
   NumberIsFinite,
   NumberIsNaN,
+  BigIntAsIntN,
+  BigIntAsUintN,
 
   // ArrayBuffer
   ArrayBufferPrototypeSlice,
+  ArrayBufferPrototypeTransfer,
   ArrayBufferPrototypeTransferToFixedLength,
+  ArrayBufferPrototypeResize,
   ArrayBufferPrototypeByteLengthGet,
   ArrayBufferPrototypeDetachedGet,
+  ArrayBufferPrototypeResizableGet,
 
   // TypedArray
   TypedArrayPrototype,
@@ -919,33 +861,6 @@ module.exports = ObjectFreeze({
   // JSON
   JSONParse,
   JSONStringify,
-
-  // EventTarget
-  EventTargetPrototype,
-  EventTargetAddEventListener,
-  EventTargetRemoveEventListener,
-
-  // AbortController
-  AbortControllerCtor,
-  AbortControllerAbort,
-  AbortControllerSignalGet,
-  AbortSignalAbortedGet,
-  AbortSignalReasonGet,
-
-  // TextDecoder/TextEncoder
-  TextDecoderEncodingGet,
-  TextDecoderFatalGet,
-  TextDecoderIgnoreBOMGet,
-  TextEncoderEncode,
-  TextDecoderDecode,
-
-  // Response
-  ResponseOkGet,
-  ResponseStatusGet,
-  ResponseHeadersGet,
-  ResponseRedirectedGet,
-  ResponseUrlGet,
-  ResponseBodyGet,
 
   // Safe types - use normal method syntax, resistant to prototype pollution
   SafeMap,

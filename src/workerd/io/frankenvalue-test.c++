@@ -260,7 +260,8 @@ KJ_TEST("Frankenvalue bytes value") {
     KJ_ASSERT(nested->IsArrayBuffer());
     auto nestedBuf = nested.As<v8::ArrayBuffer>();
     KJ_EXPECT(nestedBuf->ByteLength() == bytesPtr.size());
-    KJ_EXPECT(memcmp(nestedBuf->Data(), bytesPtr.begin(), bytesPtr.size()) == 0);
+    KJ_EXPECT(kj::arrayPtr(static_cast<const kj::byte*>(nestedBuf->Data()),
+                  nestedBuf->ByteLength()) == bytesPtr);
   });
 }
 
@@ -314,7 +315,7 @@ KJ_TEST("Frankenvalue fromCapnp rejects oversized wrapped binding module name") 
 }
 
 KJ_TEST("Frankenvalue fromCapnp rejects capTableSize uint32 overflow") {
-  // Regression test for AUTOVULN-EW-EDGEWORKER-15: fromCapnpImpl() accumulated per-node
+  // Regression test: fromCapnpImpl() accumulated per-node
   // UInt32 capTableSize fields into a 32-bit uint capCount with no overflow check. An attacker
   // could craft capTableSize values that wrap around 2^32 so the final sum equals capTable.size()
   // while individual Property::capTableOffset/capTableSize values are arbitrary, leading to OOB

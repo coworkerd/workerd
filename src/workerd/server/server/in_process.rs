@@ -3,7 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! The server run inside another program's event loop: `server-test.c++`, and each config
-//! `workerd repl` loads (`repl/repl-server.c++`).
+//! `workerd repl` loads (`cli/repl/server.rs`).
 //!
 //! The host builds the worker factory itself (its V8, timer, network and filesystem) and reaches
 //! the server through the `loopback:` registry: the config's addresses are loopback names, and the
@@ -75,8 +75,14 @@ pub struct InProcessServer {
 /// A server over `factory`. Its connections to public addresses reach the network, unless
 /// [`InProcessServer::mock_internet`] is called first.
 pub fn new_in_process_server(factory: KjOwn<ffi::WorkerFactory>) -> Box<InProcessServer> {
+    in_process_server_on(Factory::new(factory))
+}
+
+/// [`new_in_process_server`] over a [`Factory`], such as one from [`Factory::new_hosted`].
+#[must_use]
+pub fn in_process_server_on(factory: Factory) -> Box<InProcessServer> {
     crate::log::install();
-    let factory = Rc::new(Factory::new(factory));
+    let factory = Rc::new(factory);
     factory.loopback().enable();
     let (reports, reported) = mpsc::unbounded_channel();
     Box::new(InProcessServer {

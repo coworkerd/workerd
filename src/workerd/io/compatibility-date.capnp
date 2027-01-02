@@ -183,8 +183,7 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("r2_public_beta_bindings")
       $compatDisableFlag("r2_internal_beta_bindings")
       $compatEnableAllDates;
-  # R2 public beta bindings are the default.
-  # R2 internal beta bindings is back-compat.
+  # Obsolete. Both flag names still validate, but all buckets use the public API.
 
   obsolete14 @14 :Bool
       $compatEnableFlag("durable_object_alarms");
@@ -313,8 +312,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("urlsearchparams_delete_has_value_arg")
       $compatDisableFlag("no_urlsearchparams_delete_has_value_arg")
       $compatEnableDate("2023-07-01");
-  # When enabled, the delete() and has() methods of the standard URLSearchParams object
-  # (see url-standard.h) will have the recently added second value argument enabled.
+  # When enabled, the delete() and has() methods of URLSearchParams (src/per_isolate/url/) take
+  # the recently added second value argument.
 
   strictCompression @31 :Bool
       $compatEnableFlag("strict_compression_checks")
@@ -567,8 +566,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
     $experimental;
   # Enables Python Workers and uses the bundle from the Pyodide source directory directly. For testing only.
   #
-  # Note that the baseline snapshot hash here refers to the one used in
-  # `baseline-from-gcs.ew-test-bin.c++`. We don't intend to ever load it in production.
+  # Note that the baseline snapshot hash here refers to one used only in tests. We don't intend to
+  # ever load it in production.
 
   nodeJsZlib @59 :Bool
       $compatEnableFlag("nodejs_zlib")
@@ -783,8 +782,20 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
 
   abortSignalRpc @88 :Bool
       $compatEnableFlag("enable_abortsignal_rpc")
-      $experimental;
-  # Enables experimental support for passing AbortSignal over RPC.
+      $compatDisableFlag("disable_abortsignal_rpc")
+      $compatEnableDate("2027-01-12");
+  # Lets an AbortSignal be passed over JS RPC, on its own or inside a value or a `Request`. The
+  # receiver gets a signal of its own that aborts, with the sender's reason, when the sender's
+  # signal does, including after the call has returned. Holding the signal doesn't keep either
+  # side's request open. Without the flag, sending a signal throws a `DataCloneError`, and so does
+  # sending a `Request` that has one. The signal of an incoming request is dropped from a `Request`
+  # being sent, with or without the flag, unless `request_signal_passthrough` is on.
+  #
+  # To cancel a call that is in flight, disposing its promise (`rpc_dispose_cancels_call`) is
+  # usually the better tool: it ends the callee's request and cancels its pending I/O with no
+  # code in the callee. A signal is for work the callee has to stop itself, such as a Durable
+  # Object method, whose I/O outlives a canceled call, or work that continues after the call
+  # returns.
 
   allowEvalDuringStartup @89 :Bool
       $compatEnableFlag("allow_eval_during_startup")
@@ -878,7 +889,7 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("set_forwardable_email_full_headers")
       $compatDisableFlag("set_forwardable_email_single_headers")
       $compatEnableDate("2025-08-01");
-  # The original version of the headers sent to edgeworker were truncated to a single
+  # The original version of the headers sent to the runtime were truncated to a single
   # value for specific header names, such as To and Cc. With this compat flag we will send
   # the full header values to the worker script.
 
@@ -967,12 +978,10 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   # stored inside the resulting WorkerBundle of the Worker. The snapshot will be taken after the
   # top-level execution of the Worker.
 
-  typescriptStripTypes @111 :Bool
+  obsolete111 @111 :Bool
     $compatEnableFlag("typescript_strip_types")
     $experimental;
-  # Strips all Typescript types from loaded files.
-  # If loaded files contain unsupported typescript construct beyond type annotations (e.g. enums),
-  # or is not a syntactically valid Typescript, the worker will fail to load.
+  # Experimental TypeScript type stripping was removed. Has no effect.
 
   enableNodeJsHttp2Module @112 :Bool
     $compatEnableFlag("enable_nodejs_http2_module")
@@ -1804,7 +1813,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
 
   rpcDisposeCancelsCall @204 :Bool
       $compatEnableFlag("rpc_dispose_cancels_call")
-      $experimental;
+      $compatDisableFlag("no_rpc_dispose_cancels_call")
+      $compatEnableDate("2027-01-12");
   # Disposing the promise returned by a JSRPC call while the call is still in flight cancels the
   # call, and the promise rejects with an `AbortError`. Without the flag, disposing a pending
   # promise only disposes its result once the call completes.
@@ -1885,8 +1895,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("udp_ingress")
       $compatDisableFlag("no_udp_ingress")
       $compatEnableDate("2026-12-16");
-  # Enables delivery of UDP flows to the Worker's connect() handler and exposes the global
-  # Datagram constructor and Socket.prototype.protocol. The protocol reports "tcp" or "udp".
+  # Enables delivery of UDP flows to the Worker's connect() handler and exposes
+  # Socket.prototype.protocol. The protocol reports "tcp" or "udp".
 
   fetchRedirectError @211 :Bool
       $compatEnableFlag("fetch_redirect_error")
@@ -1906,4 +1916,123 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   # small order. Without the flag, a wrong-length signature rejects with an `OperationError`, and
   # small-order points are accepted, so one signature from a small-order public key can verify for
   # several different messages.
+
+  internalNewHttpClient @213 :Bool
+      $compatEnableFlag("internal_new_http_client")
+      $experimental;
+  # Exposes `internalNewHttpClient()` from `cloudflare:sockets`, which turns a connected Socket
+  # into a single-use Fetcher that sends HTTP requests over that connection. The API is internal
+  # and may change; this flag identifies the Workers that use it. The `experimental` flag also
+  # exposes it.
+
+  importDefer @214 :Bool
+      $compatEnableFlag("import_defer")
+      $experimental;
+  # Enables `import defer * as ns from "..."` and `import.defer("...")`, from the TC39 Deferred
+  # Module Evaluation proposal, with the new module registry; with the original registry the flag
+  # has no effect. A deferred module is linked, but its code runs only when a property of its
+  # namespace is first read, which can be while handling a request. Without the flag, a module
+  # using either form fails to compile or import with a SyntaxError.
+  #
+  # With the flag, only the evaluation of the Worker's main module drains the microtask queue to
+  # settle a top-level await. Modules the runtime loads afterwards, such as built-ins, are not
+  # drained, which is safe because they are synchronous.
+  #
+  # A Worker whose top level leaves a deferred module unevaluated starts without a startup
+  # snapshot: the module stays suspended in V8 until it is evaluated.
+
+  blobStringPartsUsvString @215 :Bool
+      $compatEnableFlag("blob_string_parts_usvstring")
+      $compatDisableFlag("blob_string_parts_wtf8")
+      $compatEnableDate("2027-01-26");
+  # The Blob and File constructors convert their string parts as USVString, as the File API spec
+  # requires, so an unpaired surrogate becomes U+FFFD (EF BF BD). Without the flag it is kept as
+  # WTF-8, so `new Blob(['\ud800'])` holds ED A0 80, which is not valid UTF-8. Both take 3 bytes,
+  # so a Blob's size is the same either way; only its bytes differ.
+
+  nodeEventsArgsStandard @216 :Bool
+      $compatEnableFlag("node_events_args_standard")
+      $compatDisableFlag("node_events_args_legacy")
+      $compatEnableDate("2027-01-12");
+  # The `node:events` helpers `listenerCount()` and `getMaxListeners()` throw a TypeError with code
+  # ERR_INVALID_ARG_TYPE when the emitter argument is neither an EventEmitter nor an EventTarget,
+  # as Node.js does. `setMaxListeners()`, static and on an EventEmitter, throws a TypeError for a
+  # limit that is not a number and a RangeError for a negative or NaN limit, with Node.js's error
+  # messages. Without the flag, the helpers return 0 and the default limit for such arguments, and
+  # `setMaxListeners()` throws a RangeError for any invalid limit.
+
+  nodeAssertLooseEquality @217 :Bool
+      $compatEnableFlag("node_assert_loose_equality")
+      $compatDisableFlag("no_node_assert_loose_equality")
+      $compatEnableDate("2027-01-26");
+  # `equal()`, `notEqual()`, `deepEqual()` and `notDeepEqual()` exported from `node:assert` use
+  # loose (`==`) comparison, as in Node.js: `assert.equal(1, '1')` passes, `assert.notEqual(1, '1')`
+  # throws, and `assert.deepEqual()` ignores prototypes and symbol keys. Without the flag they
+  # behave like their strict counterparts. `node:assert/strict` and `assert.strict` are unchanged.
+
+  zlibStringUtf8 @218 :Bool
+      $compatEnableFlag("zlib_string_utf8_standard")
+      $compatDisableFlag("zlib_string_utf8_legacy")
+      $compatEnableDate("2027-01-19");
+  # `node:zlib` encodes string input to its one-shot functions (`deflateSync()`, `gzip()`,
+  # `brotliCompressSync()`, `zstdCompress()` and the rest) and to `crc32()` as UTF-8, the way
+  # `Buffer.from(string)` does, so a lone surrogate becomes U+FFFD (EF BF BD), as in Node.js.
+  # Without the flag, these calls encode a lone surrogate as its own three bytes (for example
+  # ED A0 80 for U+D800), which is not valid UTF-8, and give different compressed output and
+  # checksums. Calls with `info: true` and the stream classes already used `Buffer.from()`, so
+  # they give U+FFFD either way.
+
+  udpEgress @219 :Bool
+      $compatEnableFlag("udp_egress")
+      $experimental;
+  # Enables connect(address, { protocol: "udp" }) and the functional `node:dgram` implementation.
+  # UDP sockets use value-mode streams of Uint8Array reads and BufferSource writes, with one chunk
+  # per packet.
+  # Temporary rollout flag for this additive API. At general availability, remove its checks
+  # and rename the field obsolete instead of assigning a compatibility enable date.
+
+  rpcStubsCaptureAsyncContext @220 :Bool
+      $compatEnableFlag("rpc_stubs_capture_async_context")
+      $compatDisableFlag("no_rpc_stubs_capture_async_context");
+  # An RPC stub remembers the async context in which it was made, and every call or property read
+  # that arrives through it runs in that context. In the target's methods and getters,
+  # `AsyncLocalStorage.getStore()` returns what it returned where the stub was made, and the `env`
+  # and `exports` imported from `cloudflare:workers` are the ones `withEnv()` and `withExports()`
+  # had set there. Without the flag, such a call runs with no async context: `getStore()` returns
+  # undefined.
+  #
+  # A stub is made by `new RpcStub(value)`, and when an RpcTarget or a function is serialized. An
+  # argument is serialized where the call is made. A return value is serialized after the method
+  # has returned, in the async context the method was called in, not in one the method entered
+  # itself. So an RpcTarget returned by a call on a stub inherits that stub's context, while one
+  # returned by a WorkerEntrypoint or Durable Object method inherits nothing, even when the method
+  # created it inside `AsyncLocalStorage.run()`. Wrapping it in `new RpcStub()` inside `run()`
+  # captures the store.
+  #
+  # Calls to the methods of a WorkerEntrypoint or Durable Object are unchanged. So is the
+  # `Symbol.dispose` method of a stub's target, which runs in the context the stub was made in
+  # with or without the flag.
+
+  websocketSendUsvString @221 :Bool
+      $compatEnableFlag("websocket_send_usv_string")
+      $compatDisableFlag("websocket_send_legacy_string")
+      $compatEnableDate("2027-01-26")
+      $impliedByAfterDate(name = "pedanticWpt", date = "2027-01-26");
+  # Makes `WebSocket.send()` convert a string message to a USVString, as the WHATWG WebSockets spec
+  # requires, so each unpaired surrogate is sent as U+FFFD. Without the flag an unpaired surrogate
+  # is sent as its WTF-8 bytes, which makes the text frame invalid UTF-8.
+
+  specCompliantStreams @222 :Bool
+      $compatEnableFlag("spec_compliant_streams")
+      $compatDisableFlag("legacy_streams")
+      $experimental;
+  # Makes the TypeScript streams implementation (selected by the TS_WEB_STREAMS autogate or the
+  # typescript_implemented_streams flag) follow the WHATWG Streams spec: ReadableStream,
+  # WritableStream, TransformStream and the streams built on them (IdentityTransformStream,
+  # FixedLengthStream, CompressionStream, DecompressionStream, TextEncoderStream, TextDecoderStream
+  # and crypto.DigestStream). Without the flag, the TypeScript implementation keeps the behaviors
+  # workers have had from the C++ streams implementation, including where those depart from the
+  # spec. The flag has no effect on the C++ implementation.
+  #
+  # The flag has no enable date because no date has been committed to yet.
 }

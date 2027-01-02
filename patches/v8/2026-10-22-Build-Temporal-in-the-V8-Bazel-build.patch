@@ -14,10 +14,10 @@ ourselves, but this will make it easier to potentially upstream the
 patch to V8.
 
 diff --git a/BUILD.bazel b/BUILD.bazel
-index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c64b91d263 100644
+index d86f0f35463c0d5a67fdc0a4f2766f2ffaaa03e4..622a1ce8c6f1d2692fe0fdcfe65623631e57b786 100644
 --- a/BUILD.bazel
 +++ b/BUILD.bazel
-@@ -215,6 +215,20 @@ v8_flag(
+@@ -218,6 +218,20 @@ v8_flag(
  
  v8_flag(name = "v8_use_perfetto")
  
@@ -38,15 +38,15 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
  # Default setting for v8_enable_maglev
  selects.config_setting_group(
      name = "maglev_by_default",
-@@ -608,6 +622,7 @@ v8_config(
-         "v8_enable_ecma402_icu4x": "V8_ENABLE_ECMA402_ICU4X",
-         "v8_enable_descriptor_array_lookup_table": "V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE",
+@@ -673,6 +687,7 @@ v8_config(
+         "v8_dict_property_const_tracking": "V8_DICT_PROPERTY_CONST_TRACKING",
+         "v8_dict_prototypes": "V8_DICT_PROTOTYPES",
          "v8_use_perfetto": "V8_USE_PERFETTO",
 +        "v8_enable_temporal_support": "V8_TEMPORAL_SUPPORT",
          "v8_use_zlib": "V8_USE_ZLIB",
      },
      defines = [
-@@ -1366,8 +1381,6 @@ filegroup(
+@@ -1442,8 +1457,6 @@ filegroup(
          "src/objects/js-regexp.tq",
          "src/objects/js-regexp-string-iterator.tq",
          "src/objects/js-shadow-realm.tq",
@@ -55,7 +55,7 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
          "src/objects/js-weak-refs.tq",
          "src/objects/literal-objects.tq",
          "src/objects/managed.tq",
-@@ -1404,6 +1417,11 @@ filegroup(
+@@ -1477,6 +1490,11 @@ filegroup(
          "test/torque/test-torque.tq",
          "third_party/v8/builtins/array-sort.tq",
      ] + select({
@@ -67,7 +67,7 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
          ":is_v8_enable_webassembly": [
              "src/builtins/js-to-wasm.tq",
              "src/builtins/wasm.tq",
-@@ -1510,6 +1528,34 @@ filegroup(
+@@ -1583,6 +1601,34 @@ filegroup(
      }),
  )
  
@@ -102,7 +102,7 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
  filegroup(
      name = "v8_base_without_compiler_files",
      srcs = [
-@@ -1606,8 +1652,6 @@ filegroup(
+@@ -1677,8 +1723,6 @@ filegroup(
          "src/builtins/builtins-sharedarraybuffer.cc",
          "src/builtins/builtins-string.cc",
          "src/builtins/builtins-symbol.cc",
@@ -111,7 +111,7 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
          "src/builtins/builtins-trace.cc",
          "src/builtins/builtins-typed-array.cc",
          "src/builtins/builtins-utils.h",
-@@ -2326,10 +2370,6 @@ filegroup(
+@@ -2390,10 +2434,6 @@ filegroup(
          "src/objects/js-regexp-string-iterator-inl.h",
          "src/objects/js-shadow-realm.h",
          "src/objects/js-shadow-realm-inl.h",
@@ -122,18 +122,17 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
          "src/objects/js-temporal-helpers.h",
          "src/objects/js-temporal-helpers.cc",
          "src/objects/js-weak-refs.cc",
-@@ -4660,8 +4700,8 @@ filegroup(
- # includes src/objects/all-objects.h, whose feature-conditional groups
- # are selected by the normal V8 feature defines. Bazel always defines
- # V8_ENABLE_WEBASSEMBLY via :define_flags; V8_INTL_SUPPORT is added only by
--# the icu-prefixed action. Temporal is disabled because temporal_rs is not a
--# Bazel dependency.
-+# the icu-prefixed action. The action does not see the temporal_capi
-+# headers, so metagen does not support :v8_enable_temporal_support.
+@@ -4673,7 +4713,8 @@ filegroup(
+ # src/objects/all-objects.h, whose feature-specific groups depend on V8's
+ # feature defines. Bazel always defines V8_ENABLE_WEBASSEMBLY via
+ # :define_flags; V8_INTL_SUPPORT is added only by the icu-prefixed action.
+-# Temporal is disabled because temporal_rs is not a Bazel dependency.
++# The action does not see the temporal_capi headers, so metagen does not
++# support :v8_enable_temporal_support.
  #
- # The headers themselves reach the action through the
- # `metagen_sandbox_headers` glob below, which already covers src/**.
-@@ -4996,6 +5036,9 @@ v8_library(
+ # The headers are provided by `metagen_sandbox_headers`.
+ filegroup(
+@@ -5005,6 +5046,9 @@ v8_library(
              ":v8_compiler_files",
          ],
          "//conditions:default": [],
@@ -143,7 +142,7 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
      }),
      copts = ["-Wno-implicit-fallthrough"],
      icu_deps = [
-@@ -5028,6 +5071,9 @@ v8_library(
+@@ -5042,6 +5086,9 @@ v8_library(
      ] + select({
          ":is_v8_use_metagen": [":noicu/run_metagen"],
          "//conditions:default": [],
@@ -153,8 +152,8 @@ index b25cf2d4370c1ab52a4f3bb68100eeb7f5b520fe..4528a0a203f5b0247edb5c14b6a8f6c6
      }),
      deps = [
          ":lib_dragonbox",
-@@ -5046,6 +5092,9 @@ v8_library(
-     ] + select({
+@@ -5062,6 +5109,9 @@ v8_library(
+     }) + select({
          ":is_v8_use_perfetto": ["@perfetto//:libperfetto_client_experimental"],
          "//conditions:default": [],
 +    }) + select({

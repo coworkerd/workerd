@@ -6,6 +6,13 @@ load("//:build/wd_cc_library.bzl", "wd_cc_library")
 load("//:build/wd_rust_crate.bzl", "wd_rust_crate")
 load("//:build/wd_test.bzl", "wd_test")
 
+wd_cc_library(
+    name = "datagram-channel",
+    hdrs = ["datagram-channel.h"],
+    visibility = ["//visibility:public"],
+    deps = ["@capnp-cpp//src/kj:kj-async-core"],
+)
+
 # TODO(cleanup): Split up into smaller targets, although this target is already relatively small and
 # not encumbered with many dependencies.
 wd_cc_library(
@@ -69,10 +76,24 @@ wd_cc_library(
 )
 
 wd_cc_library(
+    name = "span-url-tags",
+    srcs = ["span-url-tags.c++"],
+    hdrs = ["span-url-tags.h"],
+    implementation_deps = [
+        "//src/workerd/jsg:url",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":trace",
+    ],
+)
+
+wd_cc_library(
     name = "invocation-span",
     srcs = ["invocation-span.c++"],
     hdrs = ["invocation-span.h"],
     implementation_deps = [
+        ":span-url-tags",
         "//src/workerd/util:thread-scopes",
         "@capnp-cpp//src/capnp/compat:json",
     ],
@@ -100,7 +121,6 @@ wd_cc_library(
         "io-context.c++",
         "io-own.c++",
         "io-util.c++",
-        "legacy-hibernation-manager.c++",
         "stored-value.c++",
         "timer-queue.c++",
         "trace-stream.c++",
@@ -116,7 +136,6 @@ wd_cc_library(
         "io-context.h",
         "io-own.h",
         "io-util.h",
-        "legacy-hibernation-manager.h",
         "stored-value.h",
         "timer-queue.h",
         "trace-stream.h",
@@ -129,11 +148,11 @@ wd_cc_library(
         ":async-trace-perfetto",
         ":async-trace-stacks",
         ":invocation-span",
+        ":span-url-tags",
         "//src/per_isolate",
         "//src/rust/jsg",
         "//src/workerd/api:compression",
         "//src/workerd/api:crypto-crc-impl",
-        "//src/workerd/api:crypto-endianness",
         "//src/workerd/api:data-url",
         "//src/workerd/api:mimetype-js",
         "//src/workerd/api/node:exceptions",
@@ -161,6 +180,7 @@ wd_cc_library(
         ":cdp_capnp",
         ":compatibility-date",
         ":container_capnp",
+        ":datagram-channel",
         ":external-pusher",
         ":features",
         ":frankenvalue",
@@ -186,6 +206,7 @@ wd_cc_library(
         "//src/workerd/api:encoding",
         "//src/workerd/api:fuzzilli",
         "//src/workerd/api:hibernation-event-params",
+        "//src/workerd/api:per-isolate-bootstrap-audit",
         "//src/workerd/api:url",
         "//src/workerd/api:url-bootstrap",
         "//src/workerd/api:urlpattern-bootstrap",
@@ -215,20 +236,14 @@ wd_cc_library(
 
 wd_cc_library(
     name = "compatibility-date",
-    srcs = [
-        "compatibility-date.c++",
-        # The C++ compiler, used unless the RUST_COMPAT_DATE autogate is on.
-        "compatibility-date-legacy.c++",
-    ],
+    srcs = ["compatibility-date.c++"],
     hdrs = [
         "compatibility-date.h",
-        "compatibility-date-legacy.h",
         "validation.h",
     ],
     implementation_deps = [
         ":compat-date",
         ":compat-date/bridge.rs@cxx",
-        "//src/workerd/util:autogate",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -241,7 +256,7 @@ wd_cc_library(
     ],
 )
 
-# The Rust compiler behind compatibility-date.h, under the RUST_COMPAT_DATE autogate.
+# The compiler of compatibility dates and flags behind compatibility-date.h.
 wd_rust_crate(
     name = "compat-date",
     srcs = glob(["compat-date/**/*.rs"]) + [":compat-date/maximum_date.rs"],
@@ -273,6 +288,7 @@ wd_cc_library(
     deps = [
         ":worker-interface_capnp",
         "//src/workerd/jsg",
+        "//src/workerd/util:completion-membrane",
         "@capnp-cpp//src/capnp:capnp-rpc",
         "@capnp-cpp//src/capnp/compat:http-over-capnp",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -288,12 +304,10 @@ kj_test(
 wd_cc_library(
     name = "features",
     hdrs = ["features.h"],
-    implementation_deps = [
-        "//src/workerd/jsg",
-    ],
     visibility = ["//visibility:public"],
     deps = [
         ":compatibility-date_capnp",
+        "//src/workerd/jsg",
     ],
 )
 
@@ -342,7 +356,6 @@ wd_cc_library(
     hdrs = ["worker-source.h"],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/rust/cxx-integration",
         "@capnp-cpp//src/capnp",
         "@workerd-v8//:v8",
     ],
@@ -369,12 +382,16 @@ wd_cc_library(
     name = "actor",
     srcs = [
         "actor-cache.c++",
+        "actor-committer.c++",
         "actor-sqlite.c++",
+        "actor-sqlite-base.c++",
         "actor-storage.c++",
     ],
     hdrs = [
         "actor-cache.h",
+        "actor-committer.h",
         "actor-sqlite.h",
+        "actor-sqlite-base.h",
         "actor-storage.h",
     ],
     visibility = ["//visibility:public"],
@@ -385,6 +402,7 @@ wd_cc_library(
         "//src/workerd/jsg:exception",
         "//src/workerd/util:duration-exceeded-logger",
         "//src/workerd/util:exception",
+        "//src/workerd/util:sentry",
         "//src/workerd/util:sqlite",
         "//src/workerd/util:strong-bool",
         "@capnp-cpp//src/capnp:capnp-rpc",
@@ -414,6 +432,7 @@ wd_cc_library(
     implementation_deps = [
         "//src/workerd/util:entropy",
         "//src/workerd/util:thread-scopes",
+        "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -527,6 +546,7 @@ wd_cc_library(
     srcs = ["worker-entrypoint.c++"],
     hdrs = ["worker-entrypoint.h"],
     implementation_deps = [
+        ":on-hibernate-event",
         "//src/workerd/io/entrypoint",
         "//src/workerd/io/entrypoint:ffi",
         "//src/workerd/util:autogate",
@@ -561,7 +581,6 @@ wd_cc_library(
         ":io",
         "//src/rust/otlp",
         "//src/workerd/util:strong-bool",
-        "@capnp-cpp//src/kj/compat:kj-http",
     ],
 )
 
@@ -609,7 +628,6 @@ wd_cc_library(
         "//src/rust/worker",
         "//src/rust/worker:bridge",
         "//src/rust/worker:failure.rs@cxx",
-        "//src/workerd/util:autogate",
     ],
 )
 
@@ -619,6 +637,8 @@ kj_test(
         ":worker-interface",
         "//src/workerd/util",
         "//src/workerd/util:stream-utils",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
 )
 
@@ -694,6 +714,9 @@ wd_capnp_library(
         ":outcome_capnp",
         ":script-version_capnp",
         ":trace_capnp",
+        # A direct dependency for the Rust library: capnpc-rust's code names
+        # `crate::byte_stream_capnp`, which only a direct dependency provides.
+        "@capnp-cpp//src/capnp/compat:byte-stream_capnp",
         "@capnp-cpp//src/capnp/compat:http-over-capnp_capnp",
     ],
 )
@@ -739,7 +762,7 @@ kj_test(
     src = "async-trace-test.c++",
     deps = [
         ":async-trace",
-        "@capnp-cpp//src/kj:kj-async",
+        "@capnp-cpp//src/kj:kj-async-core",
     ],
 )
 
@@ -799,21 +822,6 @@ kj_test(
     ],
 )
 
-# Checks that the Rust compiler agrees with the C++ one in compatibility-date-legacy.c++.
-# It compiles about 5,400 configurations twice, which takes 10-25 s in a fastbuild and longer in
-# some debug builds, more than the 15 s .bazelrc gives a medium test.
-kj_test(
-    size = "large",
-    src = "compatibility-date-legacy-test.c++",
-    # The test turns RUST_COMPAT_DATE on itself.
-    generate_all_autogates_variant = False,
-    deps = [
-        ":compatibility-date",
-        ":maximum-compatibility-date",
-        "//src/workerd/util:autogate",
-    ],
-)
-
 kj_test(
     src = "features-test.c++",
     deps = [
@@ -841,6 +849,14 @@ kj_test(
 )
 
 kj_test(
+    src = "span-url-tags-test.c++",
+    deps = [
+        ":span-test-util",
+        ":span-url-tags",
+    ],
+)
+
+kj_test(
     src = "invocation-span-test.c++",
     deps = [
         ":invocation-span",
@@ -856,12 +872,20 @@ wd_cc_library(
     deps = [":trace"],
 )
 
+wd_cc_library(
+    name = "tracer-test-util",
+    testonly = True,
+    hdrs = ["tracer-test-util.h"],
+    deps = [":io"],
+)
+
 kj_test(
     src = "otlp-span-submitter-test.c++",
     deps = [
         ":invocation-span",
         ":otlp-span-submitter",
         ":span-test-util",
+        ":span-url-tags",
         "//src/opentelemetry:otlp_cc_proto",
         "//src/workerd/util:thread-scopes",
         "@protobuf//:differencer",
@@ -1001,8 +1025,13 @@ kj_test(
 
 kj_test(
     src = "worker-entrypoint-test.c++",
+    # Each case creates a fresh TestFixture isolate. Two shards keep each run well within the 15s
+    # medium-test timeout on loaded ARM64 debug executors.
+    shard_count = 2,
     deps = [
         ":bench_capnp",
+        ":on-hibernate-event",
+        ":timer-test-fixture",
         ":web-socket-events",
         ":worker-entrypoint",
         "//src/workerd/tests:test-fixture",
@@ -1018,15 +1047,23 @@ kj_test(
     src = "hibernation-manager-test.c++",
     deps = [
         ":io",
+        "//src/workerd/tests:forwarding-web-socket",
         "//src/workerd/tests:test-fixture",
     ],
 )
 
 kj_test(
+    # Most cases start a fresh TestFixture isolate (some compiling Durable Object modules). Under
+    # @all-autogates in arm64 debug builds, compiling the per-isolate bootstrap from source can
+    # push a shard past the 15s medium-test timeout on loaded executors.
+    size = "large",
     src = "incoming-request-test.c++",
+    # Two shards keep each run well within the timeout on loaded ARM64 debug executors.
+    shard_count = 2,
     deps = [
         ":io",
         ":on-hibernate-event",
+        ":tracer-test-util",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -1037,6 +1074,7 @@ kj_test(
     src = "trace-scope-test.c++",
     deps = [
         ":io",
+        ":tracer-test-util",
         "//src/workerd/tests:test-fixture",
     ],
 )
@@ -1103,6 +1141,9 @@ kj_test(
 
 kj_test(
     src = "io-context-timer-test.c++",
+    # Each case creates one or more fresh TestFixture isolates. Six shards keep each run well
+    # within the 15s medium-test timeout on loaded ARM64 debug executors with all autogates on.
+    shard_count = 6,
     deps = [":timer-test-fixture"],
 )
 

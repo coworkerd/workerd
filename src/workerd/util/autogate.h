@@ -18,8 +18,12 @@ namespace workerd::util {
 // Autogates enable gradual rollout of risky code changes independent of full
 // binary releases. Unlike compatibility flags (see src/workerd/io/compatibility-date.capnp),
 // autogates are not intended to be used for long-term feature gating. Instead, autogates
-// are temporary gates that can be toggled on/off via internal tooling during rollout,
+// are temporary gates that can be enabled or disabled via configuration during rollout,
 // then removed once the change is stable.
+//
+// Autogates are initialized once at process startup and are immutable for the lifetime of
+// the process; changing a gate's value requires starting or reloading the process with
+// updated configuration rather than changing it dynamically at runtime.
 //
 // Use an autogate when:
 // - Rolling out a risky internal change gradually.
@@ -86,58 +90,28 @@ namespace workerd::util {
      related plumbing. Gates the refactor of hibernatable-WebSocket internals tracked by           \
      EW-10817. */                                                                                  \
   V(HIBERNATABLE_WEBSOCKET_REFACTOR)                                                               \
-  /* Route all zlib usage in the process to zlib-rs (libz-rs-sys), the memory-safe Rust            \
-     implementation, instead of chromium zlib. The unprefixed zlib symbols are owned by the        \
-     routing layer in util/zlib-router.c++, so this covers every consumer: node:zlib, web          \
-     CompressionStream, crypto crc32, kj-gzip/http (fetch and WebSocket compression), and V8's     \
-     compression utils. Chromium zlib remains the default. */                                      \
-  V(COMPRESSION_RS)                                                                                \
   /* Enables the V8 startup-snapshot pipeline: a throwaway zygote Worker is built to produce a     \
      startup snapshot, and the real Worker's isolate is then created from it. */                   \
   V(STARTUP_SNAPSHOT)                                                                              \
-  /* URL and URLSearchParams are the TypeScript implementations from the per-isolate bootstrap     \
-     (src/per_isolate/url/) rather than the C++ classes in api/url.h and api/url-standard.h. */    \
-  V(TS_URL)                                                                                        \
-  /* URLPattern is the TypeScript implementation from the per-isolate bootstrap                    \
-     (src/per_isolate/urlpattern/) rather than the C++ classes in api/urlpattern.h and             \
-     api/urlpattern-standard.h. */                                                                 \
-  V(TS_URL_PATTERN)                                                                                \
   /* Enables the TypeScript web streams implementation */                                          \
   V(TS_WEB_STREAMS)                                                                                \
-  /* Visits handles that would otherwise stay unvisited strong roots, so cycles through them can   \
-     be collected; jsg::TracedOwn makes these visits safe when their owner moves. Today this       \
-     covers the resolvers of a stream's pending reads, so a ReadableStream whose read never        \
-     settles can be collected, and the Cursor held by a SQL cursor's iterators. When disabled,     \
-     they stay strong roots and keep such a stream or cursor alive until its isolate is torn       \
-     down, and jsg::TracedOwn behaves like kj::Own. */                                             \
-  V(GC_COMPLETE_TRACING)                                                                           \
-  /* DOMException and QuotaExceededError are V8's, whose instances are native errors, rather       \
-     than the C++ DOMException class in jsg/dom-exception.h and no QuotaExceededError. V8's come   \
-     from patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch. */            \
-  V(V8_DOM_EXCEPTION)                                                                              \
-  /* The global structuredClone() is the TypeScript implementation from the per-isolate            \
-     bootstrap (src/per_isolate/structured-clone.ts), a WebIDL layer over the same native          \
-     serializer, rather than the C++ method in api/global-scope.h. */                              \
-  V(TS_STRUCTURED_CLONE)                                                                           \
-  /* When enabled, the per-isolate bootstrap replaces the JSG performance.now() and                \
-     performance.timeOrigin with the TypeScript ones in src/per_isolate/performance/. */           \
-  V(TS_PERFORMANCE_NOW)                                                                            \
-  /* The globals atob() and btoa() are the TypeScript functions from the per-isolate bootstrap     \
-     (src/per_isolate/atob-btoa.ts) rather than the C++ methods in api/global-scope.h. */          \
-  V(TS_ATOB_BTOA)                                                                                  \
+  /* The `navigator` global and its Navigator class are the TypeScript implementation from the     \
+     per-isolate bootstrap (src/per_isolate/navigator.ts) rather than the C++ class in             \
+     api/global-scope.h. */                                                                        \
+  V(TS_NAVIGATOR)                                                                                  \
+  /* The `Cloudflare` global is the TypeScript implementation from the per-isolate bootstrap       \
+     (src/per_isolate/cloudflare-global.ts) rather than the C++ class in api/global-scope.h. */    \
+  V(TS_CLOUDFLARE_GLOBAL)                                                                          \
+  /* The `scheduler` global is the TypeScript implementation from the per-isolate bootstrap        \
+     (src/per_isolate/scheduler.ts), a WebIDL layer over the same native timer and abort           \
+     handling, rather than the C++ Scheduler class in api/scheduler.h. */                          \
+  V(TS_SCHEDULER)                                                                                  \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default, each Durable Object instance can have at most 32768 non-hibernatable WebSockets   \
      open, whether accepted with accept() or opened with `new WebSocket(url)`; accepting or        \
      opening one more fails with an Error. Enabling this gate removes that limit, making them      \
      unlimited. It doesn't affect Hibernatable WebSockets, which have their own limit. */          \
   V(DURABLE_OBJECT_WEBSOCKET_LIMIT_KILLSWITCH)                                                     \
-  /* When enabled, edgeworker creates volatile cache bindings as the Rust MemoryCache             \
-     (src/workerd/api/memory-cache-api) instead of the C++ one (api/memory-cache.c++). Only        \
-     edgeworker checks it: workerd always creates the Rust MemoryCache. */                         \
-  V(RUST_MEMORY_CACHE)                                                                             \
-  /* When enabled, Analytics Engine bindings are the Rust AnalyticsEngine                         \
-     (src/workerd/api/analytics-engine-api) instead of the C++ one (api/analytics-engine.c++). */ \
-  V(RUST_ANALYTICS_ENGINE)                                                                         \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default a new isolate is created in V8's loading mode (v8::Isolate::SetIsLoading()),       \
      which defers full GCs for up to 7 seconds, and V8 is told that loading has ended the first    \
@@ -151,44 +125,96 @@ namespace workerd::util {
      time, the first included, to an isolate that was never in loading mode. Enabling this gate    \
      stops all but the one that ends loading mode. */                                              \
   V(NO_IDLE_GC)                                                                                    \
-  /* Counts the outgoing messages a WebSocket has queued but not yet written as the isolate's      \
-     external memory, so that the isolate's memory limit applies to them. See                      \
-     LegacyWebSocketAdapter::chargeOutgoing(). */                                                  \
-  V(WEBSOCKET_OUTGOING_QUEUE_MEMORY)                                                               \
   /* Reports each JSG object's shallow size, which is always counted, to V8 as external memory,  \
      so that garbage made of API objects triggers major GCs. See HeapTracer::chargeWrappable(). */ \
   V(WRAPPABLE_EXTERNAL_MEMORY)                                                                     \
-  /* An actor's outgoing calls use the I/O channels of its newest request that is still running,   \
-     rather than its newest request, which may have returned and be waiting only for background    \
-     work. See IoContext::getIncomingRequestForIoChannels(). */                                    \
-  V(IO_CHANNELS_FROM_RUNNING_REQUEST)                                                              \
-  /* WorkerInterface::fromException() makes the Rust worker in src/rust/worker/failure.rs          \
-     instead of the C++ ErrorWorkerInterface in io/worker-interface.c++. */                        \
-  V(RUST_FAILURE_WORKER_INTERFACE)                                                                 \
-  /* Counts the bytes behind a Request or Response body built from in-memory data, such as a       \
-     string or BufferSource, as the isolate's external memory, so that they prompt GCs and the     \
-     isolate's memory limit applies to them. See JsReadableStream::Buffer. */                      \
-  V(BODY_BUFFER_EXTERNAL_MEMORY)                                                                   \
-  /* Compatibility dates and flags are compiled by the Rust compiler (io/compat-date/) rather      \
-     than the C++ one (io/compatibility-date-legacy.c++). See io/compatibility-date.c++. */        \
-  V(RUST_COMPAT_DATE)                                                                              \
-  /* WorkerEntrypoint::runScheduled() hands the scheduled event to Rust (io/entrypoint), which     \
-     reports it to the tracer, delivers it, starts the handler in a waitUntil task and waits for   \
-     the request to finish, rather than doing all of that in C++. The handler is still started by  \
-     C++ ServiceWorkerGlobalScope::startScheduled(). */                                            \
-  V(RUST_ENTRYPOINT_SCHEDULED)                                                                     \
-  /* MIME types are parsed and serialized by the Rust crate in util/mimetype/ rather than the      \
-     C++ code in util/mimetype-legacy.c++. See util/mimetype.c++. */                               \
-  V(RUST_MIMETYPE)                                                                                 \
+  /* WorkerEntrypoint::runAlarmImpl() hands the alarm event to Rust (io/entrypoint), which       \
+     deduplicates it against the actor's other alarms, reports it to the tracer, delivers it,      \
+     runs the handler, waits for the actor's output gate and settles the alarms that wait for it,  \
+     rather than doing all of that in C++. The handler is still run by C++                         \
+     entrypoint::runAlarmHandler(). */                                                             \
+  V(RUST_ENTRYPOINT_ALARM)                                                                         \
   /* The `ctx` of a stateless entrypoint is the Rust ExecutionContext                              \
      (src/workerd/api/execution-context/) rather than the C++ class in api/global-scope.h. The     \
      C++ implementation is retained for rollback. The gate is read when a ctx is created, so       \
      toggling it at runtime can leave a non-class handler's reused ctx of one class while new      \
      ones are of the other. */                                                                     \
   V(RUST_EXECUTION_CONTEXT)                                                                        \
-  /* Expose the TypeScript TextEncoder (src/per_isolate/text-encoder.ts), which encodes in Rust    \
-     (src/rust/encoding/text_encoder.rs), instead of the C++ one (api/encoding.h). */              \
-  V(TS_TEXT_ENCODER)
+  /* Uses capnp-serde-json's decoded R2 responses for the binding result. Both decoders run        \
+     and compare their results in either gate state. api/r2-json.h lists what to remove once       \
+     the gate is on everywhere. */                                                                 \
+  V(R2_SERDE_JSON)                                                                                 \
+  /* Expose the TypeScript TextDecoder (src/per_isolate/text-decoder.ts), which decodes in Rust    \
+     (src/rust/encoding/text_decoder.rs), replacing the C++ TextDecoder class (api/encoding.h).    \
+     Legacy CJK decoding (when text_decoder_cjk_decoder is off) calls ICU directly from Rust.      \
+     TextDecoderStream (TypeScript streams), EventSource, and urlencoded parsing also use it;      \
+     only the legacy C++ TextDecoderStream keeps the C++ decoder. */                               \
+  V(TS_TEXT_DECODER)                                                                               \
+  /* SQL storage reports rows read and written as 64-bit counts. Without it, a statement's count   \
+     wraps at 2^32 and is garbage from 2^31. */                                                    \
+  V(SQLITE_64BIT_ROW_COUNTS)                                                                       \
+  /* node-internal:zlib, the native half of node:zlib, is the Rust module (src/rust/api/zlib.rs    \
+     and zlib_stream.rs) rather than the C++ ZlibUtil (api/node/zlib-util.h). Both compress with   \
+     chromium zlib. The gate is read when an isolate's modules are registered, so a toggle         \
+     applies to isolates created after it. */                                                      \
+  V(NODE_ZLIB_RUST)                                                                                \
+  /* The codec behind the TypeScript CompressionStream and DecompressionStream, which              \
+     nativeOps('compression').newCompressionCodec() returns, is the Rust CompressionCodec          \
+     (src/rust/compression-codec) rather than the C++ one (api/compression.h). Both compress       \
+     with chromium zlib. The gate is read when a codec is created. The legacy C++                  \
+     CompressionStream keeps the C++ codec. */                                                     \
+  V(COMPRESSION_CODEC_RUST)                                                                        \
+  /* WorkerEntrypoint, DurableObject and WorkflowEntrypoint, the base classes that                 \
+     cloudflare:workers exports, are the TypeScript classes from the per-isolate bootstrap         \
+     (src/per_isolate/entrypoints.ts) rather than the C++ classes in api/workers-module.h. */       \
+  V(TS_RPC_ENTRYPOINTS)                                                                            \
+  /* KV namespace bindings are the TypeScript KvNamespace (src/per_isolate/kv/) over the Rust      \
+     KvHandle (src/workerd/api/kv-handle/) rather than the C++ class in api/kv.h. The gate is read \
+     when a binding is made. */                                                                    \
+  V(TS_KV_NAMESPACE)                                                                               \
+  /* node:async_hooks' AsyncLocalStorage and AsyncResource are the TypeScript classes in           \
+     src/node/internal/async_local_storage.ts rather than the C++ ones in                          \
+     api/node/async-hooks.h. Both use the same jsg::AsyncContextFrame, so stores propagate         \
+     through promises and I/O the same way. */                                                     \
+  V(TS_ASYNC_LOCAL_STORAGE)                                                                        \
+  /* Lets HTTP methods outside kj's list, such as BLOCK, into workerd. The name must be one        \
+     kj::HttpMethod::tryParse() accepts, which has no lowercase letters. workerd's own HTTP        \
+     sockets pass such requests to their services instead of answering 501; a request for "get" or \
+     "block" still gets 501. `new Request()` and `fetch()` accept such methods, after uppercasing  \
+     the name when upper_case_all_http_methods is set, except CONNECT, which the Fetch spec        \
+     forbids. A Request passed over JS RPC is rebuilt with `new Request()`, so the receiving       \
+     Worker accepts such a method only where this gate is enabled. Servers that embed workerd can  \
+     gate kj's HttpServerSettings::allowOtherMethods on it too. */                                 \
+  V(OTHER_HTTP_METHODS)                                                                            \
+  /* The globals EventTarget, Event and CustomEvent, and the classes of the runtime's events with  \
+     values of their own (MessageEvent, ...), are the TypeScript classes from the per-isolate      \
+     bootstrap (src/per_isolate/events/) rather than the C++ classes in api/basics.h and           \
+     api/events.h, and the runtime's own event targets and events inherit from them. A startup     \
+     snapshot holds the classes of the process that made it, which never uses it under other       \
+     autogates. */                                                                                 \
+  V(TS_EVENT_TARGET)                                                                               \
+  /* The globals AbortSignal and AbortController are the TypeScript classes from the per-isolate   \
+     bootstrap (src/per_isolate/abort/) rather than the C++ classes in api/basics.h, and the       \
+     runtime makes and reads its signals through them (api/js-abort-signal.h). Takes effect only   \
+     with TS_EVENT_TARGET, which the classes need: with that gate alone, the C++ AbortSignal       \
+     inherits from the TypeScript EventTarget instead. Enable it only once TS_EVENT_TARGET is      \
+     enabled; turning it off alone returns to that state. Signals the runtime sends over RPC are   \
+     the same bytes either way. A startup snapshot holds the signals of the process that made it,  \
+     which never uses it under other autogates. */                                                 \
+  V(TS_ABORT_SIGNAL)                                                                               \
+  /* V8 compiles the functions a Wasm module lists in its metadata.code.compilation_priority       \
+     section with Liftoff while the module compiles, instead of on their first call. When          \
+     disabled, V8 ignores the section. The gate is read when V8 is initialized, so a toggle        \
+     applies after the process restarts. See V8System::init(). */                                  \
+  V(WASM_COMPILATION_PRIORITY_HINTS)                                                               \
+  /* SQL storage reports no rows written for a statement that SQLite undid because it ran out of   \
+     memory, CPU time or space, or failed in another way that undoes it. */                        \
+  V(SQLITE_UNDONE_ROWS_NOT_COUNTED)                                                                \
+  /* When enabled, CodecStage::OutputBuffer reports its buffered output bytes to V8 external       \
+     memory via ExternalMemoryAdjustment and checks for isolate termination before allocating      \
+     output blocks. When disabled, OutputBuffer allocations are not reported to V8 external        \
+     memory. */                                                                                    \
+  V(COMPRESSION_OUTPUT_EXTERNAL_MEMORY)
 // clang-format on
 // --------------------------------------------------------------------------------------
 

@@ -531,7 +531,11 @@ export const testCreateRaw = {
 // https://github.com/nodejs/node/blob/561bc87c7607208f0d3db6dcd9231efeb48cfe2f/test/parallel/test-zlib-deflate-constructors.js
 export const testDeflateConstructors = {
   test() {
+    // Work with and without `new` keyword
+    assert(zlib.Deflate() instanceof zlib.Deflate);
     assert(new zlib.Deflate() instanceof zlib.Deflate);
+
+    assert(zlib.DeflateRaw() instanceof zlib.DeflateRaw);
     assert(new zlib.DeflateRaw() instanceof zlib.DeflateRaw);
 
     // Throws if `options.chunkSize` is invalid
@@ -1133,11 +1137,12 @@ export const zlibInvalidInput = {
 
     // zlib.Unzip classes need to get valid data, or else they'll throw.
     const unzips = [
-      new zlib.Unzip(),
-      new zlib.Gunzip(),
-      new zlib.Inflate(),
-      new zlib.InflateRaw(),
-      new zlib.BrotliDecompress(),
+      zlib.Unzip(),
+      zlib.Gunzip(),
+      zlib.Inflate(),
+      zlib.InflateRaw(),
+      zlib.BrotliDecompress(),
+      new zlib.ZstdDecompress(),
     ];
 
     for (const input of nonStringInputs) {
@@ -1160,6 +1165,91 @@ export const zlibInvalidInput = {
       uz.write('this is not valid compressed data.');
       await promise;
     }
+  },
+};
+
+// Tests are taken from:
+// https://github.com/nodejs/node/blob/v26.12.1/test/parallel/test-zlib-deflate-raw-inherits.js
+export const zlibDeflateRawInherits = {
+  async test() {
+    // Validates that zlib.DeflateRaw can be inherited
+    // with Object.setPrototypeOf
+    function NotInitialized(options) {
+      zlib.DeflateRaw.call(this, options);
+      this.prop = true;
+    }
+    Object.setPrototypeOf(NotInitialized.prototype, zlib.DeflateRaw.prototype);
+    Object.setPrototypeOf(NotInitialized, zlib.DeflateRaw);
+
+    const dest = new NotInitialized();
+    assert(dest instanceof zlib.DeflateRaw);
+    assert.strictEqual(dest.prop, true);
+
+    const read = new Readable({
+      read() {
+        this.push(Buffer.from('a test string'));
+        this.push(null);
+      },
+    });
+
+    const chunks = [];
+    const { promise, resolve, reject } = Promise.withResolvers();
+    dest.on('data', (chunk) => chunks.push(chunk));
+    dest.on('end', resolve);
+    dest.on('error', reject);
+    read.pipe(dest);
+    await promise;
+
+    assert.strictEqual(
+      zlib.inflateRawSync(Buffer.concat(chunks)).toString(),
+      'a test string'
+    );
+  },
+};
+
+export const zlibClassesWithoutNew = {
+  async test() {
+    const classes = [
+      zlib.Gzip,
+      zlib.Gunzip,
+      zlib.Deflate,
+      zlib.DeflateRaw,
+      zlib.Inflate,
+      zlib.InflateRaw,
+      zlib.Unzip,
+      zlib.BrotliCompress,
+      zlib.BrotliDecompress,
+    ];
+
+    for (const Class of classes) {
+      const stream = Class();
+      assert(stream instanceof Class, Class.name);
+      assert.strictEqual(stream.constructor, Class);
+      stream.close();
+    }
+
+    // As in Node.js, the zstd classes still need `new`.
+    assert.throws(() => zlib.ZstdCompress(), TypeError);
+    assert.throws(() => zlib.ZstdDecompress(), TypeError);
+
+    // A class that extends one still gets its own prototype.
+    class MyGzip extends zlib.Gzip {
+      method() {
+        return this;
+      }
+    }
+    const myGzip = new MyGzip();
+    assert(myGzip instanceof MyGzip);
+    assert(myGzip instanceof zlib.Gzip);
+    assert.strictEqual(myGzip.method(), myGzip);
+    const compressed = await new Promise((resolve, reject) => {
+      const chunks = [];
+      myGzip.on('data', (chunk) => chunks.push(chunk));
+      myGzip.on('end', () => resolve(Buffer.concat(chunks)));
+      myGzip.on('error', reject);
+      myGzip.end('hello');
+    });
+    assert.strictEqual(zlib.gunzipSync(compressed).toString(), 'hello');
   },
 };
 
@@ -3154,5 +3244,118 @@ export const maxOutputLengthAfterBufferGrowth = {
         compressed.length
       );
     }
+  },
+};
+
+// Node.js treats an explicit undefined or null options argument like no
+// options at all, for both the callback and the sync one-shot functions.
+export const nullishOptions = {
+  async test() {
+    const pairs = [
+      ['gzip', 'gunzip'],
+      ['gzip', 'unzip'],
+      ['deflate', 'inflate'],
+      ['deflate', 'unzip'],
+      ['deflateRaw', 'inflateRaw'],
+      ['brotliCompress', 'brotliDecompress'],
+      ['zstdCompress', 'zstdDecompress'],
+    ];
+    for (const options of [undefined, null]) {
+      for (const [compress, decompress] of pairs) {
+        const compressed = zlib[`${compress}Sync`]('hello', options);
+        assert.deepStrictEqual(
+          compressed,
+          zlib[`${compress}Sync`]('hello'),
+          `${compress}Sync(data, ${options})`
+        );
+        assert.strictEqual(
+          zlib[`${decompress}Sync`](compressed, options).toString(),
+          'hello',
+          `${decompress}Sync(data, ${options})`
+        );
+
+        const asyncCompressed = await promisify(zlib[compress])(
+          'hello',
+          options
+        );
+        assert.deepStrictEqual(
+          asyncCompressed,
+          compressed,
+          `${compress}(data, ${options}, cb)`
+        );
+        const decompressed = await promisify(zlib[decompress])(
+          compressed,
+          options
+        );
+        assert.strictEqual(
+          decompressed.toString(),
+          'hello',
+          `${decompress}(data, ${options}, cb)`
+        );
+      }
+    }
+  },
+};
+
+// Streaming createInflate() and createUnzip() default to windowBits = 0 (auto-size from the zlib
+// header). A mod-31-valid zlib header with CINFO > 7 (> 32 KiB window) must emit Z_DATA_ERROR
+// ("invalid window size").
+export const streamingInflateRejectsOversizedHeaderWindow = {
+  async test() {
+    // CMF = 0x88 (CM = 8 = Z_DEFLATED, CINFO = 8 -> 64 KiB window), FLG = 0x98 (0x8898 % 31 === 0).
+    const badHeader = Buffer.from([0x88, 0x98]);
+
+    for (const createStream of [zlib.createInflate, zlib.createUnzip]) {
+      for (const opts of [undefined, { windowBits: 0 }]) {
+        const err = await new Promise((resolve, reject) => {
+          const stream = createStream(opts);
+          stream.on('error', resolve);
+          stream.on('end', () => {
+            reject(new Error('expected Z_DATA_ERROR'));
+          });
+          stream.resume();
+          stream.end(badHeader);
+        });
+        assert.strictEqual(err.code, 'Z_DATA_ERROR');
+        assert.match(err.message, /invalid window size/);
+      }
+    }
+  },
+};
+
+// Strings are encoded like Buffer.from(str, 'utf8'): a lone surrogate
+// becomes U+FFFD (ef bf bd), not its WTF-8 bytes (ed a0 80).
+export const loneSurrogateStringInput = {
+  async test() {
+    const inputs = ['\ud800', 'a\udc00b', '\udbff\ud800'];
+    const roundTrips = [
+      [zlib.deflateSync, zlib.inflateSync],
+      [zlib.gzipSync, zlib.gunzipSync],
+      [zlib.deflateRawSync, zlib.inflateRawSync],
+      [zlib.brotliCompressSync, zlib.brotliDecompressSync],
+      [zlib.zstdCompressSync, zlib.zstdDecompressSync],
+    ];
+    for (const str of inputs) {
+      const expected = Buffer.from(str, 'utf8');
+      for (const [compress, decompress] of roundTrips) {
+        assert.deepStrictEqual(
+          decompress(compress(str)),
+          expected,
+          `${compress.name}(${JSON.stringify(str)})`
+        );
+      }
+      assert.deepStrictEqual(
+        zlib.inflateSync(await promisify(zlib.deflate)(str)),
+        expected
+      );
+      assert.strictEqual(zlib.crc32(str), zlib.crc32(expected));
+    }
+    // Pin the exact bytes and checksum Node.js gives, in case Buffer.from
+    // itself encodes a lone surrogate differently.
+    assert.deepStrictEqual(
+      zlib.inflateSync(zlib.deflateSync('\ud800')),
+      Buffer.from([0xef, 0xbf, 0xbd])
+    );
+    assert.strictEqual(zlib.crc32('\ud800'), 2339517385);
   },
 };

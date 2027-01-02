@@ -36,9 +36,10 @@ rust::otlp::StatusCode toRust(tracing::SpanStatusCode code) {
   KJ_UNREACHABLE;
 }
 
-void addTag(rust::otlp::Attributes& attributes, const Span::Tag& tag) {
-  auto key = toRust(tag.key);
-  KJ_SWITCH_ONEOF(tag.value) {
+void addAttribute(
+    rust::otlp::Attributes& attributes, kj::StringPtr name, const Span::TagValue& value) {
+  auto key = toRust(name);
+  KJ_SWITCH_ONEOF(value) {
     KJ_CASE_ONEOF(b, bool) {
       rust::otlp::add_bool(attributes, key, b);
     }
@@ -85,6 +86,10 @@ void addTag(rust::otlp::Attributes& attributes, const Span::Tag& tag) {
       rust::otlp::add_array(attributes, key, kj::mv(array));
     }
   }
+}
+
+void addTag(rust::otlp::Attributes& attributes, const Span::Tag& tag) {
+  addAttribute(attributes, tag.key, tag.value);
 }
 
 // `Tags` is a Span::TagMap or an array of Span::Tag.
@@ -161,8 +166,15 @@ kj::Maybe<::rust::Box<rust::otlp::LogBuffer>> newLogBuffer(
     const tracing::SpanContext& context, const OtlpSpanSubmitter::Options& options) {
   if (!options.exportLogs) return kj::none;
   auto traceId = context.getTraceId().toProtobuf();
-  return rust::otlp::new_log_buffer(traceId.as<Rust>(), toRust(context.getTraceFlags()),
-      isPredictableModeForTest(), newResource(options), toAttributes(options.defaultTags));
+  auto attributes = toAttributes(options.defaultTags);
+  for (auto& tag: options.logTags) addTag(*attributes, tag);
+  return rust::otlp::new_log_buffer(traceId.as<Rust>(),
+      {
+        .trace_flags = toRust(context.getTraceFlags()),
+        .redact_query_string = static_cast<bool>(options.redactQueryString),
+        .omit_timestamps = isPredictableModeForTest(),
+      },
+      newResource(options), kj::mv(attributes));
 }
 
 Span::TagValue text(kj::StringPtr value) {
@@ -246,8 +258,8 @@ SpanBuilder startSpan(kj::Own<OtlpSpanSubmitter> submitter,
   // The submitter records this span itself, so its observer carries its span id and its parent's.
   auto rootSpanId = submitter->getRootSpanId();
   return SpanBuilder(
-      kj::rc<UserSpanObserver>(kj::mv(submitter), context.getTraceId(), context.getTraceFlags(),
-          rootSpanId, context.getSpanId().orDefault(tracing::SpanId::nullId)),
+      kj::rc<UserSpanObserver>(kj::mv(submitter), context.getTraceId(), rootSpanId,
+          context.getTraceFlags(), context.getSpanId().orDefault(tracing::SpanId::nullId)),
       kj::mv(operationName));
 }
 
@@ -276,22 +288,6 @@ StartedInvocationSpan startExportedInvocationSpan(kj::EntropySource& entropySour
   // The tracer names the span after the event.
   auto span = startSpan(kj::mv(submitter), context, "invocation"_kjc);
   return StartedInvocationSpan(kj::mv(span), kj::mv(logs), options.exportSpans);
-}
-
-kj::Promise<void> postOtlpTraces(kj::HttpClient& client,
-    kj::StringPtr url,
-    kj::HttpHeaders headers,
-    kj::Array<const kj::byte> body,
-    kj::StringPtr contentType) {
-  headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
-  auto request = client.request(kj::HttpMethod::POST, url, headers, body.size());
-  co_await request.body->write(body);
-  request.body = nullptr;
-  auto response = co_await request.response;
-  KJ_REQUIRE(response.statusCode / 100 == 2, "OTLP collector rejected spans", response.statusCode,
-      response.statusText);
-  // Drain the body so the connection can be reused.
-  co_await response.body->readAllBytes();
 }
 
 OtlpSpanSubmitter::OtlpSpanSubmitter(kj::EntropySource& entropySource,
@@ -373,6 +369,25 @@ void OtlpSpanSubmitter::submitSpanUpdate(tracing::SpanId spanId, tracing::SpanUp
   }
 }
 
+void OtlpSpanSubmitter::submitSpanLinks(tracing::SpanId spanId, tracing::SpanLinks links) {
+  for (auto& link: links.links) {
+    auto attributes = rust::otlp::new_attributes();
+    auto dropped = link.droppedAttributesCount;
+    for (auto& attribute: link.attributes) {
+      // Only the legacy multi-value form has other than one value, and links never take it.
+      if (attribute.value.size() == 1) {
+        addAttribute(*attributes, attribute.name, attribute.value[0]);
+      } else {
+        ++dropped;
+      }
+    }
+    auto traceId = link.context.getTraceId().toProtobuf();
+    rust::otlp::add_span_link(*buffer, spanId.getId(), traceId.as<Rust>(),
+        link.context.getSpanId().orDefault(tracing::SpanId::nullId).getId(),
+        toRust(link.context.getTraceFlags()), kj::mv(attributes), dropped);
+  }
+}
+
 void OtlpSpanSubmitter::submitSpanException(tracing::SpanId spanId,
     kj::Date timestamp,
     kj::Maybe<tracing::Exception::Code> code,
@@ -408,6 +423,12 @@ void OtlpSpanSubmitter::submitException(tracing::SpanId spanId,
   KJ_IF_SOME(l, logs) {
     exportLogs(rust::otlp::add_exception_log(*l, spanId.getId(), toUnixNanos(timestamp),
         toRust(name), toRust(message), stack.map([](kj::StringPtr s) { return toRust(s); })));
+  }
+}
+
+void OtlpSpanSubmitter::setLogTags(kj::ArrayPtr<const Span::Tag> tags) {
+  KJ_IF_SOME(l, logs) {
+    rust::otlp::set_log_default_attributes(*l, toAttributes(tags));
   }
 }
 

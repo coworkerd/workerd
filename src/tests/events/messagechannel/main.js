@@ -31,8 +31,12 @@ export { membersAreBrandChecked } from 'illegal-invocation';
 export {
   primitiveOptionsAreRejected,
   emptyTransferListsAreAccepted,
-  transferMustBeAnArray,
-  nonEmptyTransferListsAreUnsupported,
+  transferMustBeIterable,
+  transferIterableErrorsPropagate,
+  transferringPortsIsUnsupported,
+  transferringTheSourcePortIsADataCloneError,
+  arrayBuffersAreTransferred,
+  failedTransfersLeaveBuffersAttached,
   conversionReadsBeforeRefusing,
   proxiedArrayOptions,
 } from 'post-message-arguments';
@@ -87,4 +91,7 @@ export {
 
 export { queuedMessagesSurviveGc, portsSurviveGc } from 'gc';
 
-export { deliveryIgnoresPollutedPrototypes } from 'pollution';
+export {
+  deliveryIgnoresPollutedPrototypes,
+  transferListIgnoresArrayPrototypeAccessors,
+} from 'pollution';

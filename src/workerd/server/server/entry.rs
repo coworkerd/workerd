@@ -24,16 +24,17 @@
 //! destructors, like `kj::ProcessContext::exit()`; with it, the Runtime is torn down and `main`
 //! returns the status.
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::Stream;
+use futures::StreamExt;
 use futures::future::Either;
 use futures::future::LocalBoxFuture;
 use kj_rs::KjOwn;
+use workerd_capnp::config;
 
 use crate::Result;
 use crate::bench;
@@ -42,31 +43,305 @@ use crate::config::DeploymentLog;
 use crate::config::Deployments;
 use crate::config::Factory;
 use crate::config::Reporter;
+use crate::config::capnp_error;
+use crate::config::read_words;
 use crate::log::Severity;
+use crate::multithread::MultithreadHost;
+use crate::multithread::auto_choice_message;
+use crate::multithread::find_node_obstacle;
+use crate::multithread::thread_cap_for;
 use crate::process::BenchOptions;
+use crate::process::ConfigSettings;
 use crate::process::ServeOrTestOptions;
 use crate::process::TestOptions;
 use crate::process::command_options;
 use crate::process::config_settings;
+use crate::process::config_settings_from;
+use crate::run::PreReload;
 use crate::run::RunOptions;
 
-/// `--watch`: fails if watching does; a config change replaces the process with a fresh run of
-/// the same command line instead.
-pub type Watch = LocalBoxFuture<'static, Result<Infallible>>;
+/// Replaces the current process with a fresh run of the same command line under `--watch`.
+pub type Reload = Box<dyn FnOnce() -> !>;
+
+/// `--watch`: fails if watching does; a config change resolves to a [`Reload`] action so the
+/// server can flush coordinator-side state before `exec` replaces the process.
+pub type Watch = LocalBoxFuture<'static, Result<Reload>>;
 
 /// Whether an error was reported (`error`): the exit status is then 1.
 static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
+
+/// CLI threading setting (`--multithreaded[=on|off|auto]` and hidden `--loops`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Multithreaded {
+    Off,
+    Auto,
+    On { loops: Option<usize> },
+}
+
+/// Resolved threading execution mode for `workerd serve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServeMode {
+    SingleThreaded,
+    /// `--multithreaded` was requested without `--loops`, and cgroup CPU/memory sizing resolved to
+    /// one loop. Runs on a single event loop (skipping worker pool startup) while still enforcing
+    /// multithreading compatibility checks and keeping lazy isolate compilation and memory-scaled
+    /// LRU eviction.
+    SingleThreadedAuto,
+    Multithreaded {
+        loops: usize,
+    },
+}
+
+enum CommandMode {
+    Serve(ServeMode),
+    Test(TestOptions),
+    Bench(BenchOptions),
+}
+
+/// Error reason when an option incompatible with multithreaded serving is active.
+#[must_use]
+pub fn unsupported_multithreaded_flag(
+    inspector: bool,
+    options: &ServeOrTestOptions,
+) -> Option<&'static str> {
+    if inspector {
+        Some("--inspector-addr is not supported in multithreaded mode.")
+    } else if options.python_save_snapshot {
+        Some("--python-save-snapshot is not supported in multithreaded mode.")
+    } else if options.python_save_baseline_snapshot {
+        Some("--python-save-baseline-snapshot is not supported in multithreaded mode.")
+    } else {
+        None
+    }
+}
+
+fn auto_fallback_reason(
+    options: &ServeOrTestOptions,
+    inspector: bool,
+    watching: bool,
+    build_fallback: Option<&'static str>,
+) -> Option<&'static str> {
+    if let Some(reason) = build_fallback {
+        Some(reason)
+    } else if let Some(reason) = unsupported_multithreaded_flag(inspector, options) {
+        Some(reason)
+    } else if watching {
+        Some("Automatic multithreading is disabled with --watch.")
+    } else if options.async_trace_path.is_some()
+        || options.async_trace_stacks.is_some()
+        || options.async_trace_promises
+    {
+        Some("Automatic multithreading is disabled with --async-trace.")
+    } else if options.perfetto_trace_path.is_some() {
+        Some("Automatic multithreading is disabled with --perfetto-trace.")
+    } else {
+        None
+    }
+}
+
+/// Only a harness with a control channel can override the CPU count for pool sizing.
+fn available_cpus(has_control_fd: bool) -> Option<usize> {
+    available_cpus_from(
+        has_control_fd,
+        std::env::var("WORKERD_TEST_AUTO_CPUS").ok().as_deref(),
+    )
+}
+
+fn available_cpus_from(has_control_fd: bool, override_value: Option<&str>) -> Option<usize> {
+    if has_control_fd
+        && let Some(value) = override_value
+        && let Ok(cpus) = value.parse::<std::num::NonZeroUsize>()
+    {
+        return Some(cpus.get().min(1024));
+    }
+    std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get)
+}
+
+/// Only a harness with a control channel can override the cgroup memory limit (`"none"` or bytes).
+fn memory_limit_bytes(has_control_fd: bool) -> Option<u64> {
+    memory_limit_from(
+        has_control_fd,
+        std::env::var("WORKERD_TEST_AUTO_MEMORY_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn memory_limit_from(has_control_fd: bool, override_value: Option<&str>) -> Option<u64> {
+    if has_control_fd && let Some(value) = override_value {
+        if value == "none" {
+            return None;
+        }
+        if let Ok(bytes) = value.parse::<u64>() {
+            return Some(bytes);
+        }
+    }
+    crate::cgroup_memory_limit_bytes()
+}
+
+/// Resolves the CLI threading setting, host/cgroup resources, and node-owned config obstacles into
+/// the execution mode and an optional startup log line.
+fn resolve_serve_mode(
+    setting: Multithreaded,
+    auto_eligible: bool,
+    cpus: Option<usize>,
+    memory_limit_bytes: Option<u64>,
+    auto_fallback: Option<&'static str>,
+    node_obstacle: impl FnOnce() -> Result<Option<String>>,
+) -> Result<(ServeMode, Option<(Severity, String)>)> {
+    match setting {
+        Multithreaded::Off => Ok((ServeMode::SingleThreaded, None)),
+        Multithreaded::On { loops: Some(loops) } => Ok((ServeMode::Multithreaded { loops }, None)),
+        Multithreaded::On { loops: None } => {
+            let cap = thread_cap_for(cpus.unwrap_or(4), memory_limit_bytes);
+            if cap <= 1 {
+                let cpus_reported = cpus.unwrap_or(1);
+                let message = if let Some(bytes) = memory_limit_bytes {
+                    let mib = bytes / (1024 * 1024);
+                    format!(
+                        "--multithreaded resolved to single-threaded mode \
+                         (cpus={cpus_reported}, cgroup_memory_limit={mib} MiB); \
+                         lazy isolate eviction remains enabled"
+                    )
+                } else {
+                    format!(
+                        "--multithreaded resolved to single-threaded mode (cpus={cpus_reported}); \
+                         lazy isolate eviction remains enabled"
+                    )
+                };
+                Ok((
+                    ServeMode::SingleThreadedAuto,
+                    Some((Severity::Warning, message)),
+                ))
+            } else {
+                Ok((ServeMode::Multithreaded { loops: cap }, None))
+            }
+        }
+        Multithreaded::Auto => {
+            if !auto_eligible {
+                return Ok((ServeMode::SingleThreaded, None));
+            }
+            let Some(cpus) = cpus.filter(|&n| n > 1) else {
+                return Ok((ServeMode::SingleThreaded, None));
+            };
+            let cap = thread_cap_for(cpus, memory_limit_bytes);
+            if cap <= 1 {
+                let log = memory_limit_bytes.map(|bytes| {
+                    let mib = bytes / (1024 * 1024);
+                    let limit = if mib > 0 {
+                        format!("{mib} MiB")
+                    } else {
+                        format!("{bytes} bytes")
+                    };
+                    (
+                        Severity::Info,
+                        format!(
+                            "Serving single-threaded: cgroup memory limit ({limit}) is below 512 MiB."
+                        ),
+                    )
+                });
+                return Ok((ServeMode::SingleThreaded, log));
+            }
+            if let Some(reason) = auto_fallback {
+                return Ok((
+                    ServeMode::SingleThreaded,
+                    Some((Severity::Info, format!("Serving single-threaded: {reason}"))),
+                ));
+            }
+            if let Some(obstacle) = node_obstacle()? {
+                return Ok((
+                    ServeMode::SingleThreaded,
+                    Some((
+                        Severity::Warning,
+                        format!("Serving single-threaded: {obstacle}"),
+                    )),
+                ));
+            }
+            Ok((
+                ServeMode::Multithreaded { loops: cap },
+                Some((
+                    Severity::Info,
+                    auto_choice_message(cap, cpus, memory_limit_bytes),
+                )),
+            ))
+        }
+    }
+}
 
 /// Runs `workerd serve` (see the module doc); the exit status, if the process is to go on.
 pub fn serve(
     verbose: bool,
     config: Vec<u64>,
     options: ServeOrTestOptions,
-    run_options: RunOptions,
+    mut run_options: RunOptions,
+    multithreaded: Multithreaded,
     watch: Option<Watch>,
 ) -> Result<i32> {
-    let command = move |factory, structured| server_serve(factory, run_options, watch, structured);
-    run(verbose, config, options, None, None, command)
+    if matches!(multithreaded, Multithreaded::On { .. })
+        && let Some(reason) =
+            unsupported_multithreaded_flag(run_options.inspector.is_some(), &options)
+    {
+        return Err(kj::failed!("--multithreaded: {reason}"));
+    }
+    let (settings, mode, startup_log) = {
+        let message = read_words(&config).map_err(capnp_error)?;
+        let root: config::Reader<'_> = message.get_root().map_err(capnp_error)?;
+        let settings = config_settings_from(root)?;
+        let has_control_fd = run_options.control.is_some();
+        let build_fallback = if cfg!(windows) {
+            Some("Automatic multithreading is disabled on Windows.")
+        } else if ffi::thread_sanitizer_build() {
+            Some("Automatic multithreading is disabled under ThreadSanitizer.")
+        } else {
+            None
+        };
+        let auto_fallback = auto_fallback_reason(
+            &options,
+            run_options.inspector.is_some(),
+            watch.is_some(),
+            build_fallback,
+        );
+        let (mode, startup_log) = resolve_serve_mode(
+            multithreaded,
+            root.has_cluster() && options.experimental,
+            available_cpus(has_control_fd),
+            memory_limit_bytes(has_control_fd),
+            auto_fallback,
+            || {
+                // Deployment obstacles are isolated per deployment while the node serves
+                // multithreaded; only a node-owned obstacle falls back to single-threaded.
+                Ok(
+                    find_node_obstacle(&config, options.experimental, &run_options.deployments)?
+                        .map(|obstacle| obstacle.message),
+                )
+            },
+        )?;
+        (settings, mode, startup_log)
+    };
+    let lazy_single_thread = matches!(mode, ServeMode::SingleThreadedAuto);
+    let command = move |factory, structured, host| {
+        crate::log::install();
+        if let Some((severity, message)) = startup_log {
+            match severity {
+                Severity::Info => tracing::info!("{message}"),
+                Severity::Warning => tracing::warn!("{message}"),
+                Severity::Error | Severity::Dbg => tracing::error!("{message}"),
+            }
+        }
+        run_options.multithread_host = host;
+        run_options.lazy_single_thread = lazy_single_thread;
+        server_serve(factory, run_options, watch, structured)
+    };
+    run(
+        verbose,
+        config,
+        settings,
+        options,
+        CommandMode::Serve(mode),
+        command,
+    )
 }
 
 /// Runs `workerd test` (see the module doc); the exit status, if the process is to go on.
@@ -80,9 +355,18 @@ pub fn test(
     patterns: (String, String),
     watch: Option<Watch>,
 ) -> Result<i32> {
-    let command =
-        move |factory, structured| server_test(factory, run_options, patterns, watch, structured);
-    run(verbose, config, options, Some(test), None, command)
+    let settings = config_settings(&config)?;
+    let command = move |factory, structured, _| {
+        server_test(factory, run_options, patterns, watch, structured)
+    };
+    run(
+        verbose,
+        config,
+        settings,
+        options,
+        CommandMode::Test(test),
+        command,
+    )
 }
 
 /// Runs `workerd bench` (see the module doc); the exit status, if the process is to go on.
@@ -96,9 +380,10 @@ pub fn bench(
     patterns: (String, String),
     watch: Option<Watch>,
 ) -> Result<i32> {
+    let settings = config_settings(&config)?;
     let dates = bench.compat_dates()?;
     let process = bench.process(&dates);
-    let command = move |factory, structured| {
+    let command = move |factory, structured, _| {
         server_bench(
             factory,
             run_options,
@@ -108,7 +393,14 @@ pub fn bench(
             structured,
         )
     };
-    run(verbose, config, options, None, Some(process), command)
+    run(
+        verbose,
+        config,
+        settings,
+        options,
+        CommandMode::Bench(process),
+        command,
+    )
 }
 
 /// Runs `command`, a command that serves no config of its own (`workerd repl`).
@@ -120,7 +412,11 @@ pub fn without_config(
     command: impl FnOnce() -> Result<i32> + 'static,
 ) -> Result<i32> {
     let command = Box::new(PendingCommand(Box::new(command)));
-    Ok(ffi::with_process_context(verbose, false, command)?)
+    let logging = ffi::ProcessLogging {
+        verbose,
+        structured: false,
+    };
+    Ok(ffi::with_process_context(&logging, command)?)
 }
 
 /// A command's Rust half, for the C++ frame that sets up the process's logging around it
@@ -136,30 +432,59 @@ pub fn run_pending_command(command: Box<PendingCommand>) -> Result<i32> {
 }
 
 /// The process's schedule (see the module doc): the logging, the loop, the process, the
-/// factory, the command, the exit. `test` and `bench` are the options of those commands.
+/// factory, the command, the exit.
 fn run<Fut: Future<Output = Result<()>> + 'static>(
     verbose: bool,
     config: Vec<u64>,
+    settings: ConfigSettings,
     options: ServeOrTestOptions,
-    test: Option<TestOptions>,
-    bench: Option<BenchOptions>,
-    command: impl FnOnce(KjOwn<ffi::WorkerFactory>, bool) -> Fut + 'static,
+    mode: CommandMode,
+    command: impl FnOnce(KjOwn<ffi::WorkerFactory>, bool, Option<MultithreadHost>) -> Fut + 'static,
 ) -> Result<i32> {
-    let settings = config_settings(&config)?;
     let structured = settings.structured_logging;
     let command = move || {
         crate::log::set_structured(structured);
         let mut runtime = kj_rs_tokio::Runtime::new()?;
-        let (process_options, factory_options) = command_options(settings, options, test, bench)?;
+        let multithreaded = matches!(
+            mode,
+            CommandMode::Serve(ServeMode::SingleThreadedAuto | ServeMode::Multithreaded { .. })
+        );
+        let (test, bench, multithread, v8_threads_override) = match mode {
+            CommandMode::Serve(ServeMode::SingleThreaded | ServeMode::SingleThreadedAuto) => {
+                (None, None, None, None)
+            }
+            CommandMode::Serve(ServeMode::Multithreaded { loops }) => (
+                None,
+                None,
+                Some((options.clone(), loops)),
+                Some(crate::multithread::v8_background_threads_for(loops)),
+            ),
+            CommandMode::Test(test) => (Some(test), None, None, None),
+            CommandMode::Bench(bench) => (None, Some(bench), None, None),
+        };
+        let (mut process_options, mut factory_options) =
+            command_options(settings, options, test, bench)?;
+        if let Some(threads) = v8_threads_override {
+            process_options.v8_background_threads = threads;
+        }
         let process = ffi::process_start(&process_options)?;
         let io = ffi::loop_io_new(runtime.context())?;
+        let config = ffi::encoded_config_new(config);
+        let host = multithread.map(|(serve_options, worker_count)| MultithreadHost {
+            process: process.clone(),
+            config: config.clone(),
+            serve_options,
+            worker_count,
+        });
+        factory_options.share_process_state = host.is_some();
+        factory_options.multithreaded = multithreaded;
         let factory = ffi::factory_new(&process, io.clone(), config, &factory_options)?;
         // The command owns the factory and drops it when it completes (`shutdown`), then the
         // loop's I/O and the process's handle go after it: the factory holds both too, so each is
         // torn down with whichever of its references goes last, V8 with the process. If the
         // command does not complete, `block_on` drops all three before returning.
         let result = runtime.block_on(async move {
-            let result = command(factory, structured).await;
+            let result = command(factory, structured, host).await;
             drop(io);
             drop(process);
             result
@@ -177,7 +502,11 @@ fn run<Fut: Future<Output = Result<()>> + 'static>(
         Ok(code)
     };
     let command = Box::new(PendingCommand(Box::new(command)));
-    Ok(ffi::with_process_context(verbose, structured, command)?)
+    let logging = ffi::ProcessLogging {
+        verbose,
+        structured,
+    };
+    Ok(ffi::with_process_context(&logging, command)?)
 }
 
 /// Reports an error -- a config error, failed tests, the run's failure -- and makes the exit
@@ -222,10 +551,12 @@ fn reporter(watching: bool, structured: bool, deployments: Deployments) -> Repor
     )
 }
 
-/// Runs `command` alongside the watcher, if any: a config change reloads the process instead.
+/// Runs `command` alongside the watcher, if any: a config change runs `before_reload` and then
+/// replaces the process instead.
 async fn with_watch<T>(
     command: impl Future<Output = Result<T>>,
     watch: Option<&mut Watch>,
+    before_reload: impl FnOnce(),
 ) -> Result<T> {
     let Some(watch) = watch else {
         return command.await;
@@ -233,7 +564,11 @@ async fn with_watch<T>(
     let command = std::pin::pin!(command);
     match futures::future::select(command, watch).await {
         Either::Left((result, _)) => result,
-        Either::Right((failed, _)) => failed.map(|never| match never {}),
+        Either::Right((Ok(reload), _)) => {
+            before_reload();
+            reload()
+        }
+        Either::Right((Err(err), _)) => Err(err),
     }
 }
 
@@ -265,6 +600,14 @@ fn sigterm() -> impl Stream<Item = ()> {
     })
 }
 
+/// The next drain signal (`sigterm`), on the inspector's thread (`factory_start_inspector`).
+///
+/// A Worker paused in the debugger blocks the thread that would take the signal and drain, so the
+/// inspector takes it too, and ends its sessions to resume the Worker.
+pub async fn drain_signal() {
+    std::pin::pin!(sigterm()).next().await;
+}
+
 /// `workerd serve`: serves `factory`'s config until SIGTERM drains it (or a `--watch` reload
 /// replaces the process). A listener failure is the error.
 async fn server_serve(
@@ -273,16 +616,29 @@ async fn server_serve(
     mut watch: Option<Watch>,
     structured: bool,
 ) -> Result<()> {
-    crate::log::install();
     let deployments = std::mem::take(&mut options.deployments);
     options.announce = Some(Box::new(move |line| {
         report(structured, Severity::Info, line);
     }));
     let report = reporter(watch.is_some(), structured, deployments);
     let factory = Rc::new(Factory::new(factory));
+    #[cfg(target_os = "linux")]
+    factory.spawn_detached(crate::memory::watch());
+    let pre_reload = watch.as_ref().map(|_| PreReload::default());
     let result = with_watch(
-        crate::run::run(Rc::clone(&factory), options, report, sigterm()),
+        crate::run::run_with_pre_reload(
+            Rc::clone(&factory),
+            options,
+            report,
+            sigterm(),
+            pre_reload.clone(),
+        ),
         watch.as_mut(),
+        || {
+            if let Some(hook) = &pre_reload {
+                hook.run();
+            }
+        },
     )
     .await;
     let shutdown = shutdown(factory).await;
@@ -317,7 +673,7 @@ async fn run_local<T, Fut: Future<Output = Result<T>>>(
     let factory = Rc::new(Factory::new(factory));
     // Loopback sockets are for tests and benchmarks only.
     factory.loopback().enable();
-    let result = with_watch(command(Rc::clone(&factory), report), watch.as_mut()).await;
+    let result = with_watch(command(Rc::clone(&factory), report), watch.as_mut(), || {}).await;
     let shutdown = shutdown(factory).await;
     let result = result?;
     shutdown?;
@@ -348,7 +704,7 @@ async fn server_test(
     }
     if let Some(watch) = watch {
         // Under --watch the process stays for the next change rather than exiting.
-        watch.await?;
+        watch.await?();
     }
     Ok(())
 }
@@ -384,7 +740,11 @@ async fn server_bench(
     }
     if let Some(watch) = watch {
         // Under --watch the process stays for the next change rather than exiting.
-        watch.await?;
+        watch.await?();
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "entry-test.rs"]
+mod tests;

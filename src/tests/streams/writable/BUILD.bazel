@@ -23,6 +23,15 @@ wd_test(
     data = writable_suite_srcs,
 )
 
+# The TypeScript cell without spec_compliant_streams, where the TypeScript
+# implementation reproduces the C++ behaviors.
+wd_test(
+    size = "large",
+    src = "writable-ts-compat.wd-test",
+    args = ["--experimental"],
+    data = writable_suite_srcs,
+)
+
 # The main C++ cell plus the dateless opt-in pedantic_wpt flag; the shared
 # modules pin its deltas (sink.type validation, abort signal reason,
 # desiredSize while erroring) via the pedanticWpt branch in which-impl.
@@ -33,7 +42,8 @@ wd_test(
     data = writable_suite_srcs,
 )
 
-# Legacy (pre-flag) regression guards, C++ implementation only. The
+# Legacy (pre-flag) regression guards: the C++ cells, and a TypeScript cell
+# for the flag of theirs that the TypeScript implementation consults. The
 # @all-compat-flags variants are disabled: at the 2999-12-31 date the
 # flags the cells deliberately omit would all turn on.
 wd_test(
@@ -48,6 +58,20 @@ wd_test(
     size = "large",
     src = "writable-cpp-legacy-writer.wd-test",
     all_autogates_variant_excludes = ["ts-web-streams"],
+    data = writable_suite_srcs,
+    generate_all_compat_flags_variant = False,
+)
+
+wd_test(
+    size = "large",
+    src = "writable-ts-legacy.wd-test",
+    data = writable_suite_srcs,
+    generate_all_compat_flags_variant = False,
+)
+
+wd_test(
+    size = "large",
+    src = "writable-ts-legacy-writer.wd-test",
     data = writable_suite_srcs,
     generate_all_compat_flags_variant = False,
 )

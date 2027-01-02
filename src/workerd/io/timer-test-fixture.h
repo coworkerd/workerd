@@ -122,12 +122,9 @@ class TimerTestIoChannelFactory final: public TestFixture::DummyIoChannelFactory
 // IoContext::now() directly, the same clock that the server's V8 platform exposes as Date.now().
 class TimerTest {
  public:
-  explicit TimerTest(kj::StringPtr source,
-      TimerClock clock = TimerClock::CLAMPED,
-      kj::Maybe<kj::Array<kj::StringPtr>> autogates = kj::none)
+  explicit TimerTest(kj::StringPtr source, TimerClock clock = TimerClock::CLAMPED)
       : timer(clock),
-        fixture({.autogates = kj::mv(autogates),
-          .mainModuleSource = source,
+        fixture({.mainModuleSource = source,
           .actorId = Worker::Actor::Id(kj::str("timer-test")),
           .actorClassName = "default"_kj,
           .useRealTimers = false,
@@ -196,6 +193,12 @@ class TimerTest {
   void expectTimeoutCount(size_t expected) {
     auto& context = KJ_ASSERT_NONNULL(fixture.getActor().getIoContext());
     KJ_EXPECT(context.getTimeoutCount() == expected);
+  }
+
+  void expectTimeoutEntryCount(size_t expected) {
+    auto& context = KJ_ASSERT_NONNULL(fixture.getActor().getIoContext());
+    auto actual = context.getTimeoutEntryCountForTest();
+    KJ_EXPECT(actual == expected, actual, expected);
   }
 
  private:

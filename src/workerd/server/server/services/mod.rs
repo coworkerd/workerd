@@ -14,8 +14,11 @@ pub mod assets;
 pub mod bucket;
 pub mod cache;
 pub mod disk;
+pub(crate) mod kv_blob_cache;
 pub mod network;
+mod proxy;
 pub mod rewriter;
+pub mod udp;
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -46,6 +49,7 @@ use kj_hyper::io_kj_error;
 use kj_rs::KjOwn;
 use kj_rs_io::Socket;
 use kj_rs_io::TokioAddress;
+pub use proxy::endpoint as proxy_endpoint;
 use worker::AlarmResult;
 use worker::CustomEvent;
 use worker::CustomEventResult;
@@ -55,7 +59,6 @@ use workerd_capnp::external_server;
 
 use crate::Error;
 use crate::Result;
-use crate::bridge;
 use crate::bridge::ffi;
 use crate::channels::Channel;
 use crate::channels::PendingToken;
@@ -63,6 +66,7 @@ use crate::channels::RequestMetadata;
 use crate::channels::TokenUsage;
 use crate::channels::WorkerInterface;
 use crate::config::Factory;
+use crate::config::Reporter;
 use crate::config::capnp_error;
 use crate::config::optional_text;
 use crate::config::text;
@@ -310,15 +314,14 @@ impl Service for ExternalHttpRequest {
             .as_deref()
             .map_or(headers, HeadersRef::from);
         let mut client = self.service.pool.client(table);
-        let mut response =
-            bridge::rewriting_response(response.into_ffi(), table, rewriter.response_edits())?;
+        let mut response = rewriter.wrap_response(table, response)?;
         client
             .request(
                 method,
                 rewritten.url.as_bytes(),
                 headers,
                 request_body,
-                ServiceResponse::from(response.as_mut()),
+                response.as_response(),
             )
             .await
     }
@@ -455,6 +458,7 @@ struct Network {
     factory: Rc<Factory>,
     /// The connections of every event.
     pool: ClientPool,
+    filter: Arc<PeerFilter>,
 }
 
 /// A `network` service: connections to whatever host a request names, within the filter.
@@ -482,10 +486,10 @@ impl NetworkRequest {
 /// for `https` URLs (which fail when it is None, the config having no `tlsOptions`).
 fn internet_pool(
     loopback: &Loopback,
-    filter: PeerFilter,
+    filter: Arc<PeerFilter>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    proxy: Option<kj_hyper::client::Proxy>,
 ) -> ClientPool {
-    let filter = Arc::new(filter);
     let loopback = loopback.clone();
     let connect = move |host: String, port| {
         let filter = Arc::clone(&filter);
@@ -503,7 +507,7 @@ fn internet_pool(
             Ok(Dialed::from(stream))
         }
     };
-    ClientPool::internet(client_settings(), tls, connect)
+    ClientPool::internet(client_settings(), tls, proxy, connect)
 }
 
 #[async_trait::async_trait(?Send)]
@@ -541,6 +545,23 @@ impl Service for NetworkRequest {
 
 #[async_trait::async_trait(?Send)]
 impl Interface for NetworkRequest {
+    async fn custom_event(
+        &mut self,
+        mut event: KjOwn<CustomEvent>,
+    ) -> worker::Result<CustomEventResult> {
+        if !ffi::is_udp_egress(event.pin_mut()) {
+            return worker::not_supported(event).await;
+        }
+        if self.0.factory.loopback().mocks_internet() {
+            return Err(kj::failed!("jsg.Error: UDP is unavailable on the mocked network.").into());
+        }
+        let host = ffi::udp_egress_host(event.pin_mut())?;
+        let socket = udp::UdpEgress::connect(&host, &self.0.filter).await?;
+        Ok(ffi::complete_udp_egress(event, Box::new(socket))
+            .await?
+            .into())
+    }
+
     async fn run_scheduled(
         &mut self,
         _time: &SystemTime,
@@ -632,12 +653,14 @@ pub fn make_external_service(
 
 fn network_service(
     factory: &Rc<Factory>,
-    filter: PeerFilter,
+    filter: Arc<PeerFilter>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    proxy: Option<kj_hyper::client::Proxy>,
 ) -> Rc<dyn Channel> {
     Rc::new(NetworkService(Rc::new(Network {
         factory: Rc::clone(factory),
-        pool: internet_pool(factory.loopback(), filter, tls),
+        pool: internet_pool(factory.loopback(), Arc::clone(&filter), tls, proxy),
+        filter,
     })))
 }
 
@@ -661,16 +684,25 @@ pub fn make_network_service(
     } else {
         None
     };
-    Ok(network_service(factory, filter, tls))
+    Ok(network_service(factory, Arc::new(filter), tls, None))
 }
 
 /// The service the config gets when it defines none named "internet": the public network
 /// (`allow = ["public"]`) with TLS through the system trust store.
-pub fn make_default_network_service(factory: &Rc<Factory>) -> Result<Rc<dyn Channel>> {
-    let filter = PeerFilter::new(["public"], [])?;
+pub fn make_default_network_service(
+    factory: &Rc<Factory>,
+    conf: workerd_capnp::internet_proxy::Reader<'_>,
+    report: &Reporter,
+) -> Result<Rc<dyn Channel>> {
+    let filter = Arc::new(PeerFilter::new(["public"], [])?);
+    let proxy = if factory.loopback().mocks_internet() {
+        None
+    } else {
+        proxy::from_config(conf, Arc::clone(&filter), report)?
+    };
     let tls = kj_hyper::tls::client_config(&kj_hyper::tls::TlsOptions {
         trust_browser_cas: true,
         ..kj_hyper::tls::TlsOptions::default()
     })?;
-    Ok(network_service(factory, filter, Some(tls)))
+    Ok(network_service(factory, filter, Some(tls), proxy))
 }

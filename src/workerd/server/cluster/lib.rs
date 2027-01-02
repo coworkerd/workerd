@@ -3,8 +3,9 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! A Durable Object cluster whose shared state is a bucket instead of a
-//! shared filesystem: an S3-compatible one (S3, R2, `MinIO`; `s3.rs`) or a
-//! Google Cloud Storage one (`gcs.rs`).
+//! shared filesystem: an S3-compatible one (S3, R2, `MinIO`; `s3.rs`), a
+//! Google Cloud Storage one (`gcs.rs`) or an Azure Blob Storage container
+//! (`azure.rs`).
 //!
 //! Everything lives under `v1/` in the configured prefix, so a later format
 //! can tell an old bucket from its own:
@@ -18,8 +19,10 @@
 //!   (`log.rs`), a session per epoch. A takeover restores the last opened
 //!   epoch's session and starts the next from a snapshot of it, so a late
 //!   write from the old leader lands where nothing reads it.
-//! - `alarms/<node>/<time>/<namespace>/<actor>/<seq>`: an alarm `node`
-//!   wakes `actor` for no later than `time` (`alarms.rs`).
+//! - `system/alarms/leader.json` and `system/alarms/{log,snapshot}/<epoch>/..`:
+//!   the cluster-wide System DO alarm index, a replicated SQLite actor whose
+//!   table maps `(namespace, actor)` to its due timestamp (`alarms.rs`,
+//!   `server/alarm_system.rs`).
 //! - `deploy/catalog.json`: the current version of every named deployment,
 //!   which each node serves beside its own config; replaced only by a
 //!   conditional write, so a deploy publishes atomically (`deploy.rs`).
@@ -29,6 +32,9 @@
 //!
 //! `<namespace>` is a hash of the namespace's `uniqueKey`, and `<actor>` the
 //! actor ID's hex, so no key's length depends on a name.
+//!
+//! On Azure, the records of multipart uploads are under `uploads/`, beside
+//! `v1/` (`azure_uploads.rs`).
 //!
 //! The clock is an argument everywhere (`now_ms`), so a test decides time.
 
@@ -41,6 +47,11 @@
 
 mod alarms;
 mod aws_auth;
+pub mod azure;
+mod azure_auth;
+#[cfg(test)]
+mod azure_fake;
+mod azure_uploads;
 mod bucket;
 mod capture;
 mod client;
@@ -60,11 +71,23 @@ mod leadership;
 mod log;
 #[cfg(test)]
 mod log_tests;
+mod oauth;
+mod options;
 mod refresh;
 mod registry;
 pub mod s3;
+#[cfg(test)]
+mod testing;
 
-pub use alarms::Adopted;
+pub use alarms::AlarmMutation;
+pub use alarms::AlarmWake;
+pub use alarms::MAX_INLINE_ALARM_NAME;
+pub use alarms::decode_alarm_name;
+pub use alarms::encode_alarm_name;
+pub use alarms::preferred_owner;
+pub use alarms::should_claim_unowned;
+pub use alarms::wake_backoff_ms;
+pub use alarms::wake_target;
 pub use bucket::Body;
 pub use bucket::Bucket;
 pub use bucket::Entry;
@@ -81,20 +104,31 @@ pub use bucket::refused;
 pub use cluster::Cluster;
 pub use cluster::Route;
 pub use cluster::Setup;
+pub use cluster::SharedCluster;
 pub use cluster::now_ms;
 pub use cluster::open_bucket;
+pub use http::parse_endpoint;
 pub use keeper::Fence;
+pub use keeper::LoopWatch;
 pub use keeper::Progress;
 pub use keeper::Within;
 pub use leader::Layout;
+pub use leader::LeaderLimits;
 pub use leader::Leaders;
+pub use leader::Removal;
+pub use leader::is_cluster_directory;
 pub use leadership::Claim;
+pub use leadership::LeaderInfo;
 pub use leadership::Leadership;
 pub use log::DB;
 pub use log::facet_path;
 pub use log::facet_prefix;
+pub use options::BUCKET_SCHEMES;
+pub use options::bucket_url_forms;
+pub use options::split_bucket_url;
 pub use registry::NodeRecord;
 pub use registry::Registry;
+pub use registry::ServedNamespaces;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -144,7 +178,11 @@ pub enum Error {
     /// `code`, for the calls whose refusals their callers tell apart: 416
     /// (`InvalidRange`) to a read of a range past the object's end; 404
     /// `NoSuchUpload`, 400 `InvalidPart`, `InvalidPartOrder` or
-    /// `EntityTooSmall` to a multipart call. `what` names the request.
+    /// `EntityTooSmall` to a multipart call; 400 (`InvalidArgument`),
+    /// unsent, to a write whose metadata names one name twice or, on Azure,
+    /// a name that is not a C# identifier or is reserved; and 501
+    /// (`NotImplemented`), unsent, to a call the store does not make
+    /// (`bucket::unsupported`). `what` names the request.
     #[error("bucket: {what}: {status} {code}")]
     Refused {
         what: String,
@@ -164,10 +202,26 @@ pub type Epoch = u64;
 /// after it.
 pub type Sequence = u32;
 
+/// Reserved internal namespace for the cluster-wide System DO alarm index.
+///
+/// Maps to `system/alarms` in the bucket (outside `do/<namespace_hash>/`), so it
+/// can never collide with any user Durable Object namespace.
+pub const SYSTEM_ALARMS_NAMESPACE: &str = "$workerd:system:alarms";
+
+/// Reserved internal actor identifier for the cluster-wide System DO alarm index.
+///
+/// Matches the stem of `alarms.sqlite` so `Cluster::wal_write` routes WAL writes
+/// to `(SYSTEM_ALARMS_NAMESPACE, SYSTEM_ALARMS_ACTOR)` directly.
+pub const SYSTEM_ALARMS_ACTOR: &str = "alarms";
+
 /// Where an object's records are: `do/<namespace>/<actor>`, the namespace
 /// as the first 16 bytes of a labelled SHA-256 of its tenant, empty for
-/// now, and `uniqueKey`, in base64url.
+/// now, and `uniqueKey`, in base64url. The internal System DO alarm index lives
+/// under `system/alarms`.
 pub(crate) fn object_prefix(ns: &str, actor: &str) -> String {
+    if ns == SYSTEM_ALARMS_NAMESPACE && actor == SYSTEM_ALARMS_ACTOR {
+        return "system/alarms".to_owned();
+    }
     format!("do/{}/{actor}", namespace_hash(ns))
 }
 
@@ -182,15 +236,23 @@ pub fn namespace_hash(ns: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sha256(&data)[..16])
 }
 
-pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA256, data)
-        .as_ref()
-        .to_vec()
+/// A random 16-byte ID in lowercase hex.
+#[expect(clippy::unreachable, reason = "BoringSSL aborts on entropy failure")]
+pub fn random_id() -> String {
+    let mut bytes = [0; 16];
+    boring::rand::rand_bytes(&mut bytes)
+        .unwrap_or_else(|_| unreachable!("BoringSSL RAND_bytes always returns 1"));
+    hex(&bytes)
 }
 
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    ring::hmac::sign(&key, data).as_ref().to_vec()
+pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
+    boring::sha::sha256(data).to_vec()
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> std::io::Result<Vec<u8>> {
+    boring::hash::hmac_sha256(key, data)
+        .map(Vec::from)
+        .map_err(|_| std::io::Error::other("HMAC-SHA256 failed"))
 }
 
 pub fn hex(bytes: &[u8]) -> String {

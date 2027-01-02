@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-use ring::signature::RSA_PKCS1_2048_8192_SHA256;
-use ring::signature::UnparsedPublicKey;
+use boring::pkey::Id;
+use boring::rsa::Rsa;
 
 use super::*;
 use crate::fake_http::Answer;
@@ -30,9 +30,9 @@ fn service_account(fields: &str) -> String {
     )
 }
 
-fn test_key() -> RsaKeyPair {
+fn test_key() -> PKey<Private> {
     let der = PrivatePkcs8KeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
-    RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).unwrap()
+    service_account_key(der.secret_pkcs8_der()).unwrap()
 }
 
 fn parse(text: &str) -> std::result::Result<Source, String> {
@@ -53,29 +53,6 @@ fn a_token_is_replaced_before_it_expires() {
 }
 
 #[test]
-fn token_answers() {
-    let now = Instant::now();
-    let body = br#"{"access_token": "ya29.x", "expires_in": 3599, "token_type": "Bearer"}"#;
-    let token = parse_token(body, now).unwrap();
-    assert_eq!(token.value, "ya29.x");
-    assert_eq!(token.expires_at - now, Duration::from_secs(3599));
-    assert!(parse_token(br#"{"access_token": "", "expires_in": 1}"#, now).is_err());
-    assert!(parse_token(br#"{"expires_in": 1}"#, now).is_err());
-    assert!(parse_token(b"<html>", now).is_err());
-    assert!(parse_token(br#"{"access_token": "t", "expires_in": -1}"#, now).is_err());
-    assert!(parse_token(br#"{"access_token": "t", "expires_in": 1e30}"#, now).is_err());
-    let Err(message) = parse_token(br#"{"access_token": "t", "expires_in": 0}"#, now) else {
-        panic!("an expired token was accepted");
-    };
-    assert_eq!(message, "the answer's token has expired");
-    // However long a token claims to last, it is replaced within a day.
-    let body = format!(r#"{{"access_token": "t", "expires_in": {}}}"#, u64::MAX);
-    let token = parse_token(body.as_bytes(), now).unwrap();
-    assert_eq!(token.expires_at - now, Duration::from_hours(24));
-    assert_eq!(token.refresh_at - now, Duration::from_mins(24 * 60 - 5));
-}
-
-#[test]
 fn a_token_does_not_show_in_debug_output() {
     let token = Token::new(
         "ya29.secret".into(),
@@ -87,83 +64,10 @@ fn a_token_does_not_show_in_debug_output() {
     assert!(shown.contains("<redacted>"), "{shown}");
 }
 
-#[test]
-fn error_answers() {
-    let oauth = br#"{"error": "invalid_grant", "error_description": "Invalid JWT"}"#;
-    assert_eq!(error_text(oauth), "invalid_grant: Invalid JWT");
-    assert_eq!(
-        error_text(br#"{"error": "invalid_grant"}"#),
-        "invalid_grant"
-    );
-    let api = br#"{"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "denied"}}"#;
-    assert_eq!(error_text(api), "PERMISSION_DENIED: denied");
-    assert_eq!(
-        error_text(br#"{"error": {"code": 404, "message": "gone"}}"#),
-        "gone"
-    );
-    // Anything else of a body stays out of messages: it may echo the
-    // request's credentials.
-    for body in [
-        &b"Not Found"[..],
-        b"Bearer ya29.secret",
-        br#"{"authorization": "Bearer ya29.secret"}"#,
-        br#"{"error": 401, "echo": "Bearer ya29.secret"}"#,
-        b"",
-    ] {
-        assert_eq!(error_text(body), "", "{}", String::from_utf8_lossy(body));
-    }
-    let long = "x".repeat(10_000);
-    let oauth = format!(r#"{{"error": "e", "error_description": "{long}"}}"#);
-    assert_eq!(error_text(oauth.as_bytes()).chars().count(), 200);
-}
-
+/// A key file's `token_uri` is checked as `check_credential_url` checks
+/// one.
 #[test]
 fn token_endpoints_are_https_unless_on_loopback() {
-    for uri in [
-        "https://oauth2.googleapis.com/token",
-        "https://example.com:8443/t",
-        "HTTPS://Example.COM/token",
-        "http://127.0.0.1:1/token",
-        "http://127.8.0.1/token",
-        "http://localhost:8080/token",
-        "http://localhost",
-        "HTTP://LOCALHOST/token",
-        "http://[::1]:9/token",
-        "http://[::1]/token",
-    ] {
-        assert_eq!(check_token_uri(uri), Ok(()), "{uri}");
-    }
-    let cleartext = "must be https, or http on a loopback address";
-    let userinfo = "must not hold a user name or password";
-    let relative = "is not an absolute URL";
-    for (uri, why) in [
-        ("http://oauth2.googleapis.com/token", cleartext),
-        ("http://10.0.0.1/token", cleartext),
-        ("http://localhost.evil.example/token", cleartext),
-        ("http://127.0.0.1.evil.example/token", cleartext),
-        ("http://localhost./token", cleartext),
-        ("http://127.0.0.1./token", cleartext),
-        ("http://[::2]/token", cleartext),
-        ("http://[::ffff:127.0.0.1]/token", cleartext),
-        ("ftp://localhost/token", cleartext),
-        // The host is attacker.example: what precedes `@` is userinfo.
-        ("http://localhost:80@attacker.example/token", userinfo),
-        ("http://localhost@attacker.example/token", userinfo),
-        ("http://user@localhost/token", userinfo),
-        (
-            "https://user:password@oauth2.googleapis.com/token",
-            userinfo,
-        ),
-        ("oauth2.googleapis.com/token", relative),
-        ("/token", relative),
-        ("", relative),
-    ] {
-        assert_eq!(
-            check_token_uri(uri),
-            Err(format!("token_uri {uri:?} {why}")),
-            "{uri}"
-        );
-    }
     let file = service_account(r#", "token_uri": "http://oauth2.googleapis.com/token""#);
     let Err(message) = parse(&file) else {
         panic!("a cleartext token_uri was accepted");
@@ -226,6 +130,31 @@ fn credentials_files() {
 }
 
 #[test]
+fn service_account_key_requires_rsa_of_at_least_2048_bits() {
+    let rsa = |bits| {
+        PKey::from_rsa(Rsa::generate(bits).unwrap())
+            .unwrap()
+            .private_key_to_der_pkcs8()
+            .unwrap()
+    };
+    assert!(service_account_key(&rsa(1024)).is_err());
+    assert!(service_account_key(&rsa(2560)).is_ok());
+    let other = PKey::generate(Id::ED25519)
+        .unwrap()
+        .private_key_to_der_pkcs8()
+        .unwrap();
+    assert!(service_account_key(&other).is_err());
+}
+
+#[test]
+fn service_account_key_rejects_trailing_bytes() {
+    let der = PrivatePkcs8KeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
+    let mut bytes = der.secret_pkcs8_der().to_vec();
+    bytes.push(0);
+    assert!(service_account_key(&bytes).is_err());
+}
+
+#[test]
 fn a_service_account_signs_its_assertion() {
     let key = test_key();
     let audience = "https://oauth2.googleapis.com/token";
@@ -249,10 +178,18 @@ fn a_service_account_signs_its_assertion() {
             "exp": 1_700_003_600,
         })
     );
-    let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
-    let public = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.public().as_ref());
-    let signed = format!("{}.{}", parts[0], parts[1]);
-    public.verify(signed.as_bytes(), &signature).unwrap();
+    // RS256 is deterministic. Sign the header and claims independently with
+    // openssl dgst -sha256 -sign google_auth-test.pem.
+    assert_eq!(
+        parts[2],
+        concat!(
+            "Ecgjudqa9sd9Evu06LP4pxrT4PytfOwI11_BojwnDhMMX0gme3RddgK15r4Sb6geg6tZeYiwoUXE",
+            "hJ8BrmN9aYFAHE6xYNYRQMeEMUY_KFDxblerFLBO2Bm4Vo1u0ft_Xc5LQJgqCGNEXF_DqHpuQsEh",
+            "uib9WheBHRL__iX-gajlKcUxlIXwBH5ilmnVww2HMxh68sUvsqWJRRPqwSPjmdSuhwW7QEEdO7Y1",
+            "VwVC0gkSd8caviQJ2DuyfdGlU1sa__ckCX24TYAy6I3rvCgQISRiMWzumk2k32j45hiiDlyVjSdu",
+            "2WI4Zk4jrk9quX8ZaCL_NzE6VumF-AZU8M0tCA",
+        )
+    );
 
     let jwt = assertion(&key, "sa@p", None, audience, 1_700_000_000).unwrap();
     let header = jwt.split('.').next().unwrap();
@@ -267,7 +204,7 @@ fn a_service_account_signs_its_assertion() {
 fn google(status: u16, body: &str) -> Answer {
     Answer::Reply {
         status,
-        headers: vec![("metadata-flavor", "Google".into())],
+        headers: vec![("metadata-flavor".into(), "Google".into())],
         body: body.into(),
     }
 }
@@ -342,6 +279,40 @@ fn an_error_answer_names_its_status() {
             endpoint.host
         );
         assert!(message.starts_with(&prefix), "{message}");
+    });
+}
+
+#[test]
+fn a_refusal_that_echoes_the_assertion_does_not_repeat_it() {
+    runtime().block_on(async {
+        // As an endpoint might: the assertion in its description, with a
+        // line break.
+        let endpoint = Server::serving(|request, _| {
+            let form = String::from_utf8_lossy(&request.body).into_owned();
+            let jwt = form
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("assertion="))
+                .unwrap_or("")
+                .to_owned();
+            let body = serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": format!("bad\r\n{jwt}"),
+            });
+            reply(400, &body.to_string())
+        })
+        .await;
+        let uri = format!(r#", "token_uri": "http://{}/token""#, endpoint.host);
+        let credentials = Credentials::over(
+            parse(&service_account(&uri)).unwrap(),
+            Http::new().unwrap(),
+            quick(),
+        );
+        let Err(Error::Http(message)) = credentials.token().await else {
+            panic!("expected an error");
+        };
+        let prefix = "token from service account sa@p.iam.gserviceaccount.com: 400 \
+                      invalid_grant: bad<redacted> (";
+        assert!(message.starts_with(prefix), "{message}");
     });
 }
 

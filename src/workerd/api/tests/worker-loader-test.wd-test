@@ -5,7 +5,8 @@ const unitTests :Workerd.Config = (
     ( name = "worker-loader-test",
       worker = (
         modules = [
-          (name = "worker", esModule = embed "worker-loader-test.js")
+          (name = "worker", esModule = embed "worker-loader-test.js"),
+          (name = "wasm-add", esModule = embed "worker-loader-wasm-add.js")
         ],
         compatibilityFlags = ["nodejs_compat","rpc","enable_ctx_exports","experimental"],
         bindings = [
@@ -13,6 +14,10 @@ const unitTests :Workerd.Config = (
           (name = "sharedLoader1", workerLoader = (id = "shared")),
           (name = "sharedLoader2", workerLoader = (id = "shared")),
           (name = "uniqueLoader", workerLoader = (id = "nonshared")),
+          # Which of the cases to run, when Bazel shards the test (see the end of
+          # worker-loader-test.js).
+          (name = "TEST_TOTAL_SHARDS", fromEnvironment = "TEST_TOTAL_SHARDS"),
+          (name = "TEST_SHARD_INDEX", fromEnvironment = "TEST_SHARD_INDEX"),
         ],
         durableObjectNamespaces = [
           (className = "FacetTestActor", uniqueKey = "FacetTestActor"),

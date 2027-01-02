@@ -18,8 +18,9 @@
 //! `jsg::Rc`'s resource, or the value of a `TracedGlobal`. C++ `jsg::Ref` makes a moved
 //! reference strong in its move constructor; these cells do it as a value leaves them instead,
 //! with a detaching visit (see [`GcVisitor::is_detaching`]). The std cells are `Traced`
-//! only for types that hold no GC references ([`HoldsNoGcReferences`]), so these cells are the
-//! only way out of a field of a live resource.
+//! only for types that hold no GC references
+//! ([`HoldsNoGcReferences`](crate::HoldsNoGcReferences)), so these cells are the only way out of
+//! a field of a live resource.
 
 use std::cell::BorrowError;
 use std::cell::BorrowMutError;
@@ -27,10 +28,10 @@ use std::cell::Ref;
 use std::cell::RefMut;
 use std::ffi::CStr;
 
-use crate::HoldsNoGcReferences;
 use crate::Lock;
 use crate::MemoryInfo;
 use crate::MemoryTracker;
+use crate::NoGcReferences;
 use crate::Traced;
 use crate::v8::GcVisitor;
 
@@ -125,9 +126,13 @@ impl<T: Traced> Traced for Cell<T> {
         // that is leaving the cell.
         self.read_in_place(|value| value.trace(visitor));
     }
+
+    fn holds_gc_references() -> bool {
+        T::holds_gc_references()
+    }
 }
 
-impl<T: HoldsNoGcReferences> HoldsNoGcReferences for Cell<T> {}
+impl<T: NoGcReferences> NoGcReferences for Cell<T> {}
 
 /// Reports the value in place, so that a retainer in the cell is identified by its address. Every
 /// `jsg::Cell` refuses writes on this thread meanwhile.
@@ -247,9 +252,13 @@ impl<T: Traced> Traced for RefCell<T> {
             inner.trace(visitor);
         }
     }
+
+    fn holds_gc_references() -> bool {
+        T::holds_gc_references()
+    }
 }
 
-impl<T: HoldsNoGcReferences> HoldsNoGcReferences for RefCell<T> {}
+impl<T: NoGcReferences> NoGcReferences for RefCell<T> {}
 
 /// Reports nothing while the value is mutably borrowed, as [`std::cell::RefCell`]'s impl does.
 impl<T: MemoryInfo> MemoryInfo for RefCell<T> {

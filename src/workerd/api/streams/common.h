@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "../basics.h"
+#include "../js-abort-signal.h"
 
 #include <workerd/io/io-context.h>
 #include <workerd/io/worker-interface.capnp.h>
@@ -302,6 +302,9 @@ class WritableStreamSink: public kj::PtrTarget {
   }
 };
 
+// Bound the work a stream can do before yielding to the event loop.
+inline constexpr size_t kMaxSyncBytes = 256 * 1024;
+
 class ReadableStreamSource: public kj::PtrTarget {
  public:
   virtual kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) = 0;
@@ -325,6 +328,14 @@ class ReadableStreamSource: public kj::PtrTarget {
   // The default implementation always returns kj::none.
   virtual kj::Maybe<size_t> tryReadSync(
       kj::ArrayPtr<kj::byte> buffer, size_t minBytes) KJ_WARN_UNUSED_RESULT;
+
+  // For a consumer that has taken exclusive ownership of the source. Returns the entire
+  // remaining body, including the certainty of EOF, when already in memory. The view is
+  // borrowed from the source: copy before dropping the source or entering JavaScript.
+  // A length hint alone is not sufficient, since a stream can fail on the final read.
+  virtual kj::Maybe<kj::ArrayPtr<const kj::byte>> tryGetBufferedBody() const {
+    return kj::none;
+  }
 
   // The ReadableStreamSource version of pumpTo() has no `amount` parameter, since the Streams spec
   // only defines pumping everything.
@@ -404,7 +415,7 @@ struct PipeToOptions {
   jsg::Optional<bool> preventAbort;
   jsg::Optional<bool> preventCancel;
   jsg::Optional<bool> preventClose;
-  jsg::Optional<jsg::Ref<AbortSignal>> signal;
+  jsg::Optional<JsAbortSignal> signal;
 
   JSG_STRUCT(preventAbort, preventCancel, preventClose, signal);
   JSG_STRUCT_TS_OVERRIDE(StreamPipeOptions);
@@ -851,6 +862,12 @@ class WritableStreamController {
   // existing pending writes should be allowed to complete.
   virtual jsg::Promise<void> close(jsg::Lock& js, bool markAsHandled = false) = 0;
 
+  // Owner teardown may join a close already queued by JavaScript. Value streams override
+  // this to await that close rather than issuing a second public close operation.
+  virtual jsg::Promise<void> closeForTeardown(jsg::Lock& js) {
+    return close(js);
+  }
+
   // Waits for pending data to be written. The returned promise is resolved when all pending writes
   // have completed.
   virtual jsg::Promise<void> flush(jsg::Lock& js, bool markAsHandled = false) = 0;
@@ -1053,21 +1070,20 @@ void maybeResolvePromise(
   // resolver and move it into a local. Here and in the other maybeResolvePromise()
   // overload below and the maybeRejectPromise()
   auto theResolver = kj::mv(maybeResolver);
+  // Check before resolving: resolving may re-enter JS and destroy the owner of maybeResolver.
+  KJ_DASSERT(maybeResolver == kj::none);
   KJ_IF_SOME(resolver, theResolver) {
     resolver.resolve(js, kj::fwd<T>(t));
   }
-  // Moving the resolver out should have cleared the maybeResolver
-  KJ_DASSERT(maybeResolver == kj::none);
 }
 
 inline void maybeResolvePromise(
     jsg::Lock& js, kj::Maybe<jsg::Promise<void>::Resolver>& maybeResolver) {
   auto theResolver = kj::mv(maybeResolver);
+  KJ_DASSERT(maybeResolver == kj::none);
   KJ_IF_SOME(resolver, theResolver) {
     resolver.resolve(js);
   }
-  // Moving the resolver out should have cleared the maybeResolver
-  KJ_DASSERT(maybeResolver == kj::none);
 }
 
 template <typename T>
@@ -1075,11 +1091,10 @@ void maybeRejectPromise(jsg::Lock& js,
     kj::Maybe<typename jsg::Promise<T>::Resolver>& maybeResolver,
     jsg::JsValue reason) {
   auto theResolver = kj::mv(maybeResolver);
+  KJ_DASSERT(maybeResolver == kj::none);
   KJ_IF_SOME(resolver, theResolver) {
     resolver.reject(js, reason);
   }
-  // Moving the resolver out should have cleared the maybeResolver
-  KJ_DASSERT(maybeResolver == kj::none);
 }
 
 template <typename T>
@@ -1090,6 +1105,15 @@ jsg::Promise<T> rejectedMaybeHandledPromise(jsg::Lock& js, jsg::JsValue reason, 
   }
   prp.resolver.reject(js, reason);
   return kj::mv(prp.promise);
+}
+
+// Returns a promise rejected with `reason` for one step of a pipe, marked as handled. The pipe
+// machinery consumes every such promise, and the caller learns the outcome from the pipe
+// promise, which is settled separately. These promises are often returned already rejected
+// from a promise continuation, and V8 attaches the handler that adopts them only in a later
+// microtask; left unmarked, they can be reported as unhandled rejections before then.
+inline jsg::Promise<void> rejectedPipeStep(jsg::Lock& js, jsg::JsValue reason) {
+  return rejectedMaybeHandledPromise<void>(js, reason, true);
 }
 
 // Captures the current context's identity for stream objects without retaining a reference that

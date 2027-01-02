@@ -46,8 +46,8 @@ jsg::Promise<void> writableStreamAbort(
 }
 
 // The forcible close: the TS-side internal close algorithm (spec WritableStreamClose
-// equivalent), likewise lock-blind. Already closed-or-closing resolves (idempotent);
-// errored rejects with the stored error -- matching the legacy controller's close().
+// equivalent), likewise lock-blind. A pending close is awaited; already closed resolves,
+// and errored rejects with the stored error.
 jsg::Promise<void> writableStreamClose(jsg::Lock& js, jsg::JsObject obj) {
   jsg::JsValue result = webstreams::dispatchCall(js, "writableStreamClose", obj);
   // The result must be a promise
@@ -87,8 +87,9 @@ void detachWritableStream(jsg::Lock& js, jsg::JsObject obj) {
 // same ergonomic extension the legacy controller applies). Returns kj::none for absent
 // or empty chunks -- nothing to write. Throws the legacy byte-types TypeError for
 // anything else (on the TS path this rejects the write hook's promise, which errors the
-// stream -- a deliberate, flag-guarded delta from the legacy controller's sync throw
-// that leaves the stream writable).
+// stream -- a deliberate, flag-guarded delta from the legacy controller, which fails only
+// that write. Without spec_compliant_streams, the writer's write() refuses such a chunk
+// itself, as the legacy controller does, so it does not get here).
 kj::Maybe<kj::Array<kj::byte>> chunkToBytes(jsg::Lock& js, jsg::Optional<jsg::JsValue>& value) {
   KJ_IF_SOME(chunk, value) {
     KJ_IF_SOME(ab, chunk.tryCast<jsg::JsArrayBuffer>()) {
@@ -308,13 +309,15 @@ JsWritableStream JsWritableStream::create(jsg::Lock& js,
       ioContext, kj::mv(sink), kj::mv(observer), maybeHighWaterMark, kj::mv(maybeClosureWaitable)));
 }
 
-JsWritableStream JsWritableStream::fromWrite(
-    jsg::Lock& js, kj::Function<jsg::Promise<void>(jsg::Lock&, jsg::JsValue)> write) {
+JsWritableStream JsWritableStream::fromWrite(jsg::Lock& js,
+    kj::Function<jsg::Promise<void>(jsg::Lock&, jsg::JsValue)> write,
+    kj::Function<jsg::Promise<void>(jsg::Lock&)> close) {
   if (!isTypeScriptStreamsEnabled(js)) {
     UnderlyingSink underlyingSink;
+    underlyingSink.close = [close = kj::mv(close)](jsg::Lock& js) mutable { return close(js); };
     underlyingSink.write = [write = kj::mv(write)](jsg::Lock& js, jsg::JsValue chunk,
                                UnderlyingSink::Controller) mutable { return write(js, chunk); };
-    return JsWritableStream(WritableStream::constructor(js, kj::mv(underlyingSink), kj::none));
+    return JsWritableStream(WritableStream::createJsBacked(js, kj::mv(underlyingSink), kj::none));
   }
 
   // TypeScript arm
@@ -326,11 +329,14 @@ JsWritableStream JsWritableStream::fromWrite(
     });
   });
 
-  auto sinkObj = js.obj();
-  sinkObj.set(js, "write"_kj, jsg::JsValue(tsWrite));
-
-  auto constructor = webstreams::getCppExport(js, "WritableStream");
-  return JsWritableStream(js, constructor.newInstance(js, jsg::JsValue(sinkObj)).addRef(js));
+  auto tsClose = js.wrapPromiseReturningFunction(js.v8Context(),
+      [close = kj::mv(close)](jsg::Lock& js,
+          const v8::FunctionCallbackInfo<v8::Value>&) mutable -> jsg::Promise<jsg::Value> {
+    return close(js).then(js, [](jsg::Lock& js) { return js.v8Ref<v8::Value>(js.v8Undefined()); });
+  });
+  auto stream = webstreams::dispatchCall(
+      js, "createInternalWritableStream", jsg::JsValue(tsWrite), jsg::JsValue(tsClose));
+  return JsWritableStream(js, KJ_REQUIRE_NONNULL(JSG_TRY_CAST_OBJECT(stream)).addRef(js));
 }
 
 JsWritableStream JsWritableStream::addRef(jsg::Lock& js) {
@@ -462,7 +468,7 @@ jsg::Promise<void> JsWritableStream::forceClose(jsg::Lock& js) {
     KJ_CASE_ONEOF(stream, jsg::Ref<WritableStream>) {
       // Going through the controller (rather than WritableStream::close()) deliberately
       // bypasses the "is locked to a writer" check.
-      return stream->getController().close(js);
+      return stream->getController().closeForTeardown(js);
     }
     KJ_CASE_ONEOF(obj, jsg::JsRef<jsg::JsObject>) {
       // The TS-side internal close algorithm is likewise lock-blind.
@@ -506,17 +512,21 @@ jsg::Promise<void> JsWritableStream::writeForTest(jsg::Lock& js, jsg::JsValue ch
       return stream->getController().write(js, chunk);
     }
     KJ_CASE_ONEOF(obj, jsg::JsRef<jsg::JsObject>) {
-      // Drive the write through the ordinary writer machinery: acquire, write, release.
-      // Releasing with the write still in flight is fine -- in-flight writes proceed to
-      // the sink regardless (only the writer's own promises detach).
-      auto handle = obj.getHandle(js);
-      auto writer = KJ_REQUIRE_NONNULL(
-          JSG_TRY_CAST_OBJECT(webstreams::invokeMethod(js, handle, "getWriter"_kj)),
-          "getWriter() did not return an object");
-      auto writeResult = webstreams::invokeMethod(js, writer, "write"_kj, chunk);
-      auto promise = js.toPromise(v8::Local<v8::Value>(KJ_REQUIRE_NONNULL(
-          JSG_TRY_CAST_PROMISE(writeResult), "write() did not return a promise")));
-      webstreams::invokeMethod(js, writer, "releaseLock"_kj);
+      // The legacy arm writes with no writer at all. Here a writer is acquired, written to
+      // and released through the internal algorithms. The release is the spec's, which
+      // leaves queued and in-flight writes to proceed to the sink (only the writer's own
+      // promises detach), unlike the public releaseLock() under legacy_streams, which
+      // cancels queued writes as the legacy writer does.
+      auto writer = KJ_REQUIRE_NONNULL(JSG_TRY_CAST_OBJECT(webstreams::dispatchCall(
+                                           js, "acquireWritableStreamWriter", obj.getHandle(js))),
+          "acquireWritableStreamWriter did not return an object");
+      auto writeResult =
+          webstreams::dispatchCall(js, "writableStreamWriterWrite", jsg::JsValue(writer), chunk);
+      auto promise =
+          js.toPromise(v8::Local<v8::Value>(KJ_REQUIRE_NONNULL(JSG_TRY_CAST_PROMISE(writeResult),
+              "writableStreamWriterWrite did not return a promise")));
+      auto released KJ_UNUSED =
+          webstreams::dispatchCall(js, "writableStreamWriterRelease", jsg::JsValue(writer));
       return promise.then(js, [](jsg::Lock& js, jsg::Value) {});
     }
   }
@@ -851,13 +861,18 @@ jsg::Optional<jsg::Promise<void>> WritableStreamNativeSink::flush(jsg::Lock& js)
 
 jsg::Promise<void> WritableStreamNativeSink::abort(
     jsg::Lock& js, jsg::Optional<jsg::JsValue> reason) {
+  if (state == kj::none || pendingAbort) return js.resolvedPromise();
+
+  // Exception conversion reads user properties and may reenter abort(), detach(), or pipeFrom().
+  kj::Exception exception = [&]() {
+    KJ_IF_SOME(r, reason) {
+      return js.exceptionToKj(r);
+    }
+    return JSG_KJ_EXCEPTION(DISCONNECTED, Error, "This WritableStream was aborted.");
+  }();
+  if (pendingAbort) return js.resolvedPromise();
+
   KJ_IF_SOME(active, state) {
-    kj::Exception exception = [&]() {
-      KJ_IF_SOME(r, reason) {
-        return js.exceptionToKj(r);
-      }
-      return JSG_KJ_EXCEPTION(DISCONNECTED, Error, "This WritableStream was aborted.");
-    }();
     active.sink->abort(kj::mv(exception));
     if (writeInFlight) {
       // A write's I/O is in flight; releasing the sink now would destroy it out from
@@ -914,10 +929,9 @@ jsg::Promise<void> WritableStreamNativeSink::pipeFrom(
   bool preventCancel = optionsObj.get(js, "preventCancel"_kj).isTrue();
   bool preventClose = optionsObj.get(js, "preventClose"_kj).isTrue();
   auto signalValue = optionsObj.get(js, "signal"_kj);
-  kj::Maybe<jsg::Ref<AbortSignal>> maybeSignal;
+  kj::Maybe<JsAbortSignal> maybeSignal;
   if (!signalValue.isUndefined()) {
-    auto& signalHandler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<AbortSignal>>());
-    maybeSignal = JSG_REQUIRE_NONNULL(signalHandler.tryUnwrap(js, signalValue), TypeError,
+    maybeSignal = JSG_REQUIRE_NONNULL(JsAbortSignal::tryUnwrap(js, signalValue), TypeError,
         "options.signal must be an AbortSignal");
   }
 
@@ -937,8 +951,8 @@ jsg::Promise<void> WritableStreamNativeSink::pipeFrom(
   // A pre-aborted signal short-circuits: perform the option-gated shutdown and reject
   // with the signal's reason.
   KJ_IF_SOME(signal, maybeSignal) {
-    if (signal->getAborted(js)) {
-      auto reason = signal->getReason(js);
+    if (signal.getAborted(js)) {
+      auto reason = signal.getReason(js);
       auto exception = js.exceptionToKj(reason);
       if (!preventAbort) sink->abort(exception.clone());
       if (!preventCancel) releasedSource->cancel(kj::mv(exception));
@@ -965,7 +979,7 @@ jsg::Promise<void> WritableStreamNativeSink::pipeFrom(
     // The canceler destroys the pump at its suspension point when the signal fires; the
     // shutdown continuation below is attached OUTSIDE the wrap, so it still runs and
     // performs the option-gated teardown with the signal's exception.
-    pump = signal->wrap(js, kj::mv(pump));
+    pump = signal.wrap(js, kj::mv(pump));
   }
   pump = pump.catch_([pipeState = kj::mv(pipeState), preventAbort, preventCancel](
                          kj::Exception&& exception) mutable -> kj::Promise<void> {

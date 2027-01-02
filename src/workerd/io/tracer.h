@@ -16,6 +16,7 @@ namespace tracing {
 class TailStreamWriter;
 }  // namespace tracing
 
+class SpanSubmitter;
 class WorkerTracer;
 
 // A stateless embedder that only consumes console output can implement this on its
@@ -58,6 +59,10 @@ class InvocationLogSubmitter {
       kj::StringPtr name,
       kj::StringPtr message,
       kj::Maybe<kj::StringPtr> stack) = 0;
+
+  // Sets tags on every record submitted from now on, replacing those set before under the same
+  // keys. A record's own attributes win over them.
+  virtual void setLogTags(kj::ArrayPtr<const Span::Tag> tags) = 0;
 };
 
 // Whether an invocation's spans are exported. Its logs may be while its trace is not sampled.
@@ -89,9 +94,8 @@ struct StartedInvocationSpan {
 // there will be plenty of cleanup potential.
 class BaseTracer: public kj::Refcounted {
  public:
-  virtual ~BaseTracer() noexcept(false) {
-    selfRef->invalidate();
-  };
+  BaseTracer();
+  virtual ~BaseTracer() noexcept(false);
 
   kj::Rc<BaseTracer> clone() {
     return addRefToThis();
@@ -167,26 +171,32 @@ class BaseTracer: public kj::Refcounted {
   // be available afterwards.
   virtual void recordTimestamp(kj::Date timestamp) = 0;
 
-  SpanParent makeUserRequestSpan(
-      tracing::TraceId traceId, kj::Maybe<tracing::TraceFlags> traceFlags);
+  // Returns the invocation's root user span, adopting the invocation's onset span identified by
+  // `context`.
+  SpanParent makeUserRequestSpan(const tracing::InvocationSpanContext& context);
 
-  using MakeUserRequestSpanFunc =
-      kj::Function<SpanParent(tracing::TraceId, kj::Maybe<tracing::TraceFlags>)>;
+  // Installs the submitter for user spans reported under this tracer. May only be called once.
+  // Submitter implementations should hold a BaseTracer::WeakRef rather than a strong reference so
+  // they do not form a reference cycle with this tracer.
+  void setUserSpanSubmitter(kj::Own<SpanSubmitter> submitter);
 
-  // Allow setting the user request span after the tracer has been created so its observer can
-  // reference the tracer. This can only be set once.
-  void setMakeUserRequestSpanFunc(MakeUserRequestSpanFunc func);
+  // Whether this tracer records user spans, either via an exported invocation span or a user span
+  // submitter.
+  bool recordsUserSpans() const {
+    return (invocationSpan.isObserved() && invocationExportsSpans) || userSpanSubmitter != kj::none;
+  }
 
   // Has the tracer record the invocation's own span, opened by `func` when the event is set, and
   // makes it the root that makeUserRequestSpan() returns. `func` is given the invocation's span
-  // context, whose ids the span takes. The tracer names and tags the span from the invocation's
-  // events (see invocation-span.h), including those the worker reports for its active span, and
-  // ends it with the outcome. The hook can supply a default sampling decision on the context
-  // before user spans and subrequests inherit it. When it also returns a log submitter, the
-  // tracer gives it the invocation's logs and exceptions until the tracer is destroyed, as the
-  // streaming tail gets them.
-  using StartInvocationSpanFunc =
-      kj::Function<StartedInvocationSpan(tracing::InvocationSpanContext&)>;
+  // context, whose ids the span takes, and the event's info, from which the hook may add tags of
+  // its own. The tracer names and tags the span from the invocation's events (see
+  // invocation-span.h), including those the worker reports for the invocation's span, and ends it
+  // with the outcome. The hook can supply a default sampling decision on the context before user
+  // spans and subrequests inherit it. When it also returns a log submitter, the tracer gives it
+  // the invocation's logs and exceptions until the tracer is destroyed, as the streaming tail
+  // gets them, and what triggered the invocation to tag them with.
+  using StartInvocationSpanFunc = kj::Function<StartedInvocationSpan(
+      tracing::InvocationSpanContext&, const tracing::EventInfo&)>;
   void setStartInvocationSpanFunc(StartInvocationSpanFunc func);
 
   virtual void setJsRpcInfo(const tracing::InvocationSpanContext& context,
@@ -206,22 +216,30 @@ class BaseTracer: public kj::Refcounted {
   // helper method for addSpanEnd() implementations
   void adjustSpanTime(tracing::SpanEndData& span, kj::Maybe<kj::Date> maybeStartTime);
 
-  // Function to create the root span for the new tracing format.
-  kj::Maybe<MakeUserRequestSpanFunc> makeUserRequestSpanFunc;
+  kj::Maybe<kj::Own<SpanSubmitter>> userSpanSubmitter;
 
   // For implementations: record on invocationSpan, when the tracer records it, what the invocation
   // reports about itself. startInvocationSpan() opens it from setEventInfo() and names it after
-  // `info`; the update, attribute and exception are those the worker reports for its active span,
-  // which at the top level is the invocation's.
+  // `info`. The update, attribute and exception are those the worker reports for `spanId`, and are
+  // recorded only when that is the invocation's span: the worker reports every span's update,
+  // attribute and exception to the tracer, and another span's belong to that span alone.
   void startInvocationSpan(
       IoContext::IncomingRequest& incomingRequest, const tracing::EventInfo& info);
-  void updateInvocationSpan(const tracing::SpanUpdate& update);
+  // Records the method a JS RPC invocation called on its span and on the logs made from then on.
+  // It is known only once the call arrives, so a log from the entrypoint's constructor may not
+  // have it.
+  void describeInvocationRpcMethod(kj::StringPtr methodName);
+  void updateInvocationSpan(tracing::SpanId spanId, const tracing::SpanUpdate& update);
   void setInvocationSpanAttribute(
-      const kj::ConstString& key, const tracing::Attribute::Value& value);
-  void recordInvocationSpanException(const kj::Maybe<tracing::Exception::Code>& code,
+      tracing::SpanId spanId, const kj::ConstString& key, const tracing::Attribute::Value& value);
+  void recordInvocationSpanException(tracing::SpanId spanId,
+      const kj::Maybe<tracing::Exception::Code>& code,
       kj::StringPtr name,
       kj::StringPtr message,
       kj::Maybe<kj::StringPtr> stack);
+  // Adds links the worker reported for `spanId` when that is the invocation's span. The streaming
+  // tail reports every span's links under its id, so links for other spans are left to it.
+  void addInvocationSpanLinks(tracing::SpanId spanId, const tracing::SpanLinks& links);
   // Records an exception reported at the invocation level (an uncaught exception, for example),
   // unless `context` names a user span other than the invocation's: such an exception belongs to
   // that span.
@@ -414,35 +432,17 @@ class SpanSubmitter: public kj::Refcounted {
 // The user tracing observer
 class UserSpanObserver final: public SpanObserver {
  public:
-  // constructor for top-level observer
-  UserSpanObserver(kj::Own<SpanSubmitter> submitter)
-      : submitter(kj::mv(submitter)),
-        spanId(tracing::SpanId::nullId),
-        parentSpanId(tracing::SpanId::nullId),
-        traceId(nullptr) {}
-  // constructor for top-level observer with trace ID and optional trace flags. `spanId` is set
-  // when the top-level span is itself recorded by the submitter, as an exported invocation span is
-  // (see startExportedUserSpan()); `parentSpanId` is then its caller's span, if any.
+  // `fromUserCode` is true for spans created directly via `ctx.tracing.enterSpan`; this routes
+  // onOpen() through submitUserSpanOpen() so submitters can apply different policies than for
+  // runtime spans.
   UserSpanObserver(kj::Own<SpanSubmitter> submitter,
       tracing::TraceId traceId,
+      tracing::SpanId spanId,
       kj::Maybe<tracing::TraceFlags> traceFlags = kj::none,
-      tracing::SpanId spanId = tracing::SpanId::nullId,
-      tracing::SpanId parentSpanId = tracing::SpanId::nullId)
-      : submitter(kj::mv(submitter)),
-        spanId(spanId),
-        parentSpanId(parentSpanId),
-        traceId(kj::mv(traceId)),
-        traceFlags(traceFlags) {}
-  // constructor for subsequent observers attached to a span. `fromUserCode` is true for
-  // spans created directly via `ctx.tracing.enterSpan`; this routes onOpen() through
-  // submitUserSpanOpen() so submitters can apply different policies than for runtime spans.
-  UserSpanObserver(kj::Own<SpanSubmitter> submitter,
-      tracing::SpanId parentSpanId,
-      tracing::TraceId traceId,
-      kj::Maybe<tracing::TraceFlags> traceFlags,
+      tracing::SpanId parentSpanId = tracing::SpanId::nullId,
       bool fromUserCode = false)
       : submitter(kj::mv(submitter)),
-        spanId(this->submitter->makeSpanId()),
+        spanId(spanId),
         parentSpanId(parentSpanId),
         traceId(kj::mv(traceId)),
         traceFlags(traceFlags),

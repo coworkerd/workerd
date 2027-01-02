@@ -6,10 +6,13 @@
 #pragma once
 
 #include <workerd/io/worker-interface.capnp.h>
+#include <workerd/util/completion-membrane.h>
 
 #include <capnp/compat/byte-stream.h>
 #include <kj/async-io.h>
 #include <kj/mutex.h>
+
+#include <atomic>
 
 namespace workerd {
 
@@ -38,9 +41,49 @@ class ExternalPusherImpl: public rpc::JsValue::ExternalPusher::Server, public kj
   // The box holding a PendingAbortReason. It is written at most once, from the receiving
   // IoContext's thread, but may be read — under the mutex — from any thread: an AbortSignal
   // that has crossed request boundaries polls it to answer getAborted()/getReason()
-  // synchronously everywhere.
+  // synchronously everywhere. While an awaitIo() delivery is armed on the receiving IoContext,
+  // `deliveryPending` hides the box from synchronous polling until the callback runs
+  // triggerAbort() or is destroyed on teardown.
   struct PendingAbortReasonBox: public kj::AtomicRefcounted {
     kj::MutexGuarded<PendingAbortReason> value;
+    mutable std::atomic<bool> deliveryPending = false;
+
+    // RAII handle held by an awaitIo() continuation while RPC abort delivery is in flight.
+    // Safe to destroy on any thread if the receiving IoContext tears down without running the
+    // continuation, so post-request polling immediately resumes seeing any remote abort.
+    class DeliveryGuard final {
+     public:
+      explicit DeliveryGuard(kj::Arc<PendingAbortReasonBox> box): box(kj::mv(box)) {
+        KJ_IF_SOME(b, this->box) {
+          b->deliveryPending.store(true, std::memory_order_release);
+        }
+      }
+      ~DeliveryGuard() noexcept {
+        release();
+      }
+      DeliveryGuard(DeliveryGuard&& other) noexcept: box(kj::mv(other.box)) {
+        other.box = kj::none;
+      }
+      DeliveryGuard& operator=(DeliveryGuard&& other) noexcept {
+        if (this != &other) {
+          release();
+          box = kj::mv(other.box);
+          other.box = kj::none;
+        }
+        return *this;
+      }
+      KJ_DISALLOW_COPY(DeliveryGuard);
+
+      void release() noexcept {
+        KJ_IF_SOME(b, box) {
+          b->deliveryPending.store(false, std::memory_order_release);
+          box = kj::none;
+        }
+      }
+
+     private:
+      kj::Maybe<kj::Arc<PendingAbortReasonBox>> box;
+    };
   };
 
   struct AbortSignal {
@@ -77,6 +120,15 @@ class ExternalPusherImpl: public rpc::JsValue::ExternalPusher::Server, public kj
   class AbortSignalImpl;
   class DelayedChannelTokenImpl;
 };
+
+// CallRedirector for JS RPC session membranes. Intercepts ExternalPusher.pushAbortSignal() so
+// `trigger` crosses unwrapped (never keeping sessions open or getting revoked) and `signal` uses
+// `detachResultWrapper()` (so it still unwraps on round-trip for `abortSignalSet.getLocalServer()`
+// without holding a reference to the session membrane).
+kj::Maybe<capnp::Capability::Client> redirectPushAbortSignal(uint64_t interfaceId,
+    uint16_t methodId,
+    capnp::Capability::Client target,
+    kj::FunctionParam<DetachedMembraneWrapper()> detachResultWrapper);
 
 // Returns a capability to write into a `delayed*ChannelToken` External. Once `token` resolves, it
 // is pushed to `pusher`, and the capability resolves to the result.

@@ -78,6 +78,11 @@ class IoContext::TimeoutManagerImpl final: public TimeoutManager, public kj::Ptr
     return timeoutsStarted - timeoutsFinished;
   }
 
+  // Timers whose state is still held, including canceled ones whose callback hasn't returned.
+  size_t getTimeoutEntryCount() const {
+    return timeouts.size();
+  }
+
   // Earliest deadline on the active input-gate scope, including fired timers whose callbacks
   // have not completed.
   kj::Maybe<kj::Date> getClockClamp(IoContext& context) const {
@@ -243,8 +248,10 @@ IoContext::IoContext(ThreadContext& thread,
       id(nextId()),
       threadId(getThreadId()),
       deleteQueue(*this, thread),
+      ownedObjects(deleteQueue.queue->reverseIoOwnValidity.addRef()),
       waitUntilTasks(*this),
-      tasks(*this) {
+      tasks(*this),
+      webSocketPumpTasks(*this) {
   // Arrange to complain if execution resource limits (CPU/memory) are exceeded.
   auto makeLimitsPromise = [this]() {
     auto promise = limitEnforcer->onLimitsExceeded();
@@ -303,10 +310,15 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
     kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
-    kj::Maybe<kj::String> clientAddress)
-    : IoContext_EventScope(kj::mv(contextParam), kj::mv(ioChannelFactoryParam),
-          kj::mv(metricsParam), kj::mv(workerTracer), kj::mv(selfTokenFactory)),
+    kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<SocketTlsInfo> clientTls)
+    : IoContext_EventScope(kj::mv(contextParam),
+          kj::mv(ioChannelFactoryParam),
+          kj::mv(metricsParam),
+          kj::mv(workerTracer),
+          kj::mv(selfTokenFactory)),
       clientAddress(kj::mv(clientAddress)),
+      clientTls(kj::mv(clientTls)),
       accessInfo(kj::mv(accessInfo)) {
   if (context->getActor() != kj::none || this->workerTracer != kj::none ||
       maybeTriggerInvocationSpan != kj::none) {
@@ -434,9 +446,7 @@ void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
   // IoContext's delete queue) are safe: user-tracing SpanSubmitters hold only a
   // BaseTracer::WeakRef, so they cannot extend tracer lifetime.
   KJ_IF_SOME(workerTracer, workerTracer) {
-    auto& invCtx = getInvocationSpanContext();
-    traceState->rootUserTraceSpan =
-        workerTracer->makeUserRequestSpan(invCtx.getTraceId(), invCtx.getTraceFlags());
+    traceState->rootUserTraceSpan = workerTracer->makeUserRequestSpan(getInvocationSpanContext());
   }
 
   KJ_IF_SOME(a, context->actor) {
@@ -545,6 +555,10 @@ IoContext_EventScope::~IoContext_EventScope() noexcept(false) {
       // The abort has already been reported, so a destructor that throws during this cleanup
       // adds nothing: it is dropped.
       context->cancelPendingWork([&]() { return e.clone(); }, ClearTasks::YES);
+    } else if (context->cancelingForOnHibernate) {
+      // Clear any cleanup tasks (such as request.signal abort tasks) queued while canceling this
+      // event, while the request is still current so span destructors can access its timer.
+      context->cancelPendingWorkForHibernation();
     }
   }
 
@@ -576,20 +590,88 @@ kj::Maybe<kj::Exception> IoContext::cancelPendingWork(
   if (timeoutManager.get() != nullptr) runStep([&]() { timeoutManager->cancelAll(); });
   if (clearTasks) {
     runStep([&]() { tasks.clear(); });
+    runStep([&]() { webSocketPumpTasks.clear(); });
   }
   runStep([&]() { waitUntilTasks.clear(); });
   return firstException;
 }
 
+kj::Maybe<kj::Exception> IoContext::cancelPendingWorkForHibernation() {
+  return cancelPendingWork(
+      []() { return JSG_KJ_EXCEPTION(FAILED, Error, HIBERNATING_ERROR_MESSAGE); }, ClearTasks::NO);
+}
+
+IoContext::OrdinaryWebSocketHook::~OrdinaryWebSocketHook() noexcept(false) {
+  detach();
+}
+
+void IoContext::OrdinaryWebSocketHook::attach(IoContext& ctx) {
+  KJ_REQUIRE(context == kj::none, "OrdinaryWebSocketHook is already attached");
+  context = ctx;
+  ctx.ordinaryWebSockets.add(*this);
+}
+
+void IoContext::OrdinaryWebSocketHook::detach() {
+  KJ_IF_SOME(ctx, context) {
+    ctx.ordinaryWebSockets.remove(*this);
+    context = kj::none;
+  }
+}
+
+void IoContext::prepareForOnHibernate(kj::FunctionParam<void()> cancelEvents) {
+  // Reject any reentry callback created before retirement, while letting the onHibernate handler
+  // itself create and use new ones.
+  ++reentryGeneration;
+
+  // In-flight actor action runs are waitUntil tasks canceled below. Drop the old actions and
+  // invalidate their executors before cancellation can schedule more work. The thread's shared
+  // dispatcher keeps serving other contexts and actions for the new onHibernate generation.
+  actionGeneration = deleteQueue.queue->advanceActionGeneration();
+  promiseContextTag = kj::none;
+
+  auto cancelPending = [&]() {
+    KJ_IF_SOME(exception, cancelPendingWorkForHibernation()) {
+      LOG_EXCEPTION("prepareForOnHibernateCleanup", exception);
+    }
+  };
+
+  auto disconnectOrdinaryWebSockets = [&]() {
+    while (!ordinaryWebSockets.empty()) {
+      auto& hook = ordinaryWebSockets.front();
+      hook.detach();
+      KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() { hook.disconnectForOnHibernate(); })) {
+        LOG_EXCEPTION("prepareForOnHibernateWebSocketDisconnect", exception);
+      }
+    }
+  };
+
+  // Cancel pending work (reentry callbacks, subrequests with trace spans, timers, waitUntilTasks)
+  // while in-flight IncomingRequests are still current so span destructors can access their clock,
+  // then disconnect non-hibernatable WebSockets after their read loops and pumps are canceled.
+  cancelPending();
+  disconnectOrdinaryWebSockets();
+
+  // Cancel the actor's in-flight events. ~IncomingRequest() checks `cancelingForOnHibernate` to
+  // clear any cleanup tasks queued by event destructors before unlinking each request.
+  {
+    cancelingForOnHibernate = true;
+    KJ_DEFER(cancelingForOnHibernate = false);
+    cancelEvents();
+  }
+
+  // Sweep any remaining work if no IncomingRequest was active when cancelEvents() ran.
+  cancelPending();
+  disconnectOrdinaryWebSockets();
+}
+
 void IoContext::IncomingRequest::cancelPendingWorkForHibernation() {
   // This request must still be current: canceled work may have spans that read its timer.
   waitedForWaitUntil = true;
-  context->reentryDisabled = true;
-  // Pending cross-context runs on an actor are waitUntil tasks, canceled below. A queued
-  // wakeup sees reentryDisabled and cannot schedule a replacement.
-  KJ_IF_SOME(exception, context->cancelPendingWork([]() {
-    return JSG_KJ_EXCEPTION(FAILED, Error, "The Durable Object is hibernating.");
-  }, ClearTasks::NO)) {
+  ++context->reentryGeneration;
+  // The final sweep cancels pending runs (actor waitUntil tasks). A dispatcher wake that
+  // was already queued must not start another one while we flush the actor's storage.
+  context->queuedActionsDisabled = true;
+  KJ_IF_SOME(exception, context->cancelPendingWorkForHibernation()) {
     LOG_EXCEPTION("onHibernateCleanup", exception);
   }
 }
@@ -933,6 +1015,10 @@ void IoContext::addTask(kj::Promise<void> promise, ActorTask kind) {
   tasks.add(kj::mv(promise));
 }
 
+void IoContext::addWebSocketPumpTask(kj::Promise<void> promise) {
+  webSocketPumpTasks.add(kj::mv(promise));
+}
+
 void IoContext::addWaitUntil(kj::Promise<void> promise, ActorTask kind) {
   kj::Own<Worker::Actor::WaitUntilTaskHandle> handle;
   KJ_IF_SOME(a, actor) {
@@ -1130,6 +1216,18 @@ class IoContext::PendingEvent: public kj::Refcounted {
 };
 
 IoContext::~IoContext() noexcept(false) {
+  // These references can outlive the context, even if canceling pending work throws.
+  auto detachBeforeMemberDestruction = kj::defer([this]() {
+    while (!ordinaryWebSockets.empty()) {
+      ordinaryWebSockets.front().detach();
+    }
+    KJ_IF_SOME(pe, pendingEvent) {
+      pe.maybeContext = kj::none;
+    }
+    deleteQueue.queue->reverseIoOwnValidity->invalidate();
+    selfRef->invalidate();
+  });
+
   if (!canceler.isEmpty()) {
     KJ_IF_SOME(e, abortException) {
       // Assume the abort exception is why we are canceling.
@@ -1139,17 +1237,6 @@ IoContext::~IoContext() noexcept(false) {
           FAILED, Error, "The execution context responding to this call was canceled."));
     }
   }
-
-  // Detach the PendingEvent if it still exists.
-  KJ_IF_SOME(pe, pendingEvent) {
-    pe.maybeContext = kj::none;
-  }
-
-  // Invalidate ReverseIoOwn instances before destroying their backing OwnedObjects.
-  deleteQueue.queue->reverseIoOwnValidity->invalidate();
-
-  // Kill the sentinel so that no weak references can refer to this IoContext anymore.
-  selfRef->invalidate();
 }
 
 IoContext::PendingEvent::~PendingEvent() noexcept(false) {
@@ -1452,8 +1539,13 @@ void IoContext::TimeoutManagerImpl::clearTimeout(IoContext& context, TimeoutId t
     return;
   }
 
-  // Cancel the timeout.
-  timeout->second.cancel();
+  auto& state = timeout->second;
+  state.cancel();
+  // A running callback's state guard erases its entry once the callback returns. Otherwise the
+  // timer's promise is gone, so nothing else would.
+  if (!state.isRunning) {
+    timeouts.erase(timeout);
+  }
 }
 
 TimeoutId IoContext::setTimeoutImpl(TimeoutId::Generator& generator,
@@ -1482,6 +1574,10 @@ void IoContext::clearTimeoutImpl(TimeoutId id) {
 
 size_t IoContext::getTimeoutCount() {
   return timeoutManager.get() == nullptr ? 0 : timeoutManager->getTimeoutCount();
+}
+
+size_t IoContext::getTimeoutEntryCountForTest() {
+  return timeoutManager.get() == nullptr ? 0 : timeoutManager->getTimeoutEntryCount();
 }
 
 kj::Date IoContext::now(EventScope& incomingRequest) {
@@ -1801,9 +1897,6 @@ IoContext::EventScope& IoContext::getScopeForIoChannels() {
     return request;
   }
   auto& current = getCurrentEventScope();
-  if (!util::Autogate::isEnabled(util::AutogateKey::IO_CHANNELS_FROM_RUNNING_REQUEST)) {
-    return current;
-  }
   for (auto& request: incomingRequests) {
     if (!request.waitedForWaitUntil) {
       return request;
@@ -1950,17 +2043,7 @@ void IoContext::runInContextScope(Worker::LockType lockType,
       v8::Isolate::PromiseContextScope promiseContextScope(
           lock.getIsolate(), getPromiseContextTag(lock));
 
-      {
-        // Handle any pending deletions that arrived while the worker was processing a different
-        // request.
-        auto l = deleteQueue.queue->crossThreadDeleteQueue.lockExclusive();
-        auto& state = KJ_ASSERT_NONNULL(*l);
-        for (auto& object: state.queue) {
-          OwnedObjectList::unlink(*object);
-        }
-        state.queue.clear();
-      }
-
+      deleteQueue.queue->drainDeletions(ownedObjects);
       func(lock);
     });
   });
@@ -2087,6 +2170,16 @@ void IoContext::runImpl(Runnable& runnable,
           }
         }
       }
+
+      if ((gotTermination || limitEnforcer->getLimitsExceeded() != kj::none) &&
+          abortException == kj::none) {
+        limiterScope = nullptr;
+        auto maybeLimitError =
+            kj::runCatchingExceptions([&]() { limitEnforcer->requireLimitsNotExceeded(); });
+        if (maybeLimitError != kj::none) {
+          abort(kj::mv(KJ_ASSERT_NONNULL(maybeLimitError)));
+        }
+      }
     });
 
     // With --gc-stress, force a full GC before each awaitIo continuation. This helps detect
@@ -2110,8 +2203,14 @@ void IoContext::runImpl(Runnable& runnable,
         gotTermination = true;
         limiterScope = nullptr;
 
-        // Check if we hit a limit.
-        limitEnforcer->requireLimitsNotExceeded();
+        // Check if we hit a limit. Abort synchronously before unwinding to the event loop so
+        // ActorCache / ActorSqlite is shut down before any queued kj::yield() commit can run
+        // ahead of an async onLimitsExceeded() notification.
+        KJ_IF_SOME(e,
+            kj::runCatchingExceptions([&]() { limitEnforcer->requireLimitsNotExceeded(); })) {
+          abort(e.clone());
+          kj::throwException(kj::mv(e));
+        }
 
         // Check if we were aborted. TerminateExecution() may be called after abort() in order
         // to prevent any more JavaScript from executing.
@@ -2299,7 +2398,7 @@ void IoContext::throwNotCurrentJsError(kj::Maybe<const std::type_info&> maybeTyp
 
 jsg::JsObject IoContext::getPromiseContextTag(jsg::Lock& js) {
   if (promiseContextTag == kj::none) {
-    auto deferral = kj::heap<IoCrossContextExecutor>(deleteQueue.queue.addRef());
+    auto deferral = kj::heap<IoCrossContextExecutor>(getCrossContextExecutor());
     promiseContextTag = jsg::JsRef(js, js.opaque(kj::mv(deferral)));
   }
   return KJ_REQUIRE_NONNULL(promiseContextTag).getHandle(js);
@@ -2308,8 +2407,9 @@ jsg::JsObject IoContext::getPromiseContextTag(jsg::Lock& js) {
 void IoContext::wakeQueuedActions() {
   // An actor between requests leaves its actions for delivered(). A stateless context
   // gets no next request. A previous run may also have taken the actions already.
-  if (reentryDisabled || abortException != kj::none || incomingRequests.empty() ||
-      !deleteQueue.queue->hasQueuedActions()) return;
+  if (queuedActionsDisabled || abortException != kj::none || incomingRequests.empty() ||
+      !deleteQueue.queue->hasQueuedActions())
+    return;
 
   try {
     if (actor != kj::none) {

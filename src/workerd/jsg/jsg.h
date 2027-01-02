@@ -13,7 +13,7 @@
 #include <workerd/jsg/exception.h>
 #include <workerd/jsg/macro-meta.h>
 #include <workerd/jsg/memory.h>
-#include <workerd/util/autogate.h>
+#include <workerd/util/sentry.h>
 #include <workerd/util/strong-bool.h>
 #include <workerd/util/thread-scopes.h>
 
@@ -87,7 +87,9 @@ namespace workerd::jsg {
     jsgSuper::jsgVisitForGc(visitor);                                                              \
     ::workerd::jsg::visitSubclassForGc<Type>(this, visitor);                                       \
   }                                                                                                \
-  static void jsgConfiguration(__VA_ARGS__);                                                       \
+  /* Declared only so that JSG can read its parameter type in unevaluated contexts; it is never */ \
+  /* defined or called. */                                                                         \
+  [[maybe_unused]] static void jsgConfiguration(__VA_ARGS__);                                      \
   /* This declaration is part of JSG's registration protocol but is not instantiated for every */  \
   /* resource type, so retaining it and allowing it to be unused is intentional. */                \
   template <typename Registry, typename Self>                                                      \
@@ -317,8 +319,9 @@ namespace workerd::jsg {
 //
 // WARNING: This is usually not what you want. Usually you want JSG_PROTOTYPE_PROPERTY instead.
 // Note that V8 implements instance properties by modifying the instance immediately after
-// construction, which is inefficient and can break some optimizations. For example, any object
-// with an instance property will not be possible to collect during minor GCs, only major GCs.
+// construction, which is inefficient and can break some optimizations. For example, once a lazy
+// instance property has been read, or the object has been modified some other way, it can't be
+// collected during minor GCs, only major GCs.
 // Prototype properties are on the prototype, so have no runtime overhead until they are used.
 #define JSG_INSTANCE_PROPERTY(name, getter, setter)                                                \
   do {                                                                                             \
@@ -521,14 +524,22 @@ namespace workerd::jsg {
 //       }
 //     };
 //
-// C++ reads it with JsObject::getPrivate(js, "kUniqueSymbol"); bootstrap code uses
-// utils.getPrivate(object, "kUniqueSymbol"). Both resolve the same isolate-local key.
+// C++ reads it with JsObject::getPrivate(js, "kUniqueSymbol"); bootstrap code reads
+// object[nativeOps('util').getPrivateSymbol("kUniqueSymbol")]. Both resolve the same
+// isolate-local key.
 // Ordinary JavaScript symbols, including API-registry symbols, do not address this slot.
 #define JSG_PRIVATE_SYMBOL(name)                                                                   \
   do {                                                                                             \
     static const char NAME[] = #name;                                                              \
     registry.template registerPrivateSymbol<NAME>();                                               \
   } while (false)
+
+// Whether `Registry`, which a JSG_RESOURCE_TYPE block registers its members with, builds the type's
+// RTTI (jsg/rtti.h) rather than its V8 templates. A block whose members depend on process state,
+// such as an autogate, can test it to keep the RTTI, and so the TypeScript types generated from it,
+// the same either way.
+template <typename Registry>
+concept RttiRegistry = Registry::IS_RTTI_REGISTRY;
 
 // Use inside a JSG_RESOURCE_TYPE block to declare that this type inherits from another type,
 // which must also have a JSG_RESOURCE_TYPE block. This type must singly, non-virtually inherit
@@ -679,7 +690,8 @@ using HasGetTemplateOverload = decltype(kj::instance<T&>().getTemplate(
 // Like JSG_STRUCT_TS_OVERRIDE, however it enables dynamic selection of TS_OVERRIDE.
 // Should be placed adjacent to the JSG_STRUCT declaration, inside the same struct definition.
 #define JSG_STRUCT_TS_OVERRIDE_DYNAMIC(...)                                                        \
-  static void jsgConfiguration(__VA_ARGS__);                                                       \
+  /* Declared only for its parameter type; see JSG_RESOURCE_TYPE. */                               \
+  [[maybe_unused]] static void jsgConfiguration(__VA_ARGS__);                                      \
   template <typename Registry>                                                                     \
   static void registerTypeScriptDynamicOverride(Registry& registry, ##__VA_ARGS__)
 
@@ -870,6 +882,13 @@ class IsolateLiveness: public kj::AtomicRefcounted {
 class Lock;
 WD_STRONG_BOOL(RequireEsm);
 
+// Whether loading a module may drain the microtask queue to settle the module's top-level await.
+// Draining is only safe with no JavaScript on the stack, so only the evaluation of a Worker's main
+// module passes YES. With import defer, nothing else drains: V8 evaluates a deferred module when
+// its namespace is first read, so any JavaScript caller may be inside a module evaluation we didn't
+// start. Only the new module registry reads it.
+WD_STRONG_BOOL(SettleTopLevelAwait);
+
 template <typename T>
 class WeakV8Ref;
 
@@ -993,8 +1012,32 @@ class Data {
   // garbage collection.
   void moveFromTraced(Data& other, v8::TracedReference<v8::Data>& otherTracedRef) noexcept;
 
-  // Defers destruction of a v8::Global handle to the next time the isolate is locked.
-  // Used by Data::destroy() and WeakV8Ref::destroy().
+  // Stationary heap box for WeakV8Ref's phantom weak handle. Calling SetWeak() makes V8 store the
+  // raw C++ address of `handle`'s slot and write nullptr to it during GC, so the v8::Global itself
+  // must never move or be read outside the isolate lock. Moving or deferring destruction of a
+  // WeakV8Ref transfers only the kj::Own<WeakGlobalSlot>.
+  struct WeakGlobalSlot {
+    kj::Arc<const IsolateLiveness> isolateLiveness;
+    v8::Global<v8::Data> handle;
+
+    WeakGlobalSlot(v8::Isolate* isolate,
+        kj::Arc<const IsolateLiveness> isolateLiveness,
+        v8::Local<v8::Data> value)
+        : isolateLiveness(kj::mv(isolateLiveness)),
+          handle(isolate, value) {
+      handle.SetWeak();
+    }
+    ~WeakGlobalSlot() {
+      if (!isolateLiveness->isIsolateAlive()) {
+        // The isolate has already been torn down; abandon the slot rather than Reset()ing into
+        // freed GlobalHandles storage.
+        handle.Clear();
+      }
+    }
+    KJ_DISALLOW_COPY_AND_MOVE(WeakGlobalSlot);
+  };
+
+  // Defers destruction of a strong v8::Global handle to the next time the isolate is locked.
   static void deferGlobalDestruction(v8::Isolate* isolate, v8::Global<v8::Data> handle);
 
   // Looks up the IsolateLiveness handle for the given isolate. Captured at construction so that
@@ -1006,6 +1049,113 @@ class Data {
 
   friend class MemoryTracker;
 };
+
+namespace _ {
+JSG_NO_JS kj::Arc<const IsolateLiveness> getIsolateLiveness(Lock& js);
+// Drops `ref` at once if this thread holds the lock of the isolate `liveness` refers to, or if
+// that isolate is gone, and otherwise queues it to be dropped the next time a thread takes the
+// lock.
+void releaseUnderIsolateLock(const IsolateLiveness& liveness, kj::Own<void> ref);
+}  // namespace _
+
+// A kj::Rc<T> whose reference count changes only under the isolate lock, for an object that
+// JavaScript heap objects share among themselves.
+//
+// A JSG resource is destroyed on whichever thread holds the isolate lock at the time, which need
+// not be the thread of the IoContext it was made in. A plain kj::Rc that a resource holds is
+// therefore safe only if every reference to the same object is taken and dropped under that
+// lock, and nothing checks that: a reference captured into a KJ continuation and dropped without
+// the lock races with the resource's. IsolateRc makes the rule part of the type. Taking a
+// reference requires a jsg::Lock, and a reference dropped without the lock is released the next
+// time a thread takes it, as the handles of a jsg::Data are.
+//
+// Reading the object requires no lock. If its state needs the lock, its methods should take a
+// jsg::Lock&. Objects that I/O code also holds are shared through kj::Arc or an IoOwn instead.
+//
+// As with a jsg::Data, a reference must not be dropped without the lock while the isolate is
+// being torn down, since its deferred destruction queue is closed then. After the isolate is
+// gone, nothing serializes the count, so the references that outlive it must all be dropped on
+// one thread. References held by resources, which teardown destroys under the lock, and by
+// IoContexts, which keep the isolate alive, meet both rules.
+template <typename T>
+class IsolateRc {
+ public:
+  IsolateRc(decltype(nullptr)) {}
+  // Takes over `rc`, which must hold the only references to its object outside other IsolateRcs.
+  JSG_NO_JS IsolateRc(Lock& js, kj::Rc<T> rc);
+  // Takes over `rc`, which nothing else references, outside of any isolate: for a copy that
+  // snapshotClone() makes, say. It binds to an isolate when it is first referenced again.
+  static IsolateRc unshared(kj::Rc<T> rc) {
+    // kj::Rc exposes its count only for a T derived from kj::Refcounted.
+    if constexpr (kj::canConvert<T&, kj::Refcounted&>()) {
+      KJ_REQUIRE(rc == nullptr || !rc->isShared(), "IsolateRc::unshared() of a shared object");
+    }
+    IsolateRc result(nullptr);
+    result.rc = kj::mv(rc);
+    return result;
+  }
+  IsolateRc(IsolateRc&& other) noexcept = default;
+  IsolateRc& operator=(IsolateRc&& other) {
+    if (this != &other) {
+      // Released only after taking over `other`, which the old object may own.
+      IsolateRc previous(kj::mv(*this));
+      isolateLiveness = kj::mv(other.isolateLiveness);
+      rc = kj::mv(other.rc);
+    }
+    return *this;
+  }
+  KJ_DISALLOW_COPY(IsolateRc);
+  ~IsolateRc() noexcept(false) {
+    release();
+  }
+
+  JSG_NO_JS IsolateRc addRef(Lock& js);
+  // A plain reference, for an API that takes a kj::Rc and keeps to the same rule itself, such as
+  // the virtual file system's. Prefer passing the IsolateRc, which keeps the rule checked.
+  JSG_NO_JS kj::Rc<T> addRefAsRc(Lock& js) {
+    return addRef(js).rc.addRef();
+  }
+
+  T* operator->() {
+    return rc.get();
+  }
+  const T* operator->() const {
+    return rc.get();
+  }
+  T& operator*() {
+    return *rc;
+  }
+  const T& operator*() const {
+    return *rc;
+  }
+  T* get() {
+    return rc.get();
+  }
+  const T* get() const {
+    return rc.get();
+  }
+  bool operator==(decltype(nullptr)) const {
+    return rc == nullptr;
+  }
+
+ private:
+  // The isolate whose lock guards the count. Null when `rc` is, and for an unshared IsolateRc
+  // that hasn't been referenced since.
+  kj::Arc<const IsolateLiveness> isolateLiveness;
+  kj::Rc<T> rc;
+
+  void release() {
+    if (isolateLiveness != nullptr) {
+      _::releaseUnderIsolateLock(*isolateLiveness, rc.toOwn());
+    }
+    rc = nullptr;
+    isolateLiveness = nullptr;
+  }
+};
+
+// Makes a new object shared through an IsolateRc.
+template <typename T, typename... Params>
+JSG_NO_JS IsolateRc<T> isolateRc(Lock& js, Params&&... params);
 
 // A drop-in replacement for v8::Global<T>. Its big feature is that, like jsg::Data, a
 // jsg::V8Ref<T> is safe to destroy outside of the isolate lock.
@@ -1039,8 +1189,6 @@ class V8Ref: private Data {
     return V8Ref(isolate, getHandle(isolate));
   }
   JSG_NO_JS V8Ref addRef(jsg::Lock& js);
-
-  V8Ref deepClone(jsg::Lock& js);
 
   inline bool operator==(const V8Ref& other) const {
     return Data::operator==(other);
@@ -1122,55 +1270,52 @@ class HashableV8Ref: public V8Ref<T> {
 //       // strong keeps the value alive
 //     }
 //
-// It is safe to destroy a WeakV8Ref outside the isolate lock (handles are deferred for later
-// cleanup, like V8Ref).
+// Moving and dropping a WeakV8Ref do not require the isolate lock. Dropping a ref (including
+// replacing it by move assignment) must not race isolate teardown. It is safe after teardown
+// completes. Reading the target requires the owning isolate's lock.
 template <typename T>
 class WeakV8Ref final {
  public:
   WeakV8Ref(decltype(nullptr)) {}
 
   WeakV8Ref(v8::Isolate* isolate, v8::Local<T> handle)
-      : isolateLiveness(Data::getIsolateLiveness(isolate)),
-        handle(isolate, handle) {
-    this->handle.SetWeak();
-  }
+      : slot(kj::heap<Data::WeakGlobalSlot>(isolate, Data::getIsolateLiveness(isolate), handle)) {}
 
   ~WeakV8Ref() noexcept(false) {
     destroy();
   }
 
-  WeakV8Ref(WeakV8Ref&& other) noexcept
-      : isolateLiveness(kj::mv(other.isolateLiveness)),
-        handle(kj::mv(other.handle)) {}
+  WeakV8Ref(WeakV8Ref&& other) noexcept = default;
 
   WeakV8Ref& operator=(WeakV8Ref&& other) {
     if (this != &other) {
-      auto tmp = kj::mv(other.handle);
-      auto tmpLiveness = kj::mv(other.isolateLiveness);
-      other.handle = kj::mv(handle);
-      other.isolateLiveness = kj::mv(isolateLiveness);
-      handle = kj::mv(tmp);
-      isolateLiveness = kj::mv(tmpLiveness);
-      other.destroy();
+      auto tmp = kj::mv(other.slot);
+      destroy();
+      slot = kj::mv(tmp);
     }
     return *this;
   }
   KJ_DISALLOW_COPY(WeakV8Ref);
 
   // Check if the referenced value is still alive (not yet garbage collected).
+  // Must be called under the isolate lock unless this WeakV8Ref is known to be empty/moved-from.
   bool isAlive() const {
-    return !handle.IsEmpty();
+    KJ_IF_SOME(s, slot) {
+      return !s->handle.IsEmpty();
+    }
+    return false;
   }
 
   // Try to get the handle. Returns kj::none if the value has been garbage collected.
   kj::Maybe<v8::Local<T>> tryGetHandle(v8::Isolate* isolate) const {
-    if (handle.IsEmpty()) return kj::none;
+    auto& s = KJ_UNWRAP_OR(slot, return kj::none);
+    if (s->handle.IsEmpty()) return kj::none;
     if constexpr (std::is_base_of_v<v8::Value, T>) {
-      auto local = handle.Get(isolate).template As<v8::Value>().template As<T>();
+      auto local = s->handle.Get(isolate).template As<v8::Value>().template As<T>();
       if (local.IsEmpty()) return kj::none;
       return local;
     } else {
-      auto local = handle.Get(isolate).template As<T>();
+      auto local = s->handle.Get(isolate).template As<T>();
       if (local.IsEmpty()) return kj::none;
       return local;
     }
@@ -1191,24 +1336,12 @@ class WeakV8Ref final {
   kj::Maybe<V8Ref<T>> tryAddRef(Lock& js) const;
 
  private:
-  // Liveness handle for the owning isolate; see jsg::Data for why we hold this rather than a raw
-  // v8::Isolate*. Null exactly when this WeakV8Ref is empty.
-  kj::Arc<const IsolateLiveness> isolateLiveness;
-  v8::Global<v8::Data> handle;
+  kj::Maybe<kj::Own<Data::WeakGlobalSlot>> slot;
 
   void destroy() {
-    if (isolateLiveness != nullptr && !handle.IsEmpty()) {
-      v8::Isolate* isolate = isolateLiveness->tryGetIsolate();
-      if (isolate == nullptr) {
-        // The isolate is already torn down; its global-handle storage is gone, so we must not
-        // Reset(). Abandon the slot instead (see Data::destroy()).
-        handle.Clear();
-      } else if (v8::Locker::IsLocked(isolate)) {
-        handle.Reset();
-      } else {
-        Data::deferGlobalDestruction(isolate, kj::mv(handle));
-      }
-      isolateLiveness = nullptr;
+    KJ_IF_SOME(s, kj::mv(slot)) {
+      auto& liveness = *s->isolateLiveness;
+      _::releaseUnderIsolateLock(liveness, kj::mv(s));
     }
   }
 };
@@ -2410,9 +2543,6 @@ bool isInGcDestructor();
 // example a `RingBuffer` element relocated as the buffer grows, is traced again by the
 // container's next visit.
 //
-// Making handles strong is behind the gc-complete-tracing autogate; with the gate disabled, a
-// `TracedOwn<T>` behaves like a `kj::Own<T>`.
-//
 // `T` must not be refcounted. Another `kj::Own` from `kj::addRef()` could keep the object alive
 // after the `TracedOwn` is destroyed, with traced handles that nothing visits any more.
 template <typename T>
@@ -2461,15 +2591,17 @@ class TracedOwn {
   // Makes the object's handles strong now, for an owner that is about to stop visiting it while
   // still holding it.
   void makeStrong() {
-    if (visitedIn != nullptr) {
-      if (inner.get() != nullptr &&
-          util::Autogate::isEnabled(util::AutogateKey::GC_COMPLETE_TRACING)) {
-        KJ_ASSERT(v8::Locker::IsLocked(visitedIn), "TracedOwn moved without the isolate lock");
-        KJ_DASSERT(!isInGcDestructor(), "TracedOwn moved during GC finalization");
-        GcVisitor::makeStrong(visitedIn, *inner);
+    if (visitedIn != nullptr && inner.get() != nullptr) {
+      KJ_ASSERT(v8::Locker::IsLocked(visitedIn), "TracedOwn moved without the isolate lock");
+      // The handles' targets may have died in the GC that is finalizing the owner, so the moved
+      // object would fail later, far from this move. Release builds log it rather than abort,
+      // since a move whose targets are still alive works.
+      if (isInGcDestructor()) {
+        DEBUG_FATAL_RELEASE_LOG(ERROR, "TracedOwn moved during GC finalization");
       }
-      visitedIn = nullptr;
+      GcVisitor::makeStrong(visitedIn, *inner);
     }
+    visitedIn = nullptr;
   }
 
   // Hands out the object with its handles strong, so it can outlive the owner that visited it.
@@ -2631,6 +2763,18 @@ concept CoercibleType = kj::isSameType<kj::String, T>() || kj::isSameType<USVStr
 template <CoercibleType T>
 struct NonCoercible {
   T value;
+};
+
+// A Required<T> is a `required` member of a Web IDL dictionary. A JSG_STRUCT field of a type
+// like kj::String converts an undefined value like any other value, so a missing member becomes
+// the string "undefined". A Required<T> field rejects undefined with a TypeError instead, and
+// otherwise converts exactly like T, coercion included. It derives from T, so it can be read
+// wherever a T can. T must be a class type, such as kj::String.
+template <typename T>
+class Required: public T {
+ public:
+  Required() = default;
+  Required(T&& value): T(kj::mv(value)) {}
 };
 
 // -----------------------------------------------------------------------------
@@ -2799,7 +2943,6 @@ class JsRef;
   V(Dispose)                                                                                       \
   V(AsyncDispose)
 
-class DOMException;
 class ExternalMemoryAdjustment;
 
 // Used to save a reference to an isolate that is responsible for external memory usage.
@@ -2951,6 +3094,10 @@ class Lock {
     // are to be replaced by js.alloc<T>(...). For now, these are functionally equivalent.
     return Ref<T>(kj::refcounted<T>(kj::fwd<Params>(params)...));
   }
+
+  // Like alloc, except it returns the wrapped JS object.
+  template <typename T, typename... Params>
+  JsObject allocWrapped(Params&&... params);
 
   // Like alloc() but attaches an external memory adjustment of size indicated by `accountedSize`.
   template <typename T, typename... Params>
@@ -3110,14 +3257,6 @@ class Lock {
     return errorHandler(kj::mv(error));
   }
 
-  // Like tryCatch() but returns a Promise<T> that resolves to the result of func() or
-  // rejects with the result of errorHandler() if an exception is thrown.
-  template <typename T, typename Func>
-  Promise<T> tryOrReject(Func&& func) {
-    return tryCatch([&]() -> Promise<T> { return toPromise(func()); },
-        [&](Value&& error) -> Promise<T> { return rejectedPromise<T>(kj::mv(error)); });
-  }
-
   // ---------------------------------------------------------------------------
   // Promise-related stuff
 
@@ -3191,19 +3330,15 @@ class Lock {
   v8::Local<v8::Value> v8Null();
 
   v8::Local<v8::Value> v8Error(kj::StringPtr message);
-  v8::Local<v8::Value> v8TypeError(kj::StringPtr message);
 
   void v8Set(v8::Local<v8::Object> obj, V8Ref<v8::String>& name, Value& value);
   void v8Set(v8::Local<v8::Object> obj, kj::StringPtr name, v8::Local<v8::Value> value);
   void v8Set(v8::Local<v8::Object> obj, kj::StringPtr name, Value& value);
   v8::Local<v8::Value> v8Get(v8::Local<v8::Object> obj, kj::StringPtr name);
   v8::Local<v8::Value> v8Get(v8::Local<v8::Array> obj, uint idx);
-  bool v8Has(v8::Local<v8::Object> obj, kj::StringPtr name);
-  bool v8HasOwn(v8::Local<v8::Object> obj, kj::StringPtr name);
 
   template <typename T>
   V8Ref<T> v8Ref(v8::Local<T> local);
-  Data v8Data(v8::Local<v8::Data> data);
 
   kj::String serializeJson(v8::Local<v8::Value> value);
 
@@ -3307,6 +3442,8 @@ class Lock {
   bool isWasmEsmIntegrationBuiltinsEnabled() const;
   void setWasmSourceUrlSupportEnabled();
   bool isWasmSourceUrlSupportEnabled() const;
+  void setImportDeferEnabled();
+  bool isImportDeferEnabled() const;
   void setToStringTag();
   void setImmutablePrototype();
   void setSpecCompliantPropertyAttributes();
@@ -3420,7 +3557,6 @@ class Lock {
   JsString strExtern(kj::ArrayPtr<const uint16_t>) KJ_WARN_UNUSED_RESULT;
   JsString strExtern(kj::Arc<OwnedUtf16>) KJ_WARN_UNUSED_RESULT;
   JsSymbol symbol(kj::StringPtr) KJ_WARN_UNUSED_RESULT;
-  JsSymbol symbolShared(kj::StringPtr) KJ_WARN_UNUSED_RESULT;
   JsSymbol symbolInternal(kj::StringPtr) KJ_WARN_UNUSED_RESULT;
   JsObject obj() KJ_WARN_UNUSED_RESULT;
   JsObject obj(kj::ArrayPtr<const kj::StringPtr> keys,
@@ -3429,7 +3565,6 @@ class Lock {
   JsObject objNoProto(
       kj::ArrayPtr<kj::StringPtr> keys, kj::ArrayPtr<jsg::JsValue> values) KJ_WARN_UNUSED_RESULT;
   JsMap map() KJ_WARN_UNUSED_RESULT;
-  JsValue external(void*) KJ_WARN_UNUSED_RESULT;
   JsValue error(kj::StringPtr message) KJ_WARN_UNUSED_RESULT;
   JsValue typeError(kj::StringPtr message) KJ_WARN_UNUSED_RESULT;
   JsValue rangeError(kj::StringPtr message) KJ_WARN_UNUSED_RESULT;
@@ -3453,7 +3588,7 @@ class Lock {
   // - You have raw pointers to V8 heap data (e.g., from view.data8(), view.data16())
   //
   // Safe pattern: Copy V8 string data to off-heap memory FIRST (e.g., via JsString::writeInto()
-  // into kj::SmallArray), THEN call allocBackingStore(). See TextEncoder::encode() for example.
+  // into kj::SmallArray), THEN call allocBackingStore().
   std::unique_ptr<v8::BackingStore> allocBackingStore(
       size_t size, AllocOption init_mode = AllocOption::ZERO_INITIALIZED) KJ_WARN_UNUSED_RESULT;
 
@@ -3521,6 +3656,10 @@ class Lock {
   bool isPreparingSnapshot() const;
   bool isStartingFromSnapshot() const;
 
+  // Throws in a zygote, which must not create a WebAssembly object, and records the attempt; see
+  // IsolateBase::refuseWasmInZygote(). Call it before creating one through V8's API.
+  void requireWasmObjectAllowed();
+
   // Sets the terminate-execution flag on the isolate so that the next time code tries to run, it
   // will be terminated. (But note that V8 only checks the flag at certain times, so it's possible
   // some code will actually execute before termination kicks in.)
@@ -3562,8 +3701,9 @@ class Lock {
 
   // Resolve a module namespace from the given specifier.
   // This variation includes modules from the worker bundle.
-  kj::Maybe<JsObject> resolveModule(
-      kj::StringPtr specifier, RequireEsm requireEsm = RequireEsm::NO);
+  kj::Maybe<JsObject> resolveModule(kj::StringPtr specifier,
+      RequireEsm requireEsm = RequireEsm::NO,
+      SettleTopLevelAwait settle = SettleTopLevelAwait::NO);
 
   // Returns the capnp::SchemaLoader for this isolate/context
   template <typename T>
@@ -3608,13 +3748,6 @@ class Lock {
   virtual v8::Local<v8::Object> getPrototypeFor(const std::type_info& type) = 0;
   virtual v8::Local<v8::FunctionTemplate> getTemplateFor(const std::type_info& type) = 0;
   virtual v8::CppHeapPointerTagRange getWrappableTagRangeFor(const std::type_info& type) = 0;
-
-  // domException() and tryGetDomExceptionInfo() for the C++ DOMException class
-  // (jsg/dom-exception.h), the global without the V8_DOM_EXCEPTION autogate, which needs the
-  // isolate's TypeWrapper.
-  virtual JsObject newCppDomException(
-      kj::String name, kj::String message, kj::Maybe<kj::String> stackValue) = 0;
-  virtual kj::Maybe<DomExceptionInfo> tryGetCppDomExceptionInfo(const JsValue& value) = 0;
 };
 
 template <typename T>
@@ -3635,6 +3768,27 @@ inline v8::Local<T> WeakV8Ref<T>::getHandle(Lock& js) const {
 template <typename T>
 inline kj::Maybe<V8Ref<T>> WeakV8Ref<T>::tryAddRef(Lock& js) const {
   return tryAddRef(js.v8Isolate);
+}
+
+template <typename T>
+inline IsolateRc<T>::IsolateRc(Lock& js, kj::Rc<T> rc)
+    : isolateLiveness(rc == nullptr ? nullptr : _::getIsolateLiveness(js)),
+      rc(kj::mv(rc)) {}
+
+template <typename T>
+inline IsolateRc<T> IsolateRc<T>::addRef(Lock& js) {
+  if (rc != nullptr && isolateLiveness == nullptr) {
+    // An unshared IsolateRc, now shared under this isolate's lock.
+    isolateLiveness = _::getIsolateLiveness(js);
+  }
+  KJ_DASSERT(rc == nullptr || isolateLiveness->tryGetIsolate() == js.v8Isolate,
+      "IsolateRc referenced under another isolate's lock");
+  return IsolateRc(js, rc.addRef());
+}
+
+template <typename T, typename... Params>
+inline IsolateRc<T> isolateRc(Lock& js, Params&&... params) {
+  return IsolateRc<T>(js, kj::rc<T>(kj::fwd<Params>(params)...));
 }
 
 // RAII scope that forbids executing JavaScript for its lifetime. Any attempt to run JS while in
@@ -3721,10 +3875,6 @@ inline V8Ref<T> Lock::v8Ref(v8::Local<T> local) {
   return V8Ref(v8Isolate, local);
 }
 
-inline Data Lock::v8Data(v8::Local<v8::Data> local) {
-  return Data(v8Isolate, local);
-}
-
 inline v8::Local<v8::Value> Lock::v8Undefined() {
   return v8::Undefined(v8Isolate);
 }
@@ -3745,11 +3895,6 @@ kj::Maybe<v8::Local<v8::Object>> Ref<T>::tryGetHandle(Lock& js) {
 template <typename T>
 inline V8Ref<T> V8Ref<T>::addRef(jsg::Lock& js) {
   return js.v8Ref(getHandle(js));
-}
-
-template <typename T>
-V8Ref<T> V8Ref<T>::deepClone(jsg::Lock& js) {
-  return js.v8Ref(jsg::deepClone(js.v8Context(), getHandle(js)).template As<T>());
 }
 
 template <typename T>

@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { strictEqual, ok, throws, notStrictEqual, rejects } from 'node:assert';
@@ -9,6 +10,7 @@ import { httpServerHandler, handleAsNodeRequest } from 'cloudflare:node';
 import { mock } from 'node:test';
 import url from 'node:url';
 import qs from 'node:querystring';
+import { destroy as destroyStream, pipeline, Writable } from 'node:stream';
 
 // Module-scope port tracker for the default fetch handler.
 //
@@ -21,16 +23,6 @@ import qs from 'node:querystring';
 //
 // Tests run sequentially, so a single shared variable is safe.
 let currentTestPort;
-
-export const checkPortsSetCorrectly = {
-  test(_ctrl, env) {
-    const keys = ['PONG_SERVER_PORT'];
-    for (const key of keys) {
-      strictEqual(typeof env[key], 'string');
-      ok(env[key].length > 0);
-    }
-  },
-};
 
 export class GlobalService extends WorkerEntrypoint {
   async fetch(request) {
@@ -117,12 +109,116 @@ export const testHttpServerMethodQuery = {
   },
 };
 
+// Body parsers decide whether a request has a body from its headers, the way
+// type-is does: a transfer-encoding header, or a numeric content-length. A
+// request off the wire always has one of them when it has a body, but a
+// Request built in JavaScript may have neither.
+function hasBody(req) {
+  return (
+    req.headers['transfer-encoding'] !== undefined ||
+    !isNaN(req.headers['content-length'])
+  );
+}
+
+export const testHttpServerBodyWithoutLength = {
+  async test() {
+    await using server = http.createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      res.end(
+        JSON.stringify({
+          hasBody: hasBody(req),
+          te: req.headers['transfer-encoding'] ?? null,
+          cl: req.headers['content-length'] ?? null,
+          body,
+        })
+      );
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const call = async (init) => {
+      const res = await handleAsNodeRequest(
+        { port },
+        new Request('https://cloudflare.com/', init)
+      );
+      return res.json();
+    };
+
+    // A body with no length header is described as chunked.
+    let r = await call({ method: 'POST', body: '{"a":1}' });
+    strictEqual(r.hasBody, true);
+    strictEqual(r.te, 'chunked');
+    strictEqual(r.cl, null);
+    strictEqual(r.body, '{"a":1}');
+
+    // A request that already has content-length is left alone.
+    r = await call({
+      method: 'POST',
+      body: '{"a":1}',
+      headers: { 'content-length': '7' },
+    });
+    strictEqual(r.hasBody, true);
+    strictEqual(r.te, null);
+    strictEqual(r.cl, '7');
+    strictEqual(r.body, '{"a":1}');
+
+    // A request without a body gets neither header.
+    r = await call({ method: 'POST' });
+    strictEqual(r.hasBody, false);
+    strictEqual(r.te, null);
+    strictEqual(r.cl, null);
+    strictEqual(r.body, '');
+  },
+};
+
+// stream.destroy() and pipeline() clear a server request's `socket` when they
+// tear it down, which threw while `socket` had only a getter.
+export const testHttpServerRequestStreamTeardown = {
+  async test() {
+    await using server = http.createServer((req, res) => {
+      const url = req.url;
+      req.on('error', (err) => {
+        req.on('close', () => {
+          res.end(`${url} ${err.name} ${req.destroyed} ${req.socket}`);
+        });
+      });
+      if (url === '/destroy') {
+        destroyStream(req);
+      } else {
+        const sink = new Writable({
+          write(chunk, encoding, callback) {
+            callback(new Error('sink failed'));
+          },
+        });
+        pipeline(req, sink, () => {});
+      }
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const call = async (path, init) => {
+      const res = await handleAsNodeRequest(
+        { port },
+        new Request(`https://cloudflare.com${path}`, init)
+      );
+      return res.text();
+    };
+
+    strictEqual(await call('/destroy'), '/destroy AbortError true null');
+    strictEqual(
+      await call('/pipeline', { method: 'POST', body: 'hello' }),
+      '/pipeline Error true null'
+    );
+  },
+};
+
 export const testHttpServerDefaultStatusMessage = {
   async test(_ctrl, env) {
     await using server = http.createServer((req, res) => {
       strictEqual(res.statusMessage, undefined);
       if (req.url === '/custom') {
         res.statusMessage = 'Custom';
+      } else if (req.url === '/tab') {
+        res.statusMessage = 'a\tb';
       } else if (req.url === '/missing') {
         res.statusCode = 404;
       }
@@ -145,6 +241,12 @@ export const testHttpServerDefaultStatusMessage = {
     const custom = await env.SERVICE.fetch('https://cloudflare.com/custom');
     strictEqual(custom.status, 200);
     strictEqual(custom.statusText, 'Custom');
+
+    // _checkInvalidHeaderChar() allows a tab, and so does the Response the
+    // message is passed to.
+    const tab = await env.SERVICE.fetch('https://cloudflare.com/tab');
+    strictEqual(tab.status, 200);
+    strictEqual(tab.statusText, 'a\tb');
   },
 };
 
@@ -721,6 +823,76 @@ export const testHttpServer = {
     strictEqual(await xxBar.text(), '/');
 
     strictEqual(request_number, 4);
+  },
+};
+
+// As in Node.js, http.Server() and https.Server() can be called without
+// `new`, and stay subclassable with `class extends`.
+export const testHttpServerCallWithoutNew = {
+  async test(_ctrl, env) {
+    throws(() => http.Server('foo'), { code: 'ERR_INVALID_ARG_TYPE' });
+
+    await using server = http.Server((req, res) => {
+      res.end(`http ${req.url}`);
+    });
+    ok(server instanceof http.Server);
+    strictEqual(server.constructor, http.Server);
+    strictEqual(Object.getPrototypeOf(server), http.Server.prototype);
+    await new Promise((resolve) => server.listen(0, resolve));
+    currentTestPort = server.address().port;
+    const res = await env.SERVICE.fetch('https://example.com/plain');
+    strictEqual(await res.text(), 'http /plain');
+
+    const secure = https.Server({ highWaterMark: 1234 });
+    ok(secure instanceof https.Server);
+    ok(secure instanceof http.Server);
+    strictEqual(secure.constructor, https.Server);
+    strictEqual(secure.highWaterMark, 1234);
+    strictEqual(typeof secure.setTicketKeys, 'function');
+    strictEqual(Object.getPrototypeOf(https.Server), http.Server);
+    strictEqual(
+      Object.getPrototypeOf(https.Server.prototype),
+      http.Server.prototype
+    );
+
+    // A pre-ES6 subclass can't call Server on its own `this`.
+    throws(() => http.Server.call(new http.Server()), {
+      name: 'TypeError',
+      message: "Class constructor Server cannot be invoked without 'new'",
+    });
+  },
+};
+
+export const testHttpServerSubclass = {
+  async test(_ctrl, env) {
+    class MyServer extends http.Server {
+      greeting = 'hi';
+      constructor(listener) {
+        super({ highWaterMark: 4321 }, listener);
+      }
+      address() {
+        return { ...super.address(), mine: true };
+      }
+    }
+    await using server = new MyServer((req, res) => {
+      res.end(`${server.greeting} ${req.url}`);
+    });
+    ok(server instanceof MyServer);
+    ok(server instanceof http.Server);
+    strictEqual(server.constructor, MyServer);
+    strictEqual(server.highWaterMark, 4321);
+    await new Promise((resolve) => server.listen(0, resolve));
+    strictEqual(server.address().mine, true);
+    currentTestPort = server.address().port;
+    const res = await env.SERVICE.fetch('https://example.com/sub');
+    strictEqual(await res.text(), 'hi /sub');
+
+    class MySecureServer extends https.Server {}
+    const secure = new MySecureServer();
+    ok(secure instanceof MySecureServer);
+    ok(secure instanceof https.Server);
+    ok(secure instanceof http.Server);
+    strictEqual(secure.constructor, MySecureServer);
   },
 };
 
