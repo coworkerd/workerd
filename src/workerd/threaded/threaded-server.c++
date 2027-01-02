@@ -13834,9 +13834,9 @@ static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& backgroun
   }
 }
 
-struct WireReply final : kj::HttpService::Response {
+struct ResidentHttpReply final : kj::HttpService::Response {
   const uint64_t& starts;
-  WireReply(kj::AsyncIoStream& stream, const uint64_t& n) : starts(n), stream(stream) {}
+  ResidentHttpReply(kj::AsyncIoStream& stream, const uint64_t& n) : starts(n), stream(stream) {}
   bool sent = false;
 
   kj::Own<kj::AsyncOutputStream> send(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
@@ -13903,11 +13903,11 @@ struct WireReply final : kj::HttpService::Response {
   static constexpr size_t MAX_PAYLOAD = 32768;
 
   struct Body final : kj::AsyncOutputStream {
-    explicit Body(WireReply& reply) : reply(reply) {}
+    explicit Body(ResidentHttpReply& reply) : reply(reply) {}
     kj::Promise<void> write(Bytes bytes) override { return reply.writeBatch(bytes, {}); }
     kj::Promise<void> write(Pieces pieces) override { return reply.writeBatch({}, pieces); }
     kj::Promise<void> whenWriteDisconnected() override { return reply.stream.whenWriteDisconnected(); }
-    WireReply& reply;
+    ResidentHttpReply& reply;
   };
 
   // send() borrows the header strings only for the duration of the call.
@@ -14095,7 +14095,7 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
   });
   kj::TaskSet background(state.errors);
   kj::NullStream body;
-  WireReply reply(stream, shape.starts);
+  ResidentHttpReply reply(stream, shape.starts);
   bool failed = false;
   bool cancelled = false;
   {
