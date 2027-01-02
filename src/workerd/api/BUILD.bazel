@@ -634,6 +634,8 @@ wd_rust_capnp_serde_json_library(
 
 wd_capnp_library(src = "analytics-engine.capnp")
 
+wd_capnp_library(src = "jsrpc-pipeline.capnp")
+
 wd_cc_library(
     name = "url",
     srcs = ["url.c++"],

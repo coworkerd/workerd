@@ -4,6 +4,7 @@
 
 #include <workerd/api/actor-state.h>
 #include <workerd/api/global-scope.h>
+#include <workerd/api/jsrpc-pipeline.capnp.h>
 #include <workerd/api/sockets.h>
 #include <workerd/api/worker-rpc.h>
 #include <workerd/io/features.h>
@@ -2097,7 +2098,14 @@ void writeJsRpcCallResult(jsg::Lock& js, jsg::JsValue value, JsRpcCallResultTarg
       results.setCallPipeline(external.getRpcTarget().getCap());
     }
     KJ_CASE_ONEOF(nonPipelinable, MakeCallPipeline::NonPipelinable) {
+      // Only the serializer knows whether the target is an empty object
+      // for lookup errors or a real object with properties. Preserve the
+      // real target until an opted-in transport takes over those errors.
+      static_assert(capnp::sizeInWords<JsRpcPipelineInfo>() ==
+          capnp::sizeInWords<rpc::JsRpcTarget::CallResults>());
       results.setCallPipeline(kj::mv(nonPipelinable.errorPipeline));
+      capnp::AnyStruct::Builder(kj::mv(results)).as<JsRpcPipelineInfo>().setPrimitivePipeline(
+          !value.isObject());
       // leave hasDisposer false
     }
   }

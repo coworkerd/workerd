@@ -18,6 +18,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
+#include <capnp/schema.h>
 #include <kj/encoding.h>
 #include <kj/test.h>
 #include <kj/timer.h>
@@ -6201,6 +6202,30 @@ KJ_TEST("a dispatched JS session returns the caller's own stream and releases it
   // Keeping this local source alive cannot pin a remote execution.
   if (!state.tasks.isEmpty()) state.tasks.onEmpty().wait(wait);
   KJ_EXPECT(released == 1);
+}
+
+KJ_TEST("delivered JS primitive hint preserves the workerd CallResults layout") {
+  // A new upstream field must be reconciled with the private transport
+  // view, even if both structures still occupy the same number of words.
+  auto wire = capnp::Schema::from<rpc::JsRpcTarget::CallResults>().getFields();
+  auto view = capnp::Schema::from<api::JsRpcPipelineInfo>().getFields();
+  KJ_REQUIRE(wire.size() == 4 && view.size() == 5);
+  for (uint i = 0; i < wire.size(); ++i) {
+    auto original = wire[i].getProto();
+    auto mirror = view[i].getProto();
+    KJ_EXPECT(original.getName() == mirror.getName());
+    KJ_EXPECT(original.getSlot().getOffset() == mirror.getSlot().getOffset());
+  }
+  capnp::MallocMessageBuilder message;
+  auto result = message.initRoot<rpc::JsRpcTarget::CallResults>();
+  result.initResult().initV8Serialized(1)[0] = 42;
+  auto hint = capnp::AnyStruct::Builder(kj::mv(result)).as<api::JsRpcPipelineInfo>();
+  KJ_EXPECT(!hint.getPrimitivePipeline());
+  hint.setPrimitivePipeline(true);
+  auto original = message.getRoot<rpc::JsRpcTarget::CallResults>();
+  KJ_EXPECT(!original.getHasDisposer() && original.getResult().getV8Serialized()[0] == 42);
+  original.setHasDisposer(true);
+  KJ_EXPECT(hint.getPrimitivePipeline() && hint.getHasDisposer());
 }
 
 KJ_TEST("delivered JS values preserve the real pipeline or resume the original method once") {
@@ -13918,7 +13943,11 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     KJ_EXPECT(deliver(11, instance, 7) == instance);
     KJ_EXPECT(server.budgetReleases.size() == 2 && server.budgetReleases.back() == 10);
     struct Pusher final: rpc::JsValue::ExternalPusher::Server {};
+    auto primitive = [](rpc::JsRpcTarget::CallResults::Reader answer) {
+      return capnp::AnyStruct::Reader(kj::mv(answer)).as<api::JsRpcPipelineInfo>().getPrimitivePipeline();
+    };
     auto follow = [&](rpc::JsRpcTarget::CallResults::Reader answer) {
+      KJ_EXPECT(!primitive(answer));
       KJ_REQUIRE(answer.hasCallPipeline() && !answer.getHasDisposer() &&
           answer.getResult().getExternals().size() == 0);
       auto next = answer.getCallPipeline().callRequest();
@@ -13927,6 +13956,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       next.getResultsStreamHandler().setExternalPusher(kj::heap<Pusher>());
       auto value = timer.timeoutAfter(2 * kj::SECONDS, next.send().dropPipeline()).wait(wait);
       KJ_EXPECT(value.getResult().getV8Serialized().size() != 0);
+      KJ_EXPECT(primitive(value));
     };
     for (bool inlineMethod: {false, true}) {
       const uint64_t sequence = inlineMethod ? 13 : 12;

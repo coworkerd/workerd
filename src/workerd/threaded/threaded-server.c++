@@ -12,6 +12,7 @@
 #include "session-read-boundary.h"
 
 #include <workerd/api/actor-state.h>
+#include <workerd/api/jsrpc-pipeline.capnp.h>
 #include <workerd/api/memory-cache.h>
 #include <workerd/api/worker-rpc.h>
 #include <workerd/io/actor-cache.h>
@@ -14060,6 +14061,8 @@ public:
             auto value = prepared.initMethodValue();
             value.setResult(answer.getResult());
             value.setCallPipeline(publishJs(answer.getCallPipeline()));
+            capnp::AnyStruct::Builder(kj::mv(value)).as<api::JsRpcPipelineInfo>().setPrimitivePipeline(
+                capnp::AnyStruct::Reader(kj::mv(answer)).as<api::JsRpcPipelineInfo>().getPrimitivePipeline());
           } else {
             prepared.setMethod(publishJs(rpc::JsRpcTarget::Client(kj::mv(started.method))));
           }
