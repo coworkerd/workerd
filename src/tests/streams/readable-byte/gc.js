@@ -8,7 +8,7 @@
 // Requires --expose-gc (set in all cell configs).
 
 import { strictEqual, ok, throws } from 'node:assert';
-import { usingTsImpl } from 'which-impl';
+import { tsSpec, usingTsImpl } from 'which-impl';
 import { rejectionOf } from 'helpers';
 
 async function collectGarbage() {
@@ -286,5 +286,60 @@ export const sourceReleasedOnceEnded = {
         strictEqual(stream.locked, false, label);
       }
     }
+  },
+};
+
+// Starts a BYOB read on a byte stream whose only references the caller
+// keeps are the controller, the reader and the read promise. The read
+// stays pending across gc().
+function pendingByobReadOnDroppedStream() {
+  let controller;
+  let cancelReason;
+  const reader = new ReadableStream({
+    type: 'bytes',
+    start(c) {
+      controller = c;
+    },
+    cancel(reason) {
+      cancelReason = reason;
+    },
+  }).getReader({ mode: 'byob' });
+  return {
+    controller,
+    reader,
+    read: reader.read(new Uint8Array(8)),
+    cancelReason: () => cancelReason,
+  };
+}
+
+// A pending BYOB read collected over, then errored by the held controller,
+// rejects with the error (parity).
+export const pendingByobReadRejectsOnErrorAfterGc = {
+  async test() {
+    const { controller, read } = pendingByobReadOnDroppedStream();
+    await collectGarbage();
+    const boom = new Error('boom');
+    controller.error(boom);
+    strictEqual(await rejectionOf(read), boom);
+  },
+};
+
+// A pending BYOB read collected over, then canceled through the reader,
+// resolves done, and the source sees the reason. The value is undefined
+// under TypeScript with spec_compliant_streams, and an empty view under
+// C++ and TypeScript without the flag (ledger #22).
+export const pendingByobReadSettlesOnCancelAfterGc = {
+  async test() {
+    const { reader, read, cancelReason } = pendingByobReadOnDroppedStream();
+    await collectGarbage();
+    await reader.cancel('bye');
+    const { value, done } = await read;
+    ok(done);
+    if (tsSpec) {
+      strictEqual(value, undefined);
+    } else {
+      strictEqual(value.byteLength, 0);
+    }
+    strictEqual(cancelReason(), 'bye');
   },
 };

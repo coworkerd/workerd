@@ -28,8 +28,8 @@ struct Invocation {
 // `cron`, in a waitUntil task of `context`:
 // ServiceWorkerGlobalScope::startScheduled() runs in IoContext::run(). The task fails with the
 // exception the handler throws, or with the KJ exception that startScheduled() throws when there
-// is no handler. WorkerEntrypoint::runScheduled() calls it, and so does Rust, through
-// `invocation_start_scheduled_in_wait_until()` in `entrypoint/ffi.h`.
+// is no handler. Rust calls it through `invocation_start_scheduled_in_wait_until()` in
+// `entrypoint/ffi.h`.
 void startScheduledInWaitUntil(IoContext& context,
     kj::Date scheduledTime,
     kj::String cron,
@@ -77,5 +77,17 @@ v8::Local<v8::Promise> startBench(Worker::Lock& lock,
     IoContext& context,
     HandlerLookup lookup,
     kj::ArrayPtr<const capnp::word> params);
+
+// Runs the alarm handler of the exported handler that `lookup` names, for `scheduledTime` and
+// `retryCount`, in IoContext::run() for the context of `request`, the alarm's own request, which
+// must outlive the returned promise: ServiceWorkerGlobalScope::runAlarm() calls its alarm(), with
+// the alarm time limit of the context's LimitEnforcer, or 15 minutes if that is zero. Resolves
+// with the alarm's result, and fails with what the run throws.
+// WorkerEntrypoint::runAlarmImpl() calls it, and so does Rust, through
+// `invocation_run_alarm_handler()` in `entrypoint/ffi.h`.
+kj::Promise<WorkerInterface::AlarmResult> runAlarmHandler(IoContext::IncomingRequest& request,
+    kj::Date scheduledTime,
+    uint32_t retryCount,
+    HandlerLookup lookup);
 
 }  // namespace workerd::entrypoint

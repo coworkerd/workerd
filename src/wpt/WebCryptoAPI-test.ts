@@ -41,10 +41,7 @@ export default {
   'derive_bits_keys/ecdh_fixtures.js': {},
   'derive_bits_keys/ecdh_keys.https.any.js': {},
   'derive_bits_keys/ecdh_keys.js': supportFile,
-  'derive_bits_keys/hkdf.https.any.js': {
-    comment: 'Cannot cope with this many iterations, keeps timing out',
-    omittedTests: [/with 100000 iterations/],
-  },
+  'derive_bits_keys/hkdf.https.any.js': {},
   'derive_bits_keys/hkdf.js': {},
   'derive_bits_keys/hkdf_vectors.js': {},
   'derive_bits_keys/kdf.js': {},
@@ -54,15 +51,7 @@ export default {
   },
   'derive_bits_keys/pbkdf2.js': supportFile,
   'derive_bits_keys/pbkdf2_vectors.js': supportFile,
-  'digest/digest.https.any.js': {
-    comment: 'They expect TypeError, we have NotSupportedError',
-    expectedFailures: [
-      'empty algorithm object with empty',
-      'empty algorithm object with short',
-      'empty algorithm object with medium',
-      'empty algorithm object with long',
-    ],
-  },
+  'digest/digest.https.any.js': {},
   'digest/digest.js': {},
   'digest/digest_test_data.js': {},
   'encrypt_decrypt/aes.js': supportFile,
@@ -96,8 +85,10 @@ export default {
   'generateKey/failures_RSASSA-PKCS1-v1_5.https.any.js': {},
   'generateKey/failures_X25519.https.any.js': {},
   'generateKey/failures_bad_algorithm.https.any.js': {
-    comment: 'Wrong type of error returned',
-    expectedFailures: [/^(Empty|Bad) algorithm:/],
+    comment: 'workerd supports HMAC with MD5',
+    expectedFailures: [
+      /^Bad algorithm: generateKey\(\{hash: MD5, name: HMAC\}/,
+    ],
   },
   'generateKey/successes.js': supportFile,
   'generateKey/successes_AES-CBC.https.any.js': {},
@@ -146,28 +137,15 @@ export default {
   },
   'import_export/crashtests/importKey-unsettled-promise.https.any.js': {},
   'import_export/ec_importKey.https.any.js': {},
-  'import_export/ec_importKey_failures_ECDH.https.any.js': {
-    comment:
-      'EC JWK import does not check the "crv" field, so a missing or mismatched crv is accepted when the coordinates fit namedCurve',
-    expectedFailures: [
-      /^Missing JWK 'crv' parameter: importKey\(jwk\(private\), \{name: ECDH, namedCurve: P-521\}/,
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-256}, true, [deriveKey, deriveBits])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-384}, true, [deriveKey, deriveBits])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-521}, true, [deriveKey, deriveBits])",
-    ],
-  },
-  'import_export/ec_importKey_failures_ECDSA.https.any.js': {
-    comment:
-      'EC JWK import does not check the "crv" field, so a missing or mismatched crv is accepted when the coordinates fit namedCurve',
-    expectedFailures: [
-      /^Missing JWK 'crv' parameter: importKey\(jwk\(private\), \{name: ECDSA, namedCurve: P-521\}/,
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-256}, true, [sign])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-384}, true, [sign])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-521}, true, [sign])",
-    ],
-  },
+  'import_export/ec_importKey_failures_ECDH.https.any.js': {},
+  'import_export/ec_importKey_failures_ECDSA.https.any.js': {},
   'import_export/ec_importKey_failures_fixtures.js': {},
   'import_export/importKey_failures.js': {},
+  'import_export/jwk_key_ops_duplicates.https.any.js': {
+    comment:
+      'HMAC JWK importKey() does not reject key_ops containing duplicate values with DataError (src/workerd/api/crypto/digest.c++)',
+    expectedFailures: ['importKey rejects a JWK whose key_ops has a duplicate'],
+  },
   'import_export/okp_fixed_length.https.any.js': {},
   'import_export/okp_importKey.js': {},
   'import_export/okp_importKey_Ed25519.https.any.js': {
@@ -197,24 +175,8 @@ export default {
     ],
   },
   'import_export/okp_importKey_X25519.https.any.js': {},
-  'import_export/okp_importKey_failures_Ed25519.https.any.js': {
-    comment:
-      'Private JWK import ignores "x", so a key pair whose "x" does not match "d" is accepted',
-    expectedFailures: [
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[sign\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[sign, sign\]\)/,
-    ],
-  },
-  'import_export/okp_importKey_failures_X25519.https.any.js': {
-    comment:
-      'Private JWK import ignores "x", so a key pair whose "x" does not match "d" is accepted',
-    expectedFailures: [
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveKey\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveBits, deriveKey\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveBits\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveKey, deriveBits, deriveKey, deriveBits\]\)/,
-    ],
-  },
+  'import_export/okp_importKey_failures_Ed25519.https.any.js': {},
+  'import_export/okp_importKey_failures_X25519.https.any.js': {},
   'import_export/okp_importKey_failures_fixtures.js': {},
   'import_export/okp_importKey_fixtures.js': {
     comment:

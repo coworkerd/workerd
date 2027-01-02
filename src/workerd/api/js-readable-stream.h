@@ -5,7 +5,9 @@
 #pragma once
 
 #include <workerd/api/deferred-proxy.h>
+#include <workerd/api/js-abort-signal.h>
 #include <workerd/api/streams/readable.h>
+#include <workerd/io/io-own.h>
 #include <workerd/util/strong-bool.h>
 
 #include <kj/common.h>
@@ -19,10 +21,6 @@ class Blob;
 class FormData;
 class JsWritableStream;
 struct JsReadableWritablePair;
-class URLSearchParams;
-namespace url {
-class URLSearchParams;
-}
 
 WD_STRONG_BOOL(EndStream);
 WD_STRONG_BOOL(IgnoreDisturbed);
@@ -61,8 +59,7 @@ class JsReadableStream final {
 
     // Reports `owned` to the isolate as external memory. V8 sees only a small wrapper for each
     // Request or Response, so without this, bodies held by objects awaiting collection don't
-    // prompt a GC and aren't counted against the isolate's memory limit. Reports nothing unless
-    // the BODY_BUFFER_EXTERNAL_MEMORY autogate is enabled.
+    // prompt a GC and aren't counted against the isolate's memory limit.
     jsg::ExternalMemoryAdjustment externalMemoryAdjustment;
 
     Buffer(jsg::Lock& js, kj::Array<const kj::byte> data);
@@ -90,16 +87,14 @@ class JsReadableStream final {
   JsReadableStream(jsg::Lock& js, jsg::JsRef<jsg::JsObject> obj);
 
   // Create a buffer-backed (rewindable) JsReadableStream from various in-memory data sources. The
-  // kj::String, jsg::JsRef<jsg::JsBufferSource>, and URLSearchParams overloads are conveniences
-  // that copy / serialize the source into owned bytes and delegate to the kj::Array overload. The
-  // JsBufferSource overload copies (rather than retaining a reference to the view) so the resulting
-  // stream is unaffected if the source ArrayBuffer is later detached or transferred.
+  // kj::String and jsg::JsRef<jsg::JsBufferSource> overloads are conveniences that copy the source
+  // into owned bytes and delegate to the kj::Array overload. The JsBufferSource overload copies
+  // (rather than retaining a reference to the view) so the resulting stream is unaffected if the
+  // source ArrayBuffer is later detached or transferred.
   JsReadableStream(jsg::Lock& js, kj::Array<const kj::byte> data);
   JsReadableStream(jsg::Lock& js, kj::String data);
   JsReadableStream(jsg::Lock& js, jsg::JsRef<jsg::JsBufferSource> view);
   JsReadableStream(jsg::Lock& js, jsg::Ref<Blob> blob);
-  JsReadableStream(jsg::Lock& js, jsg::Ref<api::URLSearchParams> urlSearchParams);
-  JsReadableStream(jsg::Lock& js, jsg::Ref<api::url::URLSearchParams> urlSearchParams);
 
   JsReadableStream(JsReadableStream&&) = default;
   JsReadableStream& operator=(JsReadableStream&&) = default;
@@ -139,14 +134,16 @@ class JsReadableStream final {
   // function: each call is awaited, and its result is either enqueued as-is
   // or, on kj::none, taken to mean the stream has ended. There is no
   // queue-level chunking or splitting: whatever `pull` produces becomes exactly one chunk.
+  // Canceling the stream calls `cancel`, including while a pull is pending.
   //
   // Like create()/from(), this is a compatibility-flag dispatch point: under
   // typescript_implemented_streams, `pull` is wrapped as a real JS function and the
   // TypeScript stream is constructed over a plain (non-native-marked) underlying source,
   // which resolves to its QUEUED backend; otherwise this builds the legacy C++
   // ReadableStreamJsController directly.
-  static JsReadableStream fromPull(
-      jsg::Lock& js, kj::Function<jsg::Promise<kj::Maybe<jsg::Value>>(jsg::Lock&)> pull);
+  static JsReadableStream fromPull(jsg::Lock& js,
+      jsg::Function<jsg::Promise<kj::Maybe<jsg::Value>>()> pull,
+      jsg::Function<jsg::Promise<void>()> cancel);
 
   // Returns a new JsReadableStream sharing this one's underlying stream (and retransmit
   // buffer, if any). Both instances observe the same underlying stream state (e.g. the stream
@@ -211,8 +208,9 @@ class JsReadableStream final {
   // value. Rejects if the stream has already been disturbed or would exceed `limit`; the stream is
   // left locked/consumed. A null stream yields an empty result.
   //
-  // text() does not decode: it returns the stream's bytes less a leading UTF-8 BOM (which the
-  // legacy implementation strips only under the strip_bom_in_read_all_text compatibility flag).
+  // text() does not decode: it returns the stream's bytes, less a leading UTF-8 BOM under the
+  // strip_bom_in_read_all_text compatibility flag. The legacy implementation looks for the BOM in
+  // the stream's first chunk, and a TypeScript-backed stream's text() in all of its bytes.
   // Invalid UTF-8 is replaced only when the result becomes a JavaScript string, so callers such as
   // Body::formData() can parse binary content out of it.
   //
@@ -391,13 +389,17 @@ class ReadableStreamNativeSource final: public jsg::Object {
   // case any bytes read are retained for redelivery by the next pull rather than delivered
   // or dropped. A failure is not retained: a read that fails rejects its pull, abandoned or
   // not, and the conduit errors the stream with it.
-  jsg::Promise<void> pull(jsg::Lock& js, jsg::JsObject controller, jsg::Ref<AbortSignal> signal);
+  jsg::Promise<void> pull(jsg::Lock& js, jsg::JsObject controller, JsAbortSignal signal);
 
   // Cancels the underlying source, indicating a loss of interest in the data, and releases
   // it. If a pull's read is in flight, the release is deferred until that read settles
   // (destroying a ReadableStreamSource with an outstanding tryRead() is unsafe); any bytes
   // that read produces are discarded.
   void cancel(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
+
+  // Drops the underlying source without cancelling it, as the legacy streams drop the source of a
+  // failed pipe. A read in flight has to end first, so then this is cancel(), which ends it.
+  void release(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
 
   // Splits the source into two fully independent branch sources, each of which will
   // produce the same bytes this source would have produced, leaving this source consumed.
@@ -449,6 +451,7 @@ class ReadableStreamNativeSource final: public jsg::Object {
     JSG_PRIVATE_SYMBOL(kNativeSource);
     JSG_METHOD(pull);
     JSG_METHOD(cancel);
+    JSG_METHOD(release);
     JSG_METHOD(tee);
     JSG_READONLY_PROTOTYPE_PROPERTY(expectedLength, getExpectedLength);
 
@@ -476,12 +479,9 @@ class ReadableStreamNativeSource final: public jsg::Object {
   // Fails a tee waiting on the read that just failed, if any, with the read's exception.
   void failTeeHandoff(jsg::Lock& js, jsg::Value& exception);
 
-  jsg::Promise<void> pullDefault(
-      jsg::Lock& js, jsg::JsObject controller, jsg::Ref<AbortSignal> signal);
-  jsg::Promise<void> pullByob(jsg::Lock& js,
-      jsg::JsObject controller,
-      jsg::JsObject byobRequest,
-      jsg::Ref<AbortSignal> signal);
+  jsg::Promise<void> pullDefault(jsg::Lock& js, jsg::JsObject controller, JsAbortSignal signal);
+  jsg::Promise<void> pullByob(
+      jsg::Lock& js, jsg::JsObject controller, jsg::JsObject byobRequest, JsAbortSignal signal);
 
   // Completes a BYOB pull whose read produced `data` (following the stash): writes the
   // whole elements into `dest` and responds, keeping a trailing partial element in the

@@ -12,8 +12,10 @@
 #include <v8-array-buffer.h>
 #include <v8-exception.h>
 #include <v8-local-handle.h>
+#include <v8-object.h>
 #include <v8-primitive.h>
 #include <v8-promise.h>
+#include <v8-version.h>
 
 #include <kj/debug.h>
 #include <kj/exception.h>
@@ -85,13 +87,25 @@ class JsExceptionThrown: public std::exception {
 };
 
 bool getCaptureThrowsAsRejections(v8::Isolate* isolate);
+// jsg::Lock::isEvalAllowed() and setAllowEval(), for the Rust JSG shims, which have the isolate
+// but not its jsg::Lock.
+bool isEvalAllowed(v8::Isolate* isolate);
+void setAllowEval(v8::Isolate* isolate, bool allow);
 bool getShouldSetToStringTag(v8::Isolate* isolate);
 bool getShouldSetImmutablePrototype(v8::Isolate* isolate);
 bool getSpecCompliantPropertyAttributes(v8::Isolate* isolate);
 
 kj::String fullyQualifiedTypeName(const std::type_info& type);
 kj::String typeName(const std::type_info& type);
+
+// Converts Latin-1 to UTF-8. Copies its input before it measures it, so `latin1` may be memory that
+// another thread can write, such as memory in the V8 sandbox.
 kj::String latin1ToUtf8(kj::ArrayPtr<const char> latin1);
+// The same without the copy, and returns `latin1` itself if it is ASCII. The bytes must be outside
+// the V8 sandbox, and nothing else may write them during the call: a buffer sized by measuring them
+// is overrun if they change before they are converted. A kj::String can wrap memory that isn't its
+// own, so use the overload above for one that may.
+kj::String latin1ToUtf8(kj::String latin1);
 
 // Creates a JavaScript error that obfuscates the exception details, while logging the full details
 // to stderr. If the KJ exception was created using throwTunneledException(), don't log anything
@@ -187,6 +201,10 @@ void addJsExceptionMetadata(Lock& js, kj::Exception& exception, v8::Local<v8::Va
 
 // Attach the Durable Object id that produced an exception before it is propagated over RPC.
 void addDurableObjectId(kj::Exception& exception, kj::StringPtr durableObjectId);
+
+// addDurableObjectId() with `durableObjectId`, if any, unless `exception` is a failure of the
+// Durable Object's broken input gate (isExceptionFromInputGateBroken()).
+void maybeAddDurableObjectId(kj::Exception& exception, kj::Maybe<kj::StringPtr> durableObjectId);
 
 // Read Durable Object id metadata attached by addDurableObjectId(), if present.
 kj::Maybe<kj::String> getDurableObjectId(const kj::Exception& exception);
@@ -308,6 +326,21 @@ T check(v8::Maybe<T> maybe) {
   }
 }
 
+// Reads a property as `check(object->Get(context, name))` does, but skips most of the work when
+// `name` is a symbol or internalized and the object and its prototypes are ordinary ones with data
+// properties. Use it where C++ reads many properties of one object, most of which are absent.
+//
+// TryGetOrdinaryProperty() is not upstream V8: it comes from
+// patches/v8/2026-12-25-Add-v8-Object-TryGetOrdinaryProperty.patch.
+JSG_MAY_RUN_JS inline v8::Local<v8::Value> getProperty(v8::Isolate* isolate,
+    v8::Local<v8::Context> context,
+    v8::Local<v8::Object> object,
+    v8::Local<v8::Name> name) {
+  v8::Local<v8::Value> value;
+  if (object->TryGetOrdinaryProperty(isolate, name).ToLocal(&value)) return value;
+  return check(object->Get(context, name));
+}
+
 // View the contents of the given v8::ArrayBuffer/ArrayBufferView as an ArrayPtr<byte>.
 kj::Array<kj::byte> asBytes(v8::Local<v8::ArrayBuffer> arrayBuffer);
 
@@ -324,9 +357,6 @@ kj::Array<kj::byte> asBytes(v8::Local<v8::SharedArrayBuffer> sharedArrayBuffer);
 //   output of JSON.parse().
 // TODO(cleanup): Maybe replace this with a function that parses and freezes JSON in one step.
 void recursivelyFreeze(v8::Local<v8::Context> context, v8::Local<v8::Value> value);
-
-// Make a deep clone of the given object.
-v8::Local<v8::Value> deepClone(v8::Local<v8::Context> context, v8::Local<v8::Value> value);
 
 // Make a JavaScript String in v8's Heap.
 //
@@ -367,14 +397,6 @@ inline v8::Local<v8::String> v8Str(v8::Isolate* isolate,
     kj::StringPtr str,
     v8::NewStringType newType = v8::NewStringType::kNormal) {
   return v8Str(isolate, str.asArray(), newType);
-}
-
-// Make a JavaScript String in v8's Heap with the kj::ArrayPtr interpreted as Latin1.
-inline v8::Local<v8::String> v8StrFromLatin1(v8::Isolate* isolate,
-    kj::ArrayPtr<const kj::byte> ptr,
-    v8::NewStringType newType = v8::NewStringType::kNormal) {
-  KJ_REQUIRE(ptr.size() <= v8::String::kMaxLength, "String is too long for a V8 string");
-  return check(v8::String::NewFromOneByte(isolate, ptr.begin(), newType, ptr.size()));
 }
 
 inline v8::Local<v8::String> v8StrIntern(v8::Isolate* isolate, kj::StringPtr str) {
@@ -553,6 +575,20 @@ template <typename Ret, typename Func>
 Ret liftKj(v8::Isolate* isolate, Func&& func) {
   return LiftKj_<decltype(func())>::template apply<v8::Isolate*, Func, Ret>(
       isolate, kj::fwd<Func>(func));
+}
+
+// Returns the data that a function or property callback was created with, given its
+// `v8::FunctionCallbackInfo` or `v8::PropertyCallbackInfo`. V8 16.0.61 and later return it from
+// `Data()` and deprecate `DataV2()`; before that, `Data()` returns it as a `v8::Value` and is
+// itself deprecated.
+template <typename Info>
+inline v8::Local<v8::Data> callbackData(const Info& info) {
+#if V8_MAJOR_VERSION > 16 ||                                                                       \
+    (V8_MAJOR_VERSION == 16 && (V8_MINOR_VERSION > 0 || V8_BUILD_NUMBER >= 61))
+  return info.Data();
+#else
+  return info.DataV2();
+#endif
 }
 
 namespace _ {

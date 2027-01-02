@@ -59,6 +59,7 @@ import {
   copyFile,
   realpathSync,
   mkdtempSync,
+  mkdtempDisposableSync,
   constants,
   promises,
   createWriteStream,
@@ -362,8 +363,15 @@ export const ftruncateTest = {
     const stat3 = fstatSync(fd, { bigint: true });
     strictEqual(stat3.size, 0n);
 
-    // Truncate to a negative size throws an error
-    throws(() => ftruncateSync(fd, -1), kErrOutOfRange);
+    // Like Node.js, a negative integer size truncates to 0, and a
+    // non-integer or non-number size still throws.
+    ftruncateSync(fd, 10);
+    ftruncateSync(fd, -1);
+    strictEqual(fstatSync(fd).size, 0);
+    throws(() => ftruncateSync(fd, -1.5), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, 1.5), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, -Infinity), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, null), kErrInvalidArgType);
 
     {
       const { promise, resolve, reject } = Promise.withResolvers();
@@ -376,11 +384,20 @@ export const ftruncateTest = {
       await promise;
     }
 
-    {
-      throws(() => ftruncate(fd, -1, () => {}), {
-        code: 'ERR_OUT_OF_RANGE',
+    // An undefined or negative size truncates to 0.
+    for (const len of [undefined, -1]) {
+      ftruncateSync(fd, 5);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      ftruncate(fd, len, (err) => {
+        if (err) return reject(err);
+        strictEqual(fstatSync(fd).size, 0);
+        resolve();
       });
+      await promise;
     }
+
+    throws(() => ftruncate(fd, -1.5, () => {}), kErrOutOfRange);
+    throws(() => ftruncate(fd, null, () => {}), kErrInvalidArgType);
 
     {
       throws(() => ftruncateSync(fd, 0xffffffff), {
@@ -429,8 +446,13 @@ export const truncateTest = {
     stat = statSync('/tmp/test.txt');
     strictEqual(stat.size, 0);
 
-    // Truncate to a negative size throws an error
-    throws(() => truncateSync('/tmp/test.txt', -1), kErrOutOfRange);
+    // Like Node.js, a negative integer size truncates to 0, and a
+    // non-integer or non-number size still throws.
+    truncateSync('/tmp/test.txt', 10);
+    truncateSync('/tmp/test.txt', -1);
+    strictEqual(statSync('/tmp/test.txt').size, 0);
+    throws(() => truncateSync('/tmp/test.txt', -1.5), kErrOutOfRange);
+    throws(() => truncateSync('/tmp/test.txt', null), kErrInvalidArgType);
 
     {
       const { promise, resolve, reject } = Promise.withResolvers();
@@ -443,7 +465,25 @@ export const truncateTest = {
       await promise;
     }
 
-    throws(() => truncate('/tmp/test.txt', -1), kErrOutOfRange);
+    // An undefined or negative size truncates to 0.
+    for (const len of [undefined, -1]) {
+      truncateSync('/tmp/test.txt', 5);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      truncate('/tmp/test.txt', len, (err) => {
+        if (err) return reject(err);
+        strictEqual(statSync('/tmp/test.txt').size, 0);
+        resolve();
+      });
+      await promise;
+    }
+
+    throws(() => truncate('/tmp/test.txt', -1.5, () => {}), kErrOutOfRange);
+    throws(() => truncate('/tmp/test.txt', null, () => {}), kErrInvalidArgType);
+
+    truncateSync('/tmp/test.txt', 5);
+    await promises.truncate('/tmp/test.txt', -1);
+    strictEqual(statSync('/tmp/test.txt').size, 0);
+    await rejects(promises.truncate('/tmp/test.txt', -1.5), kErrOutOfRange);
   },
 };
 
@@ -456,11 +496,6 @@ export const writeSyncTest = {
     strictEqual(stat.size, 0n);
 
     throws(() => writeSync(''), kErrInvalidArgType);
-    throws(() => writeSync(fd, 'Hello World', ''), kErrInvalidArgType);
-    throws(
-      () => writeSync(fd, 'Hello World', { position: 'hello' }),
-      kErrInvalidArgType
-    );
     throws(() => writeSync(123, 'Hello World'), kErrEBadf);
     throws(() => writeSync(fd, Buffer.alloc(2), { offset: 5 }), {
       code: 'ERR_BUFFER_OUT_OF_BOUNDS',
@@ -518,11 +553,6 @@ export const writeAsyncCallbackTest = {
     }
 
     throws(() => write(fd, 'Hello World'), kErrInvalidArgType);
-    throws(() => write(fd, 'Hello World', '', mustNotCall), kErrInvalidArgType);
-    throws(
-      () => write(fd, 'Hello World', { position: 'hello' }, mustNotCall),
-      kErrInvalidArgType
-    );
     throws(() => write(fd, Buffer.alloc(2), { offset: 5 }, mustNotCall), {
       code: 'ERR_BUFFER_OUT_OF_BOUNDS',
     });
@@ -577,6 +607,51 @@ export const writeAsyncCallbackTest = {
   },
 };
 
+// write(fd, string[, position[, encoding]], callback): the third and fourth
+// arguments are a file position and an encoding, not a buffer offset and
+// length.
+export const writeStringPositionEncodingCallbackTest = {
+  async test() {
+    const path = '/tmp/write-string-callback.txt';
+    async function writeTo(...args) {
+      writeFileSync(path, 'XXXXXX');
+      const fd = openSync(path, 'r+');
+      try {
+        const [written, buffer] = await new Promise((resolve, reject) => {
+          write(fd, ...args, (err, written, buffer) => {
+            if (err) return reject(err);
+            resolve([written, buffer]);
+          });
+        });
+        return { written, buffer, contents: readFileSync(path, 'latin1') };
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    deepStrictEqual(await writeTo('abc', 1), {
+      written: 3,
+      buffer: 'abc',
+      contents: 'XabcXX',
+    });
+    deepStrictEqual(await writeTo('6869', 2, 'hex'), {
+      written: 2,
+      buffer: '6869',
+      contents: 'XXhiXX',
+    });
+    deepStrictEqual(await writeTo('line1\n', null, 'utf8'), {
+      written: 6,
+      buffer: 'line1\n',
+      contents: 'line1\n',
+    });
+    deepStrictEqual(await writeTo('abc', { position: 1 }), {
+      written: 3,
+      buffer: 'abc',
+      contents: 'XabcXX',
+    });
+  },
+};
+
 export const writeSyncTest2 = {
   test() {
     const fd = openSync('/tmp/test.txt', 'w+');
@@ -587,12 +662,12 @@ export const writeSyncTest2 = {
 
     strictEqual(writeSync(fd, 'Hello World', 2n), 11);
 
-    // Writing to a position beyond max uint32_t is not allowed.
+    // The file system doesn't take a position beyond max uint32_t.
     throws(() => writeSync(fd, 'Hello World', 2n ** 32n), {
       code: 'EINVAL',
     });
     throws(() => writeSync(fd, 'Hello World', 2 ** 32), {
-      code: 'ERR_OUT_OF_RANGE',
+      code: 'EINVAL',
     });
 
     strictEqual(writeSync(fd, 'aa', 0, 'ascii'), 2);
@@ -1369,6 +1444,31 @@ export const fsRelativeSymlinkIgnoresCwdTest = {
     }
     strictEqual(readlinkSync('/tmp/cwd-link/sub/rel'), 'x.txt');
     strictEqual(readFileSync('/tmp/cwd-link/sub/rel', 'utf8'), 'x');
+  },
+};
+
+export const mkdtempDisposableChdirTest = {
+  async test() {
+    // The directory is removed by the path it was created at, even after the
+    // working directory changes.
+    mkdirSync('/tmp/disposable-cwd', { recursive: true });
+    process.chdir('/tmp/disposable-cwd');
+    let first, second;
+    try {
+      first = mkdtempDisposableSync('first.');
+      second = await promises.mkdtempDisposable('second.');
+      ok(existsSync(first.path));
+      ok(existsSync(second.path));
+      process.chdir(first.path);
+      await second.remove();
+      ok(!existsSync(second.path));
+      process.chdir('/tmp');
+      first.remove();
+      ok(!existsSync(first.path));
+      ok(existsSync('/tmp/disposable-cwd'));
+    } finally {
+      process.chdir('/bundle');
+    }
   },
 };
 

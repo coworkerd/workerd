@@ -10,13 +10,15 @@
 // ReadableStream through the fetch machinery in both directions, and
 // reports the Content-Length the request carried. /gzip and /short serve
 // expected-length.js's compressed and short responses, /strings
-// string-chunks.js's response, and /cancel-body the receiver
-// integration-body-failures.js uploads to, which cancels the body,
+// string-chunks.js's response, /cancel-body the receiver
+// integration-body-failures.js uploads to, which cancels the body, and
+// /cross-request/ the two requests of each cross-request-reentry.js test,
 // instead.
 
 import { compressedResponse, shortResponse } from 'expected-length';
 import { stringsResponse } from 'string-chunks';
 import { cancelBodyResponse } from 'integration-body-failures';
+import { crossRequestResponse } from 'cross-request-reentry';
 
 export default {
   async fetch(request) {
@@ -32,6 +34,9 @@ export default {
     }
     if (url.pathname === '/cancel-body') {
       return cancelBodyResponse(request);
+    }
+    if (url.pathname.startsWith('/cross-request/')) {
+      return crossRequestResponse(url);
     }
     return new Response(request.body, {
       headers: {
@@ -49,6 +54,8 @@ export {
   controllerNotConstructable,
   getReaderBadModeThrows,
   defaultStreamNoByobReader,
+  lockedStreamMessages,
+  streamClassesOnGlobal,
   getReaderOptionsShapes,
   lockedLifecycle,
   runtimeClassMark,
@@ -59,6 +66,7 @@ export {
   invalidTypeValidation,
   argumentConversionOrder,
   proxyArgumentsSeeOnlyMemberReads,
+  proxyArgumentsRunNoPrototypeTrap,
   strategyArgumentShapes,
   conversionErrorPrecedence,
   byteMembersOnDefaultSource,
@@ -87,6 +95,7 @@ export {
   closeTerminality,
   closeDrainsQueue,
   errorAfterCloseWithQueuedChunk,
+  cancelAfterCloseWithQueuedChunk,
   controllerType,
 } from 'controller';
 
@@ -98,6 +107,7 @@ export {
   closedRejectsWithUndefinedError,
   readerCancelResolvesReadsAndClosed,
   queuedChunksSurviveReaderSwap,
+  doneReadResultShape,
 } from 'reader';
 
 export {
@@ -121,6 +131,7 @@ export {
   queueMathResidueClampedAtDequeue,
   queueMathPositiveResidueKept,
   queueMathResidueClampedPerTeeBranch,
+  desiredSizeNarrowsToInt,
 } from 'queue-math';
 
 export {
@@ -186,6 +197,7 @@ export {
   nextFromEarlierContinuationReadsAhead,
   nextFromEarlierContinuationBeatsReturn,
   nextAfterRejectedNextIsDone,
+  iteratorResultShape,
 } from 'async-iteration';
 
 export {
@@ -223,6 +235,12 @@ export {
 } from 'integration-body';
 
 export {
+  bodyTextStripsLeadingBom,
+  bodyTextKeepsLaterBom,
+  bodyTextBomSplitAcrossChunks,
+} from 'integration-body-bom';
+
+export {
   nonBytesChunkCancelsSource,
   everyConsumerCancelsOnNonBytes,
   nonBytesCancelRejectionReplacesFailure,
@@ -254,6 +272,7 @@ export {
   disturbedStreamIntoResponse,
   lockedStreamIntoResponse,
   bodyIdentityAndLockCoupling,
+  settledStreamConsumedWithoutLock,
   teedStreamIntoResponse,
   bodyUsedAfterBodyTee,
 } from 'integration-locked-disturbed';
@@ -269,6 +288,9 @@ export {
   teeCollectedBranchReleasesWhatSiblingRead,
   teeBranchesCollectedPullStops,
   sourceReleasedOnceEnded,
+  pendingReadRejectsOnErrorAfterGc,
+  pendingReadSettlesOnCancelAfterGc,
+  responseTextRejectsOnErrorAfterGc,
 } from 'gc';
 
 export {
@@ -281,10 +303,21 @@ export {
   thenGetterCancelsBranchDuringEnqueue,
   thenGetterCancelsBranchDuringEnqueueBacklog,
   thenGetterCancelsBranchDuringClose,
+  thenGetterErrorsSourceDuringClose,
+  thenGetterErrorsSourceDuringPartialClose,
   thenGetterCancelsTwoBranchesDuringEnqueue,
   thenGetterReleasesReaderWhileReadsSettle,
   thenPatchOnlyInterceptsConsumptionResult,
 } from 'then-interceptors';
+
+export {
+  releaseReentryKeepsReplacementPipe,
+  closeReentryFindsSourceClosed,
+  errorReentryFindsSourceErrored,
+  partialCloseReentryKeepsDrainedBranchesClosed,
+  errorReentryTeesBranch,
+  closeReentryReleasesReader,
+} from 'cross-request-reentry';
 
 export {
   drainingReaderSweepsQueuedBacklog,

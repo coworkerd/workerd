@@ -1,0 +1,25 @@
+load("//:build/linking.bzl", "CC_LIBRARY_LINKSTATIC", "CFI_CHECKED_TEST_FEATURES")
+load("//:build/wd_cc_library.bzl", "wd_cc_library")
+load("//:build/wd_rust_crate.bzl", "wd_rust_crate")
+
+wd_rust_crate(
+    name = "compression",
+    link_deps = [
+        ":c-alloc",
+        "@brotli//:brotlidec",
+        "@brotli//:brotlienc",
+        "@zlib",
+        "@zstd",
+    ],
+    # zlib, brotli and zstd call the crate's allocator through function pointers, which cfi-icall
+    # checks in a release build (see c-alloc.c++); the tests run with those checks so that a call
+    # it rejects fails them.
+    test_features = CFI_CHECKED_TEST_FEATURES,
+    visibility = ["//visibility:public"],
+)
+
+wd_cc_library(
+    name = "c-alloc",
+    srcs = ["c-alloc.c++"],
+    linkstatic = CC_LIBRARY_LINKSTATIC,
+)

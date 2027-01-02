@@ -31,10 +31,10 @@ allocator of the embedder's, V8's page allocator holds a memory's pages.
  5 files changed, 285 insertions(+), 63 deletions(-)
 
 diff --git a/include/v8-array-buffer.h b/include/v8-array-buffer.h
-index 4a2ebf7..68f9ad4 100644
+index 03213c1..6b76a02 100644
 --- a/include/v8-array-buffer.h
 +++ b/include/v8-array-buffer.h
-@@ -306,11 +306,13 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
+@@ -333,11 +333,13 @@ class V8_EXPORT ArrayBuffer : public ArrayBufferBase {
       * An Allocator may instead return a page allocator of its own, for example
       * to account for the memory of an isolate. ArrayBuffers that JavaScript
       * resizes in place (resizable ArrayBuffers and growable
@@ -54,7 +54,7 @@ index 4a2ebf7..68f9ad4 100644
      virtual PageAllocator* GetPageAllocator() { return nullptr; }
  
 diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
-index e898bb0..4e8fa94 100644
+index 2f1f5e2..7d76b69 100644
 --- a/src/objects/backing-store.cc
 +++ b/src/objects/backing-store.cc
 @@ -312,7 +312,7 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
@@ -66,7 +66,7 @@ index e898bb0..4e8fa94 100644
    // Enforce engine limitation on the maximum number of pages.
    if (maximum_pages > std::numeric_limits<size_t>::max() / page_size) {
      return nullptr;
-@@ -372,13 +372,13 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -374,13 +374,13 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
  #else
    PageAllocator* page_allocator = GetPlatformPageAllocator();
  #endif
@@ -86,7 +86,7 @@ index e898bb0..4e8fa94 100644
      embedder_page_allocator =
          isolate->array_buffer_allocator()->GetPageAllocator();
      if (embedder_page_allocator == page_allocator) {
-@@ -426,6 +426,9 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -428,6 +428,9 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
      TRACE_BS("BSw:try   failed to set permissions (%p, %zu)\n", buffer_start,
               committed_byte_length);
      FreePages(page_allocator, allocation_base, reservation_size);
@@ -96,7 +96,7 @@ index e898bb0..4e8fa94 100644
      // SetPermissions put us over the process memory limit.
      // We return an empty result so that the caller can throw an exception.
      return {};
-@@ -448,10 +451,17 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+@@ -450,10 +453,17 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
      result->set_page_allocator(page_allocator_shared_ptr);
    }
  #endif
@@ -117,7 +117,7 @@ index e898bb0..4e8fa94 100644
    }
  
    TRACE_BS(
-@@ -484,12 +494,19 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+@@ -486,12 +496,19 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
        (wasm_memory == WasmMemoryFlag::kWasmMemory32 ||
         (is_wasm_memory64 && v8_flags.wasm_memory64_trap_handling))};
  
@@ -139,7 +139,7 @@ index e898bb0..4e8fa94 100644
      if (result && shared) {
        result->type_specific_data_.shared_wasm_memory_data =
            new SharedWasmMemoryData();
-@@ -498,7 +515,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+@@ -500,7 +517,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
    };
    auto backing_store = TryAllocate(maximum_pages);
  
@@ -148,7 +148,7 @@ index e898bb0..4e8fa94 100644
        !has_guard_regions &&  // With guard regions we always reserved a fixed
                               // number of pages.
        maximum_pages - initial_pages >= 4) {
-@@ -509,7 +526,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+@@ -511,7 +528,7 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
  
      for (size_t reduced_maximum_pages : sizes) {
        backing_store = TryAllocate(reduced_maximum_pages);
@@ -157,7 +157,7 @@ index e898bb0..4e8fa94 100644
      }
    }
  
-@@ -554,10 +571,9 @@ std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(
+@@ -558,10 +575,9 @@ std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(Isolate* isolate,
  
  // Try to grow the size of a wasm memory in place, without realloc + copy.
  // Returns the previous number of pages on success.
@@ -171,7 +171,7 @@ index e898bb0..4e8fa94 100644
    // This function grows wasm memory by
    // * changing the permissions of additional {delta_pages} pages to kReadWrite;
    // * increment {byte_length_};
-@@ -585,37 +601,66 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+@@ -589,38 +605,70 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
    DCHECK(is_wasm_memory());
    max_pages = std::min(max_pages, byte_capacity_ / wasm::kWasmPageSize);
  
@@ -185,9 +185,16 @@ index e898bb0..4e8fa94 100644
 +  // {grow_mutex_} held, and each attempt reads {byte_length_} again. A commit
 +  // still refused fails the growth and sets {*commit_refused}.
 +  PageAllocator* embedder_page_allocator = GetEmbedderPageAllocator();
++  // Keep the group's allocator alive while changing permissions on its pages.
++  auto owner = embedder_page_allocator == nullptr ? get_page_allocator()
++                                                 : std::shared_ptr<PageAllocator>{};
 +  PageAllocator* page_allocator = embedder_page_allocator != nullptr
 +                                      ? embedder_page_allocator
-+                                      : GetPlatformPageAllocator();
++                                      : owner.get();
+ 
+-  size_t old_length = byte_length_.load(std::memory_order_seq_cst);
+-  size_t current_pages = old_length / wasm::kWasmPageSize;
+-  SBXCHECK_LE(current_pages, max_pages);
 +  std::optional<size_t> result;
 +  // Returns false if the commit failed; otherwise sets {result} if the memory
 +  // has the requested size.
@@ -197,13 +204,6 @@ index e898bb0..4e8fa94 100644
 +      mutex_guard.emplace(&get_shared_wasm_memory_data()->grow_mutex_);
 +    }
  
--  size_t old_length = byte_length_.load(std::memory_order_seq_cst);
--  size_t current_pages = old_length / wasm::kWasmPageSize;
--  DCHECK_LE(current_pages, max_pages);
-+    size_t old_length = byte_length_.load(std::memory_order_seq_cst);
-+    size_t current_pages = old_length / wasm::kWasmPageSize;
-+    DCHECK_LE(current_pages, max_pages);
- 
 -  // Check if we have exceeded the supplied maximum.
 -  if (mode == GrowMode::kGrowBy && delta_pages > max_pages - current_pages) {
 -    return {};
@@ -212,6 +212,11 @@ index e898bb0..4e8fa94 100644
 -      mode == GrowMode::kGrowTo ? delta_pages : current_pages + delta_pages;
 -  if (new_pages <= current_pages) return {current_pages};
 -  if (new_pages > max_pages) return {};
++    size_t old_length = byte_length_.load(std::memory_order_seq_cst);
++    size_t current_pages = old_length / wasm::kWasmPageSize;
++    SBXCHECK_LE(current_pages, max_pages);
+ 
+-  size_t new_length = new_pages * wasm::kWasmPageSize;
 +    // Check if we have exceeded the supplied maximum.
 +    if (mode == GrowMode::kGrowBy && delta_pages > max_pages - current_pages) {
 +      return true;
@@ -223,19 +228,19 @@ index e898bb0..4e8fa94 100644
 +      return true;
 +    }
 +    if (new_pages > max_pages) return true;
- 
--  size_t new_length = new_pages * wasm::kWasmPageSize;
++
 +    size_t new_length = new_pages * wasm::kWasmPageSize;
- 
--  // Try to adjust the permissions on the memory.
--  if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_, new_length,
--                         PageAllocator::kReadWrite)) {
++
 +    // Try to adjust the permissions on the memory.
 +    if (!i::SetPermissions(page_allocator, buffer_start_, new_length,
 +                           PageAllocator::kReadWrite)) {
 +      return false;
 +    }
-+
+ 
+-  // Try to adjust the permissions on the memory.
+-  std::shared_ptr<PageAllocator> page_allocator = get_page_allocator();
+-  if (!i::SetPermissions(page_allocator.get(), buffer_start_, new_length,
+-                         PageAllocator::kReadWrite)) {
 +    byte_length_.store(new_length, std::memory_order_seq_cst);
 +    result = current_pages;
 +    return true;
@@ -260,7 +265,7 @@ index e898bb0..4e8fa94 100644
  }
  
  void BackingStore::BroadcastSharedWasmMemoryGrow(Isolate* isolate) const {
-@@ -836,8 +881,10 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
+@@ -851,8 +899,10 @@ v8::ArrayBuffer::Allocator* BackingStore::get_v8_api_array_buffer_allocator() {
  
  PageAllocator* BackingStore::GetEmbedderPageAllocator() {
    // Only a buffer whose pages the embedder's page allocator holds records the
@@ -274,7 +279,7 @@ index e898bb0..4e8fa94 100644
        holds_shared_ptr_to_allocator()
            ? type_specific_data_.v8_api_array_buffer_allocator_shared.get()
 diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
-index dea553c..0c532ef 100644
+index 37e3740..5dad692 100644
 --- a/src/objects/backing-store.h
 +++ b/src/objects/backing-store.h
 @@ -82,12 +82,14 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
@@ -310,7 +315,7 @@ index dea553c..0c532ef 100644
  
    // Allocate a new, larger, backing store for this Wasm memory and copy the
    // contents of this backing store into it.
-@@ -260,8 +265,8 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+@@ -259,8 +264,8 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
    // Accessors for type-specific data.
    v8::ArrayBuffer::Allocator* get_v8_api_array_buffer_allocator();
    // The page allocator of the embedder's ArrayBuffer::Allocator if it holds
@@ -337,10 +342,10 @@ index dea553c..0c532ef 100644
      TypeSpecificData() : v8_api_array_buffer_allocator(nullptr) {}
      ~TypeSpecificData() {}
 diff --git a/src/wasm/wasm-objects.cc b/src/wasm/wasm-objects.cc
-index ce27abf..624ce32 100644
+index e3aefb2..990adfc 100644
 --- a/src/wasm/wasm-objects.cc
 +++ b/src/wasm/wasm-objects.cc
-@@ -1031,11 +1031,16 @@ int32_t WasmMemoryObject::Grow(Isolate* isolate,
+@@ -1033,11 +1033,16 @@ int32_t WasmMemoryObject::Grow(Isolate* isolate,
    const bool try_grow_in_place =
        must_grow_in_place || !v8_flags.stress_wasm_memory_moving;
  
@@ -362,10 +367,10 @@ index ce27abf..624ce32 100644
      // fuzzer is running.
      if (v8_flags.correctness_fuzzer_suppressions) {
 diff --git a/test/unittests/api/v8-array-buffer-unittest.cc b/test/unittests/api/v8-array-buffer-unittest.cc
-index 6e22bc1..82e1fea 100644
+index fb8055a..d475210 100644
 --- a/test/unittests/api/v8-array-buffer-unittest.cc
 +++ b/test/unittests/api/v8-array-buffer-unittest.cc
-@@ -17,6 +17,7 @@
+@@ -18,6 +18,7 @@
  #include "include/v8-script.h"
  #include "src/objects/backing-store.h"
  #include "src/utils/allocation.h"
@@ -373,7 +378,7 @@ index 6e22bc1..82e1fea 100644
  #include "test/unittests/test-utils.h"
  #include "testing/gtest/include/gtest/gtest.h"
  
-@@ -89,6 +90,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -268,6 +269,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
  
    size_t reserved() const { return reserved_; }
    size_t committed() const { return committed_; }
@@ -381,7 +386,7 @@ index 6e22bc1..82e1fea 100644
    void set_commit_limit(size_t limit) { commit_limit_ = limit; }
  
    size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
-@@ -102,7 +104,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -281,7 +283,10 @@ class CommitLimitingPageAllocator final : public PageAllocator {
      EXPECT_EQ(kNoAccess, permissions);
      void* result =
          inner_->AllocatePages(address, length, alignment, permissions);
@@ -393,7 +398,7 @@ index 6e22bc1..82e1fea 100644
      return result;
    }
    bool FreePages(void* address, size_t length) override {
-@@ -131,6 +136,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
+@@ -310,6 +315,7 @@ class CommitLimitingPageAllocator final : public PageAllocator {
    PageAllocator* const inner_;
    size_t reserved_ = 0;
    size_t committed_ = 0;
@@ -401,7 +406,7 @@ index 6e22bc1..82e1fea 100644
    size_t commit_limit_ = std::numeric_limits<size_t>::max();
  };
  
-@@ -199,17 +205,166 @@ TEST_F(ResizableArrayBufferPagesTest, TakesPagesFromTheEmbedderPageAllocator) {
+@@ -378,17 +384,166 @@ TEST_F(ResizableArrayBufferPagesTest, TakesPagesFromTheEmbedderPageAllocator) {
      pages.set_commit_limit(std::numeric_limits<size_t>::max());
      run("rab.resize(" + p + " + 1);");
      EXPECT_EQ(2 * page, pages.committed());

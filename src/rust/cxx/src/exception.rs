@@ -61,6 +61,12 @@ pub mod repr {
         #[link_name = "cxxbridge1$kjException$getDescription"]
         pub fn kj_exception_get_description(err: *mut KjException) -> *const c_char;
 
+        #[link_name = "cxxbridge1$kjException$getDescriptionBytes"]
+        pub fn kj_exception_get_description_bytes(
+            err: *const KjException,
+            len: *mut usize,
+        ) -> *const u8;
+
         #[link_name = "cxxbridge1$kjException$getType"]
         pub fn kj_exception_get_type(err: *mut KjException) -> i32;
 
@@ -73,6 +79,25 @@ pub mod repr {
             output: *mut KjExceptionDetail,
             max_count: usize,
         );
+
+        #[link_name = "cxxbridge1$kjException$getDetail"]
+        pub fn kj_exception_get_detail(
+            err: *const KjException,
+            type_id: u64,
+            ptr: *mut *const u8,
+            len: *mut usize,
+        ) -> bool;
+
+        #[link_name = "cxxbridge1$kjException$setDetail"]
+        pub fn kj_exception_set_detail(
+            err: *mut KjException,
+            type_id: u64,
+            ptr: *const u8,
+            len: usize,
+        );
+
+        #[link_name = "cxxbridge1$kjException$setDescription"]
+        pub fn kj_exception_set_description(err: *mut KjException, ptr: *const u8, len: usize);
 
         #[link_name = "cxxbridge1$kjException$clone"]
         pub fn kj_exception_clone(err: *const KjException) -> *mut KjException;
@@ -179,7 +204,8 @@ impl KjException {
         }
     }
 
-    /// Returns the exception description.
+    /// Returns the exception description, up to its first NUL byte, or a placeholder if that part
+    /// isn't UTF-8. [`Self::description_bytes`] returns all of it.
     pub fn what(&self) -> &str {
         // Safety: the bridge representation and ownership invariants satisfy this operation.
         let description = unsafe { repr::kj_exception_get_description(self.err.as_ptr()) };
@@ -189,6 +215,23 @@ impl KjException {
                 .to_str()
                 .unwrap_or("bad kj::Exception description")
         }
+    }
+
+    /// Returns the bytes of the exception description, all of them, embedded NUL bytes and bytes
+    /// that aren't UTF-8 included.
+    pub fn description_bytes(&self) -> &[u8] {
+        let mut len = 0;
+        // Safety: `self.err` is a live `kj::Exception*` that `self` owns, and the shim only
+        // writes `len`.
+        let ptr =
+            unsafe { repr::kj_exception_get_description_bytes(self.err.as_ptr(), &raw mut len) };
+        if len == 0 {
+            return &[];
+        }
+        // Safety: the bytes belong to the description, which lives as long as the exception does
+        // and changes only through `set_description()`, which takes `&mut self` and so can't run
+        // while the returned slice borrows `self`.
+        unsafe { core::slice::from_raw_parts(ptr, len) }
     }
 
     /// Returns the exception type.
@@ -241,6 +284,58 @@ impl KjException {
         }
 
         Some(result)
+    }
+
+    /// Returns the value of the detail `type_id`, if the exception has one, without copying it.
+    pub fn detail(&self, type_id: u64) -> Option<&[u8]> {
+        let mut ptr = core::ptr::null();
+        let mut len = 0;
+        // Safety: `self.err` is a live `kj::Exception*` that `self` owns, and the shim only
+        // writes `ptr` and `len`.
+        let found = unsafe {
+            repr::kj_exception_get_detail(self.err.as_ptr(), type_id, &raw mut ptr, &raw mut len)
+        };
+        if !found {
+            return None;
+        }
+        // An empty kj::Array has a null data pointer, which from_raw_parts rejects even when the
+        // length is zero.
+        if len == 0 {
+            return Some(&[]);
+        }
+        // Safety: the bytes belong to the detail, which lives as long as the exception does and
+        // changes only through `set_detail()`, which takes `&mut self` and so can't run while the
+        // returned slice borrows `self`.
+        Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+    }
+
+    /// Sets the detail `type_id` to `value`, replacing any detail with that id, with
+    /// `kj::Exception::setDetail()`. Everything else the exception holds is kept: its context,
+    /// remote trace and stack trace included.
+    pub fn set_detail(&mut self, type_id: u64, value: &[u8]) {
+        // Safety: `self.err` is a live `kj::Exception*` that `self` owns, and the shim copies
+        // `value` before returning.
+        unsafe {
+            repr::kj_exception_set_detail(self.err.as_ptr(), type_id, value.as_ptr(), value.len());
+        }
+    }
+
+    /// Replaces the description with `description`, with `kj::Exception::setDescription()`, as
+    /// C++ does to annotate an exception it passes on. Everything else the exception holds is
+    /// kept: its type, location, details, context, remote trace and stack trace. The description
+    /// may hold any bytes, as a `kj::Exception`'s may.
+    pub fn set_description(&mut self, description: impl AsRef<[u8]>) {
+        let description = description.as_ref();
+        // Safety: `self.err` is a live `kj::Exception*` that `self` owns, and the shim copies
+        // `description` before returning. No borrow of the old description can be alive, as
+        // `what()` and `description_bytes()` borrow `self`.
+        unsafe {
+            repr::kj_exception_set_description(
+                self.err.as_ptr(),
+                description.as_ptr(),
+                description.len(),
+            );
+        }
     }
 
     /// Consumes the exception, returning the raw pointer.

@@ -158,7 +158,7 @@ class JsValue final {
   WeakJsRef<JsValue> getWeakRef(Lock& js) KJ_WARN_UNUSED_RESULT;
 
   JsValue structuredClone(
-      Lock& js, kj::Maybe<kj::Array<JsValue>> maybeTransfers = kj::none) KJ_WARN_UNUSED_RESULT;
+      Lock& js, kj::ArrayPtr<jsg::JsValue> transfer = nullptr) KJ_WARN_UNUSED_RESULT;
 
   template <typename T>
   static kj::Maybe<T&> tryGetExternal(Lock& js, const JsValue& value) KJ_WARN_UNUSED_RESULT;
@@ -231,6 +231,10 @@ class JsArray final: public JsBase<v8::Array, JsArray> {
   operator JsObject() const;
   uint32_t size() const KJ_WARN_UNUSED_RESULT;
   JsValue get(Lock& js, uint32_t i) const KJ_WARN_UNUSED_RESULT;
+
+  // Checks for an own indexed property without looking up the prototype chain.
+  bool hasOwnIndex(Lock& js, uint32_t i) const KJ_WARN_UNUSED_RESULT;
+
   void add(Lock& js, const JsValue& value);
 
   using JsBase<v8::Array, JsArray>::JsBase;
@@ -843,7 +847,6 @@ class JsObject final: public JsBase<v8::Object, JsObject> {
 
   void recursivelyFreeze(Lock&);
   void seal(Lock&);
-  JsObject jsonClone(Lock&);
 };
 
 // Defined here because `JsObject` is an incomplete type in `jsg.h`.
@@ -1114,6 +1117,7 @@ class WeakJsRef final {
   WeakJsRef& operator=(WeakJsRef<T>&& other) = default;
   KJ_DISALLOW_COPY(WeakJsRef);
 
+  // Requires the owning isolate's lock unless the ref is null or moved from.
   bool isAlive() const {
     return value.isAlive();
   }
@@ -1413,10 +1417,6 @@ inline JsMap Lock::map() {
   return JsMap(v8::Map::New(v8Isolate));
 }
 
-inline JsValue Lock::external(void* ptr) {
-  return JsValue(v8::External::New(v8Isolate, ptr, v8::kExternalPointerTypeTagDefault));
-}
-
 inline JsValue Lock::error(kj::StringPtr message) {
   return JsValue(v8::Exception::Error(v8Str(v8Isolate, message)));
 }
@@ -1431,10 +1431,6 @@ inline JsValue Lock::rangeError(kj::StringPtr message) {
 
 inline JsSymbol Lock::symbol(kj::StringPtr str) {
   return JsSymbol(v8::Symbol::New(v8Isolate, v8StrIntern(v8Isolate, str)));
-}
-
-inline JsSymbol Lock::symbolShared(kj::StringPtr str) {
-  return JsSymbol(v8::Symbol::For(v8Isolate, v8StrIntern(v8Isolate, str)));
 }
 
 inline JsSymbol Lock::symbolInternal(kj::StringPtr str) {
@@ -1510,6 +1506,13 @@ void MemoryTracker::trackField(
   auto& js = Lock::from(isolate_);
   v8::Local<v8::Value> handle = value.getHandle(js);
   trackField(edgeName, handle, nodeName);
+}
+
+template <typename T, typename... Params>
+JsObject Lock::allocWrapped(Params&&... params) {
+  auto ref = alloc<T>(*this, kj::fwd<Params>(params)...);
+  const TypeHandler<Ref<T>>& handler = KJ_ASSERT_NONNULL(tryGetTypeHandler<Ref<T>>());
+  return JsObject(handler.wrap(*this, kj::mv(ref)).template As<v8::Object>());
 }
 
 }  // namespace workerd::jsg

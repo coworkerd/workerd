@@ -12,6 +12,7 @@ class AsyncIoStream;
 
 namespace workerd::api {
 
+class ConnectSettlement;
 class Socket;
 
 // A Hyperdrive resource for development integrations.
@@ -97,7 +98,14 @@ class Hyperdrive: public jsg::Object {
   // IoContext, so it is done lazily on first access rather than in the constructor.
   void registerConnectOverride();
 
-  kj::Promise<kj::Own<kj::AsyncIoStream>> connectToDb();
+  kj::Promise<kj::Own<kj::AsyncIoStream>> connectToDb(kj::Rc<ConnectSettlement> settlement);
 };
 #define EW_HYPERDRIVE_ISOLATE_TYPES api::Hyperdrive
+
+// Whether `moduleName` is one of the internal modules that wrap a Hyperdrive fetcher in a binding
+// (`cloudflare-internal:hyperdrive-postgres-api` and `cloudflare-internal:hyperdrive-mysql-api`,
+// see src/cloudflare/internal/hyperdrive.ts). Building such a binding maps a virtual host on the
+// global scope, which a startup snapshot cannot carry, so a snapshot capture would always fail.
+bool isHyperdriveWrapperModule(kj::StringPtr moduleName);
+
 }  // namespace workerd::api

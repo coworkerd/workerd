@@ -10,6 +10,9 @@
 #include <workerd/io/io-context.h>
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/workerd-api.h>
+#include <workerd/util/wal-reporting-directory.h>
+
+#include <algorithm>
 
 namespace workerd::server {
 
@@ -18,9 +21,25 @@ namespace workerd::server {
 
 namespace {
 
+// Reports a clustered namespace's WAL writes to the cluster, which cuts commits from them. Its
+// databases are named `*.sqlite`, so their WALs `*.sqlite-wal`.
+class ClusterWalObserver final: public WalObserver {
+ public:
+  explicit ClusterWalObserver(const ActorNamespaceHandle& actors): actors(actors) {}
+
+  void walWrite(
+      kj::StringPtr path, uint64_t offset, kj::ArrayPtr<const kj::byte> data) const override {
+    if (!path.endsWith(".sqlite-wal")) return;
+    actors.wal_write(toRust(path), offset, ::rust::Slice<const uint8_t>(data.begin(), data.size()));
+  }
+
+ private:
+  const ActorNamespaceHandle& actors;
+};
+
 // The directory a clustered namespace's SQLite opens its files through. Opening fails once this
-// instance's cluster lease has lapsed, and writes to a WAL are reported to the cluster, which cuts
-// commits from them. It has no fd, so SQLite uses the KJ VFS, on every platform.
+// instance's cluster lease has lapsed. `inner` reports WAL writes (`newWalReportingDirectory()`).
+// It has no fd, so SQLite uses the KJ VFS, on every platform.
 class ClusterDirectory final: public kj::Directory {
  public:
   ClusterDirectory(kj::Own<const kj::Directory> inner, const ActorNamespaceHandle& actors)
@@ -64,12 +83,7 @@ class ClusterDirectory final: public kj::Directory {
   kj::Maybe<kj::Own<const kj::File>> tryOpenFile(
       kj::PathPtr path, kj::WriteMode mode) const override {
     actors.check_open();
-    auto name = path.toString();
-    return inner->tryOpenFile(path, mode)
-        .map([&](kj::Own<const kj::File>&& file) -> kj::Own<const kj::File> {
-      if (!name.endsWith(".sqlite-wal")) return kj::mv(file);
-      return kj::heap<WalFile>(kj::mv(file), kj::mv(name), actors);
-    });
+    return inner->tryOpenFile(path, mode);
   }
   kj::Own<Replacer<kj::File>> replaceFile(kj::PathPtr path, kj::WriteMode mode) const override {
     return inner->replaceFile(path, mode);
@@ -105,60 +119,26 @@ class ClusterDirectory final: public kj::Directory {
   }
 
  private:
-  // A WAL file: each write, once it succeeds, goes to the cluster.
-  class WalFile final: public kj::File {
-   public:
-    WalFile(kj::Own<const kj::File> inner, kj::String name, const ActorNamespaceHandle& actors)
-        : inner(kj::mv(inner)),
-          name(kj::mv(name)),
-          actors(actors) {}
-
-    Metadata stat() const override {
-      return inner->stat();
-    }
-    void sync() const override {
-      inner->sync();
-    }
-    void datasync() const override {
-      inner->datasync();
-    }
-    kj::Own<const FsNode> cloneFsNode() const override {
-      return kj::heap<WalFile>(inner->clone(), kj::str(name), actors);
-    }
-    size_t read(uint64_t offset, kj::ArrayPtr<kj::byte> buffer) const override {
-      return inner->read(offset, buffer);
-    }
-    kj::Array<const kj::byte> mmap(uint64_t offset, uint64_t size) const override {
-      return inner->mmap(offset, size);
-    }
-    kj::Array<kj::byte> mmapPrivate(uint64_t offset, uint64_t size) const override {
-      return inner->mmapPrivate(offset, size);
-    }
-    void write(uint64_t offset, kj::ArrayPtr<const kj::byte> data) const override {
-      inner->write(offset, data);
-      actors.wal_write(
-          toRust(name), offset, ::rust::Slice<const uint8_t>(data.begin(), data.size()));
-    }
-    void zero(uint64_t offset, uint64_t size) const override {
-      inner->zero(offset, size);
-    }
-    void truncate(uint64_t size) const override {
-      inner->truncate(size);
-    }
-    kj::Own<const kj::WritableFileMapping> mmapWritable(
-        uint64_t offset, uint64_t size) const override {
-      return inner->mmapWritable(offset, size);
-    }
-
-   private:
-    kj::Own<const kj::File> inner;
-    kj::String name;
-    const ActorNamespaceHandle& actors;
-  };
-
   kj::Own<const kj::Directory> inner;
   const ActorNamespaceHandle& actors;
 };
+
+kj::Own<const kj::Directory> newClusterDirectory(
+    kj::Own<const kj::Directory> inner, const ActorNamespaceHandle& actors) {
+  return kj::heap<ClusterDirectory>(
+      newWalReportingDirectory(kj::mv(inner), kj::arc<ClusterWalObserver>(actors)), actors);
+}
+
+// Removes the node at `path` in `dir` unless it is a directory. A directory at the name of one of
+// an object's files is not the object's: a config may put another namespace's directory in this
+// one, under any name, and `tryRemove` would remove it with everything in it. Anything else at the
+// name goes, a symlink too: `tryRemove` unlinks it and leaves its target alone, and one left
+// behind would give the next database of the name the target's data.
+void removeUnlessDirectory(const kj::Directory& dir, kj::PathPtr path) {
+  KJ_IF_SOME(metadata, dir.tryLstat(path)) {
+    if (metadata.type != kj::FsNode::Type::DIRECTORY) dir.tryRemove(path);
+  }
+}
 
 }  // namespace
 
@@ -172,27 +152,38 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
                        .orDefault([&]() {
                          return kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
                        })),
-      sqliteDirectory(actors->replicated()
-              ? kj::heap<ClusterDirectory>(vfsDirectory->clone(), *actors)
-              : vfsDirectory->clone()),
-      vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
-      uniqueKey(kj::mv(uniqueKey)),
-      alarmScheduler(kj::heap<AlarmScheduler>(kj::systemPreciseCalendarClock(),
-          factory.getImpl().timer,
-          vfs,
-          kj::Path({"metadata.sqlite"}),
-          [this](const ActorKey& actor) -> kj::Own<WorkerInterface> {
-            // The id carries the persisted name so that `ctx.id.name` is set when the alarm runs.
-            auto id = ActorIdFactoryImpl(this->uniqueKey)
-                          .idFromStringNamed(kj::str(actor.actorId),
-                              actor.name.map([](kj::StringPtr n) { return kj::str(n); }));
-            return actors->actor_for_alarm(kj::heap<ActorIdHandle>(kj::mv(id)));
-          })) {}
+      sqliteDirectory(actors->replicated() ? newClusterDirectory(vfsDirectory->clone(), *actors)
+                                           : vfsDirectory->clone()),
+      vfs(*sqliteDirectory,
+          [&]() {
+            SqliteDatabase::VfsOptions options{.sync = factory.getImpl().options->syncStorage};
+            if (actors->replicated()) {
+              // A cluster's databases need no syncs: an object's commits are durable once the
+              // bucket holds them, and local SQLite files are an ephemeral cache reused only
+              // within the process that wrote them (same-epoch dormant resumes). On any epoch
+              // advance or after an actor breaks/fails to open, local files are discarded and
+              // restored from the bucket, so un-fsynced local files never feed into a bucket
+              // snapshot. The namespace's directory is cleared before this opens it
+              // (`clear_directory`, actor.rs), the alarm scheduler's database and facet indexes
+              // included.
+              options.sync = false;
+              // Cluster capture checks the frame header for a commit when the page arrives.
+              options.deviceCharacteristics |= SqliteDatabase::VfsOptions::WAL_HEADER_FIRST;
+            }
+            return options;
+          }()),
+      uniqueKey(kj::mv(uniqueKey)) {}
+
+SyncFacetIndex ActorStorage::Impl::syncFacetIndex() const {
+  return SyncFacetIndex(!actors->replicated());
+}
 
 kj::Maybe<kj::Own<FacetTreeIndex>> ActorStorage::Impl::getFacetTreeIndexIfNotEmpty(
     const kj::Directory& dir, kj::StringPtr rootKey) {
   return dir.tryOpenFile(kj::Path({kj::str(rootKey, ".facets")}), kj::WriteMode::MODIFY)
-      .map([](kj::Own<const kj::File>&& file) { return kj::heap<FacetTreeIndex>(kj::mv(file)); });
+      .map([sync = syncFacetIndex()](kj::Own<const kj::File>&& file) {
+    return kj::heap<FacetTreeIndex>(kj::mv(file), sync);
+  });
 }
 
 kj::Path ActorStorage::Impl::getSqlitePath(
@@ -207,10 +198,11 @@ void ActorStorage::Impl::deleteFacet(
     const kj::Directory& dir, kj::StringPtr rootKey, FacetTreeIndex& index, uint facetId) {
   index.forEachChild(
       facetId, [&](uint childId, kj::StringPtr) { deleteFacet(dir, rootKey, index, childId); });
-  // The database may not exist at all if the facet never ran.
-  dir.tryRemove(getSqlitePath(rootKey, facetId));
-  dir.tryRemove(getSqlitePath(rootKey, facetId, "-wal"));
-  dir.tryRemove(getSqlitePath(rootKey, facetId, "-shm"));
+  // The database may not exist at all if the facet never ran. Its WAL goes first: one left
+  // behind would be replayed into the next database of the name.
+  removeUnlessDirectory(dir, getSqlitePath(rootKey, facetId, "-wal"));
+  removeUnlessDirectory(dir, getSqlitePath(rootKey, facetId, "-shm"));
+  removeUnlessDirectory(dir, getSqlitePath(rootKey, facetId));
 }
 
 void ActorStorage::Impl::deleteDescendantStorage(
@@ -251,9 +243,11 @@ void ActorStorage::Impl::cloneFacet(const kj::Directory& dir,
         getSqlitePath(rootKey, dstId, suffix), kj::WriteMode::CREATE, src, kj::TransferMode::COPY);
   }
   // A cluster captures a database's commits from its WAL's start, so the copy's WAL is folded
-  // into it, out of the cluster's sight.
+  // into it, out of the cluster's sight. This copy and the checkpoint stay on the event loop:
+  // cloning a facet is synchronous for the actor that asks. The checkpoint needs no sync, for the
+  // reasons the namespace's VFS needs none.
   if (actors->replicated()) {
-    SqliteDatabase::Vfs vfs(dir);
+    SqliteDatabase::Vfs vfs(dir, {.sync = false});
     SqliteDatabase(vfs, getSqlitePath(rootKey, dstId), kj::WriteMode::MODIFY)
         .run("PRAGMA wal_checkpoint(TRUNCATE);");
     dir.tryRemove(getSqlitePath(rootKey, dstId, "-wal"));
@@ -282,20 +276,10 @@ kj::Own<ActorStorage> factory_new_actor_storage(const WorkerFactory& factory,
       factory, kj::mv(directory), kj::str(uniqueKey), kj::mv(actors)));
 }
 
-void actor_storage_set_alarm(
-    const ActorStorage& storage, ::rust::Str actor, ::rust::Str name, uint64_t atMs) {
-  auto key = ActorKey(kj::str(actor), name.empty() ? kj::Maybe<kj::String>() : kj::str(name));
-  auto time = kj::UNIX_EPOCH + atMs * kj::MILLISECONDS;
-  auto& scheduler = *storage.getImpl().alarmScheduler;
-  // Only ever earlier: waking an object early is a no-op, late is a missed alarm.
-  KJ_IF_SOME(current, scheduler.getAlarm(key)) {
-    if (current <= time) return;
-  }
-  scheduler.setAlarm(key, time);
-}
-
-void actor_storage_delete_all(const ActorStorage& storage) {
-  storage.getImpl().alarmScheduler->deleteAll();
+kj::Own<SqliteDatabase::Vfs> actor_storage_vfs(const ActorStorage& storage) {
+  auto& impl = storage.getImpl();
+  return kj::Own<SqliteDatabase::Vfs>(&impl.vfs, kj::NullDisposer::instance)
+      .attach(kj::addRef(impl));
 }
 
 void actor_storage_delete_facet(const ActorStorage& storage,
@@ -307,19 +291,104 @@ void actor_storage_delete_facet(const ActorStorage& storage,
   auto key = kj::str(rootKey);
   // Without an index there can be no facet storage.
   KJ_IF_SOME(index, impl.getFacetTreeIndexIfNotEmpty(dir, key)) {
-    impl.deleteFacet(dir, key, *index, index->getId(parentFacetId.orDefault(0), kj::str(name)));
+    ActorStorage::Impl::deleteFacet(
+        dir, key, *index, index->getId(parentFacetId.orDefault(0), kj::str(name)));
+  }
+}
+
+void ActorStorage::Impl::clear(const kj::Directory& dir, kj::StringPtr rootKey) {
+  // Each database is removed even if another could not be, and the failures are reported
+  // together. Of one database the WAL goes first and a failure keeps the rest: a WAL left behind
+  // would be replayed into the next database of the name. The facet index goes only once every
+  // facet's files have: the index gives a new facet the ID of its position, so a facet's database
+  // left behind would be another's.
+  //
+  // A directory at one of the object's names is left (`removeUnlessDirectory`) and not counted as
+  // a failure, so it does not keep the index.
+  kj::Vector<kj::Exception> errors;
+  auto attempt = [&](auto&& remove) {
+    KJ_IF_SOME(e, kj::runCatchingExceptions(remove)) {
+      errors.add(kj::mv(e));
+      return false;
+    }
+    return true;
+  };
+  auto removeFile = [&](kj::PathPtr path) {
+    return attempt([&]() { removeUnlessDirectory(dir, path); });
+  };
+  auto removeDatabase = [&](uint facetId) {
+    for (const auto& suffix: {"-wal"_kj, "-shm"_kj, ""_kj}) {
+      if (!removeFile(getSqlitePath(rootKey, facetId, suffix))) return false;
+    }
+    return true;
+  };
+  // Without an index there are no facets' databases, and only the root's are removed: a facet's
+  // ID comes from `FacetTreeIndex::getId`, which writes the index before it returns, and the index
+  // is removed last. Outside a cluster `getId` also syncs the index; a cluster's directory is
+  // emptied at each start (`clear_directory` in actor.rs), so no crash leaves it a facet's
+  // database without the index. With one, the facets' databases are found by their files' names,
+  // `<rootKey>.<id>.sqlite[-wal|-shm]` (`getSqlitePath`), not through the index, so that a
+  // damaged index, unreadable or cut short, leaves no facet's database behind. No other object's
+  // file has the prefix `<rootKey>.`: the root key of an object with a directory is its hex ID,
+  // with no '.'. That of an ephemeral object may be any string, but its namespace has no directory
+  // (`ActorNamespace::link` in actor.rs), so neither `actor_storage_clear` nor
+  // `actor_storage_clear_at` gets here with it.
+  //
+  // Only the names are listed: listing the types too may stat every entry in the directory, and
+  // fail on one that goes meanwhile. `removeFile` looks at only the names that match, and one that
+  // has gone by then counts as removed.
+  auto indexPath = kj::Path({kj::str(rootKey, ".facets")});
+  bool hasIndex = true;
+  kj::Vector<uint> ids;
+  bool facetsRemoved = attempt([&]() {
+    if (dir.tryLstat(indexPath) == kj::none) {
+      hasIndex = false;
+      return;
+    }
+    auto prefix = kj::str(rootKey, '.');
+    for (auto& name: dir.listNames()) {
+      if (!name.startsWith(prefix)) continue;
+      auto rest = name.slice(prefix.size());
+      auto dot = KJ_UNWRAP_OR(rest.findFirst('.'), continue);
+      auto suffix = rest.slice(dot);
+      if (suffix != ".sqlite"_kj && suffix != ".sqlite-wal"_kj && suffix != ".sqlite-shm"_kj) {
+        continue;
+      }
+      auto digits = kj::str(rest.first(dot));
+      KJ_IF_SOME(id, digits.tryParseAs<uint>()) {
+        // Only the names `getSqlitePath` gives a facet, whose ID is not the root's 0.
+        if (id != 0 && kj::str(id) == digits) ids.add(id);
+      }
+    }
+  });
+  std::sort(ids.begin(), ids.end());
+  for (auto i: kj::indices(ids)) {
+    // Each of a database's files gave its ID.
+    if (i > 0 && ids[i] == ids[i - 1]) continue;
+    facetsRemoved = removeDatabase(ids[i]) && facetsRemoved;
+  }
+  removeDatabase(0);
+  if (hasIndex && facetsRemoved) {
+    removeFile(indexPath);
+  }
+  if (errors.size() == 1) {
+    kj::throwFatalException(kj::mv(errors[0]));
+  } else if (errors.size() > 1) {
+    auto descriptions = KJ_MAP(e, errors) { return kj::str(e.getDescription()); };
+    KJ_FAIL_REQUIRE("removing databases", kj::strArray(descriptions, "; "));
   }
 }
 
 void actor_storage_clear(const ActorStorage& storage, ::rust::Str rootKey) {
-  auto& impl = storage.getImpl();
-  auto& dir = *KJ_UNWRAP_OR(impl.directory, return);
-  auto key = kj::str(rootKey);
-  impl.deleteDescendantStorage(dir, key, 0);
-  for (const auto& suffix: {""_kj, "-wal"_kj, "-shm"_kj}) {
-    dir.tryRemove(impl.getSqlitePath(key, 0, suffix));
-  }
-  dir.tryRemove(kj::Path({kj::str(key, ".facets")}));
+  auto& dir = *KJ_UNWRAP_OR(storage.getImpl().directory, return);
+  ActorStorage::Impl::clear(dir, kj::str(rootKey));
+}
+
+void actor_storage_clear_at(::rust::Str directory, ::rust::Str rootKey) {
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(
+      fs->getCurrentPath().evalNative(kj::str(directory)), kj::WriteMode::MODIFY);
+  ActorStorage::Impl::clear(*dir, kj::str(rootKey));
 }
 
 void actor_storage_clone_facet(const ActorStorage& storage,
@@ -336,7 +405,7 @@ void actor_storage_clone_facet(const ActorStorage& storage,
     // The destination's storage goes first, as deleting the facet would; then the copy. A source
     // without a database has no data, which the emptied destination matches.
     uint dstId = index->getId(parentId, kj::str(dst));
-    impl.deleteFacet(dir, key, *index, dstId);
+    ActorStorage::Impl::deleteFacet(dir, key, *index, dstId);
     impl.cloneFacet(dir, key, *index, index->getId(parentId, kj::str(src)), dstId);
   }
 }
@@ -349,7 +418,8 @@ kj::Maybe<uint32_t> actor_storage_facet_id(const ActorStorage& storage,
   // The index is read from disk for this one lookup; the server keeps the number it yields.
   auto file = dir.openFile(
       kj::Path({kj::str(rootKey, ".facets")}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  return FacetTreeIndex(kj::mv(file)).getId(parentFacetId.orDefault(0), kj::str(name));
+  return FacetTreeIndex(kj::mv(file), storage.getImpl().syncFacetIndex())
+      .getId(parentFacetId.orDefault(0), kj::str(name));
 }
 
 // =======================================================================================
@@ -390,13 +460,13 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
   void abortFacet(kj::StringPtr name, kj::Exception reason) override {
     hooks->abort_facet(toRust(name), reason);
   }
-  void deleteFacet(kj::StringPtr name) override {
+  kj::Promise<void> deleteFacet(kj::StringPtr name) override {
     hooks->delete_facet(toRust(name));
-    lockOutputWhileCommitting();
+    return commitFacetChange();
   }
-  void cloneFacet(kj::StringPtr src, kj::StringPtr dst) override {
+  kj::Promise<void> cloneFacet(kj::StringPtr src, kj::StringPtr dst) override {
     hooks->clone_facet(toRust(src), toRust(dst));
-    lockOutputWhileCommitting();
+    return commitFacetChange();
   }
 
   void active() override {
@@ -410,59 +480,108 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
   ::rust::Box<ActorHooks> hooks;
 
   // In a cluster a change to the facet tree is acknowledged once it is durable, as a commit is.
-  void lockOutputWhileCommitting() {
-    if (!hooks->replicated()) return;
-    auto& context = IoContext::current();
-    auto commit = result_task_run(hooks->committer()->commit());
-    context.addTask(context.lockOutputWhile(kj::mv(commit)).catch_([](kj::Exception&&) {
-      // A failed commit broke the output gate, which breaks the actor.
-    }));
+  kj::Promise<void> commitFacetChange() {
+    if (!hooks->replicated()) return kj::READY_NOW;
+    return result_task_run(hooks->committer()->commit());
   }
 };
 
-// Schedules a root actor's alarms with the namespace's scheduler, at once, and in a cluster indexes
-// them after `priorTask`, as production's alarm manager orders its requests: the index takes them
-// in the order they were made.
-class ActorSqliteHooks final: public ActorSqlite::Hooks {
+// Starts scheduling a root actor's alarms with the namespace's scheduler at once, and in a cluster
+// indexes them after `priorTask`, as production's alarm manager orders its requests: the index
+// takes them in the order they were made. Under `workerd serve --multithreaded` the scheduler runs
+// on the coordinator thread, and `scheduleRun` waits asynchronously until it has stored the alarm.
+class ActorSqliteHooks final: public ActorSqlite::Hooks, private kj::TaskSet::ErrorHandler {
  public:
-  ActorSqliteHooks(kj::Own<ActorStorage::Impl> storage, ActorKey actor)
+  ActorSqliteHooks(kj::Own<ActorStorage::Impl> storage,
+      ::rust::Box<ActorAlarms> alarms,
+      kj::String actorId,
+      uint64_t epoch,
+      kj::Maybe<kj::String> name)
       : storage(kj::mv(storage)),
-        actor(kj::mv(actor)) {}
+        alarms(kj::mv(alarms)),
+        actorId(kj::mv(actorId)),
+        epoch(epoch),
+        name(kj::mv(name)),
+        tasks(*this) {}
 
   kj::Promise<void> scheduleRun(
       kj::Maybe<kj::Date> newAlarmTime, kj::Promise<void> priorTask) override {
-    uint64_t atMs = 0;
-    KJ_IF_SOME(scheduledTime, newAlarmTime) {
-      storage->alarmScheduler->setAlarm(actor, scheduledTime);
-      atMs = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-    } else {
-      storage->alarmScheduler->deleteAlarm(actor);
-    }
-    if (!storage->actors->replicated()) return kj::READY_NOW;
+    auto scheduled = schedule(newAlarmTime);
+    if (!storage->actors->replicated()) return kj::mv(scheduled);
+    kj::Maybe<uint64_t> atMs = newAlarmTime.map([](kj::Date scheduledTime) {
+      auto ms = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+      return ms > 0 ? static_cast<uint64_t>(ms) : static_cast<uint64_t>(0);
+    });
     // A new or earlier alarm is in the cluster's index before the commit setting it starts, so
     // that a peer wakes the object if this instance dies once it is durable, acknowledged or not.
-    auto name = kj::str(kj::Maybe<kj::StringPtr>(actor.name).orDefault(""_kj));
-    return priorTask.then(
-        [storage = kj::addRef(*storage), id = kj::str(actor.actorId), name = kj::mv(name), atMs]() {
-      return result_task_run(storage->actors->alarm_set(toRust(id), toRust(name), atMs));
+    // Sequence numbers are assigned synchronously here so callers with different `priorTask`
+    // chains cannot invert mutation ordering in the System DO index.
+    uint64_t seq = next_alarm_seq();
+    auto ownedName = name.map([](const kj::String& n) { return kj::str(n); });
+    auto indexed = priorTask.then([storage = kj::addRef(*storage), id = kj::str(actorId),
+                                      epoch = epoch, seq = seq, name = kj::mv(ownedName), atMs]() {
+      auto nameSlice = name.map([](const kj::String& n) { return bytes(n); });
+      return result_task_run(storage->actors->alarm_set(toRust(id), epoch, seq, nameSlice, atMs));
     });
+    return kj::joinPromisesFailFast(kj::arr(kj::mv(scheduled), kj::mv(indexed)));
   }
 
-  // The object came here with an alarm at `time`, which this instance has not scheduled. A failed
-  // index write is written again by the index's next tidy.
-  void opened(kj::Date time) {
-    storage->alarmScheduler->setAlarm(actor, time);
-    auto name = kj::Maybe<kj::StringPtr>(actor.name).orDefault(""_kj);
-    auto atMs = (time - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-    result_task_run(storage->actors->alarm_opened(toRust(actor.actorId), toRust(name), atMs))
-        .detach([](kj::Exception&& e) {
-      KJ_LOG(WARNING, "indexing an alarm that came with its object failed", e);
-    });
+  // The object opened with an alarm at `time` in its SQLite database; ensure the namespace's
+  // scheduler has an alarm at `time` or earlier (for cluster handoffs, prior coordinator write
+  // errors, or crash recovery), and in a cluster also reconcile it in the cluster's alarm index.
+  // Synchronous scheduling failures propagate to fail actor open; async local scheduler failures
+  // break `outputGate`. Cluster alarm index reconciliation runs in the background without locking
+  // `outputGate` so a transient System DO crash cannot stall or break unrelated DO opens.
+  void opened(kj::Date time, OutputGate& outputGate) {
+    auto timeNs = (time - kj::UNIX_EPOCH) / kj::NANOSECONDS;
+    auto task = alarms->ensure(toRust(actorId), namePtr().map(bytes), timeNs);
+    if (!task->is_ready()) {
+      tasks.add(outputGate.lockWhile(result_task_run(kj::mv(task)), nullptr));
+    }
+    if (storage->actors->replicated()) {
+      auto ms = (time - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+      uint64_t atMs = ms > 0 ? static_cast<uint64_t>(ms) : 0;
+      tasks.add(result_task_run(
+          storage->actors->alarm_opened(toRust(actorId), epoch, namePtr().map(bytes), atMs)));
+    }
   }
 
  private:
   kj::Own<ActorStorage::Impl> storage;
-  ActorKey actor;
+  // Holds the namespace's alarm store, which keeps an alarm set once the namespace is gone.
+  ::rust::Box<ActorAlarms> alarms;
+  kj::String actorId;
+  // The actor's cluster leadership epoch (0 when not replicated).
+  uint64_t epoch;
+  // The name the actor was created with by `idFromName()`, if any.
+  kj::Maybe<kj::String> name;
+  // Declared last so pending open-time reconciliation tasks cancel before member state tears down.
+  kj::TaskSet tasks;
+
+  void taskFailed(kj::Exception&& e) override {
+    KJ_LOG(WARNING, "scheduling an alarm that came with its object failed", e);
+  }
+
+  kj::Maybe<kj::StringPtr> namePtr() {
+    return name.map([](kj::String& n) -> kj::StringPtr { return n; });
+  }
+
+  // A name's bytes, which are not UTF-8 for a name with a lone surrogate.
+  static ::rust::Slice<const uint8_t> bytes(kj::StringPtr name) {
+    return ::rust::Slice<const uint8_t>(name.asBytes().begin(), name.size());
+  }
+
+  // Sets the alarm (none: deletes it) with the namespace's scheduler, or once the namespace is
+  // gone in its storage, for the next run; resolves once it is stored. Returns `kj::READY_NOW`
+  // when already committed synchronously (single-threaded / local mode) to avoid an extra
+  // event-loop turn.
+  kj::Promise<void> schedule(kj::Maybe<kj::Date> time) {
+    auto timeNs =
+        time.map([](kj::Date t) -> int64_t { return (t - kj::UNIX_EPOCH) / kj::NANOSECONDS; });
+    auto task = alarms->schedule(toRust(actorId), namePtr().map(bytes), timeNs);
+    if (task->is_ready()) return kj::READY_NOW;
+    return result_task_run(kj::mv(task));
+  }
 };
 
 // Facets have their own storage but no alarms: the scheduler delivers only to root actors.
@@ -489,34 +608,43 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
              SqliteObserver& sqliteObserver) mutable -> kj::Maybe<kj::Own<ActorCacheInterface>> {
     if (!durable) return kj::none;
     if (storage->directory == kj::none) {
-      // The cache never flushes (see NullIsolateLimitEnforcer), so this is in-memory storage.
+      // The cache never flushes (see SingleTenantIsolateLimitEnforcer), so this is in-memory storage.
       return kj::heap<ActorCache>(newEmptyReadOnlyActorStorage(), sharedLru, outputGate, hooks);
     }
 
     kj::Own<ActorSqlite::Hooks> sqliteHooks;
     kj::Maybe<ActorSqliteHooks&> rootHooks;
     uint selfId = facetId.orDefault(0);
+    uint64_t epoch = 0;
+    KJ_IF_SOME(c, committer) {
+      epoch = c->epoch();
+    } else {
+      KJ_ASSERT(!storage->actors->replicated(), "replicated actor missing committer");
+    }
     if (facetId == kj::none) {
-      auto root =
-          kj::heap<ActorSqliteHooks>(kj::addRef(*storage), ActorKey(rootKey.asPtr(), actorName));
+      auto root = kj::heap<ActorSqliteHooks>(kj::addRef(*storage), storage->actors->alarms(),
+          kj::str(rootKey), epoch, actorName.map([](kj::String& n) { return kj::str(n); }));
       rootHooks = *root;
       sqliteHooks = kj::mv(root);
     } else {
       sqliteHooks = kj::heap<FacetAlarmHooks>();
     }
 
-    auto db = kj::heap<SqliteDatabase>(storage->vfs, storage->getSqlitePath(rootKey, selfId),
-        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    auto db =
+        kj::heap<SqliteDatabase>(storage->vfs, ActorStorage::Impl::getSqlitePath(rootKey, selfId),
+            kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
     // A local reset replaces the parent file. Stop live descendants and remove even
     // cold descendants first, so a fresh parent cannot reopen their previous data.
     db->run("PRAGMA journal_mode=WAL;");
     db->beforeReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId]() mutable {
-      storage->actors->stop_descendants(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
+      storage->actors->stop_descendants(
+          toRust(ActorStorage::Impl::getSqlitePath(rootKey, selfId).toString()));
       storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
     });
     db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                        SqliteDatabase& db) mutable {
-      storage->actors->database_reset(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
+      storage->actors->database_reset(
+          toRust(ActorStorage::Impl::getSqlitePath(rootKey, selfId).toString()));
       db.run("PRAGMA journal_mode=WAL;");
     });
     kj::Function<kj::Promise<void>(SpanParent)> commit = [](SpanParent) -> kj::Promise<void> {
@@ -529,78 +657,14 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     }
     auto sqlite = kj::heap<ActorSqlite>(kj::mv(db), outputGate, kj::mv(commit), *sqliteHooks);
     KJ_IF_SOME(root, rootHooks) {
-      if (storage->actors->replicated()) {
-        KJ_IF_SOME(alarm, sqlite->getAlarm({}).tryGet<kj::Maybe<kj::Date>>()) {
-          KJ_IF_SOME(time, alarm) {
-            root.opened(time);
-          }
+      KJ_IF_SOME(alarm, sqlite->getAlarm({}).tryGet<kj::Maybe<kj::Date>>()) {
+        KJ_IF_SOME(time, alarm) {
+          root.opened(time, outputGate);
         }
       }
     }
     return sqlite.attach(kj::mv(sqliteHooks));
   };
-}
-
-// The Docker client of the container for the actor `actorKey` (`<uniqueKey>-<actorId>`): the live
-// one, if an earlier incarnation of the actor left it running (a `setInactivityTimeout()` timer
-// holds it), else a new one for the class's `container` options on its worker's `containerEngine`.
-kj::Own<ContainerClient> getContainerClient(WorkerFactory::Impl& factory,
-    kj::StringPtr actorKey,
-    config::Worker::ContainerEngine::Reader engine,
-    config::Worker::DurableObjectNamespace::ContainerOptions::Reader options) {
-  KJ_REQUIRE(!factory.containerShutdownStarted,
-      "cannot acquire a container client after graceful shutdown has begun");
-  KJ_REQUIRE(engine.isLocalDocker(),
-      "dockerPath must be defined to enable containers on this Durable Object.");
-  auto docker = engine.getLocalDocker();
-  // Unique per namespace and actor across the machine, and per session if there is one.
-  auto session = docker.getSessionId();
-  auto id = session.size() > 0 ? kj::str("workerd-", session, "-", actorKey)
-                               : kj::str("workerd-", actorKey);
-  auto& state = *factory.containers.findOrCreate(id, [&]() {
-    return decltype(factory.containers)::Entry{
-      kj::str(id), kj::heap<WorkerFactory::Impl::Container>()};
-  });
-  KJ_IF_SOME(client, state.client) {
-    return client.addRef();
-  }
-
-  KJ_REQUIRE(docker.hasContainerEgressInterceptorImage(),
-      "containerEgressInterceptorImage must be configured for containers.");
-  kj::Maybe<kj::String> imageName;
-  if (options.getImageName().size() > 0) imageName = kj::str(options.getImageName());
-  kj::Maybe<kj::String> sessionId;
-  if (session.size() > 0) sessionId = kj::str(session);
-  auto privilegeConf = options.getPrivileges();
-  ContainerPrivileges privileges{
-    .capabilities = KJ_MAP(c, privilegeConf.getCapabilities()) { return kj::str(c); },
-    .devices =
-        KJ_MAP(device, privilegeConf.getDevices()) {
-    return ContainerPrivileges::Device{
-      .pathOnHost = kj::str(device.getPathOnHost()),
-      .pathInContainer = kj::str(device.getPathInContainer()),
-      .cgroupPermissions = kj::str(device.getCgroupPermissions()),
-    };
-  },
-    .securityOpt = KJ_MAP(o, privilegeConf.getSecurityOpt()) { return kj::str(o); },
-  };
-
-  // Docker may still be removing the container for the client before this one, which would race
-  // this client: that removal is cancelled, and this client waits for it to have ended.
-  auto previousCleanup = state.cleanup.addBranch();
-  state.canceler.cancel("a new container client took the container over"_kj);
-  auto client = kj::refcounted<ContainerClient>(factory.byteStreamFactory, factory.timer,
-      factory.network, factory.weakNetwork.addWeak(), kj::str(docker.getSocketPath()), kj::mv(id),
-      kj::mv(imageName), kj::str(docker.getContainerEgressInterceptorImage()), kj::mv(sessionId),
-      factory.tasks, kj::mv(previousCleanup),
-      [&state, &tasks = factory.tasks](kj::Promise<void> cleanup) {
-    // The client's shutdown began: the next incarnation of the actor gets a new client.
-    state.client = kj::none;
-    state.cleanup = state.canceler.wrap(kj::mv(cleanup)).catch_([](kj::Exception&&) {}).fork();
-    tasks.add(state.cleanup.addBranch());
-  }, factory.channelTokenHandler, kj::mv(privileges));
-  state.client = *client;
-  return client;
 }
 
 }  // namespace
@@ -615,10 +679,12 @@ void stamp_current_actor_cause(RequestMetadata& metadata) {
   }
 }
 
-ActorHandle::ActorHandle(kj::Own<Worker::Actor::FacetManager> hooks,
+ActorHandle::ActorHandle(kj::Own<CompiledWorker::Impl> worker,
+    kj::Own<Worker::Actor::FacetManager> hooks,
     kj::Own<RequestTracker> tracker,
     kj::Own<Worker::Actor> actor)
-    : hooks(kj::mv(hooks)),
+    : worker(kj::mv(worker)),
+      hooks(kj::mv(hooks)),
       tracker(kj::mv(tracker)),
       actor(kj::mv(actor)) {}
 ActorHandle::~ActorHandle() noexcept(false) {
@@ -628,7 +694,7 @@ Worker::Actor& ActorHandle::getActor() const {
   return *actor;
 }
 kj::Own<Worker::Actor> ActorHandle::addRef() const {
-  return actor->addRef();
+  return actor->addRef().attachToThisReference(kj::addRef(*worker));
 }
 
 kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
@@ -639,7 +705,8 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
     const ActorStorageSpec& spec,
     ::rust::Box<ActorHooks> hooks,
     kj::Maybe<kj::Rc<HibernationManager>> hibernationManager,
-    kj::Maybe<const ContainerRef&> container) {
+    kj::Maybe<const ContainerRef&> container,
+    kj::Maybe<kj::Rc<capnp::ClientHook>> containerClient) {
   auto& impl = worker.getImpl();
   auto actorId = Worker::Actor::cloneId(*id);
 
@@ -664,7 +731,6 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
   KJ_IF_SOME(p, props) propsValue = kj::mv(*p);
 
   jsg::Dict<kj::String> images;
-  kj::Maybe<rpc::Container::Client> containerClient;
   KJ_IF_SOME(ref, container) {
     auto& factory = impl.factory.getImpl();
     auto workerConf = factory.config.getServices()[ref.service_index].getWorker();
@@ -673,9 +739,10 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
       return jsg::Dict<kj::String>::Field{
         .name = kj::str(image.getName()), .value = kj::str(image.getImage())};
     };
-    auto actorKey = kj::str(storage.getImpl().uniqueKey, "-", actor_id_key(*id));
-    containerClient = rpc::Container::Client(
-        getContainerClient(factory, actorKey, workerConf.getContainerEngine(), options));
+  }
+  kj::Maybe<rpc::Container::Client> containerCap;
+  KJ_IF_SOME(client, containerClient) {
+    containerCap = rpc::Container::Client(kj::mv(client));
   }
 
   auto actorHooks = kj::refcounted<ActorHooksImpl>(kj::mv(hooks));
@@ -686,9 +753,10 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
   auto actor = kj::refcounted<Worker::Actor>(impl.getWorker(), *requestTracker, kj::mv(actorId),
       true, kj::mv(makeActorCache), classNameStr.asPtr(), kj::mv(propsValue), kj::mv(makeStorage),
       kj::addRef(*actorHooks), impl.timerChannel, kj::refcounted<ActorObserver>(),
-      kj::mv(hibernationManager), hibernationEventTypeId, kj::mv(containerClient), kj::mv(images),
+      kj::mv(hibernationManager), hibernationEventTypeId, kj::mv(containerCap), kj::mv(images),
       *actorHooks);
-  return kj::heap<ActorHandle>(kj::mv(actorHooks), kj::mv(requestTracker), kj::mv(actor));
+  return kj::heap<ActorHandle>(
+      kj::addRef(impl), kj::mv(actorHooks), kj::mv(requestTracker), kj::mv(actor));
 }
 
 kj::Own<ActorBroken> actor_on_broken(const ActorHandle& actor) {
@@ -705,6 +773,10 @@ void actor_abort(const ActorHandle& actor, kj::Exception reason) {
 
 void actor_stop(const ActorHandle& actor) {
   actor.getActor().shutdown(0, kj::none);
+}
+
+void actor_shut_down_storage(const ActorHandle& actor, kj::Exception reason) {
+  actor.getActor().shutdownActorCache(reason);
 }
 
 bool actor_has_on_hibernate_handler(const ActorHandle& actor) {
@@ -737,7 +809,7 @@ bool actor_shutdown(
 void actor_reset_storage(const ActorHandle& actor) {
   KJ_IF_SOME(cache, actor.getActor().getPersistent()) {
     KJ_IF_SOME(db, cache.getSqliteDatabase()) {
-      kj::runCatchingExceptions([&]() { db.reset(); });
+      db.reset();
     }
   }
 }
@@ -762,35 +834,6 @@ kj::Promise<FacetStartInfo> facet_start_resolve(kj::Own<FacetStart> start) {
     .actor_class = KJ_REQUIRE_NONNULL(ActorClassChannelHandle::tryUnwrap(*info.actorClass),
         "a facet's class must be one the server made"),
   };
-}
-
-// =======================================================================================
-// Containers
-
-kj::Promise<void> factory_shutdown_containers(const WorkerFactory& factory) {
-  auto& impl = factory.getImpl();
-  impl.containerShutdownStarted = true;
-  kj::Vector<kj::Promise<void>> cleanups(impl.containers.size());
-  for (auto& entry: impl.containers) {
-    // A client's shutdown replaces its entry's `cleanup`.
-    KJ_IF_SOME(client, entry.value->client) client.shutdown();
-    cleanups.add(entry.value->cleanup.addBranch());
-  }
-  return kj::joinPromises(cleanups.releaseAsArray());
-}
-
-kj::Promise<void> factory_stop_container(
-    const WorkerFactory& factory, ::rust::Str uniqueKey, ::rust::Str actor) {
-  auto& impl = factory.getImpl();
-  // Container ids end in `<uniqueKey>-<actorId>` (getContainerClient).
-  auto suffix = kj::str("-", uniqueKey, "-", actor);
-  kj::Vector<kj::Promise<void>> cleanups;
-  for (auto& entry: impl.containers) {
-    if (!entry.key.endsWith(suffix)) continue;
-    KJ_IF_SOME(client, entry.value->client) client.shutdown();
-    cleanups.add(entry.value->cleanup.addBranch());
-  }
-  return kj::joinPromises(cleanups.releaseAsArray());
 }
 
 }  // namespace workerd::server

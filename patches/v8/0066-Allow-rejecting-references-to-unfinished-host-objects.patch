@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Coworkerd contributors <contributors@coworkerd.invalid>
+Date: Sat, 2 Jan 2027 18:20:00 +0800
+Subject: Allow rejecting references to unfinished host objects
+
+A writer that persists bytes can opt in to reject back-references the
+reader cannot resolve. Reuse the identity map instead of traversing
+the input twice. The wire representation of valid values is unchanged.
+
+diff --git a/include/v8-value-serializer.h b/include/v8-value-serializer.h
+index aa8e427c37eaf0a1f6ee77e3a74545ccd5203c5f..6317fef558e7551e941ebbfc5fb5d9d9f2ef0028 100644
+--- a/include/v8-value-serializer.h
++++ b/include/v8-value-serializer.h
+@@ -237,6 +237,13 @@ class V8_EXPORT ValueSerializer {
+    */
+   void SetTreatProxiesAsHostObjects(bool mode);
+ 
++  /**
++   * Reject references to host objects whose delegate is still writing them.
++   * ValueDeserializer cannot resolve these until ReadHostObject returns.
++   * Off by default. Set before the first WriteValue call.
++   */
++  void SetRejectHostObjectCycles(bool mode);
++
+   /**
+    * Write raw data in various common formats to the buffer.
+    * Note that integer types are written in base-128 varint format, not with a
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 20abc5f054af687773c483005943b23136712b16..1fe940fae463bcbc1d1def67eeea26201a8ae223 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -3779,6 +3779,10 @@ Maybe<bool> ValueSerializer::SetWriteVersion(uint32_t version) {
+   return private_->serializer.SetWriteVersion(version);
+ }
+ 
++void ValueSerializer::SetRejectHostObjectCycles(bool mode) {
++  private_->serializer.SetRejectHostObjectCycles(mode);
++}
++
+ void ValueSerializer::WriteHeader() { private_->serializer.WriteHeader(); }
+ 
+ void ValueSerializer::SetTreatArrayBufferViewsAsHostObjects(bool mode) {
+diff --git a/src/objects/value-serializer.cc b/src/objects/value-serializer.cc
+index f267c5d09fc90f91ac06dd64b123cda313d33da1..2f4a0a59836fd16c2845ff01b72e9d186387a7a6 100644
+--- a/src/objects/value-serializer.cc
++++ b/src/objects/value-serializer.cc
+@@ -703,6 +703,9 @@ Maybe<bool> ValueSerializer::WriteJSReceiver(
+   // If the object has already been serialized, just write its ID.
+   auto find_result = id_map_.FindOrInsert(receiver);
+   if (find_result.already_exists) {
++    if (V8_UNLIKELY(*find_result.entry == 0)) {
++      return ThrowDataCloneError(MessageTemplate::kDataCloneError, receiver);
++    }
+     WriteTag(SerializationTag::kObjectReference);
+     WriteVarint(*find_result.entry - 1);
+     return ThrowIfOutOfMemory();
+@@ -1546,8 +1549,20 @@ Maybe<bool> ValueSerializer::WriteHostObject(DirectHandle<JSReceiver> object) {
+     return Nothing<bool>();
+   }
+   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate_);
++  // The map stores id + 1. Reserve zero for an unfinished host object.
++  // Ordinary objects can refer back to themselves during deserialization.
++  // A host object only enters the reader's map after its delegate returns.
++  uint32_t saved_id = 0;
++  if (reject_host_object_cycles_) {
++    auto* entry = id_map_.Find(object);
++    saved_id = *entry;
++    DCHECK_NE(saved_id, 0u);
++    *entry = 0;
++  }
+   Maybe<bool> result =
+       delegate_->WriteHostObject(v8_isolate, Utils::ToLocal(object));
++  // The delegate may have grown the map or triggered a moving GC.
++  if (saved_id != 0) *id_map_.Find(object) = saved_id;
+   RETURN_VALUE_IF_EXCEPTION(isolate_, Nothing<bool>());
+   USE(result);
+   DCHECK(!result.IsNothing());
+diff --git a/src/objects/value-serializer.h b/src/objects/value-serializer.h
+index 313d4f03cb95bb19b81807b06fa6271b73583447..bb24b560de2fbacf507c2dcb621e08b99f8c2596 100644
+--- a/src/objects/value-serializer.h
++++ b/src/objects/value-serializer.h
+@@ -134,6 +134,9 @@ class ValueSerializer {
+    * The default is not to treat Proxies as host objects.
+    */
+   void SetTreatProxiesAsHostObjects(bool mode);
++  void SetRejectHostObjectCycles(bool mode) {
++    reject_host_object_cycles_ = mode;
++  }
+ 
+  private:
+   // Managing allocations of the internal buffer.
+@@ -216,6 +219,7 @@ class ValueSerializer {
+   bool treat_array_buffer_views_as_host_objects_ = false;
+   bool treat_functions_as_host_objects_ = false;
+   bool treat_proxies_as_host_objects_ = false;
++  bool reject_host_object_cycles_ = false;
+   bool out_of_memory_ = false;
+   Zone zone_;
+   uint32_t version_;

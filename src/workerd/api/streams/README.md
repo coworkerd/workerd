@@ -25,6 +25,17 @@ For file map and coding invariants, see [AGENTS.md](AGENTS.md).
 Note: the `ReadableStream`/`WritableStream` APIs provide no way to inspect whether a
 stream is byte-oriented or value-oriented at runtime.
 
+Internal value-stream factories (`fromPull` / `fromWrite`) share controller setup with
+the public constructors, but do not depend on the flag exposing those constructors.
+Their legacy setup stays private to the legacy stream classes and the unified abstractions.
+Their TypeScript setup uses private bootstrap factories with branded source and sink records.
+
+Owner teardown uses `JsWritableStream::forceClose()` for value streams. It joins an
+already queued close and waits for pending writes before releasing the underlying
+connection. A closed-or-closing state query alone does not establish that writes
+have drained. Teardown preserves the stored write error in every compatibility mode.
+Public `writer.close()` still rejects repeated close requests.
+
 ## Standard ReadableStream
 
 ### Queue Mechanics
@@ -139,8 +150,16 @@ respects backpressure signals.
 No queue. No pull algorithm. Single pending read only (second `read()` throws).
 Backed by `ReadableStreamSource` wrapping `kj::AsyncInputStream`.
 
-`read()` -> `tryRead()` on source -> `kj::Promise<data>`. Data flows only when a
-reader is active. Each read bounded by max byte count.
+Readers try `tryReadSync()` before `tryRead()`. Each read is bounded by the
+requested byte count. A memory source can supply both data and EOF directly.
+After 256 KiB of synchronous reads it yields before returning more data.
+
+For whole-body reads, both stream implementations can use `tryGetBufferedBody()`
+after taking ownership of the native source. The returned view covers all unread
+bytes, not just a chunk. Copy the result while the source is alive, before
+signaling EOF or resolving a promise. A length hint alone cannot establish EOF.
+Memory sources decline the whole-body shortcut above 256 KiB. Splitting a
+memory source shares the immutable backing with a separate cursor per branch.
 
 ```
     +---------------+
@@ -362,10 +381,14 @@ impl.controller->runIfAlive(
 - **Why**: The owner holds the controller, so a strong back-reference can create a GC
   tracing cycle or keep the stream alive only through its own controller. A raw
   back-reference can also outlive the owner when async cleanup crosses ownership
-  boundaries.
-- **How**: Store a weak owner reference during stream construction, then re-acquire
-  the owner only at the point of use. This is an internal owner back-link pattern,
-  distinct from weak refs used for handles exposed to user code.
+  boundaries, or dangle mid-call if teardown callbacks drop the last reference and run GC.
+- **How**: `ReadableStreamJsController` and `WritableStreamJsController` (owned directly
+  by the stream via `kj::Own<...Controller>`) store a `kj::Weak` owner back-link and
+  promote it to a strong `jsg::Ref` via `tryAddOwnerRef()` (skipping condemned wrappers)
+  across operations that can enter JavaScript. Separate JSG controller objects that can
+  outlive the stream (`WritableImpl` in `WritableStreamDefaultController`) store
+  `jsg::WeakRef<WritableStream>` and promote via `tryAddRef(js)` for the duration of each
+  owner call.
 
 ```cpp
 ReadableStream::ReadableStream(kj::Own<ReadableStreamController> controller)
@@ -420,14 +443,16 @@ auto onSuccess = [this, ref = addRef(), ...](...) mutable {
   promise may stay pending after that, waiting on the cancel's promise. ONLY the
   destination's pipe machinery may release the lock, and only via
   `ReadableStreamController::releasePipeLock()` _after_ dropping every
-  `kj::Ptr<PipeController>` it holds (`Pipe::releaseSource()` /
-  `WritableLockImpl::PipeLocked::releaseSource()` encapsulate this ordering). No
-  `PipeController` operation releases the lock, and the _source's_ `doClose`/`doError`/
-  `onClose`/`onError` MUST NOT unlock it — they signal the loop, which then releases
-  the lock itself. On the destination, every teardown path that destroys the
-  write-side pipe lock state (the loop's terminal branches, `drain()`, and the
-  controllers' `doClose`/`doError` when they fire mid-pipe) calls `releaseSource()`
-  first.
+  `kj::Ptr<PipeController>` it holds. No `PipeController` operation releases the lock.
+  The source's `doClose`, `doError`, `onClose`, and `onError` signal the loop, which
+  releases the lock itself.
+- **Teardown**: `Pipe::releaseSource()` and `WritableLockImpl::PipeLocked::releaseSource()`
+  drop the pointer before releasing the lock. In the internal write loop's asynchronous
+  completion handlers and in `drain()`, `Pipe::takeSource()` moves the pointer and a
+  reference to the readable into a local so the loop can pop the pipe before releasing
+  the lock or settling the promise. `Pipe::checkSignal()` can cancel the source while
+  the pipe is still queued. It checks a weak reference after cancellation because the
+  cancel callback can re-enter the destination and drain the queue.
 - **Keep-alive**: The holder of the `kj::Ptr` also holds a GC-visited
   `jsg::Ref<ReadableStream>` to the source (declared _before_ the `kj::Ptr` so the Ptr
   is destroyed first), guaranteeing the `PipeController` outlives the pointer even if
@@ -467,18 +492,27 @@ void onConsumerClose(jsg::Lock& js) override {
   unreached, so a GC before the entries are settled collects them.
 - **Rule**: Move each handle out individually before the entry leaves the container, or
   hold a heap entry in a `jsg::TracedOwn` (as `Pipe` is), which makes the entry's handles
-  strong when it moves. A `TracedOwn` does so only with the `gc-complete-tracing` autogate
-  enabled, and a heap entry held through a plain `kj::Own` cannot be made strong at all, so
-  until the gate is removed such an entry must stay in the container, where it is still
-  traced, while any JS can run.
+  strong when it moves. A heap entry held through a plain `kj::Own` cannot be made strong at
+  all, so such an entry must stay in the container, where it is still traced, while any JS
+  can run.
 
 ```cpp
 while (!queue.empty()) {
   auto promise = kj::mv(queue.front().promise);  // The move makes the handle strong.
+  queue.pop_front();  // Pop before settling: settlement can re-enter JS and drain or grow `queue`.
   maybeRejectPromise<void>(js, promise, reason);
-  queue.pop_front();
 }
 ```
+
+Because `WritableStreamInternalController` pops the front event before settling its promise or
+adjusting backpressure, `queue.empty()` can become true while the write loop is still running.
+`writeLoopRunning` tracks loop ownership independently of `queue.empty()` so `ensureWriting()`
+and the synchronous `write()` fast path do not start a concurrent write loop during re-entry.
+
+On close success or failure, transition the stream and writer lock to their final states
+before settling any promise. Settle the close request first, then any pending abort, then
+the writer's `closed` and `ready` promises. JavaScript can observe this order through
+promise reactions.
 
 ### Pattern: Generation Counter
 
@@ -561,16 +595,23 @@ void doClose(jsg::Lock& js) {
 
 ### Pattern: Native Read Ownership
 
-- **When**: An Internal controller starts an asynchronous native read
+- **When**: An Internal controller starts an asynchronous native read or pipe pump
 - **Why**: A pipe can release its lock and transfer or cancel its source while the read is pending
 - **How**: The KJ read promise owns both a `kj::Rc<ReadableStreamSource>` and its non-sandbox
   destination buffer until completion or cancellation. JS-heap continuations do not own the
   pending read's buffer. Copy bytes into JS buffers only under the isolate lock after validating
   the destination. A retained BackingStore alone does not grant sandbox memory access.
+- **Pumps**: `PipeLocked::tryPumpTo()` attaches a shared source claim to the KJ promise until
+  the pump completes or is canceled. The controller can close or error and drop its own claim
+  while the pump is waiting for a sink write.
 - **Transfers**: Move the existing shared source claim directly when detaching a controller.
   Round-tripping it through `Own` and another `Rc` would add a recursively destroyed ownership
   layer on every transfer. `preventCancel` preserves the native read and source; ownership must
-  not change that behavior.
+  not change that behavior. Socket handoffs (`Socket::detachStreams()`) rely on detaching with
+  `IgnoreDisturbed::YES` and immediately force-canceling the source even while a read is pending.
+- **Teeing**: `EncodedAsyncInputStream::tryTee()` declines while its `canceler` is non-empty so
+  it never moves `inner` into `kj::newTee()` while an async read still references it, and
+  `ReadableStreamInternalController::tee()` rejects when `readPending && state.is<Readable>()`.
 
 ## Cross-Request Model
 

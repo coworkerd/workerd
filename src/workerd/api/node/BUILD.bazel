@@ -66,6 +66,7 @@ wd_cc_library(
         "//src/rust/api",
         "//src/workerd/api:compression",
         "//src/workerd/io",
+        "//src/workerd/util:autogate",
         "//src/workerd/util:mimetype",
         "@capnp-cpp//src/kj/compat:kj-brotli",
         "@ncrypto",
@@ -108,7 +109,23 @@ kj_test(
 )
 
 kj_test(
+    src = "buffer-util-test.c++",
+    deps = [
+        ":node-core",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
     src = "util-filter-test.c++",
+    deps = [
+        ":node",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "util-mime-test.c++",
     deps = [
         ":node",
         "//src/workerd/tests:test-fixture",

@@ -18,8 +18,8 @@ Macro-driven C++/V8 binding layer: declares C++ types as JS-visible resources/st
 | `promise.h`       | `jsg::Promise<T>` wrapping KJ promises ↔ JS promises; resolver pairs, coroutine integration                                                                                                                                                                               |
 | `modules.h`       | Legacy `ModuleRegistry`: ESM/CJS module resolution, evaluation, top-level await handling                                                                                                                                                                                  |
 | `modules-new.h`   | New module registry (`jsg::modules::ModuleRegistry`): URL-based specifiers, shareable across isolate replicas, gated by the `new_module_registry` compat flag via `workerd::isNewModuleRegistryEnabled()`. Full reference: `docs/reference/detail/new-module-registry.md` |
-| `setup.h`         | `V8System`, `IsolateBase`, `JsgConfig`; process-level V8 init; `JSG_DECLARE_ISOLATE_TYPE`; the startup-snapshot pipeline (`IsolateBase::createSnapshotBlob`, restore-time globals, wrappable restore)                                                                     |
-| `snapshot.{h,c++}` | Startup snapshots: `SnapshotArtifact` (everything a zygote hands a worker started from its snapshot besides the blob) and the V8 (de)serializer callbacks for wrapper internal fields and API wrappers. Guide: `docs/startup-snapshot.md`                                 |
+| `setup.h`         | `V8System`, `IsolateBase`, `JsgConfig`; process-level V8 init; `JSG_DECLARE_ISOLATE_TYPE`; the startup-snapshot pipeline (`IsolateBase::createSnapshotBlob`, wrappable restore)                                                                     |
+| `snapshot.{h,c++}` | Startup snapshots: `SnapshotArtifact` (everything a zygote hands a worker started from its snapshot besides the blob) and the V8 (de)serializer callbacks for API wrappers (and checks that internal fields stay empty). Guide: `docs/startup-snapshot.md`                                 |
 | `sandbox.{h,c++}` | Cage-relative byte views for ArrayBuffer-backed native objects                                                                                                                                                                                                            |
 | `function.h`      | `jsg::Function<Sig>` wrapping C++ callables ↔ JS functions                                                                                                                                                                                                                |
 | `memory.h`        | `MemoryTracker`, `JSG_MEMORY_INFO` macro; heap snapshot support; `pushRetainer`/`pushContainer`/`popNode`/`depth` for non-C++ objects (Rust JSG)                                                                                                                                |
@@ -30,12 +30,12 @@ Macro-driven C++/V8 binding layer: declares C++ types as JS-visible resources/st
 | `meta.h`          | Argument unwrapping, `ArgumentContext`, parameter pack metaprogramming                                                                                                                                                                                                    |
 | `unwrap-args.h`   | `UnwrappedArgs` helper: deterministic left-to-right argument unwrapping in V8 callbacks                                                                                                                                                                                   |
 | `fast-api.h`      | V8 Fast API call optimizations                                                                                                                                                                                                                                            |
-| `dom-exception.{h,c++}` | The C++ `DOMException` class, the global without the `V8_DOM_EXCEPTION` autogate. With it, the global is V8's, which is workerd's V8 patch (`patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch`), not upstream V8. `Lock::domException()` and `Lock::tryGetDomExceptionInfo()` (`jsg.h`, `jsg.c++`) handle either |
+| `dom-exception.{h,c++}` | `newDOMException()` and `tryGetDOMExceptionNameAndMessage()`, which create and recognize a DOMException without a `jsg::Lock`, for Rust JSG. The global is V8's, from workerd's V8 patch (`patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch`), not upstream V8; `Lock::domException()` and `Lock::tryGetDomExceptionInfo()` (`jsg.h`, `jsg.c++`) create and recognize one |
 | `ser.h`           | Structured clone: `Serializer`/`Deserializer`, plus the protocol for classes implemented in JavaScript (`per_isolate/serialization.ts`), found by a `"module:Export"` `deserializeInfo` through `BootstrapModules`                                                        |
 | `web-idl.h`       | Web IDL types: `NonCoercible<T>`, `Sequence`, etc.                                                                                                                                                                                                                        |
 | `observer.h`      | `IsolateObserver`, `CompilationObserver` — hooks for metrics/tracing                                                                                                                                                                                                      |
 | `compilation.h`   | Common JS compilation boundary: cache selection, isolate-local compile hint sessions, module-definition fallback slots, and V8 operations for ESM, scripts and CommonJS                                                                                                                         |
-| `code-cache.h`    | `CodeCacheStore` (process-wide JS bytecode keyed by source and shape) and `IsolateCodeCache` (callback-based compilation, prepared lookups and startup production; pending V8 globals require the isolate lock)                                                           |
+| `code-cache.h`    | `CodeCacheStore` (process-wide JS bytecode keyed by source and shape; `cachesBuiltins()` lets a scoped store decline builtins) and `IsolateCodeCache` (callback-based compilation, prepared lookups and startup production; pending V8 globals require the isolate lock)                                                           |
 
 ## BINDING PATTERN
 
@@ -98,9 +98,11 @@ The legacy `js.tryCatch(fn)` is deprecated and will be eventually removed.
   they exist only in workerd's V8 build, from
   `patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch`, so look for them,
   and change them, there (see `docs/v8-updates.md`). Outside `jsg`, create and recognize
-  DOMExceptions with `js.domException()` and `js.tryGetDomExceptionInfo()`, which also handle
-  the C++ class
-- Rust JSG bindings: see `src/rust/jsg/` and `src/rust/jsg-macros/`; full macro reference in `src/rust/AGENTS.md`; GC tracing (`Traced` + `GarbageCollected`) documented in `src/rust/jsg-macros/README.md`. The Rust `Realm` sets `IsolateBase::setDeferredActionHook()`, which `applyDeferredActions()` calls whenever an `IsolateBase::Lock` is taken, to release the handles of Rust `Global`s dropped without the lock, and, when it is dropped, `setDisposeHook()`, which `~IsolateBase()` calls after `Dispose()` to free the handle slots of Rust `Global`s dropped after the Realm, which V8 may write into until then
+  DOMExceptions with `js.domException()` and `js.tryGetDomExceptionInfo()`
+- `v8::Object::TryGetOrdinaryProperty()` is not upstream V8 either: it comes from
+  `patches/v8/2026-12-25-Add-v8-Object-TryGetOrdinaryProperty.patch`. Call it through
+  `getProperty()` (`util.h`), which falls back to `Get()`
+- Rust JSG bindings: see `src/rust/jsg/AGENTS.md` (and `src/rust/jsg/cpp-to-rust.md` for each C++ construct's Rust counterpart) and `src/rust/jsg-macros/`; full macro reference, including GC tracing (`Traced` + `GarbageCollected`), in `src/rust/jsg-macros/README.md`. The Rust `Realm` sets `IsolateBase::setDeferredActionHook()`, which `applyDeferredActions()` calls whenever an `IsolateBase::Lock` is taken, to release the handles of Rust `Global`s dropped without the lock, and, when it is dropped, `setDisposeHook()`, which `~IsolateBase()` calls after `Dispose()` to free the handle slots of Rust `Global`s dropped after the Realm, which V8 may write into until then
 
 ## INVARIANTS
 
@@ -123,7 +125,8 @@ These rules MUST be followed when writing or modifying JSG code:
 9. **`Ref<T>` ownership MUST flow owner→owned**; backwards refs use raw `T&` or
    `kj::Maybe<T&>`
 10. **Prefer `JSG_PROTOTYPE_PROPERTY`** over `JSG_INSTANCE_PROPERTY` unless there's a
-    specific reason — instance properties break GC optimization
+    specific reason — instance properties cost work at construction, and a wrapper whose lazy
+    property was read can't be dropped in a minor GC
 11. **Use `// NOLINT(jsg-visit-for-gc)` to document intentional non-visits.** When a
     GC-visitable field intentionally is not visited (e.g., a `kj::Rc`-owned object
     unreachable from JS, or a type visited via a different mechanism), suppress the
@@ -140,7 +143,10 @@ These rules MUST be followed when writing or modifying JSG code:
     embedder-supplied evaluation callbacks (`ModuleRegistry::Builder::setEvalCallback`),
     or the guard is silently bypassed. Callers that can return a promise to their own
     caller may pass `InstantiateModuleOptions::ALLOW_PENDING_EVALUATION` to receive the
-    pending evaluation promise instead of an error.
+    pending evaluation promise instead of an error. With `import_defer`, V8 evaluates a
+    deferred module on a namespace property read, outside any `ModuleEvaluationScope`,
+    so the depth no longer proves the stack is clear: the new registry then drains only
+    for the Worker's main module, which passes `SettleTopLevelAwait::YES`.
 
 13. **Compiled Wasm reuse MUST preserve compilation settings.** Compatibility flags
     that change Wasm compilation options or compile-time imports must be included
@@ -157,7 +163,7 @@ These rules MUST be followed when writing or modifying JSG code:
     must check the same settings. It never reuses a module when either isolate
     has `wasm_source_url_support`, because the URL is the module's name in the
     loaded Worker's bundle.
-14. **Don't visit through a shared owner.** A `kj::Rc`, `kj::Arc`, or `kj::Own` of a
+14. **Don't visit through a shared owner.** A `kj::Rc`, `kj::Arc`, `jsg::IsolateRc`, or `kj::Own` of a
     refcounted type can have other owners that visit the same object, and a handle
     visited from two owners is strong or traced depending on which visited last (a
     `jsg::Ref` asserts instead). The `jsg-shared-visit` clang-tidy check flags such
@@ -197,6 +203,21 @@ These rules MUST be followed when writing or modifying JSG code:
     `jsg-traced-own` clang-tidy check flags both, including moving or swapping a
     struct that holds such a container. Objects shared through `kj::Rc` fall under
     invariant 14.
+
+19. **A resource's members MUST be safe to destroy on any thread holding the lock.** The
+    GC, or whichever thread drains the deferred destruction queue, destroys the resource,
+    possibly while I/O code runs on its IoContext's thread without the lock. Share an object
+    only JavaScript heap objects hold through `jsg::IsolateRc<T>`, one I/O code also holds
+    through `kj::Arc<T>` or an `IoOwn<T>`, and hold KJ promises, streams and clients in an
+    `IoOwn<T>`, never in a plain `kj::Rc` or a `kj::Own` of a `kj::Refcounted` type. The
+    `jsg-thread-bound-member` clang-tidy check flags violations; a field known to be safe
+    carries `// NOLINT(jsg-thread-bound-member)` with the reason.
+
+20. **MUST NOT give a wrapper internal fields to store pointers in.** A wrapper has none.
+    Recognize a JSG wrapper by its CppHeap pointer tag (`Wrappable::tryGetWrapperTag()`,
+    `Wrappable::tryUnwrapWorkerdApiObject()`). Every non-null aligned pointer V8 stores in an
+    internal field allocates on the CppHeap, which can start a GC, and V8 runs the snapshot
+    deserializer callbacks under `DisallowGarbageCollection`.
 
 The `jsg-visit-for-gc` clang-tidy check (`//tools/clang-tidy:workerd-lint`)
 automatically detects missing `visitForGc` implementations and unvisited fields

@@ -572,7 +572,7 @@ KJ_TEST("durable reset closes admission while active events drain") {
   KJ_EXPECT(!table.stopIdleTree(active.tree, 1));
   KJ_EXPECT(table.begin(waiting, 1, first, open, now) == Delivery::STALE);
   KJ_EXPECT(!table.next(active.tree).has_value());
-  for (uint i = 0; i < 100; ++i) {
+  for (unsigned i = 0; i < 100; ++i) {
     KJ_EXPECT(table.queue(first, open, 30, deadline, now).status == Status::STALE);
   }
   KJ_EXPECT(table.cancel(active) == Cancellation::SIGNAL_HOME);

@@ -7,7 +7,6 @@
 #include "common.h"
 
 #include <workerd/jsg/jsg.h>
-#include <workerd/util/autogate.h>
 #include <workerd/util/consume.h>
 #include <workerd/util/ring-buffer.h>
 #include <workerd/util/small-weak-vector.h>
@@ -227,7 +226,8 @@ class QueueImpl final: public kj::PtrTarget {
   // If the entry type is byteOriented and has not been fully consumed by pending consume
   // operations, then any left over data will be pushed into the consumer's buffer.
   // Asserts if the queue is closed or errored.
-  void push(jsg::Lock& js, kj::Rc<Entry> entry, kj::Weak<ConsumerImpl> skipConsumer = nullptr) {
+  void push(
+      jsg::Lock& js, jsg::IsolateRc<Entry> entry, kj::Weak<ConsumerImpl> skipConsumer = nullptr) {
     state.requireActiveUnsafe("The queue is closed or errored.");
 
     allConsumers.forEach([&](auto& consumer) {
@@ -236,7 +236,7 @@ class QueueImpl final: public kj::PtrTarget {
           return;
         }
       }
-      consumer.push(js, entry->clone(js));
+      consumer.push(js, entry.addRef(js));
     });
     if constexpr (kj::isSameType<Self, ByteQueue>()) {
       // Publish to every branch before settlement can enqueue a later chunk.
@@ -269,9 +269,7 @@ class QueueImpl final: public kj::PtrTarget {
   // visited last. close(), error(), and a controller about to drop the queue call
   // makePendingReadsStrong() before the queue stops being visited.
   void visitForGc(jsg::GcVisitor& visitor) {
-    if (util::Autogate::isEnabled(util::AutogateKey::GC_COMPLETE_TRACING)) {
-      allConsumers.forEach([&](auto& consumer) { consumer.visitPendingReads(visitor); });
-    }
+    allConsumers.forEach([&](auto& consumer) { consumer.visitPendingReads(visitor); });
   }
 
   // Makes the consumers' pending reads strong, for a queue about to stop being visited.
@@ -450,7 +448,7 @@ class ConsumerImpl final: public kj::PtrTarget {
     }
   }
 
-  void push(jsg::Lock& js, kj::Rc<Entry> entry) WD_CONSUME {
+  void push(jsg::Lock& js, jsg::IsolateRc<Entry> entry) WD_CONSUME {
     // If the consumer is already closed or errored, then we do nothing here.
     // This can happen during iteration over consumers in QueueImpl::push() when
     // resolving a read request on one consumer triggers JavaScript code that
@@ -788,8 +786,6 @@ class ValueQueue final {
 
     void visitForGc(jsg::GcVisitor& visitor);
 
-    kj::Rc<Entry> clone(jsg::Lock& js);
-
     JSG_MEMORY_INFO(ValueQueue::Entry) {
       tracker.trackField("value", value);
     }
@@ -800,7 +796,7 @@ class ValueQueue final {
   };
 
   struct QueueEntry {
-    kj::Rc<Entry> entry;
+    jsg::IsolateRc<Entry> entry;
     QueueEntry clone(jsg::Lock& js);
 
     JSG_MEMORY_INFO(ValueQueue::QueueEntry) {
@@ -837,7 +833,7 @@ class ValueQueue final {
     // The maxRead parameter is a soft limit - see ReadableStreamController::drainingRead.
     jsg::Promise<DrainingReadResult> drainingRead(jsg::Lock& js, size_t maxRead = kj::maxValue);
 
-    void push(jsg::Lock& js, kj::Rc<Entry> entry);
+    void push(jsg::Lock& js, jsg::IsolateRc<Entry> entry);
 
     void reset();
 
@@ -872,7 +868,7 @@ class ValueQueue final {
 
   void maybeUpdateBackpressure();
 
-  void push(jsg::Lock& js, kj::Rc<Entry> entry);
+  void push(jsg::Lock& js, jsg::IsolateRc<Entry> entry);
 
   size_t size() const;
 
@@ -892,12 +888,12 @@ class ValueQueue final {
   inline void jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const;
 
  private:
-  kj::Rc<QueueImpl> impl;
+  jsg::IsolateRc<QueueImpl> impl;
 
   static void handlePush(jsg::Lock& js,
       ConsumerImpl::Ready& state,
       kj::Weak<ConsumerImpl> consumer,
-      kj::Rc<Entry> entry);
+      jsg::IsolateRc<Entry> entry);
   static void handleRead(jsg::Lock& js,
       ConsumerImpl::Ready& state,
       kj::Weak<ConsumerImpl> consumer,
@@ -1057,8 +1053,6 @@ class ByteQueue final {
 
     void visitForGc(jsg::GcVisitor& visitor);
 
-    kj::Rc<Entry> clone(jsg::Lock& js);
-
     JSG_MEMORY_INFO(ByteQueue::Entry) {
       tracker.trackField("store", store);
     }
@@ -1076,7 +1070,7 @@ class ByteQueue final {
   };
 
   struct QueueEntry {
-    kj::Rc<Entry> entry;
+    jsg::IsolateRc<Entry> entry;
     size_t offset;
 
     QueueEntry clone(jsg::Lock& js);
@@ -1114,7 +1108,7 @@ class ByteQueue final {
     // The maxRead parameter is a soft limit - see ReadableStreamController::drainingRead.
     jsg::Promise<DrainingReadResult> drainingRead(jsg::Lock& js, size_t maxRead = kj::maxValue);
 
-    void push(jsg::Lock& js, kj::Rc<Entry> entry);
+    void push(jsg::Lock& js, jsg::IsolateRc<Entry> entry);
 
     void reset();
 
@@ -1146,7 +1140,7 @@ class ByteQueue final {
 
   void maybeUpdateBackpressure();
 
-  void push(jsg::Lock& js, kj::Rc<Entry> entry);
+  void push(jsg::Lock& js, jsg::IsolateRc<Entry> entry);
 
   size_t size() const;
 
@@ -1176,12 +1170,12 @@ class ByteQueue final {
   inline void jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const;
 
  private:
-  kj::Rc<QueueImpl> impl;
+  jsg::IsolateRc<QueueImpl> impl;
 
   static void handlePush(jsg::Lock& js,
       ConsumerImpl::Ready& state,
       kj::Weak<ConsumerImpl> consumer,
-      kj::Rc<Entry> entry);
+      jsg::IsolateRc<Entry> entry);
   enum class DrainMode { OPEN, CLOSING };
 
   static void drain(jsg::Lock& js,

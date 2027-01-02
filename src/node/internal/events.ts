@@ -42,17 +42,19 @@ import {
   validateAbortSignal,
   validateBoolean,
   validateFunction,
+  validateNumber,
   validateObject,
 } from 'node-internal:validators';
 import { spliceOne } from 'node-internal:internal_utils';
 import { nextTick, emitWarning } from 'node-internal:internal_process';
-import { default as async_hooks } from 'node-internal:async_hooks';
-const { AsyncResource } = async_hooks;
+import { SelectedAsyncResource as AsyncResource } from 'node-internal:async_local_storage';
 
 import { inspect } from 'node-internal:internal_inspect';
 
 const enableNodejsProcessV2 =
   !!Cloudflare.compatibilityFlags['enable_nodejs_process_v2'];
+const standardArgValidation =
+  !!Cloudflare.compatibilityFlags['node_events_args_standard'];
 
 const kRejection = Symbol.for('nodejs.rejection');
 const kCapture = Symbol('kCapture');
@@ -73,7 +75,7 @@ export type EventCallback = ((...args: any[]) => unknown) & {
 // @ts-expect-error TS2417 Unrelated error.
 export declare class EventEmitter extends _EventEmitter {
   constructor(opts?: EventEmitterOptions);
-  listenerCount(eventName: EventName): number;
+  listenerCount(eventName: EventName, listener?: EventCallback): number;
   emit(eventName: EventName, ...args: any[]): boolean;
   on(eventName: EventName, listener: EventCallback): this;
   once(eventName: EventName, listener: EventCallback): this;
@@ -178,7 +180,7 @@ export default EventEmitter;
 EventEmitter.on = on;
 EventEmitter.once = once;
 EventEmitter.getEventListeners = getEventListeners;
-EventEmitter.getMaxListeners = _getMaxListeners;
+EventEmitter.getMaxListeners = getMaxListeners;
 EventEmitter.setMaxListeners = setMaxListeners;
 EventEmitter.listenerCount = listenerCount;
 EventEmitter.EventEmitter = EventEmitter;
@@ -190,7 +192,6 @@ EventEmitter.EventEmitterAsyncResource = EventEmitterAsyncResource;
 export const captureRejectionSymbol = EventEmitter.captureRejectionSymbol;
 export const captureRejections = false;
 export const errorMonitor = EventEmitter.errorMonitor;
-export const getMaxListeners = _getMaxListeners;
 export const usingDomains = EventEmitter.usingDomains;
 export let defaultMaxListeners = 10;
 
@@ -269,9 +270,7 @@ export function setMaxListeners(
   n = defaultMaxListeners,
   ...eventTargets: any[]
 ) {
-  if (typeof n !== 'number' || n < 0 || Number.isNaN(n)) {
-    throw new ERR_OUT_OF_RANGE('n', 'a non-negative number', n);
-  }
+  validateMaxListeners(n);
   if (eventTargets.length === 0) {
     defaultMaxListeners = n;
   } else {
@@ -351,19 +350,51 @@ function emitUnhandledRejectionOrErr(
   }
 }
 
-EventEmitter.prototype.setMaxListeners = function setMaxListeners(n: number) {
-  if (typeof n !== 'number' || n < 0 || Number.isNaN(n)) {
+function validateMaxListeners(n: unknown): asserts n is number {
+  if (standardArgValidation) {
+    validateNumber(n, 'setMaxListeners', 0);
+  } else if (typeof n !== 'number' || n < 0 || Number.isNaN(n)) {
     throw new ERR_OUT_OF_RANGE('n', 'a non-negative number', n);
   }
+}
+
+EventEmitter.prototype.setMaxListeners = function setMaxListeners(n: number) {
+  validateMaxListeners(n);
   this._maxListeners = n;
   return this;
 };
+
+function throwInvalidEmitter(value: unknown): never {
+  throw new ERR_INVALID_ARG_TYPE(
+    'emitter',
+    ['EventEmitter', 'EventTarget'],
+    value
+  );
+}
 
 function _getMaxListeners(that: any) {
   if (that._maxListeners === undefined) {
     return (EventEmitter as any).defaultMaxListeners;
   }
   return that._maxListeners;
+}
+
+// setMaxListeners() keeps an EventTarget's limit in a symbol property, since
+// EventTarget has no _maxListeners. An EventTarget without one has the default.
+export function getMaxListeners(emitterOrTarget: any): number {
+  if (emitterOrTarget instanceof EventTarget) {
+    return (
+      (emitterOrTarget as any)[kMaxEventTargetListeners] ??
+      (EventEmitter as any).defaultMaxListeners
+    );
+  }
+  if (
+    standardArgValidation &&
+    typeof emitterOrTarget?.getMaxListeners !== 'function'
+  ) {
+    throwInvalidEmitter(emitterOrTarget);
+  }
+  return _getMaxListeners(emitterOrTarget);
 }
 
 EventEmitter.prototype.getMaxListeners = function getMaxListeners(
@@ -739,7 +770,8 @@ EventEmitter.prototype.rawListeners = function rawListeners(
 
 const _listenerCount = function listenerCount(
   this: any,
-  type: string | symbol
+  type: string | symbol,
+  listener?: unknown
 ) {
   const events = this._events;
 
@@ -747,8 +779,25 @@ const _listenerCount = function listenerCount(
     const evlistener = events[type];
 
     if (typeof evlistener === 'function') {
+      if (listener != null) {
+        return listener === evlistener || listener === evlistener.listener
+          ? 1
+          : 0;
+      }
       return 1;
     } else if (evlistener !== undefined) {
+      if (listener != null) {
+        let matching = 0;
+        for (let i = 0, l = evlistener.length; i < l; i++) {
+          if (
+            evlistener[i] === listener ||
+            evlistener[i].listener === listener
+          ) {
+            matching++;
+          }
+        }
+        return matching;
+      }
       return evlistener.length;
     }
   }
@@ -761,6 +810,11 @@ EventEmitter.prototype.listenerCount = _listenerCount;
 export function listenerCount(emitter: any, type: string | symbol) {
   if (typeof emitter.listenerCount === 'function') {
     return emitter.listenerCount(type);
+  }
+  if (standardArgValidation) {
+    // workerd's EventTarget doesn't expose its listeners, so its count is 0.
+    if (emitter instanceof EventTarget) return 0;
+    throwInvalidEmitter(emitter);
   }
   return _listenerCount.call(emitter, type);
 }
@@ -808,11 +862,7 @@ export function getEventListeners(emitterOrTarget: any, type: string | symbol) {
     // EventTarget the way that Node.js does. We simply return empty here.
     return [];
   }
-  throw new ERR_INVALID_ARG_TYPE(
-    'emitter',
-    ['EventEmitter', 'EventTarget'],
-    emitterOrTarget
-  );
+  throwInvalidEmitter(emitterOrTarget);
 }
 
 export interface OnceOptions {
@@ -908,13 +958,7 @@ function eventTargetAgnosticAddListener(
   } else if (typeof emitter.addEventListener === 'function') {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we do not listen to `error` events here.
-    emitter.addEventListener(
-      name,
-      (arg: unknown) => {
-        (listener as any)(arg);
-      },
-      flags
-    );
+    emitter.addEventListener(name, listener, flags);
   } else {
     throw new ERR_INVALID_ARG_TYPE('emitter', 'EventEmitter', emitter);
   }

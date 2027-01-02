@@ -1,10 +1,14 @@
 using Workerd = import "/workerd/workerd.capnp";
 using PipingModules = import "piping-modules.capnp";
 
-# Runs the SAME modules against the TypeScript streams implementation.
-# The TypeScript implementation hard-codes the modern behaviors, so the
-# C++ cell's semantic flags are deliberately omitted: their absence
-# asserts the TS implementation does not consult them.
+# Runs the SAME modules against the TypeScript streams implementation. The
+# TypeScript implementation hard-codes the modern behaviors, so the C++
+# cell's semantic flags are deliberately omitted: their absence asserts the
+# TS implementation does not consult them. The exceptions are the flags the
+# TypeScript implementation consults as C++ does (../AGENTS.md lists them
+# with the cells that run their unflagged sides) and
+# unhandled_rejection_after_microtask_checkpoint, an isolate setting
+# rather than a streams behavior (unhandled-rejection.js).
 const unitTests :Workerd.Config = (
   services = [
     ( name = "streams-piping-ts",
@@ -12,9 +16,27 @@ const unitTests :Workerd.Config = (
         modules = PipingModules.modules,
         compatibilityFlags = [
           "nodejs_compat",
+          # Without it, the TypeScript implementation reproduces the C++ behaviors.
+          "spec_compliant_streams",
+          "streams_enable_constructors",
+          "transformstream_enable_standard_constructor",
+          "set_tostring_tag",
+          "unhandled_rejection_after_microtask_checkpoint",
           "experimental",
         ],
-        bindings = [(name = "USING_TS_IMPL", json = "true")],
+        bindings = [
+          (name = "USING_TS_IMPL", json = "true"),
+          (name = "SELF", service = "streams-piping-ts"),
+          (name = "TAIL", service = "streams-piping-ts-tail"),
+        ],
+        # For cycles.js.
+        streamingTails = ["streams-piping-ts-tail"],
+      )
+    ),
+    ( name = "streams-piping-ts-tail",
+      worker = (
+        modules = [(name = "cycle-tail", esModule = embed "cycle-tail.js")],
+        compatibilityFlags = ["nodejs_compat"],
       )
     ),
   ],

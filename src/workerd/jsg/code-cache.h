@@ -6,10 +6,11 @@
 
 // V8 code caches for JavaScript, kept in a store that the embedder provides.
 //
-// V8 validates a code cache only against its own version, its flags, its read-only snapshot and
-// the source length; it does not check the source content (see the warning on
-// v8::ScriptCompiler::CachedData). That a cache belongs to the source it is used for therefore
-// rests entirely on the store's key, a SHA-256 of the exact source text (CodeCacheKey). The store
+// V8 validates a code cache against its own version, its flags, its read-only snapshot and a
+// hash of the source. From V8 16.0.51 that is a SHA-256 of the source content by default
+// (`--code-cache-source-hash-sha256`); before, and with the flag off, it covers only the source
+// length. That a cache belongs to the source it is used for therefore doesn't rely on V8: it
+// rests on the store's key, a SHA-256 of the exact source text (CodeCacheKey). The store
 // only holds caches that V8 produced in the same process, and its entries never leave the process.
 // See CodeCacheStore.
 
@@ -101,6 +102,14 @@ class CodeCacheStore: public kj::AtomicRefcounted {
       const Bytes& rejected,
       kj::Maybe<v8::ScriptCompiler::CachedData::CompatibilityCheckResult> reason,
       MayElect mayElect) const = 0;
+
+  // Whether ES modules from outside the worker's bundle use the store: builtins that ship without
+  // a compile cache and, in the new module registry, every module that is not a bundle module,
+  // fallback modules included. A store that scopes its caches to part of the isolates, such as
+  // one script's, returns false, so that each scope does not keep its own copy of such a cache.
+  virtual bool cachesBuiltins() const {
+    return true;
+  }
 };
 
 // One isolate's use of a CodeCacheStore. Owned by IsolateBase; every method must be called with
@@ -143,6 +152,12 @@ class IsolateCodeCache {
   // Forgets the addresses of the sources given to prepare(), whose bytes the caller can no longer
   // vouch for. Their prepared lookups are kept.
   void forgetPreparedSources();
+
+  // Whether ES modules from outside the bundle use the store (see
+  // CodeCacheStore::cachesBuiltins()).
+  bool cachesBuiltins() const {
+    return store->cachesBuiltins();
+  }
 
   template <typename T>
   using CompileCallback = kj::FunctionParam<v8::MaybeLocal<T>(

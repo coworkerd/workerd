@@ -46,6 +46,8 @@ WD_STRONG_BOOL(ActorCallPayloadReplayable);
 // Whether the handler or method an actor request is about to run was marked with retryable().
 // See RequestObserver::claimRetryTokenBeforeUserCode().
 WD_STRONG_BOOL(IsRetryableHandler);
+// Whether an actor's class instance defines an onHibernate handler.
+WD_STRONG_BOOL(HasOnHibernateHandler);
 
 enum class ActorRetryCallType : uint8_t {
   FETCH,
@@ -204,7 +206,7 @@ class RequestObserver: public kj::Refcounted {
   // Record whether the next outgoing subrequest's request body can be rewound and whether its
   // target supports runtime retries. Consumed when the subrequest client for that call is
   // constructed. The set->consume window is synchronous, so the values correspond to the next
-  // call. No-op in the base observer; edgeworker overrides it to feed retry classification.
+  // call. No-op in the base observer; an embedder can override it to feed retry classification.
   virtual void setNextSubrequestRetryEligibility(
       SubrequestBodyRewindable bodyRewindable, ActorCallTargetRetryable targetRetryable) {}
 
@@ -456,7 +458,7 @@ class ActorObserver: public kj::Refcounted, public SqliteObserver {
 
   // Called when the actor's JavaScript class constructor has run to completion successfully.
   // Not called for actors that have no class, nor when the constructor throws.
-  virtual void constructorCompleted() {}
+  virtual void constructorCompleted(HasOnHibernateHandler hasOnHibernateHandler) {}
 
   // Called when an attempt to run the actor's onHibernate handler has finished. Not called when the
   // actor has no handler.
@@ -484,8 +486,6 @@ class ActorObserver: public kj::Refcounted, public SqliteObserver {
   virtual void outputGateReleased() {}
   virtual void outputGateWaiterAdded() {}
   virtual void outputGateWaiterRemoved() {}
-
-  virtual void blockConcurrencyWhileDepth(uint32_t depth) {}
 
   virtual void shutdown(uint16_t reasonCode, LimitEnforcer& limitEnforcer) {}
 };

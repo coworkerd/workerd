@@ -4,8 +4,6 @@
 
 #include "global-scope.h"
 
-#include "simdutf.h"
-
 #include <workerd/api/cache.h>
 #include <workerd/api/crypto/crypto.h>
 #include <workerd/api/events.h>
@@ -14,6 +12,9 @@
 #endif
 #include <workerd/api/hibernatable-web-socket.h>
 #include <workerd/api/http.h>
+#include <workerd/api/js-event-target.h>
+#include <workerd/api/navigator-bootstrap.h>
+#include <workerd/api/per-isolate-bootstrap.h>
 #include <workerd/api/restore.h>
 #include <workerd/api/scheduled.h>
 #include <workerd/api/sockets.h>
@@ -73,44 +74,16 @@ void ExecutionContext::passThroughOnException() {
 
 jsg::Promise<jsg::Value> ExecutionContext::restore(jsg::Lock& js,
     jsg::JsObject params,
-    const jsg::TypeHandler<jsg::Ref<Fetcher>>& fetcherHandler,
     const jsg::TypeHandler<jsg::Ref<JsRpcStub>>& rpcStubHandler) {
-  return restoreCurrentEntrypoint(js, params, fetcherHandler, rpcStubHandler);
+  return restoreCurrentEntrypoint(js, params, rpcStubHandler);
 }
 
-CacheContextRef::CacheContextRef(jsg::Ref<CacheContext> cache): value(kj::mv(cache)) {}
-CacheContextRef::CacheContextRef(RustCacheContext cache): value(kj::mv(cache)) {}
-CacheContextRef::CacheContextRef(CacheContextRef&&) = default;
-CacheContextRef::~CacheContextRef() noexcept(false) = default;
-
-jsg::JsObject CacheContextRef::getHandle(jsg::Lock& js) {
-  KJ_SWITCH_ONEOF(value) {
-    KJ_CASE_ONEOF(cpp, jsg::Ref<CacheContext>) {
-      auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<CacheContext>>(),
-          "CacheContext is missing from the isolate type list");
-      return jsg::JsObject(handler.wrap(js, cpp.addRef()).As<v8::Object>());
-    }
-    KJ_CASE_ONEOF(rust, RustCacheContext) {
-      return jsg::JsObject(rust.getHandle(js));
-    }
-  }
-  KJ_UNREACHABLE;
+jsg::Optional<RustCacheContext> currentCacheContext(jsg::Lock& js) {
+  if (!IoContext::hasCurrent()) return kj::none;
+  return Worker::Isolate::from(js).getApi().getCtxCacheRustProperty(js);
 }
 
-jsg::Optional<CacheContextRef> currentCacheContext(jsg::Lock& js) {
-  if (IoContext::hasCurrent()) {
-    auto& api = Worker::Isolate::from(js).getApi();
-    KJ_IF_SOME(cache, api.getCtxCacheRustProperty(js)) {
-      return CacheContextRef(kj::mv(cache));
-    }
-    KJ_IF_SOME(cache, api.getCtxCacheProperty(js)) {
-      return CacheContextRef(kj::mv(cache));
-    }
-  }
-  return kj::none;
-}
-
-jsg::Optional<CacheContextRef> ExecutionContext::getCache(jsg::Lock& js) {
+jsg::Optional<RustCacheContext> ExecutionContext::getCache(jsg::Lock& js) {
   return currentCacheContext(js);
 }
 
@@ -198,9 +171,8 @@ class AccessIdentityChannel final: public IoChannelFactory::SubrequestChannel {
 
 }  // namespace
 
-jsg::Promise<jsg::Value> AccessContext::getIdentity(jsg::Lock& js,
-    const jsg::TypeHandler<jsg::Ref<JsRpcProperty>>& rpcPropHandler,
-    const jsg::TypeHandler<jsg::Function<jsg::Value()>>& getIdentityFnHandler) {
+jsg::Promise<jsg::Value> AccessContext::getIdentity(
+    jsg::Lock& js, const jsg::TypeHandler<jsg::Ref<JsRpcPromise>>& rpcPromiseHandler) {
   // Dispatch `getIdentity` JS-RPC on the Access binding worker's subrequest channel, through the
   // channels of this AccessContext's request, which add that request's identity as the binding's
   // props. Resolves to `undefined` when no identity service channel is configured.
@@ -212,20 +184,16 @@ jsg::Promise<jsg::Value> AccessContext::getIdentity(jsg::Lock& js,
     auto identityService = context.addObject(kj::Own<IoChannelFactory::SubrequestChannel>(
         kj::refcounted<AccessIdentityChannel>(kj::addRef(*channels), channel,
             context.getWorker().getIsolate().getFeatureFlagsForFl().clone())));
-    auto fetcher = js.alloc<Fetcher>(
-        kj::mv(identityService), Fetcher::RequiresHostAndProtocol::NO, true /* isInHouse */);
+    auto fetcher = newServiceStub(js,
+        ServiceTarget(kj::mv(identityService), Fetcher::RequiresHostAndProtocol::NO, InHouse::YES));
 
-    auto rpcProp = JSG_REQUIRE_NONNULL(fetcher->getRpcMethodInternal(js, kj::str("getIdentity")),
-        Error, "Access binding worker is missing the getIdentity method");
-
-    auto getIdentityFn = JSG_REQUIRE_NONNULL(
-        getIdentityFnHandler.tryUnwrap(js, rpcPropHandler.wrap(js, kj::mv(rpcProp))), Error,
-        "Access binding worker getIdentity is not callable");
+    auto rpcPromise = fetcher.callRpcMethodInternal(js, "getIdentity"_kj, nullptr);
 
     // The RPC method returns a `JsRpcPromise` (custom thenable). Normalize it into a real promise
     // via a resolver so we're independent of the `unwrapCustomThenables` compat flag.
     auto paf = js.newPromiseAndResolver<jsg::Value>();
-    paf.resolver.resolve(js, getIdentityFn(js));
+    paf.resolver.resolve(
+        js, jsg::Value(js.v8Isolate, rpcPromiseHandler.wrap(js, kj::mv(rpcPromise))));
     return context.attachSpans(js, kj::mv(paf.promise), kj::mv(span));
   }
 
@@ -252,10 +220,9 @@ jsg::Optional<jsg::Ref<AccessContext>> ExecutionContext::getAccess(jsg::Lock& js
   return kj::none;
 }
 
-kj::String ExecutionContext::mapVirtualHost(
-    jsg::Lock& js, jsg::Ref<Fetcher> fetcher, uint16_t port) {
+kj::String ExecutionContext::mapVirtualHost(jsg::Lock& js, ServiceStub fetcher, uint16_t port) {
   // Set up override, or return existing magic hostname if override already exists.
-  return fetcher->mapVirtualHost(js, port);
+  return fetcher.mapVirtualHost(js, port, IgnoreSocketOptions::NO);
 }
 
 void ExecutionContext::abort(jsg::Lock& js, jsg::Optional<jsg::Value> reason) {
@@ -293,11 +260,14 @@ ExecutionContext ExecutionContext::fromRust(jsg::Lock& js, jsg::JsObject wrapper
 
 kj::Maybe<ExecutionContext> ExecutionContext::tryUnwrapRust(
     jsg::Lock& js, v8::Local<v8::Value> handle) {
-  if (!handle->IsObject() ||
-      !Worker::Isolate::from(js).getApi().isRustExecutionContext(js, handle)) {
-    return kj::none;
-  }
-  return fromRust(js, jsg::JsObject(handle.As<v8::Object>()));
+  // Like JSG's unwrapping of the C++ class, this accepts an object that inherits from the ctx,
+  // such as `Object.create(ctx)`, which instrumentation libraries pass to a Workflow's constructor.
+  auto& api = Worker::Isolate::from(js).getApi();
+  auto isInstance = [&](v8::Isolate*, v8::Local<v8::Object> object) {
+    return api.isRustExecutionContext(js, object);
+  };
+  return rust::jsg_cpp::findRustInstance(js.v8Isolate, handle, isInstance)
+      .map([&](v8::Local<v8::Object> instance) { return fromRust(js, jsg::JsObject(instance)); });
 }
 
 ExecutionContext ExecutionContext::addRef(jsg::Lock& js) {
@@ -376,23 +346,31 @@ IsRetryableHandler ExportedHandler::isFetchRetryable(jsg::Lock& js) {
 }
 
 ServiceWorkerGlobalScope::ServiceWorkerGlobalScope()
+    // The handler only stores this callback, and runs it once V8 reports a rejected promise.
+    // NOLINTNEXTLINE(workerd-ctor-initializer-this-capture)
     : unhandledRejections([this](jsg::Lock& js,
                               v8::PromiseRejectEvent event,
                               jsg::V8Ref<v8::Promise> promise,
                               jsg::Value value) {
         // If async context tracking is enabled, then we need to ensure that we enter the frame
         // associated with the promise before we invoke the unhandled rejection callback handling.
-        auto ev = js.alloc<PromiseRejectionEvent>(event, kj::mv(promise), kj::mv(value));
-        dispatchEventImpl(js, kj::mv(ev));
+        JsEventTarget::from(js, *this).dispatch(
+            js, JsEvent::createPromiseRejectionEvent(js, event, kj::mv(promise), kj::mv(value)));
       }) {}
 
-void ServiceWorkerGlobalScope::clear() {
-  removeAllHandlers();
+void ServiceWorkerGlobalScope::clear(jsg::Lock& js) {
+  // Under TS_EVENT_TARGET the listeners are state of the context's bootstrap, which goes with the
+  // context and has already been cleaned up when it is disposed, and which a zygote's snapshot of
+  // the context must keep.
+  if (!util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+    JsEventTarget::from(js, *this).removeAllListeners(js);
+  }
   unhandledRejections.clear();
 }
 
 kj::Promise<void> ServiceWorkerGlobalScope::connect(kj::String host,
     kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<SocketTlsInfo> clientTls,
     const kj::HttpHeaders& headers,
     kj::AsyncIoStream& connection,
     kj::HttpService::ConnectResponse& response,
@@ -480,13 +458,15 @@ kj::Promise<void> ServiceWorkerGlobalScope::connect(kj::String host,
     // side.
     // The handler is the server side of this connection: the peer half-closing means it has
     // finished sending, not that the reply is over, so the write side stays open until the handler
-    // closes it or returns.
+    // closes it or returns. If the handler relays the socket with proxyTo(), the connection stays
+    // open after the handler returns, until the relay ends.
     // The handler is also the server side of any TLS upgrade, so there is no peer name to verify:
     // both starters set up above ignore the hostname they are given. `host` is passed as the
-    // domain only because startTls() and proxyTo() refuse to upgrade a socket that has none.
+    // domain only because startTls() refuses to upgrade a socket that has none.
     jsg::Ref<Socket> jsSocket = setupSocket(js, kj::mv(socketConnection), kj::mv(clientAddress),
-        kj::str(host), SocketOptions{.allowHalfOpen = true}, kj::mv(tlsStarter), secureTransport,
-        SocketProtocol::TCP, kj::str(host) /* domain */, false /* isDefaultFetchPort */, kj::none);
+        kj::str(host), kj::mv(clientTls), SocketOptions{.allowHalfOpen = true}, kj::mv(tlsStarter),
+        secureTransport, SocketProtocol::TCP, kj::str(host) /* domain */,
+        false /* isDefaultFetchPort */, kj::none);
     // handleProxyStatus() is required to indicate that the socket was opened properly. Since the
     // connection is already open at this point, exception handling is not required. This holds
     // even while the connection waits for accept(): the handler needs its socket to make the
@@ -495,10 +475,15 @@ kj::Promise<void> ServiceWorkerGlobalScope::connect(kj::String host,
     KJ_IF_SOME(a, acceptance) {
       jsSocket->setAcceptance(ioContext.addObject(a.addRef()));
     }
+    auto relay = kj::rc<ConnectHandlerRelay>();
+    jsSocket->setHandlerRelay(ioContext.addObject(relay.addRef()));
+    // However the handler finishes, its connection is neutered then, unless it started a relay.
+    auto markFinished =
+        kj::defer([relay = relay.addRef()]() mutable { relay->markHandlerFinished(); });
 
     kj::Maybe<SpanBuilder> span = ioContext.makeTraceSpan("connect_handler"_kjc);
     auto promise = handler(js, kj::mv(jsSocket), eh.env.addRef(js), eh.getCtx(js));
-    auto result = ioContext.awaitJs(js, kj::mv(promise));
+    auto result = ioContext.awaitJs(js, kj::mv(promise)).attach(kj::mv(span));
     KJ_IF_SOME(a, acceptance) {
       // A handler that returns normally without accepting is an error in the handler: throwing
       // fails the connection and reports it like any other exception the handler throws.
@@ -506,7 +491,11 @@ kj::Promise<void> ServiceWorkerGlobalScope::connect(kj::String host,
         JSG_REQUIRE(!a->abandon(reason), Error, reason);
       });
     }
-    return result.attach(kj::mv(span), kj::mv(abandonAcceptance), kj::mv(deferredNeuter));
+    // A relay the handler started with proxyTo() keeps using the connection after the handler
+    // has finished, so the connection is neutered only once the relay has ended too. The relay's
+    // outcome is the sockets' `closed` to report, not the handler's request.
+    result = result.then([relay = kj::mv(relay)]() mutable { return relay->whenEnded(); });
+    return result.attach(kj::mv(abandonAcceptance), kj::mv(markFinished), kj::mv(deferredNeuter));
   }
   lock.logWarningOnce("Received a connect event but we lack a handler. "
                       "Did you remember to export a connect() function?");
@@ -536,8 +525,8 @@ kj::Promise<void> ServiceWorkerGlobalScope::connectUdp(kj::String host,
     auto& ioContext = IoContext::current();
     jsg::Lock& js = lock;
 
-    jsg::Ref<Socket> jsSocket =
-        setupDatagramSocket(js, ownChannel.addRef().toOwn(), kj::mv(clientAddress), kj::mv(host));
+    jsg::Ref<Socket> jsSocket = setupDatagramSocket(js, ownChannel.addRef().toOwn(),
+        kj::mv(clientAddress), kj::mv(host), kj::Maybe<kj::Exception>(kj::none));
 
     kj::Maybe<SpanBuilder> span = ioContext.makeTraceSpan("connect_handler"_kjc);
     auto promise = handler(js, kj::mv(jsSocket), eh.env.addRef(js), eh.getCtx(js));
@@ -556,7 +545,7 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
     kj::Maybe<kj::StringPtr> cfBlobJson,
     Worker::Lock& lock,
     kj::Maybe<ExportedHandler&> exportedHandler,
-    kj::Maybe<jsg::Ref<AbortSignal>> abortSignal) {
+    kj::Maybe<JsAbortSignal> abortSignal) {
   TRACE_EVENT("workerd", "ServiceWorkerGlobalScope::request()");
   auto& ioContext = IoContext::current();
   jsg::Lock& js = lock;
@@ -636,8 +625,8 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
     // handled by this global scope and avoid the extra allocations on subsequence requests.
     // We could also consider creating it lazily when first accessed, but Fetcher is very
     // lightweight so this seems sufficient for now.
-    defaultFetcher =
-        js.alloc<Fetcher>(IoContext::NEXT_CLIENT_CHANNEL, Fetcher::RequiresHostAndProtocol::YES);
+    defaultFetcher = newServiceStub(
+        js, ServiceTarget(IoContext::NEXT_CLIENT_CHANNEL, Fetcher::RequiresHostAndProtocol::YES));
   }
 
   auto jsRequest = js.alloc<Request>(js, method, url, Request::Redirect::MANUAL, kj::mv(jsHeaders),
@@ -677,7 +666,7 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
   } else {
     auto event = js.alloc<FetchEvent>(kj::mv(jsRequest));
     tasksBefore = ioContext.taskCount();
-    useDefaultHandling = dispatchEventImpl(lock, event.addRef()).result;
+    useDefaultHandling = JsEventTarget::from(lock, *this).dispatch(lock, event.addRef()).result;
     if (!useDefaultHandling) result = event->getResponsePromise(js);
   }
 
@@ -784,8 +773,9 @@ void ServiceWorkerGlobalScope::sendTraces(kj::ArrayPtr<kj::Own<Trace>> traces,
     // We only create both events here.
     auto tailEvent = js.alloc<TailEvent>(lock, "tail"_kjc, traces);
     auto traceEvent = js.alloc<TailEvent>(lock, "trace"_kjc, traces);
-    dispatchEventImpl(lock, tailEvent.addRef());
-    dispatchEventImpl(lock, traceEvent.addRef());
+    auto target = JsEventTarget::from(lock, *this);
+    target.dispatch(lock, tailEvent.addRef());
+    target.dispatch(lock, traceEvent.addRef());
 
     // We assume no action is necessary for "default" trace handling.
   }
@@ -825,14 +815,15 @@ void ServiceWorkerGlobalScope::startScheduled(kj::Date scheduledTime,
     }
   } else {
     // Fire off the handlers after confirming there is at least one.
-    if (getHandlerCount("scheduled") == 0) {
+    auto target = JsEventTarget::from(lock, *this);
+    if (target.getListenerCount(lock, "scheduled"_kj) == 0) {
       lock.logWarningOnce(
           "Received a ScheduledEvent but we lack an event listener for scheduled events "
           "(a.k.a. Cron Triggers). Did you remember to call addEventListener(\"scheduled\", ...)?");
       context.setNoRetryScheduled();
       JSG_FAIL_REQUIRE(Error, "No event listener registered for scheduled events.");
     }
-    dispatchEventImpl(lock, event.addRef());
+    target.dispatch(lock, event.addRef());
   }
 }
 
@@ -900,6 +891,7 @@ kj::Promise<WorkerInterface::AlarmResult> ServiceWorkerGlobalScope::runAlarm(kj:
   KJ_SWITCH_ONEOF(persistent.armAlarmHandler(
                       scheduledTime, context.getCurrentTraceSpan(), currentTime, false, actorId)) {
     KJ_CASE_ONEOF(armResult, ActorCacheInterface::RunAlarmHandler) {
+      auto handlerScheduledTime = armResult.scheduledTime.orDefault(scheduledTime);
       auto& handler = KJ_REQUIRE_NONNULL(exportedHandler);
       if (handler.alarm == kj::none) {
 
@@ -910,7 +902,7 @@ kj::Promise<WorkerInterface::AlarmResult> ServiceWorkerGlobalScope::runAlarm(kj:
       }
 
       return context
-          .run([exportedHandler, timeout, retryCount, scheduledTime,
+          .run([exportedHandler, timeout, retryCount, scheduledTime = handlerScheduledTime,
                    weakRequest = incomingRequest.addWeak(),
                    maybeAsyncContext = jsg::AsyncContextFrame::currentRef(lock)](Worker::Lock& lock,
                    IoContext& context) mutable -> kj::Promise<WorkerInterface::AlarmResult> {
@@ -1230,13 +1222,29 @@ void ServiceWorkerGlobalScope::sendHibernatableWebSocketError(IoContext& context
   }
 }
 
+namespace {
+
+constexpr kj::StringPtr REJECTION_EVENT_TYPES[] = {"unhandledrejection"_kj, "rejectionhandled"_kj};
+
+}  // namespace
+
+void ServiceWorkerGlobalScope::restoreRejectionListenerCount(jsg::Lock& js) {
+  if (util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+    rejectionListenerCount =
+        JsEventTarget::from(js, *this).getListenerCount(js, REJECTION_EVENT_TYPES);
+  }
+}
+
 void ServiceWorkerGlobalScope::emitPromiseRejection(jsg::Lock& js,
     v8::PromiseRejectEvent event,
     jsg::V8Ref<v8::Promise> promise,
     jsg::Value value) {
 
-  const auto hasHandlers = [this] {
-    return getHandlerCount("unhandledrejection"_kj) + getHandlerCount("rejectionhandled"_kj);
+  const auto hasHandlers = [this, &js] {
+    if (util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+      return rejectionListenerCount > 0;
+    }
+    return JsEventTarget::from(js, *this).getListenerCount(js, REJECTION_EVENT_TYPES) > 0;
   };
 
   const auto hasInspector = [] {
@@ -1271,44 +1279,12 @@ kj::Maybe<kj::StringPtr> ServiceWorkerGlobalScope::getDnsOverride(kj::StringPtr 
   return dnsOverrides.find(hostname);
 }
 
-jsg::JsString ServiceWorkerGlobalScope::btoa(jsg::Lock& js, jsg::JsString str) {
-  // We could implement btoa() by accepting a kj::String, but then we'd have to check that it
-  // doesn't have any multibyte code points. Easier to perform that test using v8::String's
-  // ContainsOnlyOneByte() function.
-  JSG_REQUIRE(str.containsOnlyOneByte(), DOMInvalidCharacterError,
-      "btoa() can only operate on characters in the Latin1 (ISO/IEC 8859-1) range.");
-  auto strArray = str.toArray<kj::byte>(js);
-  auto expected_length = simdutf::base64_length_from_binary(strArray.size());
-  KJ_STACK_ARRAY(kj::byte, result, expected_length, 1024, 1024);
-  auto written = simdutf::binary_to_base64(
-      strArray.asChars().begin(), strArray.size(), result.asChars().begin());
-  return js.str(result.first(written));
-}
-
 #ifdef WORKERD_FUZZILLI
 void ServiceWorkerGlobalScope::fuzzilli(jsg::Lock& js, jsg::Arguments<jsg::Value> args) {
   // Delegate to the fuzzilli handler in fuzzilli.c++
   fuzzilli_handler(js, args);
 }
 #endif
-
-jsg::JsString ServiceWorkerGlobalScope::atob(jsg::Lock& js, kj::String data) {
-  auto size = simdutf::maximal_binary_length_from_base64(data.begin(), data.size());
-  auto decoded = kj::heapArray<kj::byte>(size);
-  auto result = simdutf::base64_to_binary(
-      data.begin(), data.size(), decoded.asChars().begin(), simdutf::base64_default);
-
-  JSG_REQUIRE(result.error == simdutf::SUCCESS, DOMInvalidCharacterError,
-      "atob() called with invalid base64-encoded data. (Only whitespace, '+', '/', alphanumeric "
-      "ASCII, and up to two terminal '=' signs when the input data length is divisible by 4 are "
-      "allowed.)");
-
-  // Similar to btoa() taking a v8::Value, we return a v8::String directly, as this allows us to
-  // construct a string from the non-nul-terminated array returned from base64_to_binary(). This avoids
-  // making a copy purely to append a nul byte.
-  KJ_ASSERT(result.count <= size);
-  return js.str(decoded.first(result.count));
-}
 
 void ServiceWorkerGlobalScope::queueMicrotask(jsg::Lock& js, jsg::Function<void()> task) {
   // Nests inside the turn that runs it, rather than causing a turn.
@@ -1371,17 +1347,6 @@ void ServiceWorkerGlobalScope::queueMicrotask(jsg::Lock& js, jsg::Function<void(
   js.v8Context()->GetMicrotaskQueue()->EnqueueMicrotask(js.v8Isolate, fn);
 }
 
-jsg::JsValue ServiceWorkerGlobalScope::structuredClone(
-    jsg::Lock& js, jsg::JsValue value, jsg::Optional<StructuredCloneOptions> maybeOptions) {
-  KJ_IF_SOME(options, maybeOptions) {
-    KJ_IF_SOME(transfer, options.transfer) {
-      auto transfers = KJ_MAP(i, transfer) { return i.getHandle(js); };
-      return value.structuredClone(js, kj::mv(transfers));
-    }
-  }
-  return value.structuredClone(js);
-}
-
 TimeoutId::NumberType ServiceWorkerGlobalScope::setTimeoutInternal(
     jsg::Function<void()> function, double msDelay, kj::StringPtr asyncTraceName) {
   auto timeoutId = IoContext::current().setTimeoutImpl(timeoutIdGenerator,
@@ -1408,9 +1373,12 @@ TimeoutId::NumberType ServiceWorkerGlobalScope::setTimeout(jsg::Lock& js,
 void ServiceWorkerGlobalScope::clearTimeout(jsg::Lock& js, kj::Maybe<jsg::JsNumber> timeoutId) {
   KJ_IF_SOME(rawId, timeoutId) {
     // Browsers does not throw an error when "unsafe" integers are passed to the clearTimeout method.
-    // Let's make sure we ignore those values, just like browsers and other runtimes.
+    // Let's make sure we ignore those values, just like browsers and other runtimes. Ids are
+    // positive, and TimeoutId can't represent a negative number.
     KJ_IF_SOME(id, rawId.toSafeInteger(js)) {
-      IoContext::current().clearTimeoutImpl(TimeoutId::fromNumber(id));
+      if (id > 0) {
+        IoContext::current().clearTimeoutImpl(TimeoutId::fromNumber(id));
+      }
     }
   }
 }
@@ -1433,23 +1401,86 @@ TimeoutId::NumberType ServiceWorkerGlobalScope::setInterval(jsg::Lock& js,
   return timeoutId.toNumber();
 }
 
-void ServiceWorkerGlobalScope::clearInterval(jsg::Lock& js, kj::Maybe<jsg::JsNumber> timeoutId) {
-  clearTimeout(js, kj::mv(timeoutId));
-}
-
-jsg::Ref<Crypto> ServiceWorkerGlobalScope::getCrypto(jsg::Lock& js) {
-  return js.alloc<Crypto>(js);
-}
-
-jsg::Ref<CacheStorage> ServiceWorkerGlobalScope::getCaches(jsg::Lock& js) {
-  return js.alloc<CacheStorage>(js);
-}
-
 jsg::Promise<jsg::Ref<Response>> ServiceWorkerGlobalScope::fetch(jsg::Lock& js,
     kj::OneOf<jsg::Ref<Request>, kj::String> requestOrUrl,
     jsg::Optional<Request::Initializer> requestInit) {
   return fetchImpl(js, kj::none, kj::mv(requestOrUrl), kj::mv(requestInit));
 }
+
+namespace {
+
+// Whether `resourceName`, a script's name as V8 reports it, names a per-isolate bootstrap script.
+bool isBootstrapScript(jsg::Lock& js, v8::Local<v8::Value> resourceName) {
+  KJ_IF_SOME(name, jsg::JsValue(resourceName).tryCast<jsg::JsString>()) {
+    return name.toString(js).startsWith(PER_ISOLATE_SCRIPT_ORIGIN_PREFIX);
+  }
+  return false;
+}
+
+// Whether `message` is located at `frame`.
+bool isLocatedAt(jsg::Lock& js, v8::Local<v8::Message> message, v8::Local<v8::StackFrame> frame) {
+  return message->GetScriptOrigin().ScriptId() == frame->GetScriptId() &&
+      jsg::check(message->GetLineNumber(js.v8Context())) == frame->GetLineNumber() &&
+      // A StackFrame counts columns from 1, a Message from 0.
+      jsg::check(message->GetStartColumn(js.v8Context())) == frame->GetColumn() - 1;
+}
+
+// Sets the location in `init` to the innermost frame of `stack` outside the bootstrap, or to no
+// location if there is no such frame.
+void setLocationOutsideBootstrap(
+    jsg::Lock& js, ErrorEvent::ErrorEventInit& init, v8::Local<v8::StackTrace> stack) {
+  for (auto i: kj::zeroTo(stack->GetFrameCount())) {
+    auto frame = stack->GetFrame(js.v8Isolate, i);
+    // A frame gives an unnamed script's name as an empty handle, a Message as undefined.
+    v8::Local<v8::Value> scriptName = frame->GetScriptName();
+    if (scriptName.IsEmpty()) {
+      scriptName = js.v8Undefined();
+    }
+    if (!isBootstrapScript(js, scriptName)) {
+      init.filename = kj::str(scriptName);
+      init.lineno = frame->GetLineNumber();
+      // A StackFrame counts columns from 1, a Message from 0.
+      init.colno = frame->GetColumn() - 1;
+      return;
+    }
+  }
+
+  // What a Message without a location reports.
+  init.filename = kj::str(js.v8Undefined());
+  init.lineno = int32_t{v8::Message::kNoLineNumberInfo};
+  init.colno = -1;
+}
+
+// Sets the location in `init` from `message`, V8's message about the error. V8 takes the location
+// of a value with a stack of its own, such as an Error, from the innermost frame of that stack,
+// and the location of any other value, such as a string, from the innermost frame of the current
+// stack. When the bootstrap's reportError() reports such a value, that frame is the bootstrap's,
+// standing in for the C++ method it replaced, which had no frame. So a location V8 took from the
+// current stack, if it is in the bootstrap, is moved to the innermost frame outside it, where the
+// C++ method's location came from. A location from the value's own stack is kept, even in the
+// bootstrap, as the C++ method kept it. Skipping the bootstrap's frames there would need that
+// stack's frames, which v8::Exception::GetStackTrace() returns only while V8 captures detailed
+// stack traces, as it does for the inspector.
+void setErrorEventLocation(
+    jsg::Lock& js, ErrorEvent::ErrorEventInit& init, v8::Local<v8::Message> message) {
+  auto resourceName = message->GetScriptResourceName();
+  if (isBootstrapScript(js, resourceName)) {
+    // The bootstrap's frames are a few calls deep at most.
+    constexpr int MAX_FRAMES = 10;
+    auto stack = v8::StackTrace::CurrentStackTrace(js.v8Isolate, MAX_FRAMES);
+    // A location from the value's own stack is at that frame only if the stack was captured at the
+    // very call that is reporting the value.
+    if (stack->GetFrameCount() > 0 && isLocatedAt(js, message, stack->GetFrame(js.v8Isolate, 0))) {
+      setLocationOutsideBootstrap(js, init, stack);
+      return;
+    }
+  }
+  init.filename = kj::str(resourceName);
+  init.lineno = jsg::check(message->GetLineNumber(js.v8Context()));
+  init.colno = jsg::check(message->GetStartColumn(js.v8Context()));
+}
+
+}  // namespace
 
 void ServiceWorkerGlobalScope::reportError(jsg::Lock& js, jsg::JsValue error) {
   // Per the spec, we are going to first emit an error event on the global object.
@@ -1503,122 +1534,17 @@ void ServiceWorkerGlobalScope::reportError(jsg::Lock& js, jsg::JsValue error) {
   // these aren't triggering user code so it's unlikely unless we're in a fatal
   // state. Just allow the error to propagate in these cases.
   auto message = v8::Exception::CreateMessage(js.v8Isolate, error);
-  auto event = js.alloc<ErrorEvent>(ErrorEvent::ErrorEventInit{.message = kj::str(message->Get()),
-    .filename = kj::str(message->GetScriptResourceName()),
-    .lineno = jsg::check(message->GetLineNumber(js.v8Context())),
-    .colno = jsg::check(message->GetStartColumn(js.v8Context())),
-    .error = jsg::JsRef(js, error)});
-  if (dispatchEventImpl(
-          js, kj::mv(event), effectiveExceptionPolicy(js, DispatchExceptionPolicy::REPORT))
+  ErrorEvent::ErrorEventInit init{
+    .message = kj::str(message->Get()),
+    .error = jsg::JsRef(js, error),
+  };
+  setErrorEventLocation(js, init, message);
+  auto policy =
+      JsEventTarget::effectiveExceptionPolicy(js, JsEventTarget::DispatchExceptionPolicy::REPORT);
+  if (JsEventTarget::from(js, *this)
+          .dispatch(js, JsEvent::createErrorEvent(js, kj::mv(init)), policy)
           .result) {
     logError(error);
-  }
-}
-
-jsg::JsValue ServiceWorkerGlobalScope::getBuffer(jsg::Lock& js) {
-  KJ_IF_SOME(p, bufferValue) {
-    return p.getHandle(js);
-  }
-  constexpr auto kSpecifier = "node:buffer"_kj;
-  // This loads the module on first access. With the new module registry, a require() at
-  // evaluation depth 0 drains the microtask queue, so a first access during a request would run
-  // the Worker's pending microtasks inside this getter. node:buffer is a synchronous built-in
-  // that settles without a drain, so it is resolved as if nested in a module evaluation.
-  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
-  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
-    scope.emplace(js);
-  }
-  KJ_IF_SOME(module, js.resolveModule(kSpecifier)) {
-    KJ_IF_SOME(p, bufferValue) {
-      // There's a chance that resolving the module caused side-effects
-      // that set the bufferValue, we let's check again.
-      return p.getHandle(js);
-    }
-    // When requireReturnsDefaultExport flag is enabled, resolveModule returns the
-    // default export directly. Otherwise it returns the module namespace.
-    auto obj = module.has(js, "default"_kj)
-        ? KJ_ASSERT_NONNULL(module.get(js, "default"_kj).tryCast<jsg::JsObject>())
-        : module;
-    auto buffer = obj.get(js, "Buffer"_kj);
-    JSG_REQUIRE(buffer.isFunction(), TypeError, "Invalid node:buffer implementation");
-    bufferValue = jsg::JsRef(js, buffer);
-    return buffer;
-  } else {
-    // If we are unable to resolve the node:buffer module here, it likely
-    // means that we don't actually have a module registry installed. Just
-    // return undefined in this case.
-    bufferValue = jsg::JsRef(js, js.undefined());
-    return js.undefined();
-  }
-}
-
-kj::Maybe<jsg::JsObject> ServiceWorkerGlobalScope::getSnapshotState(jsg::Lock& js) {
-  if (processValue == kj::none && bufferValue == kj::none) return kj::none;
-  auto state = js.objNoProto();
-  KJ_IF_SOME(p, processValue) {
-    state.set(js, "process"_kj, p.getHandle(js));
-  }
-  KJ_IF_SOME(b, bufferValue) {
-    state.set(js, "Buffer"_kj, b.getHandle(js));
-  }
-  return state;
-}
-
-void ServiceWorkerGlobalScope::restoreSnapshotState(jsg::Lock& js, jsg::JsObject state) {
-  if (state.has(js, "process"_kj)) {
-    processValue = jsg::JsRef(js, state.get(js, "process"_kj));
-  }
-  if (state.has(js, "Buffer"_kj)) {
-    bufferValue = jsg::JsRef(js, state.get(js, "Buffer"_kj));
-  }
-}
-
-void ServiceWorkerGlobalScope::setProcess(jsg::Lock& js, jsg::JsValue newProcess) {
-  processValue = jsg::JsRef(js, newProcess);
-}
-
-void ServiceWorkerGlobalScope::setBuffer(jsg::Lock& js, jsg::JsValue newBuffer) {
-  bufferValue = jsg::JsRef(js, newBuffer);
-}
-
-jsg::JsValue ServiceWorkerGlobalScope::getProcess(jsg::Lock& js) {
-  KJ_IF_SOME(p, processValue) {
-    return p.getHandle(js);
-  }
-  // Handle process module redirection based on enable_nodejs_process_v2 flag. This reads
-  // the process object's own module rather than node:process, whose named exports include
-  // the stdio streams and so force them to be built.
-  auto specifier = ([&]() -> kj::StringPtr {
-    if (FeatureFlags::get(js).getEnableNodeJsProcessV2()) {
-      return "node-internal:public_process"_kj;
-    } else {
-      return "node-internal:legacy_process"_kj;
-    }
-  })();
-
-  // Resolved as if nested in a module evaluation, for the reason given in getBuffer().
-  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
-  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
-    scope.emplace(js);
-  }
-  KJ_IF_SOME(module, js.resolveInternalModule(specifier)) {
-    KJ_IF_SOME(p, processValue) {
-      // There's a chance that resolving the module caused side-effects
-      // that set the processValue, we let's check again.
-      return p.getHandle(js);
-    }
-    // When requireReturnsDefaultExport flag is enabled, resolveInternalModule returns the
-    // default export directly. Otherwise it returns the module namespace.
-    auto def = module.has(js, "default"_kj) ? module.get(js, "default"_kj) : jsg::JsValue(module);
-    JSG_REQUIRE(def.isObject(), TypeError, "Invalid node:process implementation");
-    processValue = jsg::JsRef(js, def);
-    return def;
-  } else {
-    // If we are unable to resolve the internal module here, it likely
-    // means that we don't actually have a module registry installed. Just
-    // return undefined in this case.
-    processValue = jsg::JsRef(js, js.undefined());
-    return js.undefined();
   }
 }
 
@@ -1626,7 +1552,11 @@ jsg::Ref<StorageManager> Navigator::getStorage(jsg::Lock& js) {
   return js.alloc<StorageManager>();
 }
 
-bool Navigator::sendBeacon(jsg::Lock& js, kj::String url, jsg::Optional<Body::Initializer> body) {
+namespace {
+
+// Schedules a POST of `body` to `url` that the current request waits for, and returns whether it
+// did: there is no request to schedule it on outside of one.
+bool sendBeaconImpl(jsg::Lock& js, kj::String url, jsg::Optional<Body::Initializer> body) {
   KJ_IF_SOME(context, IoContext::tryCurrent()) {
     auto v8Context = js.v8Context();
     auto& global = jsg::extractInternalPointer<ServiceWorkerGlobalScope, true>(
@@ -1643,6 +1573,28 @@ bool Navigator::sendBeacon(jsg::Lock& js, kj::String url, jsg::Optional<Body::In
 
   // We cannot schedule a beacon to be sent outside of a request context.
   return false;
+}
+
+}  // namespace
+
+bool Navigator::sendBeacon(jsg::Lock& js, kj::String url, jsg::Optional<Body::Initializer> body) {
+  return sendBeaconImpl(js, kj::mv(url), kj::mv(body));
+}
+
+bool NavigatorNative::sendBeacon(
+    jsg::Lock& js, kj::String url, jsg::Optional<Body::Initializer> body) {
+  return sendBeaconImpl(js, kj::mv(url), kj::mv(body));
+}
+
+jsg::Ref<StorageManager> NavigatorNative::createStorage(jsg::Lock& js) {
+  return js.alloc<StorageManager>();
+}
+
+jsg::JsValue createNavigatorNative(jsg::Lock& js) {
+  // NavigatorNative is registered in EW_GLOBAL_SCOPE_ISOLATE_TYPES.
+  auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<NavigatorNative>>(),
+      "NavigatorNative is missing from the isolate type list");
+  return jsg::JsValue(handler.wrap(js, js.alloc<NavigatorNative>()));
 }
 
 // ======================================================================================
@@ -1685,8 +1637,9 @@ jsg::Ref<Immediate> ServiceWorkerGlobalScope::setImmediate(jsg::Lock& js,
   return js.alloc<Immediate>(context, timeoutId);
 }
 
-void ServiceWorkerGlobalScope::clearImmediate(kj::Maybe<jsg::Ref<Immediate>> maybeImmediate) {
-  KJ_IF_SOME(immediate, maybeImmediate) {
+void ServiceWorkerGlobalScope::clearImmediate(
+    kj::OneOf<jsg::Ref<Immediate>, jsg::JsValue> maybeImmediate) {
+  KJ_IF_SOME(immediate, maybeImmediate.tryGet<jsg::Ref<Immediate>>()) {
     immediate->dispose();
   }
 }

@@ -25,6 +25,7 @@
 
 'use strict';
 
+import { Buffer } from 'node:buffer';
 import * as assert from 'node:assert';
 import * as crypto from 'node:crypto';
 
@@ -343,5 +344,61 @@ export const pbkdf2_keylen_cap = {
     });
     const r2 = crypto.pbkdf2Sync('p', 's', 1000, 8160, 'sha256');
     assert.strictEqual(r2.length, 8160);
+  },
+};
+
+function toSharedArrayBuffer(bytes) {
+  const sab = new SharedArrayBuffer(bytes.length);
+  new Uint8Array(sab).set(bytes);
+  return sab;
+}
+
+export const pbkdf2_shared_array_buffer = {
+  async test() {
+    // Node accepts a SharedArrayBuffer password and salt, like an ArrayBuffer.
+    const password = toSharedArrayBuffer(Buffer.from('password'));
+    const salt = toSharedArrayBuffer(Buffer.from('salt'));
+    const expected = crypto
+      .pbkdf2Sync('password', 'salt', 2, 20, 'sha256')
+      .toString('hex');
+
+    assert.strictEqual(
+      crypto.pbkdf2Sync(password, salt, 2, 20, 'sha256').toString('hex'),
+      expected
+    );
+
+    const { promise, resolve, reject } = Promise.withResolvers();
+    crypto.pbkdf2(password, salt, 2, 20, 'sha256', (err, result) => {
+      if (err) return reject(err);
+      resolve(result.toString('hex'));
+    });
+    assert.strictEqual(await promise, expected);
+  },
+};
+
+export const pbkdf2OpenSslShaAliases = {
+  test() {
+    // Node (OpenSSL 3) accepts these names for the same digests.
+    const cases = {
+      sha1: ['SHA-1', 'ssl3-sha1'],
+      sha256: ['sha-256', 'SHA2-256', '2.16.840.1.101.3.4.2.1'],
+      sha512: ['SHA-512', 'sha2-512'],
+      'sha512-256': ['sha-512/256'],
+    };
+    for (const [canonical, aliases] of Object.entries(cases)) {
+      const expected = crypto
+        .pbkdf2Sync('password', 'salt', 2, 32, canonical)
+        .toString('hex');
+      for (const name of aliases) {
+        assert.strictEqual(
+          crypto.pbkdf2Sync('password', 'salt', 2, 32, name).toString('hex'),
+          expected,
+          name
+        );
+      }
+    }
+    assert.throws(() => crypto.pbkdf2Sync('password', 'salt', 2, 32, 'sha3'), {
+      message: /Invalid Pbkdf2 digest/,
+    });
   },
 };

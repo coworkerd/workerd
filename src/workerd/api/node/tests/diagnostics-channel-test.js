@@ -247,6 +247,67 @@ export const test_subscriber_order_after_unsubscribe = {
   },
 };
 
+export const test_channel_unsubscribe_returns_boolean = {
+  test() {
+    const ch = channel('unsubscribe-result');
+    const listener = () => {};
+    strictEqual(ch.unsubscribe(listener), false);
+    ch.subscribe(listener);
+    strictEqual(ch.unsubscribe(listener), true);
+    strictEqual(ch.unsubscribe(listener), false);
+    strictEqual(ch.hasSubscribers(), false);
+  },
+};
+
+export const test_module_unsubscribe_returns_boolean = {
+  test() {
+    const listener = () => {};
+    // A channel that has never been created.
+    strictEqual(unsubscribe('unsubscribe-never-created', listener), false);
+    strictEqual(unsubscribe(Symbol('unsubscribe-symbol'), listener), false);
+
+    subscribe('unsubscribe-module', listener);
+    strictEqual(
+      unsubscribe('unsubscribe-module', () => {}),
+      false
+    );
+    strictEqual(unsubscribe('unsubscribe-module', listener), true);
+    strictEqual(unsubscribe('unsubscribe-module', listener), false);
+    ok(!hasSubscribers('unsubscribe-module'));
+  },
+};
+
+export const test_tracingChannel_unsubscribe_returns_boolean = {
+  test() {
+    const tc = tracingChannel('unsubscribe-tracing');
+    const handlers = {
+      start() {},
+      end() {},
+      asyncStart() {},
+      asyncEnd() {},
+      error() {},
+    };
+
+    tc.subscribe(handlers);
+    strictEqual(tc.unsubscribe(handlers), true);
+    strictEqual(tc.hasSubscribers(), false);
+    strictEqual(tc.unsubscribe(handlers), false);
+
+    // An object with no handlers removes nothing and returns true.
+    strictEqual(tc.unsubscribe({}), true);
+
+    // One handler that was never subscribed makes the result false, but the
+    // others, including the ones after it, are still removed.
+    tc.subscribe({ end: handlers.end, error: handlers.error });
+    strictEqual(
+      tc.unsubscribe({ start() {}, end: handlers.end, error: handlers.error }),
+      false
+    );
+    strictEqual(tc.end.hasSubscribers(), false);
+    strictEqual(tc.error.hasSubscribers(), false);
+  },
+};
+
 export const test_subscriber_arguments = {
   test() {
     const sym = Symbol('sym');
@@ -265,6 +326,46 @@ export const test_channel_names = {
     strictEqual(channel(Symbol('s')), channel(Symbol('s')));
     strictEqual(channel(Symbol('s')), channel('Symbol(s)'));
     strictEqual(channel(1), channel('1'));
+  },
+};
+
+export const test_channel_name = {
+  test() {
+    // From Node's test-diagnostics-channel-pub-sub.js and
+    // test-diagnostics-channel-tracing-channel-args-types.js.
+    const ch = channel('named');
+    strictEqual(ch.name, 'named');
+    let seen;
+    ch.subscribe((_, name) => {
+      seen = name;
+    });
+    ch.publish(0);
+    strictEqual(seen, ch.name);
+
+    const sym = Symbol('named');
+    strictEqual(channel(sym).name, sym);
+    strictEqual(channel(1).name, '1');
+
+    const tc = tracingChannel('named');
+    strictEqual(tc.start.name, 'tracing:named:start');
+    strictEqual(tc.end.name, 'tracing:named:end');
+    strictEqual(tc.asyncStart.name, 'tracing:named:asyncStart');
+    strictEqual(tc.asyncEnd.name, 'tracing:named:asyncEnd');
+    strictEqual(tc.error.name, 'tracing:named:error');
+
+    const desc = Object.getOwnPropertyDescriptor(Channel.prototype, 'name');
+    strictEqual(typeof desc.get, 'function');
+    strictEqual(desc.set, undefined);
+    strictEqual(desc.enumerable, false);
+    deepStrictEqual(Object.keys(ch), []);
+    throws(() => {
+      ch.name = 'other';
+    }, TypeError);
+    strictEqual(ch.name, 'named');
+    throws(() => desc.get.call({}), {
+      name: 'TypeError',
+      message: /^Illegal invocation/,
+    });
   },
 };
 

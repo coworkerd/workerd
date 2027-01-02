@@ -1,7 +1,7 @@
 diff -u5 -r sqlite-src-pristine/src/memdb.c sqlite-src-modified/src/memdb.c
 --- sqlite-src-pristine/src/memdb.c
 +++ sqlite-src-modified/src/memdb.c
-@@ -742,10 +742,41 @@
+@@ -747,11 +747,42 @@
    if( pStore->zFName!=0 ) p = 0;
    memdbLeave(pStore);
    return p;
@@ -40,7 +40,8 @@ diff -u5 -r sqlite-src-pristine/src/memdb.c sqlite-src-modified/src/memdb.c
 +}
 +
  /*
- ** Return the serialization of a database
+ ** Return the serialization of a database.  Or return NULL if there
+ ** is an OOM or I/O error.
  */
  unsigned char *sqlite3_serialize(
    sqlite3 *db,              /* The database connection */

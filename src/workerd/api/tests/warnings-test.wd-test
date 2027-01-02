@@ -9,8 +9,30 @@ const unitTests :Workerd.Config = (
         ],
         bindings = [
           ( name = "SELF", service = "trigger" ),
+          ( name = "TS_STREAMS_TRIGGER", service = "ts-streams-trigger" ),
         ],
         compatibilityFlags = ["experimental", "nodejs_compat"],
+        streamingTails = ["tail"],
+      ),
+    ),
+    # The warnings of the TypeScript streams implementation, which the
+    # trigger's own streams, C++ unless the autogate is on, do not log.
+    # Without streams_enable_constructors and
+    # transformstream_enable_standard_constructor, `new TransformStream()`
+    # would make identity streams, which (as in C++) refuse to pipe into
+    # each other, so the cycle would never form.
+    ( name = "ts-streams-trigger",
+      worker = (
+        modules = [
+          ( name = "worker", esModule = embed "warnings-test-ts-streams.js" )
+        ],
+        compatibilityFlags = [
+          "experimental",
+          "nodejs_compat",
+          "typescript_implemented_streams",
+          "streams_enable_constructors",
+          "transformstream_enable_standard_constructor",
+        ],
         streamingTails = ["tail"],
       ),
     ),

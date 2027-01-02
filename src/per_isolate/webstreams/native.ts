@@ -82,6 +82,10 @@
 //  - Close is otherwise a fused close-commit: controller.close() may
 //     follow a respond() in the same pull turn - deliberately divergent
 //     from the queued backend's drain-then-sentinel model.
+//  - release(reason) (non-standard extension, optional): drops the
+//     source without cancelling it, except to end a read in flight. A
+//     failed pipe without spec_compliant_streams calls it once it has
+//     errored the stream (errorPumpedSource in readable.ts).
 //  - tee(): returns a PAIR of new native source objects, leaving the
 //     original source closed. The stream layer wraps each branch in a
 //     fresh ReadableStream; branches are fully independent (no composite
@@ -132,10 +136,12 @@ import type {
   ByteStreamConsumer as ByteStreamConsumerType,
   PendingRead,
   PullIntoDescriptor,
+  TakenRead,
   createReadResult as createReadResultType,
   filledView as filledViewType,
   unfilledView as unfilledViewType,
 } from './queue';
+import type { AbortInternals } from '../abort/abort-internals';
 import type {
   PromiseWithResolvers as PromiseWithResolversType,
   ReadableStreamReadResult,
@@ -146,15 +152,14 @@ import type {
 } from './ring-buffer';
 import type { CommonHelpers } from './common';
 import type { ViewExtentHelpers } from './view-extent';
+import type { CompatFlags } from './compat';
+import type { Messages } from './messages';
 
 const {
-  AbortController,
-  AbortControllerAbort,
-  AbortControllerSignalGet,
-  AbortSignalAbortedGet,
-  AbortSignalReasonGet,
+  ArrayPrototypePush,
   BigInt,
-  NumberIsNaN,
+  MathTrunc,
+  NumberIsFinite,
   ObjectGetOwnPropertyDescriptor,
   ObjectGetPrototypeOf,
   ObjectPrototype,
@@ -169,12 +174,22 @@ const {
   FunctionPrototypeCall,
 } = primordials;
 
-const { isArrayBufferView, isUint8Array, markPromiseHandled } = utils;
+const { isArrayBufferView, isUint8Array } = nativeOps('types');
+const { getPrivateSymbol, markPromiseHandled } = nativeOps('util');
+const {
+  newAbortController,
+  AbortControllerAbort,
+  AbortControllerSignalGet,
+  AbortSignalAbortedGet,
+  AbortSignalReasonGet,
+} = require('abort/abort-internals') as AbortInternals;
 
 const { isActualObject, normalizeExpectedLength, convertCallback } =
   require('webstreams/common') as CommonHelpers;
 const { viewByteExtent } =
   require('webstreams/view-extent') as ViewExtentHelpers;
+const { byobRequestInvalidated } = require('webstreams/messages') as Messages;
+const { cppCompat } = require('webstreams/compat') as CompatFlags;
 const { RingBuffer } = require('webstreams/ring-buffer') as {
   RingBuffer: RingBufferConstructor;
 };
@@ -188,9 +203,9 @@ const { createReadResult, filledView, unfilledView } =
 // ---------------------------------------------------------------------------
 // The construction-time handshake
 
-// These keys name V8-private slots (see utils.getPrivateSymbol), which C++
-// reaches by the same names.
-const kNativeSource = utils.getPrivateSymbol('kNativeSource');
+// These keys name V8-private slots (see nativeOps('util').getPrivateSymbol),
+// which C++ reaches by the same names.
+const kNativeSource = getPrivateSymbol('kNativeSource');
 
 // Private markers are not inherited and cannot invoke user property traps.
 // Only native code and bootstrap utilities can install them.
@@ -226,12 +241,12 @@ function hasOwnMarker(
 //     write in flight) when the underlying connection is taken over
 //     (e.g. Socket startTls). Returns the error the stream's pending
 //     writes reject with.
-const kNativeSink = utils.getPrivateSymbol('kNativeSink');
+const kNativeSink = getPrivateSymbol('kNativeSink');
 
 // Private extraction slot for native-backed WritableStream instances.
 // It holds a shared extractor function, one-shot via locked precondition.
 // Writable has no "disturbed" concept - locked is the only precondition.
-const kExtractNativeSink = utils.getPrivateSymbol('kExtractNativeSink');
+const kExtractNativeSink = getPrivateSymbol('kExtractNativeSink');
 
 function isNativeUnderlyingSink(sink: object): boolean {
   return hasOwnMarker(sink, kNativeSink, 'sink');
@@ -245,7 +260,7 @@ function isNativeUnderlyingSink(sink: object): boolean {
 // after extraction (presence means "native-backed", not "extractable");
 // the extractor's locked/disturbed preconditions make it one-shot. The
 // slot is inaccessible to user code, including symbol reflection.
-const kExtractNativeSource = utils.getPrivateSymbol('kExtractNativeSource');
+const kExtractNativeSource = getPrivateSymbol('kExtractNativeSource');
 
 // Returns true if `source` is native-marked; false for ordinary (queued)
 // sources.
@@ -442,10 +457,12 @@ type PullAlgorithm = (
   signal: AbortSignal
 ) => Promise<void>;
 type CancelAlgorithm = (reason: unknown) => Promise<void>;
+type ReleaseAlgorithm = (reason: unknown) => void;
 
 interface NativeAlgorithms {
   pullAlgorithm: PullAlgorithm | undefined;
   cancelAlgorithm: CancelAlgorithm | undefined;
+  releaseAlgorithm: ReleaseAlgorithm | undefined;
   teeAlgorithm: (() => unknown) | undefined;
   // Normalized expectedLength (undefined = unknown). The conduit
   // enforces the exact-total contract.
@@ -464,6 +481,10 @@ class NativePullConduit implements ByteStreamConsumerType {
   // are still pending is a broken source - the latch errors the stream
   // rather than busy-looping the re-pull. Aborted pulls are exempt.
   #deliveredThisPull: boolean = false;
+  // cpp-compat (RB-38): set when a read short of its minimum ended the
+  // source while no other read waited. C++ fulfills that read and closes
+  // the stream at the next one (closeIfEndedByShortRead).
+  #endsAtNextRead: boolean = false;
   // The AbortController of the pull in flight, or undefined when none is;
   // its presence serializes pulls. An aborted pull keeps it until the
   // pull's promise settles, so the next pull waits for that.
@@ -473,6 +494,7 @@ class NativePullConduit implements ByteStreamConsumerType {
   #spareAbortController: AbortController | undefined;
   #pullAlgorithm: PullAlgorithm | undefined;
   #cancelAlgorithm: CancelAlgorithm | undefined;
+  #releaseAlgorithm: ReleaseAlgorithm | undefined;
   #teeAlgorithm: (() => unknown) | undefined;
   #hooks: NativeStreamHooks;
   #controller: NativeReadableStreamController;
@@ -500,6 +522,7 @@ class NativePullConduit implements ByteStreamConsumerType {
     this.#expectedLength = algorithms.expectedLength;
     this.#pullAlgorithm = algorithms.pullAlgorithm;
     this.#cancelAlgorithm = algorithms.cancelAlgorithm;
+    this.#releaseAlgorithm = algorithms.releaseAlgorithm;
     this.#teeAlgorithm = algorithms.teeAlgorithm;
     this.#hooks = hooks;
     this.#controller = new NativeReadableStreamController(this);
@@ -532,6 +555,7 @@ class NativePullConduit implements ByteStreamConsumerType {
   }
 
   submitRead(request: PendingRead<Uint8Array>): void {
+    this.closeIfEndedByShortRead();
     if (this.#status === 'errored') {
       request.reject(this.#storedError);
       return;
@@ -552,11 +576,22 @@ class NativePullConduit implements ByteStreamConsumerType {
     return { chunks: [], done: this.#status === 'closed' };
   }
 
-  cancelReadsForReader(reader: object, reason: unknown): void {
+  hasReadsForReader(reader: object): boolean {
+    const requests = this.#requests;
+    for (let i = 0; i < requests.length; i++) {
+      const request = requests.get(i) as NativeRequest;
+      if (settlerOf(request).reader === reader) return true;
+    }
+    return false;
+  }
+
+  // Lock release; see StreamConsumer.takeReadsForReader.
+  takeReadsForReader(reader: object, abortReason: unknown): TakenRead[] {
+    const taken: TakenRead[] = [];
     this.#drainRequests((request) => {
       const settler = settlerOf(request);
       if (settler.reader === reader) {
-        settler.reject(reason);
+        ArrayPrototypePush(taken, settler);
       } else {
         this.#requests.push(request);
       }
@@ -564,7 +599,8 @@ class NativePullConduit implements ByteStreamConsumerType {
     // ABORT SITE: if the released reader's reads were the only demand and
     // a pull is in flight, abort it - the source contractually holds any
     // bytes and redelivers on the next pull.
-    if (this.#requests.length === 0) this.#abortCurrentPull(reason);
+    if (this.#requests.length === 0) this.#abortCurrentPull(abortReason);
+    return taken;
   }
 
   #errorAllReads(reason: unknown): void {
@@ -586,13 +622,21 @@ class NativePullConduit implements ByteStreamConsumerType {
 
   cancelStream(
     reason: unknown,
-    decideSourceCancel: (isLastConsumer: boolean) => Promise<void>
+    decideSourceCancel: (isLastConsumer: boolean) => Promise<void>,
+    pendingReadRejection?: () => unknown
   ): Promise<void> {
     // Sole consumer by construction (native tee produces independent
     // streams, never shared consumers), so this conduit is always the
-    // last one. Settle outstanding reads as done BEFORE the source-cancel
-    // decision, per the StreamConsumer contract ordering.
-    this.#resolveAllReadsAsDone();
+    // last one. Settle outstanding reads BEFORE the source-cancel
+    // decision, per the StreamConsumer contract ordering: as done, or,
+    // without spec_compliant_streams, rejected with the reason through a
+    // KJ exception, as C++ cancels its pending read.
+    if (pendingReadRejection !== undefined) {
+      // cpp-compat (SK-1, SK-4, RB-22)
+      this.#errorAllReads(pendingReadRejection());
+    } else {
+      this.#resolveAllReadsAsDone();
+    }
     // ABORT SITE: abort-then-cancel ordering. The cancel reason flows
     // through to signal.reason so the source can distinguish cancel from
     // release if it cares.
@@ -606,6 +650,7 @@ class NativePullConduit implements ByteStreamConsumerType {
   readBYOB(
     desc: PullIntoDescriptor
   ): Promise<ReadableStreamReadResult<ArrayBufferView>> {
+    this.closeIfEndedByShortRead();
     if (this.#status === 'errored') {
       desc.reject(this.#storedError);
       return desc.promise;
@@ -655,7 +700,7 @@ class NativePullConduit implements ByteStreamConsumerType {
     const pullAlgorithm = this.#pullAlgorithm;
     if (pullAlgorithm === undefined) return;
     if (this.#pullAbortController !== undefined) return;
-    const ac = this.#spareAbortController ?? new AbortController();
+    const ac = this.#spareAbortController ?? newAbortController();
     this.#spareAbortController = undefined;
     this.#pullAbortController = ac;
     this.#deliveredThisPull = false;
@@ -833,10 +878,10 @@ class NativePullConduit implements ByteStreamConsumerType {
             'redelivery)'
         );
       }
-      throw new TypeError('This BYOB request has been invalidated');
+      throw new TypeError(byobRequestInvalidated);
     }
-    const written = +bytesWritten;
-    if (NumberIsNaN(written) || written % 1 !== 0 || written < 0) {
+    const written = MathTrunc(+bytesWritten);
+    if (!NumberIsFinite(written) || written < 0) {
       throw new TypeError('bytesWritten must be a non-negative integer');
     }
     if (written === 0) {
@@ -894,10 +939,27 @@ class NativePullConduit implements ByteStreamConsumerType {
       desc.resolve(createReadResult(value, false));
       return;
     }
+    if (cppCompat && this.#requests.length === 0) {
+      // cpp-compat (RB-38)
+      this.#endsAtNextRead = true;
+      desc.resolve(createReadResult(value, false));
+      return;
+    }
     this.#status = 'closed';
     this.#hooks.closeStream();
     desc.resolve(createReadResult(value, false));
     this.#settleRemainingAsEof();
+  }
+
+  // cpp-compat (RB-38): a read after the short read that ended the source
+  // closes the stream first, and is then answered as at the end. So does a
+  // tee(), whose branches C++ reads at the end.
+  closeIfEndedByShortRead(): void {
+    if (!this.#endsAtNextRead) return;
+    this.#endsAtNextRead = false;
+    if (this.#status !== 'active') return;
+    this.#status = 'closed';
+    this.#hooks.closeStream();
   }
 
   // The exact-total accounting: adds `byteLength` to the running total,
@@ -944,6 +1006,9 @@ class NativePullConduit implements ByteStreamConsumerType {
 
   closeFromSource(): void {
     if (this.#status !== 'active') return; // late settle tolerated
+    // cpp-compat (RB-38): a short read already ended the source; the
+    // stream closes at the next read.
+    if (this.#endsAtNextRead) return;
     // EXPECTED-LENGTH CONTRACT: source-initiated close before reaching
     // the declared total is underflow - an error, not a clean close.
     // (Consumer-initiated cancel/tee/extraction are exempt; the source
@@ -990,9 +1055,16 @@ class NativePullConduit implements ByteStreamConsumerType {
     return cancelAlgorithm(reason);
   }
 
+  // Errors the stream, then has the source dropped rather than cancelled
+  // (see release() in the contract).
+  errorAndReleaseSource(reason: unknown): void {
+    this.errorFromSource(reason);
+    this.#releaseAlgorithm?.(reason);
+  }
+
   onReaderRelease(): void {
-    // The released reader's requests are rejected separately via
-    // cancelReadsForReader; here we just drop any byobRequest minted for
+    // The released reader's requests are taken separately via
+    // takeReadsForReader; here we just drop any byobRequest minted for
     // a descriptor that is about to be rejected.
     this.#byobRequestCache = null;
   }
@@ -1110,6 +1182,7 @@ function createNativeReadableStreamParts(
     cancel,
     expectedLength: rawExpectedLength,
     pull,
+    release,
     tee,
   } = source as {
     cancel?: (reason: unknown) => void | PromiseLike<void>;
@@ -1118,10 +1191,12 @@ function createNativeReadableStreamParts(
       controller: NativeReadableStreamController,
       signal: AbortSignal
     ) => void | PromiseLike<void>;
+    release?: (reason: unknown) => void;
     tee?: () => unknown;
   };
   const cancelFn = convertCallback(cancel, 'underlyingSource.cancel');
   const pullFn = convertCallback(pull, 'underlyingSource.pull');
+  const releaseFn = convertCallback(release, 'underlyingSource.release');
   const teeFn = convertCallback(tee, 'underlyingSource.tee');
   // Non-standard extension: the TOTAL bytes this source promises to
   // produce. Read once here and cached; the conduit enforces the
@@ -1154,6 +1229,12 @@ function createNativeReadableStreamParts(
       }
     };
   }
+  let releaseAlgorithm: ReleaseAlgorithm | undefined;
+  if (releaseFn !== undefined) {
+    releaseAlgorithm = (reason: unknown) => {
+      FunctionPrototypeCall(releaseFn, source, reason);
+    };
+  }
   let teeAlgorithm: (() => unknown) | undefined;
   if (teeFn !== undefined) {
     // Synchronous by contract: the branches exist upon return.
@@ -1162,7 +1243,13 @@ function createNativeReadableStreamParts(
 
   const conduit = new NativePullConduit(
     source,
-    { pullAlgorithm, cancelAlgorithm, teeAlgorithm, expectedLength },
+    {
+      pullAlgorithm,
+      cancelAlgorithm,
+      releaseAlgorithm,
+      teeAlgorithm,
+      expectedLength,
+    },
     hooks
   );
   return { controller: conduit.controller, conduit };
@@ -1194,6 +1281,13 @@ function nativeControllerError(
   getControllerConduit(controller).errorFromSource(reason);
 }
 
+function nativeControllerErrorAndRelease(
+  controller: NativeReadableStreamController,
+  reason: unknown
+): void {
+  getControllerConduit(controller).errorAndReleaseSource(reason);
+}
+
 function nativeControllerMaybeCloseStream(
   _controller: NativeReadableStreamController
 ): void {
@@ -1205,6 +1299,12 @@ function nativeControllerOnReaderRelease(
   controller: NativeReadableStreamController
 ): void {
   getControllerConduit(controller).onReaderRelease();
+}
+
+function nativeControllerCloseIfEnded(
+  controller: NativeReadableStreamController
+): void {
+  getControllerConduit(controller).closeIfEndedByShortRead();
 }
 
 function nativeControllerTeeSource(
@@ -1244,8 +1344,10 @@ const nativeStreamInternals = {
   nativeControllerPullIfNeeded,
   nativeControllerCancelSteps,
   nativeControllerError,
+  nativeControllerErrorAndRelease,
   nativeControllerMaybeCloseStream,
   nativeControllerOnReaderRelease,
+  nativeControllerCloseIfEnded,
   nativeControllerTeeSource,
   nativeControllerExtractSource,
   nativeControllerExpectedLength,

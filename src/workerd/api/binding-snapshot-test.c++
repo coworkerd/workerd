@@ -4,9 +4,14 @@
 
 // Startup-snapshot copies of the binding objects an embedder may put in `env` that workerd's own
 // config never does, so that no .wd-test reaches them: loopback Durable Object namespaces, an
-// ExtendedFetcher, a Fetcher on a CrossContextOutgoingFactory, and a WrappedBinding. Each test
-// copies an object as the zygote does (snapshotClone() on the original), then copies the copy as
-// each Worker started from the snapshot does. See docs/startup-snapshot.md.
+// ExtendedFetcher, a Fetcher on a CrossContextOutgoingFactory, and a WrappedBinding around a
+// fetcher that does not transfer as itself (startup-snapshot-bindings-test has the wrapped
+// bindings a config produces). Each test copies an object as the zygote does (snapshotClone() on
+// the original), then copies the copy as each Worker started from the snapshot does. See
+// docs/startup-snapshot.md.
+//
+// A config does bind a plain Durable Object namespace, but always with an ID factory that copies
+// itself; the plain namespace case is here for a factory that refuses.
 
 #include <workerd/api/export-loopback.h>
 #include <workerd/api/http.h>
@@ -119,7 +124,7 @@ KJ_TEST("a Fetcher bound to a channel transfers, one with a connect override doe
     KJ_EXPECT(copyTwice(*fetcher) != kj::none);
     KJ_EXPECT(fetcher->cloneForSnapshot() != kj::none);
 
-    fetcher->mapVirtualHost(env.js, PORT);
+    fetcher->mapVirtualHost(env.js, PORT, IgnoreSocketOptions::NO);
     KJ_EXPECT(fetcher->snapshotClone() == kj::none);
     KJ_EXPECT(fetcher->cloneForSnapshot() == kj::none);
   });
@@ -160,7 +165,7 @@ KJ_TEST("a Fetcher on a cross-context factory transfers if the factory copies it
     KJ_EXPECT(uncopyable->cloneForSnapshot() == kj::none);
 
     // A cross-context Fetcher that registered a connect override does not transfer either.
-    fetcher->mapVirtualHost(env.js, PORT);
+    fetcher->mapVirtualHost(env.js, PORT, IgnoreSocketOptions::NO);
     KJ_EXPECT(fetcher->snapshotClone() == kj::none);
   });
 }
@@ -184,13 +189,32 @@ KJ_TEST("a WrappedBinding transfers with a copy of its fetcher") {
 KJ_TEST("a WrappedBinding whose fetcher cannot transfer as itself does not transfer") {
   TestFixture fixture;
   fixture.runInIoContext([&](const TestFixture::Environment& env) {
-    // The subclass copies as a plain Fetcher, which the WrappedBinding refuses.
-    auto subclass = wrap(env.js, env.js.alloc<TestSubclassFetcher>(CHANNEL));
+    // A subclass that does not override Fetcher::cloneForSnapshot() does not transfer.
+    auto subclassFetcher = env.js.alloc<TestSubclassFetcher>(CHANNEL);
+    KJ_EXPECT(subclassFetcher->cloneForSnapshot() == kj::none);
+    auto subclass = wrap(env.js, kj::mv(subclassFetcher));
     KJ_EXPECT(subclass->snapshotClone() == kj::none);
 
     auto overridden = env.js.alloc<Fetcher>(CHANNEL, Fetcher::RequiresHostAndProtocol::YES);
-    overridden->mapVirtualHost(env.js, PORT);
+    overridden->mapVirtualHost(env.js, PORT, IgnoreSocketOptions::NO);
     KJ_EXPECT(wrap(env.js, kj::mv(overridden))->snapshotClone() == kj::none);
+  });
+}
+
+KJ_TEST("a Durable Object namespace transfers if its ID factory copies itself") {
+  TestFixture fixture;
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    CopyCount count;
+    auto ns = env.js.alloc<DurableObjectNamespace>(CHANNEL,
+        kj::Own<ActorIdFactory>(kj::heap<TestActorIdFactory>(Copyable::YES, count)),
+        ActorCallRetriesAllowed::YES, Persistent::NO);
+    KJ_EXPECT(copyTwice(*ns) != kj::none);
+    KJ_EXPECT(count.copies == 2);
+
+    auto uncopyable = env.js.alloc<DurableObjectNamespace>(CHANNEL,
+        kj::Own<ActorIdFactory>(kj::heap<TestActorIdFactory>(Copyable::NO, count)),
+        ActorCallRetriesAllowed::YES, Persistent::NO);
+    KJ_EXPECT(uncopyable->snapshotClone() == kj::none);
   });
 }
 

@@ -121,8 +121,6 @@ pub fn generate_resource_struct(attr: TokenStream, input: &syn::DeriveInput) -> 
             type ResultType = jsg::Rc<Self>;
 
             const UNION_MEMBER: jsg::UnionMember = jsg::UnionMember::Resource;
-            const OBJECT_CONVERSION_MAY_RUN_SCRIPT: bool = false;
-
             fn type_name() -> String {
                 <Self as jsg::Type>::class_name().to_owned()
             }
@@ -638,7 +636,7 @@ fn generate_drop_check(
     let field_types = fields.iter().map(|field| &field.ty);
     let message = format!(
         "`{name}` may hold GC references (a field's type isn't `jsg::HoldsNoGcReferences`), \
-         so it must not implement `Drop`; see src/rust/jsg/README.md, \"Safety rules\""
+         so it must not implement `Drop`; see src/rust/jsg/safety.md"
     );
     // An associated const, so that a field's type may name `Self`, which the `const _` item
     // evaluates.
@@ -721,6 +719,24 @@ fn generate_gc_impl(
                     }
                 }
                 Probe(self).snapshot_transfer()
+            }
+
+            fn serializable(&self) -> ::std::option::Option<&dyn jsg::ser::ErasedSerializable> {
+                // As for `snapshot_transfer`: applies exactly when the resource implements
+                // `jsg::ser::Serializable`.
+                struct Probe<'a, T>(&'a T);
+                trait NotSerializable<'a> {
+                    fn serializable(&self) -> ::std::option::Option<&'a dyn jsg::ser::ErasedSerializable> {
+                        ::std::option::Option::None
+                    }
+                }
+                impl<'a, T> NotSerializable<'a> for Probe<'a, T> {}
+                impl<'a, T: jsg::ser::Serializable> Probe<'a, T> {
+                    fn serializable(&self) -> ::std::option::Option<&'a dyn jsg::ser::ErasedSerializable> {
+                        ::std::option::Option::Some(self.0)
+                    }
+                }
+                Probe(self).serializable()
             }
         }
     }
@@ -1399,9 +1415,9 @@ fn generate_constructor_registration(
     let member = quote! {
         jsg::Member::Constructor {
             callback: jsg::function_callback(|lock, args| {
-                // Without `new`, `this` is an arbitrary receiver with no
-                // internal fields to attach the resource to. The message
-                // matches C++ `throwIfConstructorCalledAsFunction`.
+                // Without `new`, `this` is an arbitrary receiver, which the
+                // resource cannot be attached to. The message matches C++
+                // `throwIfConstructorCalledAsFunction`.
                 if !args.is_construct_call() {
                     lock.throw_exception(&jsg::Error::new_type_error(format!(
                         "Failed to construct '{}': Please use the 'new' operator, \
@@ -1722,8 +1738,7 @@ fn scan_property_annotations(
             let tokens = attr
                 .meta
                 .require_list()
-                .map(|list| list.tokens.clone())
-                .unwrap_or_default();
+                .map_or_default(|list| list.tokens.clone());
             let (kind, js_name_opt, is_readonly) = parse_jsg_property_args(tokens)?;
             let js_name = js_name_opt.unwrap_or_else(|| derive_js_name(&rust_name_str));
             prop_groups_find_or_insert(&mut groups, (js_name, kind)).push(PropMethod {

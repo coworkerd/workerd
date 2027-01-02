@@ -4,6 +4,7 @@
 
 #include "jsg-test.h"
 
+#include <workerd/jsg/modules.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/jsg/snapshot.h>
 
@@ -109,308 +110,30 @@ kj::HashMap<kj::String, kj::String> walkNormalIsolate() {
   return parseWalk(walk);
 }
 
-// The walker's path of a table entry.
-kj::String pathOf(const RestoreTimeGlobal& entry) {
-  if (entry.holder == RestoreTimeHolder::GLOBAL) return kj::str("globalThis.", entry.name);
-  return kj::str("globalThis.", jsNameOf(entry.holder), ".", entry.name);
-}
-
-kj::Maybe<const RestoreTimeGlobal&> findTableEntry(kj::StringPtr path) {
-  for (auto& entry: RESTORE_TIME_GLOBALS) {
-    if (pathOf(entry) == path) return entry;
-  }
-  return kj::none;
-}
-
-// Whether `path` is below a table entry: the normal isolate walks into WebAssembly and friends,
-// the zygote cannot.
-bool isBelowTableEntry(kj::StringPtr path) {
-  for (auto& entry: RESTORE_TIME_GLOBALS) {
-    if (path.startsWith(kj::str(pathOf(entry), "."))) return true;
-  }
-  return false;
-}
-
-constexpr kj::StringPtr STACK_TRACE_LIMIT_DESCRIPTOR =
-    "JSON.stringify(Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit'))"_kj;
-
-KJ_TEST("a zygote context gets Error.stackTraceLimit as a normal isolate's context has it") {
-  kj::String expected;
-  {
-    // V8's own Genesis::InstallSpecialObjects().
-    auto normal = newNormalIsolate();
-    inNewContext(
-        *normal, [&](Lock& js, auto) { expected = eval(js, STACK_TRACE_LIMIT_DESCRIPTOR); });
-  }
-  KJ_EXPECT(expected == R"({"value":10,"writable":true,"enumerable":true,"configurable":true})"_kj,
-      expected);
-
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, auto) {
-    KJ_EXPECT(eval(js, STACK_TRACE_LIMIT_DESCRIPTOR) == expected);
-    KJ_EXPECT(eval(js, "typeof new Error('probe').stack"_kj) == "string"_kj);
-  });
-}
-
-KJ_TEST("a zygote context has every property of a normal context; the restore-time ones throw") {
+// V8 leaves the globals that depend on its flags out of a context it is serializing, unless
+// --snapshot-flag-dependent-globals, which V8System sets: a zygote's top level has to see the
+// globals any other context has.
+KJ_TEST("a zygote context has exactly the properties of a normal context") {
   auto normal = walkNormalIsolate();
   kj::String walk;
   auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, auto) { walk = eval(js, WALK_GLOBALS); });
+  inNewContext(*zygote, [&](Lock& js, auto) {
+    walk = eval(js, WALK_GLOBALS);
+    KJ_EXPECT(eval(js, "Error.stackTraceLimit"_kj) == "10"_kj);
+    KJ_EXPECT(eval(js, "typeof new Error('probe').stack"_kj) == "string"_kj);
+    KJ_EXPECT(eval(js, "typeof WebAssembly.instantiate"_kj) == "function"_kj);
+  });
   auto zygoteProps = parseWalk(walk);
 
   for (auto& entry: normal) {
-    if (isBelowTableEntry(entry.key)) continue;
     KJ_IF_SOME(kind, zygoteProps.find(entry.key)) {
-      KJ_IF_SOME(row, findTableEntry(entry.key)) {
-        if (row.kind == RestoreTimeKind::FAIL_CLOSED) {
-          KJ_EXPECT(kind == "throws"_kj, entry.key, kind);
-          continue;
-        }
-      }
       KJ_EXPECT(kind == entry.value, entry.key, entry.value, kind);
     } else {
       KJ_FAIL_EXPECT("property of a normal context missing from the zygote context", entry.key);
     }
   }
   for (auto& entry: zygoteProps) {
-    if (isBelowTableEntry(entry.key)) continue;
     KJ_EXPECT(normal.find(entry.key) != kj::none, "property only in the zygote context", entry.key);
-  }
-}
-
-KJ_TEST("after removal, exactly the properties V8 adds on restore are missing") {
-  // A V8 roll that adds to or removes from what Genesis::InitializeExperimentalGlobal() and
-  // Genesis::InstallSpecialObjects() install fails here: fix RESTORE_TIME_GLOBALS.
-  auto normal = walkNormalIsolate();
-  kj::String walk;
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-    IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context);
-    walk = eval(js, WALK_GLOBALS);
-  });
-  auto zygoteProps = parseWalk(walk);
-
-  for (auto& entry: normal) {
-    if (isBelowTableEntry(entry.key)) continue;
-    bool inTable = findTableEntry(entry.key) != kj::none;
-    KJ_IF_SOME(kind, zygoteProps.find(entry.key)) {
-      KJ_EXPECT(!inTable, "restore-time property still present after removal", entry.key);
-      KJ_EXPECT(kind == entry.value, entry.key, entry.value, kind);
-    } else {
-      KJ_EXPECT(
-          inTable, "property missing from the zygote context but not in the table", entry.key);
-    }
-  }
-  for (auto& entry: zygoteProps) {
-    if (isBelowTableEntry(entry.key)) continue;
-    KJ_EXPECT(normal.find(entry.key) != kj::none, "property only in the zygote context", entry.key);
-  }
-  KJ_EXPECT(zygote->mutableSnapshotArtifact().restoreTimeGlobalsIndex != kj::none);
-}
-
-KJ_TEST("fail-closed properties exist in the zygote but throw when used") {
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-    auto attempt = [&](kj::StringPtr expression) {
-      return eval(js,
-          kj::str("(() => { 'use strict'; try { return String(", expression,
-              "); } catch (e) { return String(e); } })()"));
-    };
-    KJ_EXPECT(attempt("typeof WebAssembly"_kj) ==
-        "Error: startup snapshot: globalThis.WebAssembly cannot be used while preparing a startup "
-        "snapshot"_kj);
-    KJ_EXPECT(attempt("typeof SharedArrayBuffer"_kj)
-                  .contains("globalThis.SharedArrayBuffer cannot be used"_kj));
-    KJ_EXPECT(
-        attempt("Iterator.concat = () => 1"_kj).contains("Iterator.concat cannot be used"_kj));
-    KJ_EXPECT(attempt("[].values().join"_kj).contains("Iterator.prototype.join cannot be used"_kj));
-    // Defining over one reads its current value first, so a polyfill that does not delete it
-    // first fails the same way.
-    KJ_EXPECT(
-        attempt("Object.defineProperty(Iterator, 'concat', {value() {}, configurable: true})"_kj)
-            .contains("Iterator.concat cannot be used"_kj));
-    // Present and, like V8's own, not enumerable.
-    KJ_EXPECT(eval(js, "'WebAssembly' in globalThis"_kj) == "true"_kj);
-    KJ_EXPECT(eval(js, "Object.hasOwn(globalThis, 'SharedArrayBuffer')"_kj) == "true"_kj);
-    KJ_EXPECT(eval(js, "Object.keys(globalThis).includes('WebAssembly')"_kj) == "false"_kj);
-    KJ_EXPECT(eval(js, "Object.hasOwn(Iterator.prototype, 'includes')"_kj) == "true"_kj);
-    // Every attempt above caught its error; the uses were recorded all the same.
-    KJ_EXPECT_THROW_MESSAGE("went on after the error",
-        IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-  });
-}
-
-KJ_TEST("removal rejects a zygote whose top level went on after a fail-closed error") {
-  constexpr kj::StringPtr WENT_ON = "went on after the error"_kj;
-  auto rejects = [&](kj::StringPtr source) {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js, source);
-      KJ_EXPECT_THROW_MESSAGE(WENT_ON,
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  };
-  // A caught read: a feature test that bakes its wrong answer in.
-  rejects("try { WebAssembly } catch {}"_kj);
-  rejects("let t; try { t = typeof SharedArrayBuffer } catch { t = 'caught' }"_kj);
-  // A caught write: a polyfill that gives up.
-  rejects("try { Iterator.concat = () => 1 } catch {}"_kj);
-  // A caught descriptor read goes through the getter too.
-  rejects("try { Object.getOwnPropertyDescriptor(Iterator.prototype, 'join') } catch {}"_kj);
-  // An error that rejected a promise instead of propagating: nothing threw synchronously.
-  rejects("(async () => { WebAssembly })()"_kj);
-
-  // A read from C++ under a v8::TryCatch, as a probe during context setup would do.
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      // NOLINTNEXTLINE(custom-raw-v8-trycatch): test: reset right after the probe it catches.
-      v8::TryCatch tryCatch(js.v8Isolate);
-      KJ_EXPECT(
-          context->Global()->Get(context, v8StrIntern(js.v8Isolate, "WebAssembly"_kj)).IsEmpty());
-      tryCatch.Reset();
-      KJ_EXPECT_THROW_MESSAGE(WENT_ON,
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-
-  // Looking for a property without reading it is not a use: it is there on restore too.
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js,
-          "'WebAssembly' in globalThis;"
-          "Object.hasOwn(globalThis, 'SharedArrayBuffer');"
-          "Object.keys(globalThis);"
-          "Reflect.ownKeys(Iterator);"
-          "Reflect.ownKeys(Iterator.prototype);"_kj);
-      IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context);
-    });
-    KJ_EXPECT(zygote->mutableSnapshotArtifact().restoreTimeGlobalsIndex != kj::none);
-  }
-}
-
-KJ_TEST("removal removes Error.stackTraceLimit and pins its final state") {
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-    eval(js, "Error.stackTraceLimit = 50"_kj);
-    IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context);
-    KJ_EXPECT(eval(js, "Object.hasOwn(Error, 'stackTraceLimit')"_kj) == "false"_kj);
-  });
-  KJ_EXPECT(zygote->mutableSnapshotArtifact().restoreTimeGlobalsIndex != kj::none);
-}
-
-KJ_TEST("removal accepts properties the top level deleted") {
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-    eval(js,
-        "delete Error.stackTraceLimit;"
-        "delete globalThis.WebAssembly;"
-        "delete Iterator.prototype.join;"_kj);
-    IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context);
-    KJ_EXPECT(eval(js, "Object.hasOwn(Error, 'stackTraceLimit')"_kj) == "false"_kj);
-    KJ_EXPECT(eval(js, "Object.hasOwn(globalThis, 'WebAssembly')"_kj) == "false"_kj);
-  });
-  KJ_EXPECT(zygote->mutableSnapshotArtifact().restoreTimeGlobalsIndex != kj::none);
-}
-
-KJ_TEST("removal works on the intrinsics even when their global bindings were replaced") {
-  auto zygote = newZygote();
-  inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-    eval(js,
-        "const OriginalError = Error;"
-        "const OriginalIterator = Iterator;"
-        "globalThis.Error = function FakeError() {};"
-        "globalThis.Iterator = function FakeIterator() {};"
-        "OriginalError.stackTraceLimit = 7;"_kj);
-    IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context);
-    KJ_EXPECT(eval(js, "Object.hasOwn(OriginalError, 'stackTraceLimit')"_kj) == "false"_kj);
-    KJ_EXPECT(eval(js, "Object.hasOwn(OriginalIterator, 'concat')"_kj) == "false"_kj);
-    KJ_EXPECT(eval(js, "Object.hasOwn(OriginalIterator.prototype, 'join')"_kj) == "false"_kj);
-  });
-}
-
-KJ_TEST("removal rejects an Error.stackTraceLimit V8 cannot re-add on restore") {
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      // On an existing property, defineProperty keeps the attributes it does not name.
-      eval(js,
-          "Object.defineProperty(Error, 'stackTraceLimit', {value: 5, configurable: false})"_kj);
-      KJ_EXPECT_THROW_MESSAGE("non-configurable or an accessor",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js,
-          "Object.defineProperty(Error, 'stackTraceLimit', "
-          "{get() { return 5; }, configurable: true})"_kj);
-      KJ_EXPECT_THROW_MESSAGE("non-configurable or an accessor",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-}
-
-KJ_TEST("removal rejects a property the top level put in a fail-closed property's place") {
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js,
-          "delete Iterator.concat;"
-          "Object.defineProperty(Iterator, 'concat', "
-          "{value() {}, writable: true, configurable: true})"_kj);
-      KJ_EXPECT_THROW_MESSAGE("defined a property that V8 adds",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js, "delete globalThis.WebAssembly; globalThis.WebAssembly = {};"_kj);
-      KJ_EXPECT_THROW_MESSAGE("defined a property that V8 adds",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js,
-          "delete globalThis.SharedArrayBuffer;"
-          "Object.defineProperty(globalThis, 'SharedArrayBuffer', "
-          "{get() { throw new Error('disabled'); }, configurable: true})"_kj);
-      KJ_EXPECT_THROW_MESSAGE("defined a property that V8 adds",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-}
-
-KJ_TEST("removal rejects a non-extensible holder") {
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js, "Object.freeze(Error)"_kj);
-      KJ_EXPECT_THROW_MESSAGE("non-extensible",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js, "Object.preventExtensions(globalThis)"_kj);
-      KJ_EXPECT_THROW_MESSAGE("non-extensible",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
-  }
-  {
-    auto zygote = newZygote();
-    inNewContext(*zygote, [&](Lock& js, v8::Local<v8::Context> context) {
-      eval(js, "Object.seal(Iterator.prototype)"_kj);
-      KJ_EXPECT_THROW_MESSAGE("non-extensible",
-          IsolateBase::from(js.v8Isolate).removeRestoreTimeGlobalsBeforeSnapshot(js, context));
-    });
   }
 }
 
@@ -525,13 +248,109 @@ struct HolderThing: public Object {
   }
 };
 
+// Holds a StatefulThing whose identity JavaScript sees, as AbortController holds its signal: the
+// clone gets a fresh part, which snapshotRelink() replaces with the restored one when the snapshot
+// carried its wrapper.
+struct OwnerThing: public Object {
+  Ref<StatefulThing> part;
+
+  explicit OwnerThing(Ref<StatefulThing> part): part(kj::mv(part)) {}
+
+  static Ref<OwnerThing> constructor(Lock& js) {
+    return js.alloc<OwnerThing>(js.alloc<StatefulThing>(0));
+  }
+
+  Ref<StatefulThing> getPart() {
+    return part.addRef();
+  }
+
+  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override {
+    return ownAsWrappable(kj::refcounted<OwnerThing>(Lock::current().alloc<StatefulThing>(0)));
+  }
+
+  kj::Array<const jsg::Wrappable*> snapshotReferences() const override {
+    return kj::arr(snapshotReferenceTo(*part));
+  }
+
+  void snapshotRelink(kj::ArrayPtr<jsg::Wrappable* const> restored) override {
+    KJ_IF_SOME(restoredPart, snapshotRelinkedRef<StatefulThing>(restored[0])) {
+      part = kj::mv(restoredPart);
+    }
+  }
+
+  void visitForGc(GcVisitor& visitor) {
+    visitor.visit(part);
+  }
+
+  JSG_RESOURCE_TYPE(OwnerThing) {
+    JSG_READONLY_PROTOTYPE_PROPERTY(part, getPart);
+  }
+};
+
+// The same, with a part the snapshot cannot carry.
+struct OpaqueOwnerThing: public Object {
+  Ref<OpaqueThing> part;
+
+  explicit OpaqueOwnerThing(Ref<OpaqueThing> part): part(kj::mv(part)) {}
+
+  static Ref<OpaqueOwnerThing> constructor(Lock& js) {
+    return js.alloc<OpaqueOwnerThing>(js.alloc<OpaqueThing>());
+  }
+
+  Ref<OpaqueThing> getPart() {
+    return part.addRef();
+  }
+
+  kj::Maybe<kj::Own<jsg::Wrappable>> snapshotClone() const override {
+    return ownAsWrappable(kj::refcounted<OpaqueOwnerThing>(Lock::current().alloc<OpaqueThing>()));
+  }
+
+  kj::Array<const jsg::Wrappable*> snapshotReferences() const override {
+    return kj::arr(snapshotReferenceTo(*part));
+  }
+
+  void visitForGc(GcVisitor& visitor) {
+    visitor.visit(part);
+  }
+
+  JSG_RESOURCE_TYPE(OpaqueOwnerThing) {
+    JSG_READONLY_PROTOTYPE_PROPERTY(part, getPart);
+  }
+};
+
+// What makeAlignedPointerHolder() points at. Aligned, as SetAlignedPointerInInternalField()
+// requires.
+alignas(8) int alignedPointerTarget = 0;
+
 struct SnapshotTransferContext: public Object, public ContextGlobal {
+  // An object whose internal field holds an aligned pointer, as an embedder other than JSG might
+  // store one. The snapshot cannot carry it.
+  JsObject makeAlignedPointerHolder(Lock& js) {
+    auto tmpl = v8::ObjectTemplate::New(js.v8Isolate);
+    tmpl->SetInternalFieldCount(1);
+    auto object = check(tmpl->NewInstance(js.v8Context()));
+    object->SetAlignedPointerInInternalField(
+        0, &alignedPointerTarget, v8::kEmbedderDataTypeTagDefault);
+    return JsObject(object);
+  }
+
+  // Compiles a module through V8's API, as the module registries do.
+  void compileWasm(Lock& js) {
+    static constexpr uint8_t EMPTY_MODULE[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
+    CompilationObserver observer;
+    compileWasmModule(js, EMPTY_MODULE, observer);
+  }
+
   JSG_RESOURCE_TYPE(SnapshotTransferContext) {
+    JSG_METHOD(makeAlignedPointerHolder);
+    JSG_METHOD(compileWasm);
     JSG_NESTED_TYPE(StatelessThing);
     JSG_NESTED_TYPE(StatefulThing);
     JSG_NESTED_TYPE(StatefulSubThing);
     JSG_NESTED_TYPE(OpaqueThing);
     JSG_NESTED_TYPE(HolderThing);
+    JSG_NESTED_TYPE(OwnerThing);
+    JSG_NESTED_TYPE(OpaqueOwnerThing);
   }
 };
 JSG_DECLARE_ISOLATE_TYPE(SnapshotTransferIsolate,
@@ -540,17 +359,19 @@ JSG_DECLARE_ISOLATE_TYPE(SnapshotTransferIsolate,
     StatefulThing,
     StatefulSubThing,
     OpaqueThing,
-    HolderThing);
+    HolderThing,
+    OwnerThing,
+    OpaqueOwnerThing);
 
 // Runs `topLevel` in a zygote's context and serializes the context the way Worker::Worker does:
 // the serializer callbacks are registered with the context, the top level runs, the
-// FinalizationRegistry cleanups it left due are settled, the restore-time globals are removed,
+// FinalizationRegistry cleanups it left due are settled,
 // the context handle is handed to createSnapshotBlob() and nothing else of the context is kept.
 kj::Own<SnapshotArtifact> bakeSnapshot(kj::StringPtr topLevel) {
   auto zygote = kj::heap<SnapshotTransferIsolate>(v8System, newIsolateGroup(), nullptr,
       kj::heap<IsolateObserver>(), defaultExternalStringAllocator(), v8::Isolate::CreateParams{},
       true, SnapshotConfig(MutableSnapshot{.artifact = kj::atomicRefcounted<SnapshotArtifact>()}));
-  uint32_t badTagFieldsCount = 0;
+  uint32_t unexpectedFieldsCount = 0;
   zygote->runInLockScope([&](SnapshotTransferIsolate::Lock& lock) {
     // Inside the lock, as in Worker::Worker: its entries root cppgc shims, and a cppgc::Persistent
     // must be released by the thread holding the isolate lock.
@@ -563,14 +384,13 @@ kj::Own<SnapshotArtifact> bakeSnapshot(kj::StringPtr topLevel) {
           lock.newContext<SnapshotTransferContext>(NewContextOptions{.enableWeakRef = true});
       auto context = jsContext.getHandle(lock);
       JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](Lock& js) {
-        isolateBase.setSnapshotDefaultContext(context, &badTagFieldsCount, &metadata);
+        isolateBase.setSnapshotDefaultContext(context, &unexpectedFieldsCount, &metadata);
         eval(js, topLevel);
         isolateBase.settleFinalizationRegistriesForSnapshot(js);
-        isolateBase.removeRestoreTimeGlobalsBeforeSnapshot(js, context);
       });
       contextHandle = jsContext.extractContextGlobalForSnapshot();
     });
-    isolateBase.createSnapshotBlob(kj::mv(contextHandle), {}, &badTagFieldsCount, &metadata);
+    isolateBase.createSnapshotBlob(kj::mv(contextHandle), {}, &unexpectedFieldsCount, &metadata);
   });
   return zygote->extractSnapshotArtifact();
 }
@@ -629,6 +449,51 @@ KJ_TEST("a stateful object's state and a stateless object survive a snapshot rou
   });
 }
 
+KJ_TEST("ArrayBuffers and their views survive a snapshot round trip beside a wrapper") {
+  // Nothing is stored in the internal fields V8 gives ArrayBuffers and their views, and a wrapper
+  // has none, so the internal-field serializer finds no aligned pointer to fail the zygote for, and
+  // the deserializer is never called.
+  auto artifact = bakeSnapshot("globalThis.buffer = new ArrayBuffer(8);"
+                               "globalThis.bytes = new Uint8Array(buffer);"
+                               "bytes.set([1, 2, 3]);"
+                               "globalThis.view = new DataView(buffer);"
+                               "globalThis.small = new Uint8Array([4, 5]);"
+                               "globalThis.stateful = new StatefulThing(7);"_kj);
+
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored, [&](Lock& js) {
+    KJ_EXPECT(eval(js, "[...bytes].join()"_kj) == "1,2,3,0,0,0,0,0"_kj);
+    KJ_EXPECT(eval(js, "view.getUint8(2)"_kj) == "3"_kj);
+    KJ_EXPECT(eval(js, "bytes.buffer === buffer && view.buffer === buffer"_kj) == "true"_kj);
+    KJ_EXPECT(eval(js, "[...small].join()"_kj) == "4,5"_kj);
+    KJ_EXPECT(eval(js, "stateful.getValue()"_kj) == "7"_kj);
+  });
+}
+
+KJ_TEST("wrappers at every depth of the object graph survive a snapshot round trip") {
+  // V8's serializer defers an object it reaches too deep in the graph and writes it later. A
+  // wrapper must not be deferred: the API-wrapper serializer names it by its place in the blob
+  // as soon as it is reached. A wrapper has no internal fields, so this relies on V8 exempting API
+  // wrapper objects from deferral, not only objects with internal fields. With a chain of every
+  // length, a wrapper is reached at every depth.
+  auto artifact = bakeSnapshot("globalThis.chains = [];"
+                               "for (let length = 0; length < 100; ++length) {"
+                               "  let chain = new StatefulThing(length);"
+                               "  for (let i = 0; i < length; ++i) chain = {next: chain};"
+                               "  chains.push(chain);"
+                               "}"_kj);
+  KJ_EXPECT(countTransfers(*artifact) == 100, countTransfers(*artifact));
+
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored, [&](Lock& js) {
+    KJ_EXPECT(eval(js,
+                  "chains.every((chain, length) => {"
+                  "  for (let i = 0; i < length; ++i) chain = chain.next;"
+                  "  return chain instanceof StatefulThing && chain.getValue() === length;"
+                  "})"_kj) == "true"_kj);
+  });
+}
+
 KJ_TEST("an object the context no longer reaches at CreateBlob is dropped from the artifact") {
   StatefulThing::cloneCalls = 0;
   // The held instance is reachable through the HolderThing's handle alone: live when the
@@ -660,6 +525,11 @@ KJ_TEST(
       bakeSnapshot("globalThis.sub = new StatefulSubThing(4)"_kj));
 }
 
+KJ_TEST("an internal field holding an aligned pointer fails the zygote") {
+  KJ_EXPECT_THROW_MESSAGE(
+      "hold aligned pointers", bakeSnapshot("globalThis.holder = makeAlignedPointerHolder();"_kj));
+}
+
 KJ_TEST("a type with no snapshot transfer does not matter once unreachable") {
   auto artifact = bakeSnapshot("new OpaqueThing();"
                                "globalThis.kept = new StatefulThing(9);"_kj);
@@ -668,6 +538,97 @@ KJ_TEST("a type with no snapshot transfer does not matter once unreachable") {
     KJ_EXPECT(eval(js, "kept.getValue()"_kj) == "9"_kj);
     KJ_EXPECT(eval(js, "typeof opaque"_kj) == "undefined"_kj);
   });
+}
+
+// The wrapper of an object that only its owner's C++ reaches, through snapshotReferences(), is
+// carried with the owner's: V8's serializer would not find it on its own.
+KJ_TEST("a wrapper only another object's snapshotReferences() reach keeps its state") {
+  auto artifact = bakeSnapshot("globalThis.owner = new OwnerThing();"
+                               "owner.part.setValue(5);"
+                               "owner.part.expando = 'kept';"_kj);
+  // The owner and its part.
+  KJ_EXPECT(countTransfers(*artifact) == 2, countTransfers(*artifact));
+
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored, [&](Lock& js) {
+    KJ_EXPECT(eval(js, "owner.part.getValue()"_kj) == "5"_kj);
+    KJ_EXPECT(eval(js, "owner.part.expando"_kj) == "kept"_kj);
+    KJ_EXPECT(eval(js, "owner.part === owner.part"_kj) == "true"_kj);
+    // The edge that carried the part is gone from the restored owner.
+    auto owner = KJ_ASSERT_NONNULL(js.global().get(js, "owner"_kj).tryCast<JsObject>());
+    KJ_EXPECT(!owner.hasPrivate(js, "jsg:snapshotReferencedWrappers"_kj));
+  });
+}
+
+KJ_TEST("an object only another's snapshotReferences() reach fails the zygote if it cannot be "
+        "transferred") {
+  KJ_EXPECT_THROW_MESSAGE("neither set jsgSnapshotStateless nor implement snapshotClone()",
+      bakeSnapshot("globalThis.owner = new OpaqueOwnerThing(); owner.part;"_kj));
+}
+
+KJ_TEST("a referenced object without a wrapper, or with an unreachable owner, is not carried") {
+  // The first part was never wrapped, so JavaScript holds no state of it; the second's owner is
+  // garbage.
+  auto artifact = bakeSnapshot("globalThis.owner = new OpaqueOwnerThing();"
+                               "new OpaqueOwnerThing().part;"_kj);
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored,
+      [&](Lock& js) { KJ_EXPECT(eval(js, "owner.part instanceof OpaqueThing"_kj) == "true"_kj); });
+}
+
+// =======================================================================================
+// The globals that depend on V8's flags. The snapshot carries them as the top level left them, and
+// V8 does not install them again in the restored context.
+
+KJ_TEST("what the top level left of the flag-dependent globals survives a snapshot round trip") {
+  auto artifact = bakeSnapshot("Error.stackTraceLimit = 50;"
+                               "delete globalThis.SharedArrayBuffer;"
+                               "Iterator.concat = 'polyfill';"
+                               "Object.freeze(Iterator.prototype);"
+                               "globalThis.wasm = WebAssembly;"
+                               "globalThis.instantiate = WebAssembly.instantiate;"_kj);
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored, [&](Lock& js) {
+    KJ_EXPECT(eval(js, "Error.stackTraceLimit"_kj) == "50"_kj);
+    KJ_EXPECT(eval(js, "typeof SharedArrayBuffer"_kj) == "undefined"_kj);
+    KJ_EXPECT(eval(js, "Iterator.concat"_kj) == "polyfill"_kj);
+    KJ_EXPECT(eval(js, "typeof Iterator.prototype.join"_kj) == "function"_kj);
+    KJ_EXPECT(eval(js, "wasm === WebAssembly"_kj) == "true"_kj);
+    KJ_EXPECT(eval(js, "instantiate === WebAssembly.instantiate"_kj) == "true"_kj);
+    // A module exporting f(), which returns 42.
+    js.setAllowEval(true);
+    KJ_EXPECT(eval(js,
+                  "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(["
+                  "0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 7, 5, 1, 1, "
+                  "102, 0, 0, 10, 6, 1, 4, 0, 65, 42, 11]))).exports.f()"_kj) == "42"_kj);
+  });
+}
+
+KJ_TEST("WebAssembly use at the top level fails the zygote") {
+  // The error is catchable, and the zygote fails all the same.
+  for (auto use: {"new WebAssembly.Memory({initial: 1});"_kj,
+         "new WebAssembly.Table({element: 'anyfunc', initial: 1});"_kj,
+         "new WebAssembly.Global({value: 'i32'});"_kj, "new WebAssembly.Tag({parameters: []});"_kj,
+         "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));"_kj,
+         "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));"_kj,
+         "WebAssembly.instantiate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));"_kj}) {
+    KJ_EXPECT_THROW_MESSAGE("the zygote tried to use WebAssembly",
+        bakeSnapshot(kj::str("try { ", use, " } catch (e) {}")));
+  }
+}
+
+KJ_TEST("C++ that compiles a WebAssembly module through V8's API fails the zygote") {
+  // The error is catchable, and the zygote fails all the same.
+  KJ_EXPECT_THROW_MESSAGE("the zygote tried to use WebAssembly",
+      bakeSnapshot("try { compileWasm(); } catch (e) {}"_kj));
+}
+
+KJ_TEST("WebAssembly.validate() at the top level does not fail the zygote") {
+  auto artifact =
+      bakeSnapshot("globalThis.valid ="
+                   "    WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));"_kj);
+  auto restored = newIsolateFromSnapshot(*artifact);
+  inRestoredContext(*restored, [&](Lock& js) { KJ_EXPECT(eval(js, "valid"_kj) == "true"_kj); });
 }
 
 // =======================================================================================

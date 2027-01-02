@@ -46,6 +46,10 @@ namespace cppgc {
 class Visitor;
 }
 
+namespace v8 {
+class ValueSerializer;
+}
+
 namespace workerd::jsg {
 
 // Records a C++ callback address that V8 can find in the heap, so that a startup snapshot can
@@ -200,37 +204,28 @@ class Wrappable: public kj::Refcounted {
     }
   }
 
-  enum InternalFields : int {
-    // Field must contain a pointer to `WORKERD_WRAPPABLE_TAG`, or to `WORKERD_RUST_WRAPPABLE_TAG`
-    // for the wrapper of a Rust JSG resource. This is a workerd-specific tag that helps us to
-    // identify a v8 API object as one of our own.
-    WRAPPABLE_TAG_FIELD_INDEX,
-
-    // Number of internal fields in a wrapper object.
-    //
-    // The pointer back to the C++ Wrappable is NOT stored in an internal field: it lives only in
-    // V8's CppHeap pointer table, reached via the CppgcShim (see attachWrapper / unwrapFromShim).
-    // Keeping a single tagged handle, rather than a second internal field, keeps dispatch and GC
-    // lifetime tied to the same pointer.
-    INTERNAL_FIELD_COUNT,
-  };
-
   // kFirstObjectWrappableTag is the first embedder-assignable wrappable tag. It is valid in both
   // sandbox configurations (workerd uses a single tag consistently for all of its objects).
   static constexpr v8::CppHeapPointerTag WRAPPABLE_TAG =
       v8::CppHeapPointerTag::kFirstObjectWrappableTag;
 
-  // The value pointed to by the internal field field `WRAPPABLE_TAG_FIELD_INDEX`.
-  //
-  // This value was chosen randomly.
-  static constexpr uint16_t WORKERD_WRAPPABLE_TAG = 0xeb04;
-  static constexpr uint16_t WORKERD_RUST_WRAPPABLE_TAG = 0xeb05;
+  // The C++ JSG Wrappable that `object` wraps, or nullptr if `object` is not the wrapper of a C++
+  // Wrappable (a resource, an opaque wrapper or a context global): any other object, including a
+  // Rust resource's wrapper and an API wrapper with no CppHeap handle. For call sites that don't
+  // know the object's type; see unwrapFromShim() for the ones that do.
+  static Wrappable* tryUnwrapWorkerdApiObject(v8::Isolate* isolate, v8::Local<v8::Object> object);
 
-  static bool isWorkerdApiObject(v8::Local<v8::Object> object) {
-    return object->GetAlignedPointerFromInternalField(WRAPPABLE_TAG_FIELD_INDEX,
-               static_cast<v8::EmbedderDataTypeTag>(WRAPPABLE_TAG_FIELD_INDEX)) ==
-        &WORKERD_WRAPPABLE_TAG;
-  }
+  // The Wrappable of the Rust JSG resource that `object` wraps, or nullptr if `object` is any
+  // other object, including the wrapper of a C++ JSG object. Like tryUnwrapWorkerdApiObject(), for
+  // call sites that don't know the object's type.
+  static Wrappable* tryUnwrapRustApiObject(v8::Isolate* isolate, v8::Local<v8::Object> object);
+
+  // The CppHeap pointer tag attachWrapper() gave `object`, or kj::none if `object` is not the
+  // wrapper of a Wrappable, C++ or Rust. Accepts any object and runs no JavaScript: it reads the
+  // tag of the object's CppgcShim, which outlives detachWrapper(), so a wrapper whose Wrappable is
+  // gone still has its tag.
+  static kj::Maybe<v8::CppHeapPointerTag> tryGetWrapperTag(
+      v8::Isolate* isolate, v8::Local<v8::Object> object);
 
   // Does a live JS wrapper currently exist for this Wrappable?
   //
@@ -313,10 +308,9 @@ class Wrappable: public kj::Refcounted {
   // Attach to a JavaScript object. This increments the Wrappable's refcount until `object`
   // is garbage-collected (or unlink() is called).
   //
-  // The object MUST have exactly INTERNAL_FIELD_COUNT internal field slots. Internal field 0 holds
-  // the workerd-API marker (see isWorkerdApiObject), or WORKERD_RUST_WRAPPABLE_TAG if `tag` is
-  // kRustResourceWrappableTag; the C++ object pointer itself is stored in V8's CppHeap pointer
-  // table rather than an internal field.
+  // The object MUST be an API wrapper object (v8::Object::IsApiWrapper()), such as an instance of
+  // a FunctionTemplate's InstanceTemplate(): the C++ object pointer is stored in V8's CppHeap
+  // pointer table, through the slot that only such an object has. It needs no internal fields.
   //
   // If `needsGcTracing` is true, then the virtual method jsgVisitForGc() will be called to
   // perform GC tracing. If false, the method is never called (may be more efficient, if the
@@ -325,7 +319,8 @@ class Wrappable: public kj::Refcounted {
   // `tag` is the per-type CppHeapPointerTag identifying the wrapped object's type. It is stored
   // in V8's CppHeap pointer table (via Object::Wrap) and range-checked at unwrap time to reject
   // type-confused handles. Resource types pass their own tag (TypeWrapper::wrappableTag<T>());
-  // non-resource wrappables (functions, opaque wrappers) pass kNonResourceWrappableTag.
+  // non-resource wrappables (functions, opaque wrappers) pass kNonResourceWrappableTag, and Rust
+  // JSG resources kRustResourceWrappableTag. See tryGetWrapperTag() for reading it back.
   //
   // If `isContextGlobal` is IsContextGlobal::YES, `object` must be a context's JSGlobalProxy
   // (context->Global()) and `tag` must be kContextGlobalWrappableTag; the cppgc wrappable is then
@@ -399,8 +394,8 @@ class Wrappable: public kj::Refcounted {
       v8::Isolate* isolate, v8::Local<v8::Object> object, v8::CppHeapPointerTagRange tagRange);
 
   // Like unwrapFromShim(), but accepts any JSG wrappable tag. For call sites that have already
-  // established the object's type by another means (a prototype-chain check, or an
-  // isWorkerdApiObject() marker check plus a dynamic-type lookup) and only need the pointer.
+  // established the object's type by another means (a prototype-chain check, or a dynamic-type
+  // lookup) and only need the pointer.
   // Returns nullptr if the object was never wrapped.
   static Wrappable* unwrapFromShimAnyType(v8::Isolate* isolate, v8::Local<v8::Object> object);
 
@@ -441,6 +436,18 @@ class Wrappable: public kj::Refcounted {
   // fails the Worker's startup instead.
   virtual kj::Maybe<kj::Own<Wrappable>> snapshotClone() const {
     return kj::none;
+  }
+
+  // Writes this object's resource to `ser`, its tag first, if its type is serializable: for a
+  // Wrappable whose type C++ JSG's TypeWrapper doesn't know, the resource of a Rust JSG resource
+  // (src/rust/jsg/ser.rs). Returns Just(true) once written, Just(false) if the type is not
+  // serializable, or Nothing if writing threw, with the exception pending. C++ resources serialize
+  // through the TypeWrapper instead, and don't override this.
+  //
+  // Called by Serializer::writeApiObject() under the isolate lock, with a context entered, from
+  // V8's serializer, which a nested value written to `ser` re-enters.
+  virtual v8::Maybe<bool> serializeForeign(v8::Isolate* isolate, v8::ValueSerializer& ser) {
+    return v8::Just(false);
   }
 
   // The other JSG objects this one holds a jsg::Ref to whose identity JavaScript can observe, such
@@ -640,9 +647,17 @@ class HeapTracer: public v8::EmbedderRootsHandler {
   // jsg::Function, raw v8::Global) that CreateBlob's global-handle check would otherwise reject.
   void destroyLiveWrappableInstances();
 
+  // Whether allocateShim() may take a shim from the freelist: not under gc-stress, and not once it
+  // has reused kMaxShimReusesPerMajorGc since the last major GC.
+  bool mayReuseShims() const;
   void addToFreelist(Wrappable::CppgcShim& shim);
   Wrappable::CppgcShim* allocateShim(Wrappable& wrappable, v8::CppHeapPointerTag tag);
   void clearFreelistedShims();
+
+  // GC epilogue: detaches the wrappers that ResetRoot() queued during the collection, which
+  // destroys each Wrappable whose wrapper was its last owner. Those destructors must not allocate
+  // on the V8 heap or the CppHeap; see the definition.
+  void detachDroppedWrappers();
 
   // Startup-snapshot load. Allocates the CppgcShim that will back `instance`'s restored wrapper
   // ahead of Context::New(): the deserializer callback that links wrapper and shim runs under V8's
@@ -697,6 +712,26 @@ class HeapTracer: public v8::EmbedderRootsHandler {
 
   int64_t getUnreportedWrappableBytesForTest() const {
     return unreportedWrappableBytes;
+  }
+
+  // Every wrapper takes an entry in V8's CppHeap pointer table, and only a major GC frees the entry
+  // of a wrapper collected since. A fresh shim is a cppgc allocation, which moves V8 towards that
+  // major GC; a freelisted one is not. So that a loop of wrappers that die young cannot reuse shims
+  // until the table fills and the process aborts, allocateShim() reuses at most this many shims
+  // between two major GCs, and allocates fresh ones after that. A million dead entries are 8 MB of
+  // a table that holds tens of millions.
+  static constexpr uint32_t kMaxShimReusesPerMajorGc = 1u << 20;
+
+  void setMaxShimReusesPerMajorGcForTest(uint32_t max) {
+    maxShimReusesPerMajorGc = max;
+  }
+
+  uint32_t getShimReusesSinceMajorGcForTest() const {
+    return shimReusesSinceMajorGc;
+  }
+
+  uint64_t getFreshShimAllocationsForTest() const {
+    return freshShimAllocations;
   }
 
  private:
@@ -778,6 +813,12 @@ class HeapTracer: public v8::EmbedderRootsHandler {
   // static_assert in TypeWrapper::wrappableTag<T>().
   kj::Maybe<Wrappable::CppgcShim&> freelistedShimsByTag[kMaxWrappableTags] = {};
 
+  // Shims allocateShim() has reused since the last major GC, how many it may, and total fresh
+  // shims allocated. See kMaxShimReusesPerMajorGc.
+  uint32_t shimReusesSinceMajorGc = 0;
+  uint32_t maxShimReusesPerMajorGc = kMaxShimReusesPerMajorGc;
+  uint64_t freshShimAllocations = 0;
+
   // See getCondemnedWrapperCount(). Plain (non-atomic) because it is only ever touched from
   // Wrappable::condemn(), which runs under the isolate lock.
   uint64_t condemnedWrapperCount = 0;
@@ -827,8 +868,8 @@ bool sharesCppgcShimForTest(
 template <typename T>
 T& downcastObject(Object& object);
 
-// Cast a `Wrappable` taken from a wrapper's internal field to the type the
-// callsite expects, aborting if the object is not of that type.
+// Cast a `Wrappable` reached through a wrapper's CppHeap pointer to the type
+// the callsite expects, aborting if the object is not of that type.
 template <typename T>
 T& downcastWrappable(Wrappable& wrappable) {
   if constexpr (kj::canConvert<T&, Object&>()) {

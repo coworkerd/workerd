@@ -273,6 +273,10 @@ class ActorCacheInterface: public ActorCacheOps, public kj::PtrTarget {
     // cancelDeferredAlarmDeletion() are called.  Caller should attach it to a promise
     // representing the alarm handler's execution.
     kj::Own<void> deferredDelete;
+    // When set, overrides the scheduler's timestamp as the `scheduledTime` delivered to the
+    // alarm handler (used when an overdue stored alarm runs despite a scheduler timestamp
+    // mismatch).
+    kj::Maybe<kj::Date> scheduledTime = kj::none;
   };
 
   // Call when entering the alarm handler.
@@ -288,9 +292,13 @@ class ActorCacheInterface: public ActorCacheOps, public kj::PtrTarget {
   virtual void cancelDeferredAlarmDeletion() = 0;
 
   // Called by AlarmManager when it has given up retrying an alarm after too many counted failures.
-  // Implementations should clear the alarm from their local state so getAlarm() reflects the
-  // deletion. Returns the stored alarm time if it differs from scheduledTime (the user set a new
-  // alarm), or kj::none if the alarm was cleared or no alarm was stored.
+  // Implementations wait for pending flushes before inspecting local alarm state. If the stored
+  // alarm matches `scheduledTime`, implementations clear it (and, for locally persisted alarms,
+  // wait for that clear to commit, then delete the scheduler's alarm) and return kj::none. If a
+  // different alarm is stored, implementations push that alarm to the scheduler before returning
+  // its time so the scheduler does not stay stuck at `scheduledTime`. If no alarm is stored,
+  // implementations return kj::none (for locally persisted alarms, after deleting the scheduler's
+  // alarm).
   virtual kj::Promise<kj::Maybe<kj::Date>> abandonAlarm(kj::Date scheduledTime) {
     return kj::Maybe<kj::Date>(kj::none);
   }

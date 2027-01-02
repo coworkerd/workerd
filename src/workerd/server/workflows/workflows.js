@@ -7,7 +7,7 @@
 // a service binding (src/cloudflare/internal/workflows-api.ts).
 //
 // The config that runs this module (`bundled = "/workerd/workflows.js"`) is
-// an interface: cli/wrangler.rs and hand-written configs write it. Anything
+// an interface: cli/project.rs and hand-written configs write it. Anything
 // added to it later must be optional. It is:
 //
 //   - the app Worker's `workflowsEngine`: `actorClass` this service's
@@ -50,6 +50,7 @@ import {
   WorkerEntrypoint,
   env,
 } from 'cloudflare:workers';
+import bundled from 'workerd:bundled';
 
 const REST_MS = 60 * 1000;
 const WATCH_MS = 10 * 60 * 1000;
@@ -129,8 +130,7 @@ const BACKOFF = new Set(['constant', 'linear', 'exponential']);
 const TIMEOUT = Symbol('timeout');
 const DELETED = 'The Workflow instance was deleted';
 
-let skew = 0;
-const clock = () => Date.now() + skew;
+const clock = () => Date.now() + bundled.clockSkew;
 const pad = (n) => String(n).padStart(12, '0');
 // What the logs show of a stored stream, from its first chunk.
 function preview(head, bytes) {
@@ -537,7 +537,7 @@ export class Engine extends DurableObject {
     }
     // A stale alarm costs one wake. One already set no later stays: setting a
     // due alarm again defers it.
-    const at = next - skew;
+    const at = next - bundled.clockSkew;
     if (next === Infinity || (this.#alarm !== null && this.#alarm <= at))
       return;
     this.ctx.storage.setAlarm(at);
@@ -1884,8 +1884,14 @@ export class WorkflowBinding extends WorkerEntrypoint {
   #destroy(id) {
     return this.#instance(id)
       .destroy()
-      .catch((e) => {
+      .catch(async (e) => {
         if (!String(e?.message).includes(DELETED)) throw e;
+        // The caller may be the instance's own `run()`. Aborting the instance's
+        // Durable Object cancels that too, but this error can get here first.
+        // Yield to the event loop, so that the cancellation can overtake it. It
+        // almost always does: only a loop that is very busy may fire the timer
+        // ahead of it.
+        await scheduler.wait(0);
       });
   }
 
@@ -1966,7 +1972,7 @@ export default {
     if (env.TEST_CLOCK && url.pathname === '/clock') {
       const advance = Number(url.searchParams.get('advance'));
       if (!Number.isFinite(advance)) return new Response(null, { status: 400 });
-      skew += advance;
+      bundled.advanceClock(advance);
       return Response.json({ now: clock() });
     }
     return new Response('Not Found', { status: 404 });

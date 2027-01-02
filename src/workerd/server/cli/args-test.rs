@@ -76,6 +76,7 @@ fn serve_options() {
         "--cluster-addr=0.0.0.0:7000",
         "--cluster-advertise=10.0.0.4:7000",
         "--data-dir=/var/lib/workerd",
+        "--multithreaded",
     ])
     .command
     else {
@@ -98,6 +99,7 @@ fn serve_options() {
     assert_eq!(serve.control_fd, Some(3));
     assert_eq!(serve.cluster_address.as_deref(), Some("0.0.0.0:7000"));
     assert_eq!(serve.cluster_advertise.as_deref(), Some("10.0.0.4:7000"));
+    assert_eq!(serve.multithreaded, Some(Multithreaded::On { loops: None }));
     assert_eq!(serve_or_test.data_dir.as_deref(), Some("/var/lib/workerd"));
     assert_eq!(
         serve.socket_addr_overrides,
@@ -210,18 +212,30 @@ fn bench_invocation() {
 }
 
 #[test]
+fn serve_defaults_to_the_current_directory() {
+    let Command::Serve { config, .. } = parse(&["serve", "--watch"]).command else {
+        unreachable!()
+    };
+    assert_eq!(config.config_file, ".");
+}
+
+#[test]
 fn bad_values_are_usage_errors() {
     for args in [
         &["serve", "c.capnp", "--socket-addr=noequals"][..],
         &["serve", "c.capnp", "--socket-fd=http=abc"],
         &["serve", "c.capnp", "--control-fd=-1"],
-        &["serve"],
+        &["test"],
+        &["bench"],
+        &["compile"],
         &["test", "c.capnp", "a", "b"],
         &["unknown"],
-        // A deploy needs the cluster's bucket, as s3://<bucket>[/<prefix>] or
-        // gs://<bucket>[/<prefix>].
+        // A deploy needs the cluster's bucket, as s3://<bucket>[/<prefix>],
+        // gs://<bucket>[/<prefix>] or az://<container>[/<prefix>].
         &["deploy"],
-        &["deploy", "--bucket=az://cluster"],
+        &["deploy", "--bucket=abfs://cluster"],
+        &["deploy", "--bucket=az://"],
+        &["deploy", "--bucket=az:///prefix"],
         &["deploy", "--bucket=s3://"],
         &["deploy", "--bucket=s3:///prefix"],
         &["deploy", "--bucket=gs://"],
@@ -237,8 +251,9 @@ fn bad_values_are_usage_errors() {
         &[
             "deploy",
             "--bucket=s3://cluster",
-            "--endpoint=http://host/base",
+            "--endpoint=http://host#base",
         ],
+        &["deploy", "--bucket=s3://cluster", "--endpoint=ftp://host"],
         &[
             "deploy",
             "--bucket=s3://cluster",
@@ -330,27 +345,27 @@ fn deploy_invocation() {
 }
 
 #[test]
-fn a_gs_bucket_refuses_s3_flags() {
+fn gs_and_az_buckets_refuse_s3_flags() {
     let options = |args: &[&str]| {
         let Command::Deploy { deploy, .. } = parse(args).command else {
             panic!("expected deploy")
         };
         deploy.bucket_options()
     };
-    assert_eq!(
-        options(&["deploy", "--bucket=gs://cluster"]),
-        Ok(Vec::new())
-    );
-    for (flag, name) in [
-        ("--endpoint=http://127.0.0.1:9000", "--endpoint"),
-        ("--region=auto", "--region"),
-    ] {
-        assert_eq!(
-            options(&["deploy", "--bucket=gs://cluster/prefix", flag]),
-            Err(format!(
-                "{name} is for an s3:// bucket. Remove it for the gs:// bucket."
-            ))
-        );
+    for scheme in ["gs://", "az://"] {
+        let bucket = format!("--bucket={scheme}cluster/prefix");
+        assert_eq!(options(&["deploy", &bucket]), Ok(Vec::new()));
+        for (flag, name) in [
+            ("--endpoint=http://127.0.0.1:9000", "--endpoint"),
+            ("--region=auto", "--region"),
+        ] {
+            assert_eq!(
+                options(&["deploy", &bucket, flag]),
+                Err(format!(
+                    "{name} is for an s3:// bucket. Remove it for the {scheme} bucket."
+                ))
+            );
+        }
     }
 }
 
@@ -368,6 +383,8 @@ fn deploy_bucket_and_endpoint_forms() {
         "s3://cluster/a/b",
         "gs://cluster",
         "gs://cluster/a/b",
+        "az://cluster",
+        "az://cluster/a/b",
     ] {
         let flag = format!("--bucket={bucket}");
         assert_eq!(deploy(&["deploy", &flag]).bucket, bucket);
@@ -376,6 +393,8 @@ fn deploy_bucket_and_endpoint_forms() {
         "http://127.0.0.1:9000",
         "https://s3.example.com/",
         "https://[::1]:9000",
+        // A path comes before the bucket's, as for `aws_endpoint`.
+        "http://127.0.0.1:9000/base",
     ] {
         let flag = format!("--endpoint={endpoint}");
         let parsed = deploy(&["deploy", "--bucket=s3://cluster", &flag]);
@@ -412,6 +431,9 @@ fn help_pages_are_complete() {
             assert!(!line.starts_with('-'), "{path}: unindented: {line}");
         }
         for arg in cmd.get_arguments() {
+            if arg.is_hide_set() {
+                continue;
+            }
             let long = arg.get_long().map(|l| format!("--{l}"));
             let short = arg.get_short().map(|s| format!("-{s}"));
             for flag in long.iter().chain(short.iter()) {
@@ -488,9 +510,9 @@ fn repl_process_wide_settings() {
     let main = parse(&[
         "repl",
         "--experimental",
-        "--autogate=compression-rs",
+        "--autogate=ts-web-streams",
         "--autogate",
-        "ts-url",
+        "startup-snapshot",
         "--v8-flag=--expose-gc",
         // A V8 flag looks like an option of its own.
         "--v8-flag",
@@ -500,7 +522,200 @@ fn repl_process_wide_settings() {
     let Command::Repl { repl } = main.command else {
         panic!("not repl");
     };
-    assert_eq!(repl.autogates, ["compression-rs", "ts-url"]);
+    assert_eq!(repl.autogates, ["ts-web-streams", "startup-snapshot"]);
     assert_eq!(repl.v8_flags, ["--expose-gc", "--jitless"]);
     assert_eq!(repl.config_file.as_deref(), Some("config.capnp"));
+}
+
+fn serve_args(flags: &[&str]) -> (ServeArgs, ServeOrTestArgs) {
+    let args = [&["serve"][..], flags, &["config.capnp"]].concat();
+    let Command::Serve {
+        config,
+        serve,
+        serve_or_test,
+        ..
+    } = parse(&args).command
+    else {
+        panic!("expected serve");
+    };
+    assert_eq!(config.config_file, "config.capnp");
+    (serve, serve_or_test)
+}
+
+#[test]
+fn multithreaded_with_optional_value() {
+    let on = Multithreaded::On { loops: None };
+    for (flags, raw, effective) in [
+        (vec![], None, Multithreaded::Auto),
+        (vec!["--multithreaded"], Some(on), on),
+        (vec!["--multithreaded=on"], Some(on), on),
+        (
+            vec!["--multithreaded=off"],
+            Some(Multithreaded::Off),
+            Multithreaded::Off,
+        ),
+        (
+            vec!["--multithreaded=auto"],
+            Some(Multithreaded::Auto),
+            Multithreaded::Auto,
+        ),
+        (vec!["--multithreaded=off", "--multithreaded"], Some(on), on),
+        (
+            vec!["--multithreaded", "--multithreaded=off"],
+            Some(Multithreaded::Off),
+            Multithreaded::Off,
+        ),
+        (
+            vec!["--multithreaded=on", "--multithreaded=auto"],
+            Some(Multithreaded::Auto),
+            Multithreaded::Auto,
+        ),
+    ] {
+        let (serve, args) = serve_args(&flags);
+        assert_eq!(serve.multithreaded, raw);
+        assert_eq!(serve.multithreaded(&args), Ok(effective));
+        let compiled = CompiledMain::try_parse_from(std::iter::once("app").chain(flags)).unwrap();
+        assert_eq!(compiled.serve.multithreaded, raw);
+        assert_eq!(
+            compiled.serve.multithreaded(&compiled.serve_or_test),
+            Ok(effective)
+        );
+    }
+    for flag in [
+        "--multithreaded=",
+        "--multithreaded=4",
+        "--multithreaded=true",
+    ] {
+        assert!(Main::try_parse_from(["workerd", "serve", flag, "config.capnp"]).is_err());
+        assert!(CompiledMain::try_parse_from(["app", flag]).is_err());
+    }
+
+    // Bare `--multithreaded` must not swallow the following flag or positional argument.
+    let Command::Serve {
+        config,
+        serve_or_test,
+        serve,
+        ..
+    } = parse(&["serve", "--multithreaded", "--experimental", "config.capnp"]).command
+    else {
+        panic!("expected serve")
+    };
+    assert_eq!(serve.multithreaded(&serve_or_test), Ok(on));
+    assert!(serve_or_test.experimental);
+    assert_eq!(config.config_file, "config.capnp");
+
+    let Command::Serve {
+        config,
+        serve_or_test,
+        serve,
+        ..
+    } = parse(&["serve", "config.capnp", "--multithreaded"]).command
+    else {
+        panic!("expected serve")
+    };
+    assert_eq!(serve.multithreaded(&serve_or_test), Ok(on));
+    assert_eq!(config.config_file, "config.capnp");
+
+    // Works with the default `.` project path too.
+    let Command::Serve {
+        config,
+        serve_or_test,
+        serve,
+        ..
+    } = parse(&["serve", "--multithreaded"]).command
+    else {
+        panic!("expected serve")
+    };
+    assert_eq!(serve.multithreaded(&serve_or_test), Ok(on));
+    assert_eq!(config.config_file, ".");
+
+    assert!(
+        Main::try_parse_from(["workerd", "compile", "--multithreaded", "config.capnp"]).is_err()
+    );
+}
+
+#[test]
+fn multithreaded_flag_validation_and_loops() {
+    // Options refused by explicit `--multithreaded` (unless `--loops=1`), allowed with `auto`/`off`.
+    for (flag, expected) in [
+        ("--inspector-addr=localhost:0", "--inspector-addr"),
+        ("--python-save-snapshot", "--python-save-snapshot"),
+        (
+            "--python-save-baseline-snapshot",
+            "--python-save-baseline-snapshot",
+        ),
+    ] {
+        let (mut serve, args) = serve_args(&[flag]);
+        assert_eq!(serve.multithreaded(&args), Ok(Multithreaded::Auto));
+        serve.multithreaded = Some(Multithreaded::On { loops: None });
+        let err = serve.multithreaded(&args).unwrap_err();
+        assert!(err.contains(expected), "{flag}: {err}");
+        // Explicit `--loops=1` collapses to `Off` and allows these flags.
+        serve.loops = Some(1);
+        assert_eq!(serve.multithreaded(&args), Ok(Multithreaded::Off));
+        serve.loops = Some(2);
+        assert!(serve.multithreaded(&args).is_err());
+        serve.loops = None;
+        serve.multithreaded = Some(Multithreaded::Off);
+        assert_eq!(serve.multithreaded(&args), Ok(Multithreaded::Off));
+    }
+
+    // `--watch` and tracing remain allowed with explicit `--multithreaded`.
+    for flag in [
+        "--watch",
+        "--async-trace=trace",
+        "--async-trace-stacks=1",
+        "--async-trace-promises",
+        "--perfetto-trace=path=all",
+    ] {
+        let (serve, args) = serve_args(&["--multithreaded", flag]);
+        assert_eq!(
+            serve.multithreaded(&args),
+            Ok(Multithreaded::On { loops: None })
+        );
+    }
+
+    // `--loops` requires `--multithreaded[=on]` and rejects out-of-range values.
+    let (serve, args) = serve_args(&["--multithreaded", "--loops=1"]);
+    assert_eq!(serve.multithreaded(&args), Ok(Multithreaded::Off));
+
+    for loops in [2u32, 4, 256] {
+        let flag = format!("--loops={loops}");
+        let (serve, args) = serve_args(&["--multithreaded", &flag]);
+        assert_eq!(
+            serve.multithreaded(&args),
+            Ok(Multithreaded::On {
+                loops: Some(loops as usize),
+            })
+        );
+    }
+
+    assert!(Main::try_parse_from(["workerd", "serve", "--loops=4", "config.capnp"]).is_err());
+    for mode in ["--multithreaded=off", "--multithreaded=auto"] {
+        let (serve, args) = serve_args(&[mode, "--loops=4"]);
+        assert!(serve.multithreaded(&args).is_err());
+    }
+    for bad in ["--loops=0", "--loops=257"] {
+        assert!(
+            Main::try_parse_from(["workerd", "serve", "--multithreaded", bad, "config.capnp"])
+                .is_err()
+        );
+    }
+
+    // Compiled binary accepts `--multithreaded` and `--loops` too.
+    assert!(CompiledMain::try_parse_from(["workerd", "--loops=2"]).is_err());
+    let compiled =
+        CompiledMain::try_parse_from(["workerd", "--multithreaded", "--loops=2"]).unwrap();
+    assert_eq!(
+        compiled.serve.multithreaded(&compiled.serve_or_test),
+        Ok(Multithreaded::On { loops: Some(2) })
+    );
+    let compiled_one =
+        CompiledMain::try_parse_from(["workerd", "--multithreaded", "--loops=1"]).unwrap();
+    assert_eq!(
+        compiled_one
+            .serve
+            .multithreaded(&compiled_one.serve_or_test),
+        Ok(Multithreaded::Off)
+    );
 }

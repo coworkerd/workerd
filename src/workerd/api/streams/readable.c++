@@ -341,7 +341,10 @@ jsg::Promise<DrainingReadResult> DrainingReader::read(jsg::Lock& js, size_t maxR
       KJ_FAIL_ASSERT("this reader was never attached");
     }
     KJ_CASE_ONEOF(stream, Attached) {
-      auto& controller = stream->getController();
+      // Pin the stream on the stack across drainingRead(): a synchronous pull() callback can
+      // call releaseLock() (destroying `Attached::stream`) and drop the caller's last ref.
+      auto ref = stream.addRef();
+      auto& controller = ref->getController();
       KJ_IF_SOME(result, controller.drainingRead(js, maxRead)) {
         return kj::mv(result);
       }
@@ -439,6 +442,10 @@ void ReadableStream::visitForGc(jsg::GcVisitor& visitor) {
 
 jsg::Ref<ReadableStream> ReadableStream::addRef() {
   return JSG_THIS;
+}
+
+kj::Maybe<jsg::Ref<ReadableStream>> ReadableStream::tryAddRef(jsg::Lock& js) {
+  return JSG_THIS_WEAK(js).tryAddRef(js);
 }
 
 bool ReadableStream::isDisturbed() {
@@ -633,12 +640,17 @@ jsg::Ref<ReadableStream> ReadableStream::constructor(jsg::Lock& js,
       "To use the new ReadableStream() constructor, enable the "
       "streams_enable_constructors compatibility flag. "
       "Refer to the docs for more information: https://developers.cloudflare.com/workers/platform/compatibility-dates/#compatibility-flags");
+  return createJsBacked(js, kj::mv(underlyingSource), kj::mv(queuingStrategy));
+}
+
+jsg::Ref<ReadableStream> ReadableStream::createJsBacked(jsg::Lock& js,
+    jsg::Optional<UnderlyingSource> underlyingSource,
+    jsg::Optional<StreamQueuingStrategy> queuingStrategy) {
   // We account for the memory usage of the ReadableStream and its controller together because their
   // lifetimes are identical and memory accounting itself has a memory overhead.
   auto controller = newReadableStreamJsController();
-  // This is the legacy ReadableStream's own JS constructor, which necessarily produces the legacy
-  // type; under typescript_implemented_streams the global ReadableStream is the TypeScript class
-  // and this constructor is not reachable.
+  // Called only by the legacy JS constructor or JsReadableStream's legacy implementation.
+  // Both necessarily produce the legacy type.
   // NOLINTNEXTLINE(workerd-legacy-stream-alloc)
   auto stream = js.allocAccounted<ReadableStream>(
       sizeof(ReadableStream) + controller->jsgGetMemorySelfSize(), kj::mv(controller));

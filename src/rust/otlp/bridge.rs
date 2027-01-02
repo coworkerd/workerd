@@ -19,7 +19,6 @@ use crate::attributes::AttributeArray;
 use crate::attributes::Attributes;
 use crate::buffer;
 use crate::buffer::SpanBuffer;
-use crate::json;
 use crate::logs;
 use crate::logs::LogBuffer;
 use crate::proto;
@@ -75,6 +74,13 @@ mod ffi {
         message: &'a [u8],
         has_stack: bool,
         stack: &'a [u8],
+    }
+
+    /// What is fixed for one invocation's logs. The fields are as for its spans.
+    struct LogOptions {
+        trace_flags: u32,
+        redact_query_string: bool,
+        omit_timestamps: bool,
     }
 
     /// An encoded `ExportLogsServiceRequest` and the number of records in it. When there is
@@ -136,6 +142,18 @@ mod ffi {
             message: &[u8],
             stack: KjMaybe<&[u8]>,
         );
+        /// Adds a link to the span, after those it already has. `trace_id` and `linked_span_id`
+        /// are the linked span's ids, `trace_flags` its W3C trace flags, and
+        /// `dropped_attributes_count` the attributes it was given that are not in `attributes`.
+        fn add_span_link(
+            buffer: &mut SpanBuffer,
+            span_id: u64,
+            trace_id: &[u8],
+            linked_span_id: u64,
+            trace_flags: u32,
+            attributes: Box<Attributes>,
+            dropped_attributes_count: u32,
+        );
         /// `attributes` are the ones the span ended up with.
         fn close_span(
             buffer: &mut SpanBuffer,
@@ -149,15 +167,17 @@ mod ffi {
         /// One invocation's logs on their way to a collector. Times are unix nanoseconds.
         type LogBuffer;
 
-        /// `trace_id`, `trace_flags`, `omit_timestamps`, `resource` and `default_attributes` are
-        /// as for the invocation's `SpanBuffer`.
+        /// `trace_id`, `resource` and `default_attributes` are as for the invocation's
+        /// `SpanBuffer`.
         fn new_log_buffer(
             trace_id: &[u8],
-            trace_flags: u32,
-            omit_timestamps: bool,
+            options: LogOptions,
             resource: Box<Attributes>,
             default_attributes: Box<Attributes>,
         ) -> Box<LogBuffer>;
+        /// Sets default attributes for the records added from now on, over earlier ones with the
+        /// same keys. Long strings are cut.
+        fn set_log_default_attributes(buffer: &mut LogBuffer, attributes: Box<Attributes>);
         /// `span_id` is the span that was active, or zero. `message` is the JSON array of the
         /// call's arguments, unless `truncated`. `error_info` has an entry per argument, or none
         /// when no argument was an `Error`.
@@ -184,10 +204,6 @@ mod ffi {
         /// Hands out every buffered record, and from then on each record as it is added. Called
         /// when the invocation's span closes.
         fn flush_logs(buffer: &mut LogBuffer) -> LogBatch;
-
-        /// `request`, an encoded `ExportTraceServiceRequest`, or with `logs` an
-        /// `ExportLogsServiceRequest`, as OTLP/JSON for `application/json`.
-        fn encode_json(logs: bool, request: &[u8]) -> Result<Vec<u8>>;
     }
 }
 
@@ -318,6 +334,25 @@ fn add_span_exception(
     buffer.add_exception(span_id, time, text(name), text(message), stack);
 }
 
+fn add_span_link(
+    buffer: &mut SpanBuffer,
+    span_id: u64,
+    trace_id: &[u8],
+    linked_span_id: u64,
+    trace_flags: u32,
+    attributes: Box<Attributes>,
+    dropped_attributes_count: u32,
+) {
+    let link = buffer::Link {
+        trace_id: trace_id.to_vec(),
+        span_id: linked_span_id,
+        trace_flags,
+        attributes: *attributes,
+        dropped_attributes_count,
+    };
+    buffer.add_link(span_id, link);
+}
+
 fn close_span(
     buffer: &mut SpanBuffer,
     span_id: u64,
@@ -333,17 +368,21 @@ fn finish(buffer: &mut SpanBuffer, now: i64) -> ffi::Batch {
 
 fn new_log_buffer(
     trace_id: &[u8],
-    trace_flags: u32,
-    omit_timestamps: bool,
+    options: ffi::LogOptions,
     resource: Box<Attributes>,
     default_attributes: Box<Attributes>,
 ) -> Box<LogBuffer> {
     let options = logs::Options {
         trace_id: trace_id.to_vec(),
-        trace_flags,
-        omit_timestamps,
+        trace_flags: options.trace_flags,
+        omit_timestamps: options.omit_timestamps,
+        redact_query_string: options.redact_query_string,
     };
     Box::new(LogBuffer::new(options, *resource, *default_attributes))
+}
+
+fn set_log_default_attributes(buffer: &mut LogBuffer, attributes: Box<Attributes>) {
+    buffer.set_default_attributes(*attributes);
 }
 
 fn add_log(
@@ -398,8 +437,4 @@ fn add_invocation_log(buffer: &mut LogBuffer, spans: &mut SpanBuffer) -> ffi::Lo
 
 fn flush_logs(buffer: &mut LogBuffer) -> ffi::LogBatch {
     log_batch(buffer.flush())
-}
-
-fn encode_json(logs: bool, request: &[u8]) -> Result<Vec<u8>, prost::DecodeError> {
-    json::encode(logs, request)
 }

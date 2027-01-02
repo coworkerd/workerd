@@ -71,7 +71,7 @@ fails to load is reported like any failed input, and the REPL carries on with `s
 | `--experimental`            | Required. Also lets the compatibility flags and the loaded configs use experimental features, as it does for `workerd serve`, and turns on `service_binding_extra_handlers` (see [the server handle](#the-server-handle)). |
 | `--compat-date=<date>`      | The compatibility date of the REPL's JavaScript. Defaults to today. Any valid date is accepted, as for `workerd test`; `2999-12-31` gives every flag's behavior.                                                           |
 | `--compat-flag=<flag>`      | Enables a compatibility flag in the REPL's JavaScript. Repeat it for more. `nodejs_compat` is on unless a flag turns it, or `nodejs_compat_v2`, on or off explicitly. So is `unhandled_rejection_after_microtask_checkpoint` unless a flag turns it on or off; see below. |
-| `--autogate=<name>`         | Enables an autogate, named as in `WORKERD_AUTOGATES` but in kebab-case, such as `compression-rs`. Repeat it for more. A name that is no autogate is an error.                                                              |
+| `--autogate=<name>`         | Enables an autogate, named as in `WORKERD_AUTOGATES` but in kebab-case, such as `ts-web-streams`. Repeat it for more. A name that is no autogate is an error.                                                              |
 | `--v8-flag=<flag>`          | Passes a flag to V8, such as `--v8-flag=--expose-gc`. Repeat it for more. A flag V8 does not know is an error.                                                                                                             |
 | `--input-timeout=<seconds>` | Stops awaiting an input once it has taken this many seconds, such as `30` or `0.5`; see [Interrupting](#interrupting).                                                                                                     |
 | `-i`, `--interactive`       | Reads a stdin that isn't a terminal a line at a time, as it reads a terminal, rather than as one [script](#a-script); see [A line at a time](#a-line-at-a-time).                                                           |
@@ -259,8 +259,8 @@ driving the REPL from a program.
 
 `await workerd.loadConfig(path, { constName, watch })` loads a config and starts serving it. It resolves
 to a server handle once every socket listens. `path` is relative to the working directory, and
-names a Cap'n Proto config or a `wrangler.json` / `wrangler.jsonc`, read as `workerd serve` reads
-it. `constName` names the constant that holds a Cap'n Proto config, as `workerd serve`'s second
+names a Cap'n Proto config, a `wrangler.json` / `wrangler.jsonc`, or a project directory, whose
+build output comes before its wrangler config, read as `workerd serve` reads it. `constName` names the constant that holds a Cap'n Proto config, as `workerd serve`'s second
 argument does. If the config doesn't load or has errors, the promise rejects with an error that
 lists them, and nothing is left running. With `watch: true`, the config [reloads](#reloading)
 whenever a file it was loaded from changes.
@@ -273,9 +273,9 @@ UDP address.
 - The config's HTTP, HTTPS and TCP sockets listen on in-process names instead of their addresses.
   A config whose ports are in use still loads, and nothing outside the process can connect to it.
   Use `socket()` to send it requests.
-- A UDP socket listens on its address, as under `workerd serve`. Two servers on one address would
-  both bind it, and the later would take every datagram. So a config is refused if one of its UDP
-  sockets has the address, as written, of a loaded server's UDP socket:
+- A UDP socket listens on its address, as under `workerd serve`, so a second server on one address
+  would fail to bind it. Rather than load a config whose socket would fail, the REPL refuses a
+  config if one of its UDP sockets has the address, as written, of a loaded server's UDP socket:
   `Error: <path> listens for UDP datagrams on <address>, as the server for <other path> does.`
   An address with port 0, or with no port, binds a port the system chooses, and is never refused.
 - Outbound connections, such as those of a `network` or `external` service, reach the network as
@@ -576,8 +576,8 @@ the signal.
 
 ## How it works
 
-This section is for people working on the REPL. The code is in `src/workerd/server/cli/repl/`
-(Rust) and `src/workerd/server/repl/` (C++), and `src/workerd/server/AGENTS.md` maps the files.
+This section is for people working on the REPL. The code is in `src/workerd/server/cli/repl/`,
+and `src/workerd/server/AGENTS.md` maps the files.
 The paths below are relative to `src/workerd/server/`.
 
 **Two threads.** The console (`cli/repl/console.rs`) runs on a thread of its own, blocked reading
@@ -593,30 +593,38 @@ Compiling the script in a class static block, where `await` can't be a name, tel
 of its own: the script as it is and, if it awaits, the script as the body of an async function,
 whose declarations stay its own.
 
-**The environment.** `ReplEnvironment` (`repl/repl-environment.h`) is a Worker that never receives
-an event, compiled on the REPL's isolate under the new module registry. One `IoContext` serves the
-whole session, so I/O objects created by one input stay usable in the next. The `workerd` global
-and the server handles are C++ JSG types (`repl/repl-api.h`), registered with the workerd API
-isolate but not part of the Workers API's types. A handle holds its server or environment through
-the `IoContext` (`IoOwn`), so that collecting it, though it may be the last to hold it, destroys
-no KJ I/O objects.
+**The environment.** An environment (`cli/repl/environment.rs`) is a Worker that never receives
+an event (`cli/repl/worker.rs`): the one worker of a config the REPL writes, compiled under the
+new module registry on a factory of its own and linked by no server (`ReplWorker`), with no
+network, cache or bindings of its own. Rust opens one request on it for the whole session and runs
+every input in that request's `IoContext`, so I/O objects created by one input stay usable in the next. The
+first input to run gives the global scope `workerd`, `_` and `_error`. The `workerd` global and the
+server and environment handles are Rust JSG resources (`cli/repl/api.rs`), which only the REPL's
+environments reach, through their `workerd` global, and no Worker does; they are not part of the
+Workers API's types. A handle holds its server or
+environment through the `IoContext` (`LoopOwned`, `cli/repl/local_event_loop.rs`: the values are
+`Rc`s of the event loop, in a `kj_rs::LoopChecked`), so that collecting it, though it may be the
+last to hold it, destroys no KJ I/O objects. Rust renders results with the `inspect()` of
+`node-internal:internal_inspect`, which it resolves with `jsg_cpp::resolve_internal_module()`.
 
-**Loaded configs.** `workerd.loadConfig()` reads the config as `workerd serve` does
-(`repl_load_config`, `cli/repl/session.rs`), then builds a `WorkerFactory` for it with
-`newWorkerFactory`, as workerd's commands do, on the REPL's process (`ProcessState`) and its event
-loop's `LoopIo`, and hands it to the Rust server's `InProcessServer` (`server/in_process.rs`).
-`InProcessServer::start()` serves the config in the background, its stream sockets on `loopback:`
-names. `ReplConfigServer` (`repl/repl-server.h`) is the handle the JavaScript API holds. A reload
-reads the config and builds the new `InProcessServer`, closes the old one, then starts the new.
-Before a load or a reload builds anything, it claims the Durable Object directories the config
-names in `ReplServerClaims`, which the REPL keeps for the whole session, so that a config another
-server's directories are in is refused before anything of it runs. The
-config loader (`ReplConfigLoader`) is an interface so that the C++ tests can serve configs given as
-text. Its watches are the CLI's file watcher (`cli/watch.rs`, as `serve --watch` uses it), which
-`repl_load_config` registers each file it reads with.
+**Loaded configs.** A loaded config's server is Rust: `ReplConfigServer` (`cli/repl/server.rs`),
+which the JavaScript API holds directly.
+`workerd.loadConfig()` reads the config as `workerd serve` does (`CliLoader`,
+`cli/repl/session.rs`), builds a `WorkerFactory` for it with the server's `factory_new_hosted`, on
+the REPL's process (`ProcessState`) and its event loop's `LoopIo` (`ConfigFactories`,
+`cli/repl/worker.rs`), and hands that to the Rust server's `InProcessServer`
+(`server/in_process.rs`). `InProcessServer::start()` serves the config in the background, its
+stream sockets on `loopback:` names. A reload reads the config and builds the new
+`InProcessServer`, closes the old one, then starts the new; reloads and closes run as tasks of the
+event loop, so they go on whether or not anything awaits them. Before a load or a reload builds
+anything, it claims the config's Durable Object directories and the UDP addresses that name a port,
+in the claims that `ServerRegistry` keeps for the whole session, so that a config that claims what
+another server holds is refused before anything of it runs. The config loader (`Loader`) is a trait so that the tests
+can serve configs given as text. Its watches are the CLI's file watcher (`cli/watch.rs`, as
+`serve --watch` uses it), with which a watch's load registers each file it reads.
 
-**Other environments.** `workerd.environment()` constructs another `ReplEnvironment`, held by the
-one whose JavaScript asked for it and closed when that one drains. The candidates of what its
+**Other environments.** `workerd.environment()` starts another environment, held by the one whose
+JavaScript asked for it and closed when that one drains. The candidates of what its
 `eval()` is given come from the console's rules (`repl_candidates`, `cli/repl/input.rs`), and the
 input runs on the event loop, under that environment's isolate lock rather than the REPL's.
 
@@ -629,9 +637,10 @@ socket's channel is an HTTP client of the socket's `loopback:` name. Every chann
 request started on one is held through a revoker: closing the server revokes them all before the
 server shuts down, so that nothing the REPL's JavaScript still holds keeps the factory alive.
 
-**Tests.** `repl/repl-environment-test.c++` evaluates inputs and loads configs given as text,
-with watches the test fires; `repl/repl-api-test.c++` drops handles where JavaScript objects are
-destroyed; `tests/repl/repl-test.mjs` runs the `workerd` binary for what only
+**Tests.** `cli/repl/session-test.rs` drives a session as the console does, evaluating inputs and
+loading configs given as text, with watches the test fires and closes it can hold;
+`cli/repl/environment-test.rs` covers the compatibility flags the REPL adds;
+`tests/repl/repl-test.mjs` runs the `workerd` binary for what only
 the command line, the console and the file watcher do;
 `cli/repl/editor-test.rs`, `cli/repl/history-test.rs` and `cli/repl/input-test.rs` cover the line
 editor, the history file and the input heuristics; `server/in_process/host-test.rs` covers

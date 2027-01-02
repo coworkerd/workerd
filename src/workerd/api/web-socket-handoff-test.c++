@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-#include "basics.h"
 #include "deferred-proxy.h"
 #include "http.h"
+#include "js-abort-signal.h"
 #include "web-socket.h"
 
 #include <workerd/io/io-context.h>
@@ -138,7 +138,7 @@ ObservedUpgrade checkUpgrade(UpgradeOptions options = {}) {
       .fields = kj::arr(jsg::Dict<kj::String, kj::String>::Field{
         .name = kj::str("Upgrade"), .value = kj::str("websocket")}),
     };
-    if (options.withSignal) init.signal = AbortController::constructor(js)->getSignal();
+    if (options.withSignal) init.signal = JsAbortSignal::create(js);
     auto fetched = fetcher->fetch(js, kj::str("https://socket.test/"), kj::mv(init));
     auto sent = fetched.then(js, [&options, &outbound, &eligibleOffer](
                                      jsg::Lock& js, jsg::Ref<Response> response) {
@@ -200,6 +200,14 @@ KJ_TEST("node socket handoff declines a WebSocket with an own event handler") {
   expectOrdinaryUpgrade({.edit = R"JS(
     Object.defineProperty(socket, 'onmessage', { value: () => {} });
     if (!Object.hasOwn(socket, 'onmessage')) throw new Error('expected own handler');
+  )JS"_kj});
+}
+
+KJ_TEST("node socket handoff declines a WebSocket after an event listener was removed") {
+  expectOrdinaryUpgrade({.edit = R"JS(
+    const listener = () => {};
+    socket.addEventListener('message', listener);
+    socket.removeEventListener('message', listener);
   )JS"_kj});
 }
 

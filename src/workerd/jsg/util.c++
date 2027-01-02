@@ -2,7 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-#include "dom-exception.h"
 #include "jsg.h"  // can't include util.h directly due to weird cyclic dependency...
 #include "ser.h"
 #include "setup.h"
@@ -58,6 +57,14 @@ CodeCacheKey codeCacheKeyForModule(const ExternalStringSource& source) {
 bool getCaptureThrowsAsRejections(v8::Isolate* isolate) {
   auto& jsgIsolate = *reinterpret_cast<IsolateBase*>(isolate->GetData(SET_DATA_ISOLATE_BASE));
   return jsgIsolate.getCaptureThrowsAsRejections();
+}
+
+bool isEvalAllowed(v8::Isolate* isolate) {
+  return IsolateBase::from(isolate).evalAllowed;
+}
+
+void setAllowEval(v8::Isolate* isolate, bool allow) {
+  IsolateBase::from(isolate).setAllowEvalImpl(allow);
 }
 
 bool getShouldSetToStringTag(v8::Isolate* isolate) {
@@ -137,16 +144,15 @@ kj::String latin1ToUtf8(kj::ArrayPtr<const char> latin1) {
   // `latin1` may point into the V8 sandbox, where another thread can rewrite it between measuring
   // and converting it, and the conversion would then overrun a buffer sized by the measurement.
   // So measure and convert a copy.
-  kj::String copy = kj::heapString(latin1);
-  size_t utf8Length = simdutf::utf8_length_from_latin1(copy.begin(), copy.size());
-  if (utf8Length == copy.size()) {
-    // Pure ASCII, so latin1 and UTF-8 match.
-    return copy;
-  }
-  kj::String out = kj::heapString(utf8Length);
+  return latin1ToUtf8(kj::heapString(latin1));
+}
+
+kj::String latin1ToUtf8(kj::String latin1) {
+  if (simdutf::validate_ascii(latin1.begin(), latin1.size())) return latin1;
+  kj::String out = kj::heapString(simdutf::utf8_length_from_latin1(latin1.begin(), latin1.size()));
   [[maybe_unused]] size_t actualLength =
-      simdutf::convert_latin1_to_utf8(copy.begin(), copy.size(), out.begin());
-  KJ_DASSERT(actualLength == utf8Length);
+      simdutf::convert_latin1_to_utf8(latin1.begin(), latin1.size(), out.begin());
+  KJ_DASSERT(actualLength == out.size());
   return out;
 }
 
@@ -400,10 +406,10 @@ DecodedException decodeTunneledException(
 
     // A payload written without enhanced error serialization uses V8's native error encoding,
     // which restores each error's original stack whatever the deserializer options say. Only a
-    // trusted reader may use such a payload.
-    auto& isolateBase = IsolateBase::from(isolate);
-    bool canDropStacks = isolateBase.getUsingEnhancedErrorSerialization() &&
-        exception.getDetail(TUNNELED_EXCEPTION_ENHANCED_DETAIL_ID) != kj::none;
+    // trusted reader may use such a payload. A payload written with it is read the same way
+    // whether or not the reader uses enhanced error serialization, since the flag governs only
+    // how errors are written.
+    bool canDropStacks = exception.getDetail(TUNNELED_EXCEPTION_ENHANCED_DETAIL_ID) != kj::none;
     if ((options.trusted || canDropStacks) && !options.ignoreDetail) {
       // If the error was originally converted from a JS error, then we likely have
       // serialized the original error object as a detail, if so, let's try to use
@@ -746,6 +752,13 @@ void addDurableObjectId(kj::Exception& exception, kj::StringPtr durableObjectId)
       DURABLE_OBJECT_EXCEPTION_METADATA_DETAIL_ID, kj::heapArray(durableObjectId.asBytes()));
 }
 
+void maybeAddDurableObjectId(kj::Exception& exception, kj::Maybe<kj::StringPtr> durableObjectId) {
+  if (isExceptionFromInputGateBroken(exception.getDescription())) return;
+  KJ_IF_SOME(id, durableObjectId) {
+    addDurableObjectId(exception, id);
+  }
+}
+
 kj::Maybe<kj::String> getDurableObjectId(const kj::Exception& exception) {
   KJ_IF_SOME(detail, exception.getDetail(DURABLE_OBJECT_EXCEPTION_METADATA_DETAIL_ID)) {
     return kj::str(detail.asChars());
@@ -755,9 +768,13 @@ kj::Maybe<kj::String> getDurableObjectId(const kj::Exception& exception) {
 
 namespace {
 
-// Returns the first `size` bytes of `text`, or fewer so as not to end in the middle of a UTF-8
-// sequence. `size` must be less than the size of `text`.
-kj::String truncateUtf8(kj::StringPtr text, size_t size) {
+// Returns `text` truncated to at most `maxSize` bytes without ending in the middle of a UTF-8
+// sequence.
+kj::String truncateUtf8(kj::String text, size_t maxSize) {
+  if (text.size() <= maxSize) {
+    return kj::mv(text);
+  }
+  size_t size = maxSize;
   while (size > 0 && (static_cast<kj::byte>(text[size]) & 0xc0) == 0x80) {
     --size;
   }
@@ -795,21 +812,15 @@ void addJsExceptionMetadata(Lock& js, kj::Exception& exception, v8::Local<v8::Va
   }
   KJ_IF_SOME(errorType, maybeErrorType) {
     // Truncate to 4KB if needed
-    if (errorType.size() > JS_EXCEPTION_METADATA_MAX_FIELD_SIZE) {
-      errorType = truncateUtf8(errorType, JS_EXCEPTION_METADATA_MAX_FIELD_SIZE);
-    }
-    metadata.setErrorType(errorType);
+    metadata.setErrorType(truncateUtf8(kj::mv(errorType), JS_EXCEPTION_METADATA_MAX_FIELD_SIZE));
   }
 
   // Extract stack trace string
   auto stackProp = errorObj.get(js, "stack"_kj);
   if (stackProp.isString()) {
-    auto stackTrace = stackProp.toString(js);
     // Truncate to 4KB if needed
-    if (stackTrace.size() > JS_EXCEPTION_METADATA_MAX_FIELD_SIZE) {
-      stackTrace = truncateUtf8(stackTrace, JS_EXCEPTION_METADATA_MAX_FIELD_SIZE);
-    }
-    metadata.setStackTrace(stackTrace);
+    metadata.setStackTrace(
+        truncateUtf8(stackProp.toString(js), JS_EXCEPTION_METADATA_MAX_FIELD_SIZE));
   }
 
   // Extract error message
@@ -824,10 +835,7 @@ void addJsExceptionMetadata(Lock& js, kj::Exception& exception, v8::Local<v8::Va
   }
   KJ_IF_SOME(errorMessage, maybeErrorMessage) {
     // Truncate to 4KB if needed
-    if (errorMessage.size() > JS_EXCEPTION_METADATA_MAX_FIELD_SIZE) {
-      errorMessage = truncateUtf8(errorMessage, JS_EXCEPTION_METADATA_MAX_FIELD_SIZE);
-    }
-    metadata.setMessage(errorMessage);
+    metadata.setMessage(truncateUtf8(kj::mv(errorMessage), JS_EXCEPTION_METADATA_MAX_FIELD_SIZE));
   }
 
   metadata.setIsNativeError(handle->IsNativeError());
@@ -1085,12 +1093,6 @@ void recursivelyFreeze(v8::Local<v8::Context> context, v8::Local<v8::Value> valu
   } else {
     // Primitive type, nothing to do.
   }
-}
-
-v8::Local<v8::Value> deepClone(v8::Local<v8::Context> context, v8::Local<v8::Value> value) {
-  // This is implemented in the classic JSON restringification way.
-  auto serialized = check(v8::JSON::Stringify(context, value));
-  return check(v8::JSON::Parse(context, serialized));
 }
 
 namespace {

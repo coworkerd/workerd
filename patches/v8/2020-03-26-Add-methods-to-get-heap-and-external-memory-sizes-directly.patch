@@ -8,10 +8,10 @@ Subject: Add methods to get heap and external memory sizes directly.
 Signed-off-by: James M Snell <jsnell@cloudflare.com>
 
 diff --git a/include/v8-isolate.h b/include/v8-isolate.h
-index db64d5c1a40d579619e699f0164f1716954e5071..e9ecd1935b2010f116e8fa51cb4464454c851b6b 100644
+index a42a44151d6d30c99da4bdc0e2bfefd65e9a0006..cea855e025a66cd8a0ce15b77caf856d516ac4b6 100644
 --- a/include/v8-isolate.h
 +++ b/include/v8-isolate.h
-@@ -1117,6 +1117,16 @@ class V8_EXPORT Isolate {
+@@ -1115,6 +1115,16 @@ class V8_EXPORT Isolate {
    V8_DEPRECATE_SOON("Use ExternalMemoryAccounter instead.")
    int64_t AdjustAmountOfExternalAllocatedMemory(int64_t change_in_bytes);
  
@@ -29,10 +29,10 @@ index db64d5c1a40d579619e699f0164f1716954e5071..e9ecd1935b2010f116e8fa51cb446445
     * Returns heap profiler for this isolate. Will return NULL until the isolate
     * is initialized.
 diff --git a/src/api/api.cc b/src/api/api.cc
-index 63f61bcbc2f4d028bd71d62f6ba097ed4235b884..2e1fff2dde6945d0cdb2be8ac8e813c62870292b 100644
+index 27330c28adff9b40e75fda3c8b086009d6c97332..f6baaf75d14e4f8c1259a42725de817e4c7ea822 100644
 --- a/src/api/api.cc
 +++ b/src/api/api.cc
-@@ -10648,6 +10648,14 @@ void Isolate::GetHeapStatistics(HeapStatistics* heap_statistics) {
+@@ -10718,6 +10718,14 @@ void Isolate::GetHeapStatistics(HeapStatistics* heap_statistics) {
  #endif  // V8_ENABLE_WEBASSEMBLY
  }
  

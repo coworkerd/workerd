@@ -101,7 +101,6 @@ class R2Error: public jsg::Object {
     JSG_READONLY_INSTANCE_PROPERTY(action, getAction);
 
     JSG_READONLY_INSTANCE_PROPERTY(stack, getStack);
-    // See getStack in dom-exception.h
 
     JSG_TS_ROOT();
   }
@@ -113,7 +112,6 @@ class R2Error: public jsg::Object {
   // Initialized when thrown.
 
   kj::Maybe<v8::Global<v8::Object>> errorForStack;
-  // See dom-exception.h.
 
   friend struct R2Result;
 };
@@ -163,8 +161,6 @@ kj::Promise<R2Result> doR2HTTPGetRequest(kj::Own<kj::HttpClient> client,
 kj::Promise<R2Result> doR2HTTPPutRequest(jsg::Lock& js,
     kj::Own<kj::HttpClient> client,
     kj::Maybe<R2PutValue> value,
-    kj::Maybe<uint64_t> streamSize,
-    // Deprecated. For internal beta API only.
     kj::String metadataPayload,
     kj::ArrayPtr<kj::StringPtr> path,
     kj::Maybe<kj::StringPtr> jwt);

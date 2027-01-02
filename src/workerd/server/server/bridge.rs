@@ -12,29 +12,35 @@
 
 #![allow(
     unsafe_code,
-    reason = "holds the cxx bridge, which expands to unsafe FFI glue, the safe wrappers over the bridge's `unsafe fn edit_headers`, `unsafe fn new_*_response` and `unsafe fn image_filter_finish` shims, and `ThreadLogger`'s `Send`"
+    reason = "holds the cxx bridge, which expands to unsafe FFI glue, the safe wrappers over the bridge's `unsafe fn edit_headers`, `unsafe fn new_*_response` and `unsafe fn image_filter_finish` shims, `ThreadLogger`'s `Send`, `ProcessState`'s `Send` and `Sync`, and `EncodedConfig`'s `Send` and `Sync`"
 )]
 
 pub use assets_router::mitigations::should_block_image_response;
 
-pub use crate::actor::MovedHook;
+pub use crate::actor::next_alarm_seq;
+pub use crate::channels::ActorAlarms;
 pub use crate::channels::ActorClassChannel;
 pub use crate::channels::ActorHooks;
 pub use crate::channels::ActorNamespaceHandle;
 pub use crate::channels::ChannelFactory;
-pub use crate::channels::DynamicChannels;
+pub use crate::channels::ChannelTable;
 pub use crate::channels::KeepAlive;
 pub use crate::channels::ServerHandle;
 pub use crate::channels::SubrequestChannel;
 pub use crate::channels::WorkerInterfaceList;
 pub use crate::channels::WorkerStub;
 pub use crate::channels::actor_class_channel_from_cxx;
+pub use crate::channels::empty_actor_hooks_for_test;
+pub use crate::channels::empty_actor_namespace_handle_for_test;
 pub use crate::channels::subrequest_channel_from_cxx;
 pub use crate::cluster::Committer;
 pub use crate::cluster::PeerSession;
 pub use crate::cluster::ResultTask;
 pub use crate::cluster::result_task_run;
+pub use crate::config::HostFactory;
+pub use crate::config::host_factory_header_table;
 pub use crate::entry::PendingCommand;
+pub use crate::entry::drain_signal;
 pub use crate::entry::run_pending_command;
 pub use crate::in_process::InProcessServer;
 pub use crate::in_process::close_in_process_server;
@@ -42,10 +48,15 @@ pub use crate::in_process::new_in_process_server;
 pub use crate::listen::udp::UdpFlow;
 pub use crate::log::ThreadBody;
 pub use crate::log::thread_body_run;
-pub use crate::pyodide::pyodide_bundle_fetch;
+pub use crate::otlp_export::OtlpExportHandle;
+pub use crate::otlp_export::otlp_export;
+pub use crate::pyodide::pyodide_bundle_load;
+pub use crate::services::udp::UdpEgress;
 pub use crate::tasks::SpawnedTask;
 pub use crate::tasks::task_run;
+pub use crate::worker::WorkerHandle;
 pub use crate::worker::bench_clock_now;
+pub use crate::worker::empty_worker_handle_for_test;
 
 #[cxx::bridge(namespace = "workerd::server")]
 #[expect(
@@ -80,6 +91,13 @@ pub mod ffi {
         type CxxRpcChannel = io_channels::ffi::RpcChannel;
     }
 
+    // workerd's C++ `SqliteDatabase::Vfs`, which the sqlite-rs crate's bridge declares.
+    #[namespace = "workerd::rust::sqlite_rs"]
+    unsafe extern "C++" {
+        include!("workerd/rust/sqlite-rs/ffi.h");
+        type SqliteVfs = sqlite_rs::SqliteVfs;
+    }
+
     #[namespace = "kj::rust"]
     unsafe extern "C++" {
         type AsyncInputStream = kj::io::ffi::AsyncInputStream;
@@ -90,6 +108,18 @@ pub mod ffi {
         type HttpHeaders = kj::http::ffi::HttpHeaders;
         type HttpServiceResponse = kj::http::ffi::HttpServiceResponse;
         type ConnectResponse = kj::http::ffi::ConnectResponse;
+    }
+
+    #[namespace = "capnp"]
+    unsafe extern "C++" {
+        include!("workerd/rust/capnp-kj/ffi.h");
+        type ClientHook = capnp_kj::ClientHook;
+    }
+
+    #[namespace = "workerd::io_context"]
+    unsafe extern "C++" {
+        include!("workerd/io/io-context/ffi.h");
+        type IncomingRequest = io_context::IncomingRequest;
     }
 
     #[namespace = "workerd::rust::worker"]
@@ -107,8 +137,9 @@ pub mod ffi {
     // =====================================================================================
     // Plain data
 
-    /// A TCP socket bound before the services start, so a worker can learn its own address
+    /// A TCP or UDP socket bound before the services start, so a worker can learn its own address
     /// (`Worker::Api::getInboundListeners()`).
+    #[derive(Clone)]
     struct InboundListener {
         protocol: String,
         address: String,
@@ -133,11 +164,17 @@ pub mod ffi {
         /// The `allow_irrevocable_stub_storage` compatibility flag: whether channel tokens the
         /// worker hands out may outlive the process.
         persistent_self_tokens: bool,
+        /// Config workers that can compile lazily on demand (including Python workers, unless
+        /// creating snapshots or using a module fallback service).
+        lazy_eligible: bool,
+        /// The URL of the main module, under which the bundle's modules resolve; empty for a
+        /// script that is not a module.
+        main_module_url: String,
     }
 
     struct WorkerSpec {
         name: String,
-        /// The worker's inbound TCP listeners, for `Worker::Api::getInboundListeners()`.
+        /// The worker's inbound TCP and UDP listeners, for `Worker::Api::getInboundListeners()`.
         inbound_listeners: Vec<InboundListener>,
         /// The `env` object: an encoded `Globals` message (compiled-bindings.capnp), in words.
         /// Unused for dynamic workers, whose env is a `Frankenvalue`.
@@ -145,6 +182,8 @@ pub mod ffi {
         /// `accessBlobHeader`, when set: requests carrying this header have it parsed into the
         /// request's access info.
         access_blob_header: KjMaybe<String>,
+        /// Optional per-isolate memory limit in MiB (`0` uses V8's own limits).
+        memory_limit_mb: u32,
     }
 
     /// A header the rewriter sets to `value`, or removes when it has none. `name` is a header
@@ -174,10 +213,11 @@ pub mod ffi {
         actor_class: Box<ActorClassChannel>,
     }
 
-    /// A response to an `HttpCall`: its status, the value of the header asked for (empty if it
-    /// has none), and its body.
+    /// A response to an `HttpCall`: its status and status text, the value of the header asked for
+    /// (empty if it has none), and its body.
     struct HttpAnswer {
         status: u32,
+        status_text: String,
         header: String,
         body: KjOwn<AsyncInputStream>,
     }
@@ -211,6 +251,16 @@ pub mod ffi {
         report: Vec<u64>,
     }
 
+    /// How a worker's invocations are exported over OTLP (`new_rust_otlp_span_exporter`).
+    struct OtlpExportSettings {
+        /// Invocations export their logs too.
+        export_logs: bool,
+        /// The share of traces without an upstream sampling decision that are exported.
+        sample_ratio: f64,
+        /// Each span's `service.instance.id`, unless empty.
+        instance_id: String,
+    }
+
     /// Where an actor keeps its data.
     struct ActorStorageSpec {
         /// Durable: keep state across requests. Ephemeral: no storage at all.
@@ -233,6 +283,24 @@ pub mod ffi {
         STORAGE,
     }
 
+    /// Which OTLP signal an export request carries: an `ExportTraceServiceRequest` of spans, or an
+    /// `ExportLogsServiceRequest` of log records.
+    #[repr(u8)]
+    enum OtlpSignal {
+        TRACES,
+        LOGS,
+    }
+
+    /// Where a routed Durable Object call originated across an in-process `--multithreaded` loop
+    /// session (`factory_accept_loop_port`).
+    #[derive(Hash)]
+    #[repr(u8)]
+    enum LoopOrigin {
+        Local,
+        DebugPort,
+        ClusterPeer,
+    }
+
     // =====================================================================================
     // The command line (bootstrap.h): the process, the factory, the process's logging and exit.
 
@@ -241,6 +309,12 @@ pub mod ffi {
     #[namespace = "workerd::server::cli"]
     struct ConfigText {
         bytes: Vec<u8>,
+    }
+
+    #[namespace = "workerd::server::cli"]
+    struct ProcessLogging {
+        verbose: bool,
+        structured: bool,
     }
 
     /// What the process sets up once (`process_start`, factory/per-process.h), in that order: the
@@ -261,11 +335,23 @@ pub mod ffi {
         gc_stress: bool,
         /// Bench mode, on before any worker compiles.
         bench_mode: bool,
+        /// V8 background platform thread count (`0` lets V8 choose from host online CPUs).
+        v8_background_threads: u32,
+    }
+
+    /// Where workers' `console` output goes (`Worker::ConsoleMode`): to an attached inspector
+    /// only, or to stdout and stderr too.
+    #[namespace = "workerd::server::cli"]
+    #[repr(u8)]
+    enum ConsoleMode {
+        INSPECTOR_ONLY,
+        STDOUT,
     }
 
     /// What one worker factory is built with (`factory_new`).
     #[namespace = "workerd::server::cli"]
     struct FactoryOptions {
+        console_mode: ConsoleMode,
         async_trace_stacks: KjMaybe<u32>,
         async_trace_promises: bool,
         experimental: bool,
@@ -282,6 +368,26 @@ pub mod ffi {
         sync_storage: bool,
         /// Whether requests get tail workers.
         tail_workers: bool,
+        /// Every worker uses the new module registry, whatever its flags say.
+        force_new_module_registry: bool,
+        /// Whether a worker may start from a startup snapshot, under the STARTUP_SNAPSHOT
+        /// autogate.
+        startup_snapshots: bool,
+        /// Whether compiling a Python worker first loads the Pyodide bundle its flags select.
+        python_preload: bool,
+        /// Whether this factory shares process-wide state (channel token key, named
+        /// `MemoryCacheProvider`, and bundled process ID / test clock) across replicated worker
+        /// threads (`--multithreaded`).
+        share_process_state: bool,
+        /// Whether this factory runs under `--multithreaded`.
+        multithreaded: bool,
+    }
+
+    /// A compatibility flag refusal found while inspecting a config before V8 starts.
+    #[derive(Debug)]
+    struct MultithreadObstacle {
+        service: String,
+        reason: String,
     }
 
     /// What the binary was built from, as `workerd bench`'s report records it.
@@ -340,8 +446,7 @@ pub mod ffi {
         /// `structured` (KJ requires a `kj::ExceptionCallback` to live on the stack of the
         /// thread that installs it). The command's result is the result.
         fn with_process_context(
-            verbose: bool,
-            structured: bool,
+            logging: &ProcessLogging,
             command: Box<PendingCommand>,
         ) -> Result<i32>;
 
@@ -354,20 +459,44 @@ pub mod ffi {
         /// handle are dropped.
         fn process_start(options: &ProcessOptions) -> Result<KjArc<ProcessState>>;
 
+        /// Every autogate's kebab-case name (util/autogate.h), in the order the gates are
+        /// declared. [`ProcessOptions`] takes each as `workerd-autogate-<name>`.
+        fn autogate_keys() -> Vec<String>;
+
         /// The I/O of the factories on `event_loop`, which must be this thread's. It dies before
         /// the Runtime (the timer and the loop must outlive everything on them), and so does every
         /// factory built over it, since each holds a reference.
         fn loop_io_new(event_loop: Pin<&mut TokioAsyncIoContext>) -> Result<KjRc<LoopIo>>;
 
+        /// Whether this binary was built with ThreadSanitizer.
+        fn thread_sanitizer_build() -> bool;
+
+        /// Checks the config's Worker compatibility flags before starting V8.
+        fn config_refusals_for_multithreaded(
+            config: &[u64],
+            experimental: bool,
+        ) -> Result<Vec<MultithreadObstacle>>;
+
         /// The worker factory over `config` on `process` and `io`, holding a reference to both,
-        /// which it drops after itself, the process's first. `config` is an encoded message
-        /// (segment table, then segments) in 8-byte words. An error means the factory could not
-        /// be built.
+        /// which it drops after itself, the process's first, and retaining a shared reference to
+        /// `config`. An error means the factory could not be built.
         fn factory_new(
             process: &ProcessState,
             io: KjRc<LoopIo>,
-            config: Vec<u64>,
+            config: KjArc<EncodedConfig>,
             options: &FactoryOptions,
+        ) -> Result<KjOwn<WorkerFactory>>;
+
+        /// [`factory_new`] for a factory whose workers the factory of `host` calls into: it
+        /// rekeys headers between the header table of `host` and its own
+        /// (`WorkerFactory::Options::hostHeaderTable`), and holds `host` until after it is
+        /// destroyed.
+        fn factory_new_hosted(
+            process: &ProcessState,
+            io: KjRc<LoopIo>,
+            config: KjArc<EncodedConfig>,
+            options: &FactoryOptions,
+            host: Box<HostFactory>,
         ) -> Result<KjOwn<WorkerFactory>>;
 
         fn build_info() -> Result<BuildInfo>;
@@ -409,6 +538,14 @@ pub mod ffi {
 
     unsafe extern "C++" {
         include!("workerd/server/factory/worker-factory.h");
+        include!("workerd/server/factory/worker-factory-otlp.h");
+
+        /// An immutable, atomically refcounted encoded `Config` message (segment table, then
+        /// segments, in 8-byte words), shared across worker factories without copying its bytes.
+        type EncodedConfig;
+
+        /// Wraps `config` in a shared [`EncodedConfig`] without copying its backing buffer.
+        fn encoded_config_new(config: Vec<u64>) -> KjArc<EncodedConfig>;
 
         /// Everything shared by the workers of one server: the V8 system, the HTTP header
         /// table, the capnp factories, the channel token handler, the inspector. Created by the
@@ -416,12 +553,24 @@ pub mod ffi {
         type WorkerFactory;
 
         /// The config, as the bytes of an encoded `Config` message the factory and the server
-        /// both read. Owned by the factory for the run; every reader into it stays valid.
+        /// both read. Retained by the factory for the run; every reader into it stays valid.
         fn factory_config<'a>(factory: &'a WorkerFactory) -> &'a [u8];
         fn factory_experimental(factory: &WorkerFactory) -> bool;
         /// Whether requests get tail workers (`WorkerFactory::Options::tailWorkers`): not under
         /// `workerd bench`, unless given `--trace`.
         fn factory_tail_workers(factory: &WorkerFactory) -> bool;
+        /// The process UUID shared by bundled server Workers via `workerd:bundled`.
+        fn factory_bundled_process_id(factory: &WorkerFactory) -> String;
+        /// Committed on-disk byte count tracked for KV `BLOB_CACHE` admission before a sweep scan.
+        fn factory_committed_blob_cache_bytes(factory: &WorkerFactory) -> u64;
+        /// Reconciles the committed KV `BLOB_CACHE` byte count to `disk_bytes` while preserving
+        /// commits that completed after `committed_before_scan` and leaving in-flight PUT
+        /// reservations untouched.
+        fn factory_reconcile_blob_cache_bytes(
+            factory: &WorkerFactory,
+            committed_before_scan: u64,
+            disk_bytes: u64,
+        );
         /// Registers the server as the resolver of channel tokens and debug-port requests.
         /// Tokens cannot be decoded before this.
         fn factory_set_server(factory: &WorkerFactory, server: Box<ServerHandle>);
@@ -441,42 +590,33 @@ pub mod ffi {
         /// The header table every `kj::HttpHeaders` handed to a worker is built against.
         fn factory_header_table<'a>(factory: &'a WorkerFactory) -> &'a HttpHeaderTable;
 
-        /// The server's owner of its shared OTLP exporter. Dropping it cancels outstanding
-        /// exports and releases the collector, even if spans still hold exporter references.
-        type OtlpExporter;
-        /// Spans go to `collector` at `<path>/v1/traces`; with `export_logs`, invocations' logs
-        /// to `<path>/v1/logs`. With `json`, as OTLP/JSON rather than protobuf. Traces without an
-        /// upstream sampling decision are exported at `sample_ratio`. A request waits up to
-        /// `batch_delay_ms` to be batched. A non-empty `instance_id` is each span's
-        /// `service.instance.id`.
-        fn factory_new_otlp_exporter(
-            factory: &WorkerFactory,
-            collector: Box<SubrequestChannel>,
-            path: &str,
-            export_logs: bool,
-            json: bool,
-            sample_ratio: f64,
-            batch_delay_ms: u32,
-            instance_id: &str,
-        ) -> Result<KjOwn<OtlpExporter>>;
-        /// Disables export before the server starts tearing down its workers.
-        fn otlp_exporter_unlink(exporter: &OtlpExporter);
-
         /// Compiles a worker: its script, bindings and exports. Any config error is reported in
         /// the returned info rather than thrown; a worker with errors still exists so that the
         /// server can keep reporting the config's other errors.
         ///
         /// The code comes from the config's `services[config_service]` (a `worker` service) or,
         /// for a dynamic worker, from `dynamic_source`, which is fetched here; its global
-        /// outbound and the capabilities in its `env` go into `dynamic_channels`, which numbers
-        /// them for the `env`. A config worker leaves `dynamic_channels` empty.
+        /// outbound and the capabilities in its `env` go into `channels`, which numbers them for
+        /// the `env`. Compiling a config worker adds nothing to `channels`.
         async fn factory_new_worker(
             factory: &WorkerFactory,
             spec: &WorkerSpec,
             config_service: KjMaybe<u32>,
             dynamic_source: KjMaybe<KjOwn<DynamicSource>>,
-            dynamic_channels: &mut DynamicChannels,
+            channels: &mut ChannelTable,
         ) -> Result<KjOwn<CompiledWorker>>;
+        /// Compiles a validated config worker on the factory's compiler thread.
+        async fn factory_compile_lazy_worker(
+            factory: &WorkerFactory,
+            spec: &WorkerSpec,
+            config_service: u32,
+            ctx_exports: &[u64],
+        ) -> Result<KjOwn<CompiledWorker>>;
+        /// Signals stop, rejects queued and future lazy compilations, and interrupts startup JS
+        /// without blocking the calling loop; final thread join happens in `~WorkerFactory`.
+        fn factory_stop_compiler(factory: &WorkerFactory);
+        /// Reports lazy jobs and selects the test module on worker threads.
+        fn factory_enable_compiler_test(factory: &WorkerFactory, worker_id: usize);
         /// Compiles a throwaway copy of the config's worker `services[config_service]`, which
         /// `spec` compiled, in a new isolate, destroys it, and returns how long the phases of
         /// starting it took, for `workerd bench`. The copy has no inspector. Fails if the copy
@@ -494,6 +634,21 @@ pub mod ffi {
             factory: &WorkerFactory,
             config_service: u32,
         ) -> Result<bool>;
+        /// Empty unless the Worker's compatibility flags preclude multithreaded serving.
+        fn factory_refused_in_multithreaded(
+            factory: &WorkerFactory,
+            config_service: u32,
+        ) -> Result<String>;
+        /// Identity key for this factory's effective `PyodideBundleManager`.
+        fn factory_pyodide_bundle_manager_id(factory: &WorkerFactory) -> usize;
+        /// Whether `version` is already registered in this factory's `PyodideBundleManager`.
+        fn factory_has_pyodide_bundle(factory: &WorkerFactory, version: &str) -> bool;
+        /// Registers `bytes` under `version` in this factory's `PyodideBundleManager` if absent.
+        fn factory_register_pyodide_bundle(
+            factory: &WorkerFactory,
+            version: &str,
+            bytes: &[u8],
+        ) -> Result<()>;
 
         /// A compiled worker: the isolate, script and `Worker` plus what was learned compiling
         /// them.
@@ -502,20 +657,33 @@ pub mod ffi {
         /// Compiles `ctx.exports` from an encoded `Globals` message. Called once, after the
         /// server has numbered the worker's loopback channels.
         fn worker_set_ctx_exports(worker: &CompiledWorker, globals: &[u64]) -> Result<()>;
-        /// Installs the exporter for this worker's invocation spans; none disables export.
-        /// The server selects eligible workers when it links their services.
-        fn worker_set_otlp_exporter(worker: &CompiledWorker, exporter: KjMaybe<&OtlpExporter>);
         /// Cancels the worker's requests still in flight (background work past the response: a
         /// `waitUntil()`, a tail worker's event), each of which holds the worker and its I/O
         /// channels; and drops a dynamic worker's tails, which may refer back to the worker that
-        /// loaded it. Releases the worker's OTLP exporter reference too. Called when the server
-        /// unlinks the worker.
+        /// loaded it. Called when the server unlinks the worker.
         fn worker_unlink(worker: &CompiledWorker);
+        /// Whether this worker's isolate has exceeded its V8 heap limit and been terminated.
+        fn worker_is_condemned(worker: &CompiledWorker) -> bool;
+        /// Whether this worker has no requests, actors, waitUntil tasks, or other runtime handles
+        /// keeping its isolate alive.
+        fn worker_is_idle(worker: &CompiledWorker) -> bool;
+        fn worker_watch_termination(worker: &CompiledWorker, handle: Box<WorkerHandle>);
+        /// The C++ face of the server's OTLP exporter (factory/worker-factory-otlp.h), which a
+        /// worker's span submitters export through. The server builds one, and passes it with
+        /// each request of a worker whose invocations it exports.
+        type RustOtlpSpanExporter;
+        /// Exports through `handle` (`otlp_export`), as `settings` say.
+        fn new_rust_otlp_span_exporter(
+            handle: Box<OtlpExportHandle>,
+            settings: &OtlpExportSettings,
+        ) -> KjRc<RustOtlpSpanExporter>;
         /// Starts a request on the worker. `channels` is the worker's I/O channel table for this
         /// request; `tails` receive the request's trace once it completes (the server passes none
         /// for a request that is itself a tail worker's, so that tails do not trace themselves,
         /// and none for a dynamic worker, whose tails are its source's and the factory's own).
-        /// A static worker's entrypoint mints its own self token, which restores a stub to it.
+        /// `otlp` exports the request's invocation span over OTLP, if the server exports this
+        /// worker's. A static worker's entrypoint mints its own self token, which restores a stub
+        /// to it.
         fn worker_start_request(
             worker: &CompiledWorker,
             entrypoint: KjMaybe<&str>,
@@ -524,11 +692,20 @@ pub mod ffi {
             channels: Box<ChannelFactory>,
             metadata: KjOwn<RequestMetadata>,
             tails: Box<WorkerInterfaceList>,
+            otlp: KjMaybe<KjRc<RustOtlpSpanExporter>>,
         ) -> Result<KjOwn<WorkerInterface>>;
+        /// Opens a request on the worker for a host that runs code in it in-process, such as
+        /// `workerd repl`: an `IncomingRequest`, not yet delivered, whose `IoContext` reaches the
+        /// worker's I/O channels through `channels`. It has no entrypoint, props, actor, trace or
+        /// tails.
+        fn worker_new_incoming_request(
+            worker: &CompiledWorker,
+            channels: Box<ChannelFactory>,
+        ) -> Result<KjOwn<IncomingRequest>>;
         /// Runs an idle actor's captured hook and flushes its writes, without starting a request
         /// through the container's retirement gate or counting the actor as active. `tails`
-        /// receive the hook's trace, as they would a request's on `class_name`. Only
-        /// `metadata`'s self token is used.
+        /// receive the hook's trace, and `otlp` exports its invocation span, as they would a
+        /// request's on `class_name`. Only `metadata`'s self token is used.
         async fn worker_run_actor_on_hibernate(
             worker: &CompiledWorker,
             actor: &ActorHandle,
@@ -536,12 +713,18 @@ pub mod ffi {
             channels: Box<ChannelFactory>,
             tails: Box<WorkerInterfaceList>,
             metadata: KjOwn<RequestMetadata>,
+            otlp: KjMaybe<KjRc<RustOtlpSpanExporter>>,
         ) -> Result<()>;
         /// `inner` with `keep` attached: dropped once `inner` has been.
         fn worker_interface_attach(
             inner: KjOwn<WorkerInterface>,
             keep: Box<KeepAlive>,
         ) -> KjOwn<WorkerInterface>;
+        /// `channel` as the runtime holds it: a C++ channel as itself, and the server's own in a
+        /// `SubrequestChannelHandle`.
+        fn subrequest_channel_into_kj(
+            channel: Box<SubrequestChannel>,
+        ) -> KjRc<CxxSubrequestChannel>;
         /// Runs the `bench()` handler of the request `worker` with `params`, an encoded
         /// `BenchParams` message (bench.capnp) in words. Returns the `BenchReport.Group` the
         /// handler filled in, encoded, without its name. The failures of the handler's code are
@@ -550,7 +733,8 @@ pub mod ffi {
         /// Constructs an actor of `class_name` whose storage lives in `storage`. `hooks` is the
         /// actor's way back to the server; `hibernation_manager` is the evicted predecessor's,
         /// whose WebSockets the actor adopts. `container` gives the actor its container's Docker
-        /// client: the one a live container with the actor's id already has, else a new one.
+        /// client: the one a live container with the actor's id already has, else a new one;
+        /// `container_client` is that client's `rpc::Container` capability.
         fn worker_new_actor(
             worker: &CompiledWorker,
             class_name: &str,
@@ -561,6 +745,7 @@ pub mod ffi {
             hooks: Box<ActorHooks>,
             hibernation_manager: KjMaybe<KjRc<HibernationManager>>,
             container: KjMaybe<&ContainerRef>,
+            container_client: KjMaybe<KjRc<ClientHook>>,
         ) -> Result<KjOwn<ActorHandle>>;
 
         /// A live actor.
@@ -577,6 +762,9 @@ pub mod ffi {
         /// Shuts the actor down without a reason: its background work stops, and nothing is
         /// failed.
         fn actor_stop(actor: &ActorHandle);
+        /// Stops the actor's storage, as aborting it with `reason` does first: writes it has yet
+        /// to flush fail with `reason`, and so does any later use.
+        fn actor_shut_down_storage(actor: &ActorHandle, reason: KjException);
         fn actor_has_on_hibernate_handler(actor: &ActorHandle) -> bool;
         fn actor_is_shared(actor: &ActorHandle) -> bool;
         /// The isolate lock hibernating the actor's WebSockets takes, with no request to take
@@ -593,7 +781,8 @@ pub mod ffi {
             lock: KjMaybe<KjOwn<ActorLock>>,
         ) -> Result<bool>;
         /// Resets the actor's SQLite database while its connection is open (`deleteAllActors`).
-        fn actor_reset_storage(actor: &ActorHandle);
+        /// Fails if it cannot, as while a transaction is open.
+        fn actor_reset_storage(actor: &ActorHandle) -> Result<()>;
         /// Closes the actor's database, if it has one; later use of it throws.
         fn actor_close_storage(actor: &ActorHandle);
         /// The actor's hibernation manager, to hand to the actor that replaces it after eviction.
@@ -611,39 +800,48 @@ pub mod ffi {
         fn actor_id_clone(id: &ActorIdHandle) -> KjOwn<ActorIdHandle>;
         /// The key the server files the actor under: the hex id, or the name.
         fn actor_id_key(id: &ActorIdHandle) -> String;
+        /// Whether `id` carries a name from `idFromName()` (including the empty string `""`).
+        fn actor_id_has_name(id: &ActorIdHandle) -> bool;
+        /// The name `idFromName()` was given, or empty: its bytes, which need not be UTF-8.
+        fn actor_id_name<'a>(id: &'a ActorIdHandle) -> &'a [u8];
         fn actor_id_from_name(name: &str) -> KjOwn<ActorIdHandle>;
         /// The id of a durable namespace, from its hex text (a debug-port request).
         fn actor_id_from_hex(hex: &str) -> Result<KjOwn<ActorIdHandle>>;
-        /// The id `idFromName(name)` gives in the durable namespace `unique_key`.
-        fn actor_id_from_durable_name(unique_key: &str, name: &str) -> KjOwn<ActorIdHandle>;
+        /// The id `idFromName(name)` gives in the durable namespace `unique_key`, `name` being
+        /// its bytes, which need not be UTF-8.
+        fn actor_id_from_durable_name(unique_key: &str, name: &[u8]) -> KjOwn<ActorIdHandle>;
         /// The id `idFromString(hex)` gives in the durable namespace `unique_key`: an error if
         /// `hex` is not an id of that namespace.
         fn actor_id_from_durable_string(
             unique_key: &str,
             hex: &str,
         ) -> Result<KjOwn<ActorIdHandle>>;
+        /// The id of root actor `actor` (its hex) of the namespace `unique_key`, for running its
+        /// alarm: checked against the namespace, and carrying the name the actor was created with
+        /// (its bytes, which need not be UTF-8).
+        fn actor_id_for_alarm(
+            unique_key: &str,
+            actor: &str,
+            name: KjMaybe<&[u8]>,
+        ) -> Result<KjOwn<ActorIdHandle>>;
+        /// `WorkerInterface::ALARM_RETRY_START_SECONDS` and `ALARM_RETRY_MAX_TRIES`, which the
+        /// alarm scheduler's retry constants copy; a test checks that they are equal.
+        fn alarm_retry_start_seconds() -> u64;
+        fn alarm_retry_max_tries() -> u32;
 
         /// The storage of one actor namespace: its directory on disk (or none for in-memory
-        /// storage), the SQLite VFS over it, and its alarm scheduler.
+        /// storage) and the SQLite VFS over it.
         type ActorStorage;
-        /// `path` is the namespace's directory; empty for in-memory storage. `actors` answers
-        /// the scheduler's requests for an actor to run an alarm on.
+        /// `path` is the namespace's directory; empty for in-memory storage. `actors` is told of
+        /// the actors' alarms and the writes SQLite makes.
         fn factory_new_actor_storage(
             factory: &WorkerFactory,
             path: &str,
             unique_key: &str,
             actors: Box<ActorNamespaceHandle>,
         ) -> Result<KjOwn<ActorStorage>>;
-        /// Deletes every actor's storage and every alarm. Callers abort the actors first.
-        fn actor_storage_delete_all(storage: &ActorStorage) -> Result<()>;
-        /// Schedules the alarm of root actor `actor` (its id's hex), whose `idFromName()` name
-        /// is `name`, empty for none, unless one is scheduled no later.
-        fn actor_storage_set_alarm(
-            storage: &ActorStorage,
-            actor: &str,
-            name: &str,
-            at_ms: u64,
-        ) -> Result<()>;
+        /// The storage's SQLite VFS, which keeps the storage alive.
+        fn actor_storage_vfs(storage: &ActorStorage) -> KjOwn<SqliteVfs>;
         /// Deletes the storage of the facet `name` of the actor numbered `parent_facet_id` (none
         /// for the root), and its descendants'. Nothing for a root actor that never had facets.
         fn actor_storage_delete_facet(
@@ -670,18 +868,55 @@ pub mod ffi {
             name: &str,
         ) -> Result<KjMaybe<u32>>;
         /// Removes the root actor `root_key`'s databases, its facets', and their index.
+        /// Called on the event loop, through the namespace's storage handle, whereas a takeover
+        /// calls `actor_storage_clear_at` on the blocking pool, by the directory's path.
         fn actor_storage_clear(storage: &ActorStorage, root_key: &str) -> Result<()>;
+        /// `actor_storage_clear` on the namespace directory at `directory`, which it opens
+        /// itself: callable from any thread.
+        fn actor_storage_clear_at(directory: &str, root_key: &str) -> Result<()>;
 
-        /// Shuts down the Docker client of every actor's container and resolves once Docker has
-        /// removed the containers. No actor can start a container afterwards.
-        async fn factory_shutdown_containers(factory: &WorkerFactory) -> Result<()>;
-        /// Shuts down the Docker client of root actor `actor`'s container, in the namespace
-        /// `unique_key`, and resolves once Docker has removed the container.
-        async fn factory_stop_container(
+        /// A channel a Worker gave a container's egress, decoded from its token.
+        type EgressChannel;
+        /// The channel an egress channel token names.
+        fn factory_decode_egress_token(
             factory: &WorkerFactory,
-            unique_key: &str,
-            actor: &str,
+            token: &[u8],
+        ) -> Result<KjOwn<EgressChannel>>;
+        fn egress_channel_start_request(channel: &EgressChannel) -> Result<KjOwn<WorkerInterface>>;
+        /// Hands `tunnel`, a container's connection to `host` whose CONNECT is accepted, to the
+        /// channel's `connect()`; fails if the Worker rejects it.
+        async fn egress_channel_connect(
+            factory: &WorkerFactory,
+            channel: &EgressChannel,
+            host: &str,
+            tunnel: KjOwn<AsyncIoStream>,
         ) -> Result<()>;
+
+        /// A Worker's `ByteStream` that Rust writes, a process's output or a tunnel's downstream:
+        /// `capnp::ExplicitEndOutputStream`.
+        type ByteStreamOutput;
+        async fn byte_stream_output_write(
+            output: Pin<&mut ByteStreamOutput>,
+            data: &[u8],
+        ) -> Result<()>;
+        /// Ends the stream, and drops it once it has ended.
+        async fn byte_stream_output_end(output: KjOwn<ByteStreamOutput>) -> Result<()>;
+        fn byte_stream_output_abort(output: Pin<&mut ByteStreamOutput>, reason: KjException);
+
+        /// `writer`, a stream the Worker writes (a process's stdin or a tunnel's upstream), as a
+        /// `ByteStream` capability, made by the factory's `capnp::ByteStreamFactory`. Its `end()`
+        /// shuts down `writer`'s write side; dropped without `end()`, it drops `writer` alone.
+        fn factory_byte_stream(
+            factory: &WorkerFactory,
+            writer: KjOwn<AsyncIoStream>,
+        ) -> KjRc<ClientHook>;
+        /// A Worker's `ByteStream` capability as a stream Rust writes, made by the factory's
+        /// `capnp::ByteStreamFactory`.
+        fn factory_byte_stream_output(
+            factory: &WorkerFactory,
+            stream: KjRc<ClientHook>,
+        ) -> KjOwn<ByteStreamOutput>;
+
         /// Gives `metadata` what made it when an actor's work makes it: the actor's
         /// `ActorHooks::stamp_cause`.
         fn stamp_current_actor_cause(metadata: Pin<&mut RequestMetadata>);
@@ -712,6 +947,9 @@ pub mod ffi {
         fn request_metadata_from_handoff(metadata: &RequestMetadata) -> bool;
         /// The objects whose work made the request, as its maker said.
         fn request_metadata_caused_by(metadata: &RequestMetadata) -> Vec<String>;
+        /// How long from now the request's caller sends it again if it fails before it reaches
+        /// the actor, in nanoseconds; zero if it does not.
+        fn request_metadata_actor_retry_within_ns(metadata: &RequestMetadata) -> u64;
         /// Sets what made the request, also for a peer it is sent to.
         fn request_metadata_set_cause(
             metadata: Pin<&mut RequestMetadata>,
@@ -765,7 +1003,7 @@ pub mod ffi {
         ) -> Result<()>;
         /// Serves a cluster peer's session: the debug port's interface, its `getActor` for
         /// clustered namespaces (`resolve_peer_actor`) and its `getEntrypoint` for the cluster's
-        /// caches (`resolve_peer_cache`). Once `closing` fails, the session disconnects with its
+        /// caches and internal System DO alarms (`resolve_peer_entrypoint`). Once `closing` fails, the session disconnects with its
         /// error, which fails every call the peer still has out on it; it resolves once the peer
         /// shut its side of the connection too.
         async fn factory_accept_cluster_peer(
@@ -774,20 +1012,30 @@ pub mod ffi {
             session: Box<PeerSession>,
             closing: Box<ResultTask>,
         ) -> Result<()>;
+        /// Serves an in-process `--multithreaded` loop session: `WorkerdDebugPort.getActor` for
+        /// Durable Objects owned by this worker thread (`resolve_loop_actor`), and `getEntrypoint`
+        /// for coordinator-hosted services (`resolve_loop_service`).
+        async fn factory_accept_loop_port(
+            factory: &WorkerFactory,
+            stream: KjOwn<AsyncIoStream>,
+            origin: LoopOrigin,
+        ) -> Result<()>;
         /// The client side of a capnp-over-HTTP-CONNECT connection to an external server.
         type RpcClient;
         fn new_rpc_client(
             factory: &WorkerFactory,
             stream: KjOwn<AsyncIoStream>,
         ) -> KjOwn<RpcClient>;
-        /// An actor on a cluster peer, by `WorkerdDebugPort.getActor` over `session`, a peer
-        /// session from `new_rpc_client`. Pipelined: no round trip until its first event. It
-        /// keeps the session alive.
+        /// An actor over a `WorkerdDebugPort` `session` (a cluster peer session or an in-process
+        /// `--multithreaded` loop session). Pipelined: no round trip until its first event. It
+        /// keeps the session alive. `actor_name` is `Some(bytes)` when created via `idFromName()`
+        /// (including empty `""`), or `None` when unnamed.
         fn rpc_client_debug_actor(
             session: &RpcClient,
             service: &str,
             class_name: &str,
             actor_id: &str,
+            actor_name: KjMaybe<&[u8]>,
         ) -> Result<KjOwn<RpcClient>>;
         /// A service on a cluster peer, by `WorkerdDebugPort.getEntrypoint` over `session`: a
         /// worker's default entrypoint, or a service that is not a worker. Pipelined, and it
@@ -796,6 +1044,9 @@ pub mod ffi {
             session: &RpcClient,
             service: &str,
         ) -> Result<KjOwn<RpcClient>>;
+        /// The internal System DO alarm endpoint on a cluster peer, by
+        /// `WorkerdDebugPort.getEntrypoint` over `session`.
+        fn rpc_client_debug_system_alarms(session: &RpcClient) -> Result<KjOwn<RpcClient>>;
         /// Sends a custom event (a trace, a JS RPC session, a tail stream, a UDP flow) to the
         /// peer's `WorkerdBootstrap`.
         async fn rpc_client_custom_event(
@@ -810,18 +1061,12 @@ pub mod ffi {
             client: &RpcClient,
             metadata: KjOwn<RequestMetadata>,
         ) -> KjOwn<WorkerInterface>;
-        /// `inner`, calling `hook.moved()` on each of its events that fails with a `moved`
-        /// answer (`cluster::moved`).
-        fn worker_interface_watch_moved(
-            inner: KjOwn<WorkerInterface>,
-            hook: Box<MovedHook>,
-        ) -> KjOwn<WorkerInterface>;
-        /// `worker_interface_watch_moved` for an interface on a peer. A failure neither side
-        /// marked as before or after delivery is marked as after it, and one that is a
-        /// disconnect calls `hook.lost()`.
-        fn worker_interface_watch_peer(
-            inner: KjOwn<WorkerInterface>,
-            hook: Box<MovedHook>,
+        /// Same as `rpc_client_start_request` for in-process multithreaded loop sessions, failing
+        /// `ctx.restore()` with a `--multithreaded`-specific error instead of a generic
+        /// Frankenvalue error.
+        fn rpc_client_start_loop_request(
+            client: &RpcClient,
+            metadata: KjOwn<RequestMetadata>,
         ) -> KjOwn<WorkerInterface>;
         /// An HTTP request made from Rust: its body is written, then its response awaited.
         type HttpCall;
@@ -832,7 +1077,7 @@ pub mod ffi {
             url: &str,
             headers: &HttpHeaders,
             length: u64,
-        ) -> KjOwn<HttpCall>;
+        ) -> Result<KjOwn<HttpCall>>;
         /// The request's body, to write all `length` bytes to.
         fn http_call_body<'a>(call: Pin<&'a mut HttpCall>) -> Pin<&'a mut AsyncOutputStream>;
         /// Ends the request's body and awaits the response, with the value of `header`, a
@@ -843,19 +1088,32 @@ pub mod ffi {
         /// `REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID` and `ACTOR_PREDECESSOR_REJECTED_DETAIL_ID`.
         fn request_not_delivered_detail_id() -> u64;
         fn actor_predecessor_rejected_detail_id() -> u64;
+        /// The detail id (`jsg/exception.h`) that marks a request's failure as after it reached
+        /// the object: `REQUEST_DELIVERED_TO_ACTOR_DETAIL_ID`.
+        fn request_delivered_detail_id() -> u64;
 
         /// Starts the inspector on `address` on its own thread; every isolate the factory
-        /// creates afterwards registers with it. Returns the bound port.
-        fn factory_start_inspector(factory: &WorkerFactory, address: &str) -> Result<u16>;
+        /// creates afterwards registers with it. Returns the bound port. With
+        /// `stop_on_drain_signal`, that thread stops the inspector on each `drain_signal`.
+        fn factory_start_inspector(
+            factory: &WorkerFactory,
+            address: &str,
+            stop_on_drain_signal: bool,
+        ) -> Result<u16>;
+        /// Ends the inspector's `DevTools` sessions, as their clients closing them would, and stops
+        /// it listening. Resolves once they are gone, and with them their references to the
+        /// isolates. Resolves at once without an inspector.
+        async fn factory_stop_inspector(factory: &WorkerFactory) -> Result<()>;
 
         // The listeners' shims (worker-factory-listen.c++).
 
-        /// A copy of `headers` with `edits` and then `injected` applied in order.
+        /// A shallow clone of `headers` with `edits` and then `injected` applied in order.
         ///
         /// # Safety
         ///
-        /// The copy keeps a reference to the header table of `headers`, which the `KjOwn` does
-        /// not carry: the caller keeps that table alive for as long as the copy exists.
+        /// The shallow clone borrows both the header strings and the header table of `headers`,
+        /// neither of which the `KjOwn` carries: the caller must keep `headers` and its header
+        /// table alive and unchanged for as long as the returned copy exists.
         unsafe fn edit_headers(
             table: &HttpHeaderTable,
             headers: &HttpHeaders,
@@ -900,8 +1158,17 @@ pub mod ffi {
         /// `JsgifyWebSocketErrors`: the WebSocket error handler whose exceptions reach JS as
         /// `Error`s, for every server and client the Rust server runs.
         fn new_jsgify_websocket_errors() -> KjOwn<WebSocketErrorHandler>;
+        /// Whether the `OTHER_HTTP_METHODS` autogate is enabled, so that listeners pass a request
+        /// whose method is outside kj's list to the socket's service.
+        fn other_http_methods_enabled() -> bool;
         /// A `connect()` event delivering one UDP flow, addressed as `address`.
         fn new_udp_connect_event(address: &str, flow: Box<UdpFlow>) -> KjOwn<CustomEvent>;
+        fn is_udp_egress(event: Pin<&mut CustomEvent>) -> bool;
+        fn udp_egress_host(event: Pin<&mut CustomEvent>) -> Result<String>;
+        async fn complete_udp_egress(
+            event: KjOwn<CustomEvent>,
+            socket: Box<UdpEgress>,
+        ) -> Result<CustomEventResult>;
 
         type TokenUsage;
         /// Channel tokens (channel-token.h): what restores a channel later, over RPC or from
@@ -956,6 +1223,15 @@ pub mod ffi {
         /// The Rust half of a command, run by `with_process_context` (entry.rs).
         type PendingCommand;
         fn run_pending_command(command: Box<PendingCommand>) -> Result<i32>;
+
+        /// The factory that a factory from `factory_new_hosted` rekeys headers against
+        /// (config.rs), and the header table it does that with.
+        type HostFactory;
+        #[expect(
+            clippy::needless_lifetimes,
+            reason = "the bridge exposes a returned reference's lifetime to C++ only by name"
+        )]
+        unsafe fn host_factory_header_table<'a>(host: &'a HostFactory) -> &'a HttpHeaderTable;
 
         /// The server run inside another program's event loop (in_process.rs), on a factory
         /// that program built: a test, or `workerd repl`. After `mock_internet`, connections to
@@ -1028,22 +1304,32 @@ pub mod ffi {
         /// between them took. The factory times the phases of a throwaway start with it.
         fn bench_clock_now() -> StartupPhaseTiming;
 
+        /// The C++ `RustOtlpSpanExporter`'s weak reference to the server's OTLP export queues
+        /// (otlp_export.rs). `otlp_export` queues an encoded request of `signal` holding `count`
+        /// spans or log records; it never fails, and does nothing once the server has unlinked
+        /// its exporter.
+        type OtlpExportHandle;
+        fn otlp_export(handle: &OtlpExportHandle, signal: OtlpSignal, request: &[u8], count: u32);
+
+        /// `workerd serve`'s next drain signal (entry.rs), for the inspector's thread to stop the
+        /// inspector on: a Worker paused in the debugger blocks the thread that would drain.
+        async fn drain_signal();
+
         /// A background task of the server, run by the factory's task set (`factory_spawn`);
         /// `task_run` is the promise the task set holds.
         type SpawnedTask;
         async fn task_run(task: Box<SpawnedTask>) -> Result<()>;
 
-        /// The bytes of Pyodide bundle `version` (pyodide.rs): read from the disk cache in
-        /// `cache_dir`, else downloaded and written to the cache. Empty when there is no bundle
-        /// to be had; a bundle is never empty.
-        // TODO(cleanup): Return `KjMaybe<Vec<u8>>` rather than an empty `Vec` for no bundle, once
-        // the cxx fork's `KjMaybe` supports `Vec` (`check_type_kj_maybe` in
-        // src/rust/cxx/syntax/check.rs).
-        async unsafe fn pyodide_bundle_fetch<'a>(
+        /// Loads Pyodide bundle `version` (pyodide.rs) from the disk cache in `cache_dir` (or
+        /// downloads and caches it) and registers it into `factory`'s effective
+        /// `PyodideBundleManager`. Concurrent calls targeting the same bundle manager coalesce
+        /// both the download and registration so followers wait without copying bundle bytes.
+        async unsafe fn pyodide_bundle_load<'a>(
+            factory: &'a WorkerFactory,
             cache_dir: KjMaybe<&'a str>,
             version: &'a str,
             integrity: &'a str,
-        ) -> Result<Vec<u8>>;
+        ) -> Result<()>;
 
         /// The server, for the factory's callbacks: resolving channel tokens and debug-port
         /// requests to channels. A weak handle: the server owns the factory, and every call
@@ -1086,20 +1372,38 @@ pub mod ffi {
             class_name: &str,
             actor_id: &str,
         ) -> Result<Box<SubrequestChannel>>;
-        /// A cluster peer's `getActor`: an actor of a clustered namespace, by its hex id, whose
-        /// requests `session` counts.
+        /// A cluster peer's `getActor`: an actor of a clustered namespace, by its hex id and
+        /// optional name (its bytes, which need not be UTF-8), whose requests `session` counts.
         fn resolve_peer_actor(
             self: &ServerHandle,
             session: &PeerSession,
             service_name: &str,
             class_name: &str,
             actor_id: &str,
+            actor_name: KjMaybe<&[u8]>,
         ) -> Result<Box<SubrequestChannel>>;
-        /// A cluster peer's `getEntrypoint`: a clustered `cache` service, whose requests
-        /// `session` counts.
-        fn resolve_peer_cache(
+        /// A cluster peer's `getEntrypoint`: either the internal System DO alarm
+        /// endpoint or a clustered `cache` service, whose requests `session` counts.
+        fn resolve_peer_entrypoint(
             self: &ServerHandle,
             session: &PeerSession,
+            service_name: &str,
+            entrypoint: &str,
+        ) -> Result<Box<SubrequestChannel>>;
+        /// An in-process `--multithreaded` loop session's `getActor`: an actor owned by this
+        /// worker thread, preserving `actor_name` and `origin`.
+        fn resolve_loop_actor(
+            self: &ServerHandle,
+            service_name: &str,
+            class_name: &str,
+            actor_id: &str,
+            actor_name: KjMaybe<&[u8]>,
+            origin: LoopOrigin,
+        ) -> Result<Box<SubrequestChannel>>;
+        /// An in-process `--multithreaded` loop session's `getEntrypoint`: a coordinator-hosted
+        /// service (such as a clustered `cache` service).
+        fn resolve_loop_service(
+            self: &ServerHandle,
             service_name: &str,
         ) -> Result<Box<SubrequestChannel>>;
         /// A session a cluster peer has open here (`ClusterNode`).
@@ -1107,6 +1411,7 @@ pub mod ffi {
 
         /// A worker's I/O channel table for one request: what its bindings reach.
         type ChannelFactory;
+        type WorkerHandle;
         fn subrequest_channel(
             self: &ChannelFactory,
             channel: u32,
@@ -1137,7 +1442,7 @@ pub mod ffi {
         /// The channel of the worker's Cloudflare Access identity binding, whose props come from
         /// the request's access blob, if the worker has one.
         fn access_binding_channel(self: &ChannelFactory) -> KjMaybe<u32>;
-        fn abort_all_actors(self: &ChannelFactory, reason: KjMaybe<&Exception>);
+        fn abort_all_actors(self: &ChannelFactory, reason: KjMaybe<&Exception>) -> Result<()>;
         fn delete_all_actors(self: &ChannelFactory, reason: KjMaybe<&Exception>) -> Result<()>;
         async unsafe fn evict_all_actors_for_test<'a>(
             self: &'a ChannelFactory,
@@ -1146,6 +1451,13 @@ pub mod ffi {
         /// Aborts the isolate. A dynamic worker unloads; a static worker cannot be replaced, so
         /// the error is what ends the process.
         fn abort_isolate(self: &ChannelFactory, reason: &str) -> Result<()>;
+        /// Called once when the worker's isolate exceeds its V8 heap limit: unloads a dynamic
+        /// worker or recycles a config worker's isolate.
+        fn condemn_isolate(self: &WorkerHandle);
+        /// Empty handles for C++ factory unit tests.
+        fn empty_worker_handle_for_test() -> Box<WorkerHandle>;
+        fn empty_actor_namespace_handle_for_test() -> Box<ActorNamespaceHandle>;
+        fn empty_actor_hooks_for_test() -> Box<ActorHooks>;
         /// Loads a dynamic worker, reachable as the returned stub's entrypoints and classes.
         fn load_isolate(
             self: &ChannelFactory,
@@ -1204,22 +1516,19 @@ pub mod ffi {
         fn require_allows_transfer(self: &ActorClassChannel) -> Result<()>;
         fn token(self: &ActorClassChannel, usage: TokenUsage) -> Result<KjOwn<PendingToken>>;
 
-        /// A dynamic worker's channels from its source, which the factory adds as it rewrites
-        /// them into the `env`'s channel numbers. Each `add_*` returns the channel's number.
-        type DynamicChannels;
-        fn set_global_outbound(self: &mut DynamicChannels, channel: Box<SubrequestChannel>);
-        fn add_subrequest(self: &mut DynamicChannels, channel: Box<SubrequestChannel>) -> u32;
-        fn add_actor_class(self: &mut DynamicChannels, channel: Box<ActorClassChannel>) -> u32;
-        fn add_rpc(self: &mut DynamicChannels, channel: KjRc<CxxRpcChannel>) -> u32;
+        /// A worker's channel tables as compiling it fills them: the factory adds a dynamic
+        /// worker's channels from its source as it rewrites them into the `env`'s channel
+        /// numbers. Each `add_*` returns the channel's number.
+        type ChannelTable;
+        fn set_global_outbound(self: &mut ChannelTable, channel: Box<SubrequestChannel>);
+        fn add_subrequest(self: &mut ChannelTable, channel: Box<SubrequestChannel>) -> u32;
+        fn add_actor_class(self: &mut ChannelTable, channel: Box<ActorClassChannel>) -> u32;
+        fn add_rpc(self: &mut ChannelTable, channel: KjRc<CxxRpcChannel>) -> u32;
 
-        /// A Durable Object namespace, for its alarm scheduler.
+        /// A Durable Object namespace, for its storage.
         type ActorNamespaceHandle;
-        /// The actor to run an alarm on, started if needed. The id carries the name the actor was
-        /// created with, when the scheduler persisted one.
-        fn actor_for_alarm(
-            self: &ActorNamespaceHandle,
-            id: KjOwn<ActorIdHandle>,
-        ) -> Result<KjOwn<WorkerInterface>>;
+        /// The namespace's alarms, for a root actor's storage to set its alarm in.
+        fn alarms(self: &ActorNamespaceHandle) -> Result<Box<ActorAlarms>>;
         /// Whether the cluster replicates the namespace's actors.
         fn replicated(self: &ActorNamespaceHandle) -> bool;
         /// Called as SQLite opens one of the namespace's files: fails once this instance's
@@ -1232,22 +1541,55 @@ pub mod ffi {
         /// The database `file`, a root actor's or a facet's, was deleted with the facet's
         /// descendants.
         fn database_reset(self: &ActorNamespaceHandle, file: &str);
-        /// Indexes root actor `actor`'s alarm at `at_ms` (0: cleared) in the cluster: done once
-        /// a peer would find it.
+        /// Allocates the next strictly monotonic per-process sequence number (`>= 1`) for
+        /// ordering `alarm_set` mutations in the cluster System DO alarm index.
+        fn next_alarm_seq() -> u64;
+        /// Indexes root actor `actor`'s alarm at `at_ms` (`None` clears it) at leadership
+        /// `epoch` and sequence `seq` in the cluster's System DO alarm index. `name` is the one
+        /// the actor was created with by `idFromName()`, if any: its bytes, which need not be
+        /// UTF-8.
         fn alarm_set(
             self: &ActorNamespaceHandle,
             actor: &str,
-            name: &str,
-            at_ms: u64,
+            epoch: u64,
+            seq: u64,
+            name: KjMaybe<&[u8]>,
+            at_ms: KjMaybe<u64>,
         ) -> Box<ResultTask>;
-        /// Indexes the alarm at `at_ms` that root actor `actor` came with as it opened here,
-        /// unless one is indexed no later.
+        /// Indexes the alarm at `at_ms` that root actor `actor` came with as it opened here at
+        /// leadership `epoch`, unless a newer state is already indexed. `name` is as for
+        /// `alarm_set`.
         fn alarm_opened(
             self: &ActorNamespaceHandle,
             actor: &str,
-            name: &str,
+            epoch: u64,
+            name: KjMaybe<&[u8]>,
             at_ms: u64,
         ) -> Box<ResultTask>;
+
+        /// A namespace's alarms, as a root actor's storage sets them: in the namespace's local
+        /// scheduler (or its store once the namespace is gone), or forwarded asynchronously to the
+        /// coordinator thread in `--multithreaded` mode.
+        type ActorAlarms;
+        /// Sets root actor `actor`'s alarm (none: deletes it). `name` is the one the actor was
+        /// created with by `idFromName()`, if any: its bytes, which need not be UTF-8. The task
+        /// resolves once the alarm is stored: at once for a local namespace, or in
+        /// `--multithreaded` mode once the coordinator has persisted it.
+        fn schedule(
+            self: &ActorAlarms,
+            actor: &str,
+            name: KjMaybe<&[u8]>,
+            scheduled_time_ns: KjMaybe<i64>,
+        ) -> Result<Box<ResultTask>>;
+        /// Ensures root actor `actor` has an alarm scheduled at `scheduled_time_ns` or earlier
+        /// when opening its SQLite database, without clobbering a waiting, running, or retrying
+        /// alarm that already covers it.
+        fn ensure(
+            self: &ActorAlarms,
+            actor: &str,
+            name: KjMaybe<&[u8]>,
+            scheduled_time_ns: i64,
+        ) -> Result<Box<ResultTask>>;
 
         /// An actor's way back to the server: the requests it raises for itself, its facets
         /// (named child actors sharing its storage), and its transitions between idle and active.
@@ -1280,20 +1622,17 @@ pub mod ffi {
         fn stamp_cause(self: &ActorHooks, metadata: Pin<&mut RequestMetadata>);
 
         type Committer;
+        /// The actor's cluster leadership epoch.
+        fn epoch(self: &Committer) -> u64;
         /// Makes the commits captured so far durable.
         fn commit(self: &Committer) -> Box<ResultTask>;
-        /// A Rust future C++ awaits with `result_task_run`.
+        /// A Rust future C++ awaits with `result_task_run`, or already complete (`is_ready()`).
         type ResultTask;
+        fn is_ready(self: &ResultTask) -> bool;
         async fn result_task_run(task: Box<ResultTask>) -> Result<()>;
 
         /// What a request's interface keeps alive (`worker_interface_attach`).
         type KeepAlive;
-
-        /// What a stub forgets when the instance it reached answers that the object moved
-        /// (`worker_interface_watch_moved`).
-        type MovedHook;
-        fn moved(self: &MovedHook);
-        fn lost(self: &MovedHook);
 
         /// One UDP flow (every datagram to and from one peer, until idle), as the
         /// `workerd::DatagramChannel` of a `UdpConnectCustomEvent`.
@@ -1304,6 +1643,11 @@ pub mod ffi {
         /// The next datagram, or `ended`. One call at a time.
         async unsafe fn receive<'a>(self: &'a UdpFlow) -> Result<UdpDatagram>;
         async unsafe fn send<'a>(self: &'a UdpFlow, datagram: &'a [u8]) -> Result<()>;
+        fn close(self: &UdpFlow);
+
+        type UdpEgress;
+        async unsafe fn udp_receive<'a>(self: &'a UdpEgress) -> Result<UdpDatagram>;
+        async unsafe fn udp_send<'a>(self: &'a UdpEgress, datagram: &'a [u8]) -> Result<()>;
 
         /// The `WorkerInterface`s of a request's tail workers.
         type WorkerInterfaceList;
@@ -1316,6 +1660,20 @@ pub mod ffi {
 // SAFETY: a thread logger is made to be moved to the thread it is for, as `kj::Thread` moves the
 // initializer it wraps to the thread it starts; it is used there alone.
 unsafe impl Send for ffi::ThreadLogger {}
+
+// SAFETY: the process's state is `kj::AtomicRefcounted` and usable from any thread
+// (factory/per-process.h); the bridge reaches it through `const` references only.
+unsafe impl Send for ffi::ProcessState {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for ffi::ProcessState {}
+
+// SAFETY: `EncodedConfig` is `kj::AtomicRefcounted` and holds only an immutable
+// `::rust::Vec<uint64_t>` whose buffer is freed through Rust's thread-safe global allocator when
+// the last reference drops (factory/worker-factory.h); the bridge reaches it through `const`
+// references and `KjArc` only.
+unsafe impl Send for ffi::EncodedConfig {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for ffi::EncodedConfig {}
 
 // =====================================================================================
 /// A KJ object that forwards to another, which it borrows for its life; the type carries the
@@ -1378,8 +1736,8 @@ pub fn host_connect_response<'a>(
     }
 }
 
-/// The headers `edit_headers` returns. Borrows the headers they were copied from, whose header
-/// table they share.
+/// The headers `edit_headers` returns. Shallow-clones the source headers, borrowing both their
+/// strings and their header table for `'a`.
 pub struct EditedHeaders<'a> {
     headers: kj_rs::KjOwn<ffi::HttpHeaders>,
     _source: std::marker::PhantomData<&'a ffi::HttpHeaders>,
@@ -1400,7 +1758,8 @@ pub fn edit_headers<'a>(
     edits: &[ffi::HeaderEdit],
     injected: &[ffi::HeaderEdit],
 ) -> crate::Result<EditedHeaders<'a>> {
-    // SAFETY: the wrapper returned borrows `headers`, and their table outlives them.
+    // SAFETY: `EditedHeaders<'a>` borrows `headers` immutably for `'a`, keeping both its
+    // strings and its header table alive and unchanged while the shallow clone exists.
     let headers = unsafe { ffi::edit_headers(table, headers, edits, injected) }?;
     Ok(EditedHeaders {
         headers,

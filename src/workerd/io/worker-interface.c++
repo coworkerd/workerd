@@ -6,7 +6,6 @@
 
 #include <workerd/rust/worker/bridge.h>
 #include <workerd/rust/worker/failure.rs.h>
-#include <workerd/util/autogate.h>
 #include <workerd/util/stream-utils.h>
 
 #include <kj/debug.h>
@@ -91,21 +90,24 @@ class PromisedWorkerInterface final: public WorkerInterface {
   }
 
   kj::Promise<CustomEvent::Result> customEvent(kj::Own<CustomEvent> event) override {
-    KJ_IF_SOME(w, worker) {
-      co_return co_await w->customEvent(kj::mv(event));
-    } else {
-      try {
-        co_await promise;
-      } catch (...) {
-        // Due to the exception, we're going to discard our CustomEvent. But we should tell it
-        // about why it failed first. This is important for JsRpcSessionCustomEvent in
-        // particular, as it needs to resolve the RPC client to the correct error.
-        auto exception = kj::getCaughtExceptionAsKj();
-        event->failed(exception);
-        kj::throwException(kj::mv(exception));
-      }
-      co_return co_await KJ_ASSERT_NONNULL(worker)->customEvent(kj::mv(event));
+    // The worker throws rather than returns a promise for an event that it doesn't support, and
+    // it has taken the event by then. This keeps a reference until the worker has returned.
+    auto ownEvent = kj::refcountedWrapper(kj::mv(event));
+    kj::Promise<CustomEvent::Result> result = nullptr;
+    try {
+      if (worker == kj::none) co_await promise;
+      result = KJ_ASSERT_NONNULL(worker)->customEvent(ownEvent->addWrappedRef());
+    } catch (...) {
+      // Due to the exception, we're going to discard our CustomEvent. But we should tell it
+      // about why it failed first. This is important for JsRpcSessionCustomEvent in
+      // particular, as it needs to resolve the RPC client to the correct error. Nothing may be
+      // watching the promise that this returns.
+      auto exception = kj::getCaughtExceptionAsKj();
+      ownEvent->getWrapped().failed(exception);
+      kj::throwException(kj::mv(exception));
     }
+    ownEvent = nullptr;
+    co_return co_await result;
   }
 
  private:
@@ -366,61 +368,8 @@ kj::Own<WorkerInterface> newRevocableWebSocketWorkerInterface(
 
 // =======================================================================================
 
-namespace {
-
-class ErrorWorkerInterface final: public WorkerInterface {
- public:
-  ErrorWorkerInterface(kj::Exception&& exception): exception(kj::mv(exception)) {}
-
-  kj::Promise<void> request(kj::HttpMethod method,
-      kj::StringPtr url,
-      const kj::HttpHeaders& headers,
-      kj::AsyncInputStream& requestBody,
-      Response& response) override {
-    kj::throwException(kj::mv(exception));
-  }
-
-  kj::Promise<void> connect(kj::StringPtr host,
-      const kj::HttpHeaders& headers,
-      kj::AsyncIoStream& connection,
-      ConnectResponse& response,
-      kj::HttpConnectSettings settings) override {
-    kj::throwException(kj::mv(exception));
-  }
-
-  kj::Promise<void> prewarm(kj::StringPtr url) override {
-    // ignore
-    return kj::READY_NOW;
-  }
-
-  kj::Promise<ScheduledResult> runScheduled(kj::Date scheduledTime, kj::StringPtr cron) override {
-    kj::throwException(kj::mv(exception));
-  }
-
-  kj::Promise<AlarmResult> runAlarm(kj::Date scheduledTime, uint32_t retryCount) override {
-    kj::throwException(kj::mv(exception));
-  }
-
-  kj::Promise<kj::Maybe<kj::Date>> abandonAlarm(kj::Date scheduledTime) override {
-    kj::throwException(kj::mv(exception));
-  }
-
-  kj::Promise<CustomEvent::Result> customEvent(kj::Own<CustomEvent> event) override {
-    event->failed(exception);
-    kj::throwException(kj::mv(exception));
-  }
-
- private:
-  kj::Exception exception;
-};
-
-}  // namespace
-
 kj::Own<WorkerInterface> WorkerInterface::fromException(kj::Exception&& e) {
-  if (util::Autogate::isEnabled(util::AutogateKey::RUST_FAILURE_WORKER_INTERFACE)) {
-    return rust::worker::new_failure_worker(kj::mv(e)).as<Kj>();
-  }
-  return kj::heap<ErrorWorkerInterface>(kj::mv(e));
+  return rust::worker::new_failure_worker(kj::mv(e)).as<Kj>();
 }
 
 // =======================================================================================
@@ -490,7 +439,8 @@ kj::Promise<WorkerInterface::AlarmResult> RpcWorkerInterface::runAlarm(
     return WorkerInterface::AlarmResult{.retry = respResult.getRetry(),
       .retryCountsAgainstLimit = respResult.getRetryCountsAgainstLimit(),
       .outcome = respResult.getOutcome(),
-      .errorDescription = kj::mv(errorDescription)};
+      .errorDescription = kj::mv(errorDescription),
+      .deduplicated = respResult.getDeduplicated()};
   });
 }
 

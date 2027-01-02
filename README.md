@@ -69,10 +69,46 @@ curl http://localhost:8787/alice
 ```
 
 `"no_bundle": true` skips esbuild; without it, `workerd` bundles `main` with
-esbuild as Wrangler does. State persists in `.wrangler/state/workerd/` (or
-`--data-dir`). Pass `--watch` to reload on edits, `-s http=*:8080` to change
-the listen address, or `npx workerd --help` for all commands (`serve`, `test`,
-`bench`, `compile`, and experimental [`repl`](docs/repl.md)).
+esbuild as Wrangler does. Bundling a `.wasm` imported with `import source`, as
+worker-build's output does, needs esbuild 0.25 or later. State persists in
+`.cloudflare/state/workerd/v1/` (or `--data-dir`); keep `.cloudflare/` out of
+git. `serve` refuses a project that still has `.wrangler/state/workerd/`, where
+workerd kept state before, and says how to move it. Pass `--watch` to reload on
+edits, `-s http=*:8080` to change the listen address, or `npx workerd --help`
+for all commands (`serve`, `test`, `bench`, `compile`, and experimental
+[`repl`](docs/repl.md)). With `--inspector-addr`, a `.wasm` module's relative
+source map URL is made absolute, resolved against the `.wasm` file's location,
+so DevTools finds the map. Only a `sourceMappingURL` section after the code
+section is rewritten, since code offsets must not move.
+
+Run `workerd serve` in a project directory to use its `.cloudflare/output/`,
+`cloudflare.config.json`, `wrangler.json`, or `wrangler.jsonc`, in that order.
+Pass a file to override discovery.
+
+To run the counter with esbuild, copy `app/index.js` to a new directory and
+save this `cloudflare.config.json` beside it. Keep it out of `app/` so the
+Docker command above still picks `wrangler.json`. The image has no esbuild.
+
+```json
+{
+  "worker": {
+    "name": "counter",
+    "compatibilityDate": "2026-10-01",
+    "entrypoint": "index.js",
+    "exports": {
+      "Counter": { "type": "durable-object", "storage": "sqlite" }
+    }
+  }
+}
+```
+
+With esbuild on your PATH, run `workerd serve` in the new directory. workerd
+bundles the entrypoint at startup. Only bundle trusted projects.
+
+For `cloudflare.config.ts` or static assets, run `cf build` or `vite build`
+first. To run a built Worker in Docker, copy only `.cloudflare/output/` into
+the image's project directory. Restart workerd after each build. `--watch`
+doesn't follow rebuilds.
 
 ## What is a Durable Object?
 
@@ -98,10 +134,10 @@ device).
 ## Clustering (experimental)
 
 Point several `workerd` processes at one object store bucket (`s3://`, such as
-Cloudflare R2, or `gs://`) to form a cluster. Each Durable Object has one leader
-at a time, any instance forwards requests to the leader, and when a leader stops
-or loses its lease, another instance picks its objects up from the bucket—no
-external consensus service.
+Cloudflare R2, `gs://` or `az://`) to form a cluster. Each Durable Object has
+one leader at a time, any instance forwards requests to the leader, and when a
+leader stops or loses its lease, another instance picks its objects up from the
+bucket—no external consensus service.
 
 Start each instance with the same 32-byte key (`openssl rand -hex 32`), bucket,
 and that machine's private address:
@@ -145,7 +181,7 @@ Kubernetes manifest and `workerd serve --help` for all cluster options.
 | Cron Triggers | Scheduled handlers | Experimental |
 | Static assets | Files served from a directory | Experimental |
 | Cache API | The `caches` API, kept on disk | Experimental |
-| Secrets Store | Read-only secrets from `WORKERD_SECRET_*` env vars | Experimental |
+| Secrets Store | Read-only secrets from environment variables | Experimental |
 | Rate limits | Request counters, kept in memory | Experimental |
 | Dynamic Workers | Workers loaded at runtime (`config.capnp`) | Experimental |
 | Python Workers | Workers written in Python (`config.capnp`) | Experimental |

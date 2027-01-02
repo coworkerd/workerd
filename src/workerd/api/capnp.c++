@@ -22,7 +22,7 @@ namespace workerd::api {
       name##_heap = kj::heapArray<char>(len + 1);                                                  \
       ptr = name##_heap.begin();                                                                   \
     }                                                                                              \
-    v8str->WriteUtf8(js.v8Isolate, ptr, len);                                                      \
+    v8str->WriteUtf8(js.v8Isolate, ptr, len + 1, v8::String::WriteFlags::kNullTerminate);          \
     name = kj::StringPtr(ptr, len);                                                                \
   }
 
@@ -194,8 +194,11 @@ struct JsCapnpConverter {
               }
             } else if (jsValue->IsObject()) {
               // We were given a raw object, which we will treat as a server implementation.
-              auto cap = IoContext::current().getLocalCapSet().add(
-                  kj::heap<CapnpServer>(js, schema, js.v8Ref(jsValue.As<v8::Object>()), wrapper));
+              auto cap = IoContext::current()
+                             .getLocalCapSet()
+                             .add(kj::heap<CapnpServer>(
+                                 js, schema, js.v8Ref(jsValue.As<v8::Object>()), wrapper))
+                             .castAs<capnp::DynamicCapability>(schema);
               return orphanage.newOrphanCopy(kj::mv(cap));
             }
           }
@@ -535,7 +538,7 @@ CapnpServer::CapnpServer(jsg::Lock& js,
     capnp::InterfaceSchema schema,
     jsg::V8Ref<v8::Object> objectParam,
     CapnpTypeWrapperBase& wrapper)
-    : capnp::DynamicCapability::Server(schema),
+    : dispatcher(schema, addPtrToThis()),
       ioContext(IoContext::current().getWeakRef()),
       object(kj::mv(objectParam)),
       closeMethod(getCloseMethod(js)),
@@ -565,6 +568,20 @@ CapnpServer::~CapnpServer() noexcept(false) {
       }));
     });
   }
+}
+
+capnp::Capability::Server::DispatchCallResult CapnpServer::dispatchCall(uint64_t interfaceId,
+    uint16_t methodId,
+    capnp::CallContext<capnp::AnyPointer, capnp::AnyPointer> context) {
+  if (!ioContext->isValid()) {
+    return {
+      .promise =
+          KJ_EXCEPTION(DISCONNECTED, "jsg.Error: Called to event context that is no longer live."),
+      .isStreaming = false,
+      .allowCancellation = true,
+    };
+  }
+  return dispatcher.dispatchCall(interfaceId, methodId, kj::mv(context));
 }
 
 kj::Promise<void> CapnpServer::call(capnp::InterfaceSchema::Method method,
@@ -692,13 +709,7 @@ v8::Local<v8::Value> CapnpCapability::call(jsg::Lock& js,
     //   created by CapnpTypeWrapper::wrap() and immediately have a wrapper added.
     auto responsePromise = parts.promise.catch_(
         [](kj::Exception&& ex) -> kj::Promise<capnp::Response<capnp::DynamicStruct>> {
-      auto errorType = jsg::tunneledErrorType(ex.getDescription());
-      if (!errorType.isJsgError) {
-        // Wrap any non-JS exceptions as JS errors
-        auto newDescription =
-            kj::str("remote." JSG_EXCEPTION(Error) ": capnp RPC exception: "_kj, errorType.message);
-        ex.setDescription(kj::mv(newDescription));
-      }
+      jsg::wrapCapnpRpcException(ex);
       return kj::mv(ex);
     });
     auto result =
@@ -737,9 +748,8 @@ jsg::Promise<kj::Maybe<jsg::V8Ref<v8::Object>>> CapnpCapability::unwrap(jsg::Loc
   auto promise = ioContext.getLocalCapSet().getLocalServer(*capHolder);
 
   return ioContext.awaitIo(js, kj::mv(promise),
-      [capHolder = kj::mv(capHolder)](
-          jsg::Lock& js, kj::Maybe<capnp::DynamicCapability::Server&> server) {
-    return server.map([&](capnp::DynamicCapability::Server& s) {
+      [capHolder = kj::mv(capHolder)](jsg::Lock& js, kj::Maybe<capnp::Capability::Server&> server) {
+    return server.map([&](capnp::Capability::Server& s) {
       return kj::downcast<CapnpServer>(s).object.addRef(js);
     });
   });

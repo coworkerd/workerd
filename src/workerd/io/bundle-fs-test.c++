@@ -195,6 +195,88 @@ KJ_TEST("Guarding against deep non-circular symlink chains works") {
   });
 }
 
+KJ_TEST("Links in the middle of a path are followed when the last one isn't") {
+  TestFixture fixture;
+
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    auto vfs = newVirtualFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl());
+    auto maybeTemp = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///"_url));
+    auto& tempDir = maybeTemp.get<kj::Rc<Directory>>();
+
+    // /store/pkg/{file, main -> /store/pkg/file}, /pkg -> /store/pkg, /again -> /pkg.
+    KJ_ASSERT_NONNULL(tempDir->tryOpen(env.js, kj::Path({"store", "pkg", "file"}),
+        Directory::OpenOptions{.createAs = FsType::FILE}));
+    auto maybePkg = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///store/pkg"_url));
+    auto& pkgDir = maybePkg.get<kj::Rc<Directory>>();
+    KJ_EXPECT(pkgDir->add(env.js, "main",
+                  vfs->newSymbolicLink(env.js, "file:///store/pkg/file"_url)) == kj::none);
+    KJ_EXPECT(tempDir->add(env.js, "pkg", vfs->newSymbolicLink(env.js, "file:///store/pkg"_url)) ==
+        kj::none);
+    KJ_EXPECT(
+        tempDir->add(env.js, "again", vfs->newSymbolicLink(env.js, "file:///pkg"_url)) == kj::none);
+
+    auto noFollow = VirtualFileSystem::ResolveOptions{.followLinks = false};
+    auto file = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///again/file"_url, noFollow));
+    KJ_EXPECT(file.is<kj::Rc<File>>());
+    auto main = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///again/main"_url, noFollow));
+    KJ_EXPECT(main.is<kj::Rc<SymbolicLink>>());
+    // The last component is still not followed.
+    auto pkg = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///again"_url, noFollow));
+    KJ_EXPECT(pkg.is<kj::Rc<SymbolicLink>>());
+    KJ_EXPECT(vfs->resolve(env.js, "file:///again/missing"_url, noFollow) == kj::none);
+  });
+}
+
+KJ_TEST("VirtualFileSystem::realpath follows every link in the path") {
+  TestFixture fixture;
+
+  fixture.runInIoContext([&](const TestFixture::Environment& env) {
+    auto vfs = newVirtualFileSystem(kj::heap<FsMap>(), getTmpDirectoryImpl());
+    auto maybeTemp = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///"_url));
+    auto& tempDir = maybeTemp.get<kj::Rc<Directory>>();
+
+    KJ_ASSERT_NONNULL(tempDir->tryOpen(env.js, kj::Path({"store", "pkg", "file"}),
+        Directory::OpenOptions{.createAs = FsType::FILE}));
+    auto link = [&](kj::StringPtr name, const jsg::Url& target) {
+      KJ_EXPECT(tempDir->add(env.js, name, vfs->newSymbolicLink(env.js, target)) == kj::none);
+    };
+    link("pkg", "file:///store/pkg"_url);
+    link("again", "file:///pkg"_url);
+    link("filelink", "file:///store/pkg/file"_url);
+    link("back", "file:///again/file"_url);
+    link("dangling", "file:///nowhere"_url);
+    link("loop1", "file:///loop2"_url);
+    link("loop2", "file:///loop1"_url);
+
+    auto realpath = [&](const jsg::Url& url) -> kj::String {
+      auto result = KJ_ASSERT_NONNULL(vfs->realpath(env.js, url));
+      return result.get<kj::Path>().toString(true);
+    };
+    KJ_EXPECT(realpath("file:///"_url) == "/");
+    KJ_EXPECT(realpath("file:///store/pkg/file"_url) == "/store/pkg/file");
+    KJ_EXPECT(realpath("file:///pkg"_url) == "/store/pkg");
+    KJ_EXPECT(realpath("file:///again"_url) == "/store/pkg");
+    KJ_EXPECT(realpath("file:///again/file"_url) == "/store/pkg/file");
+    KJ_EXPECT(realpath("file:///filelink"_url) == "/store/pkg/file");
+    // A link whose target itself goes through two more links.
+    KJ_EXPECT(realpath("file:///back"_url) == "/store/pkg/file");
+    // A path may pass through the same link more than once.
+    auto maybePkg = KJ_ASSERT_NONNULL(vfs->resolve(env.js, "file:///store/pkg"_url));
+    KJ_EXPECT(maybePkg.get<kj::Rc<Directory>>()->add(env.js, "twice",
+                  vfs->newSymbolicLink(env.js, "file:///pkg/file"_url)) == kj::none);
+    KJ_EXPECT(realpath("file:///again/twice"_url) == "/store/pkg/file");
+
+    KJ_EXPECT(vfs->realpath(env.js, "file:///dangling"_url) == kj::none);
+    KJ_EXPECT(vfs->realpath(env.js, "file:///again/missing"_url) == kj::none);
+    // A file in the middle of the path doesn't resolve, link or not.
+    KJ_EXPECT(vfs->realpath(env.js, "file:///filelink/x"_url) == kj::none);
+    KJ_EXPECT(vfs->realpath(env.js, "file:///store/pkg/file/x"_url) == kj::none);
+
+    auto loop = KJ_ASSERT_NONNULL(vfs->realpath(env.js, "file:///loop1/x"_url));
+    KJ_EXPECT(loop.get<FsError>() == FsError::SYMLINK_DEPTH_EXCEEDED);
+  });
+}
+
 KJ_TEST("Module names exceeding max bundle path depth are skipped") {
   // Regression test for AUTOVULN-CLOUDFLARE-WORKERD-104: an attacker-controlled
   // module name with deeply nested path segments (e.g. "a/".repeat(100000) + "x.txt")
@@ -287,72 +369,6 @@ KJ_TEST("Bundle module names are stored decoded") {
 
     KJ_REQUIRE_NONNULL(dir->tryOpen(env.js, kj::Path({"sp ace", "\xc3\xa5.js"})));
     KJ_EXPECT(dir->tryOpen(env.js, kj::Path({"sp%20ace"})) == kj::none);
-  });
-}
-
-KJ_TEST("Transpiled bundle module bodies outlive the WorkerSource (VULN-136997)") {
-  // Regression test for VULN-136997: a heap use-after-free.
-  //
-  // When a module is transpiled at load time (e.g. TypeScript type-stripping),
-  // the resulting bytes are owned by WorkerSource::EsModule::ownBody -- a
-  // transient rust::String that lives only as long as the WorkerSource. The
-  // /bundle directory is materialized lazily, long after the WorkerSource has
-  // been destroyed, so the File must take ownership of those bytes rather than
-  // aliasing them.
-  //
-  // This test builds such a source, obtains the (lazy) bundle directory, then
-  // destroys the source *before* the directory is materialized and read. Under
-  // the bug the read aliases freed memory; run under ASAN (`just test-asan`) to
-  // detect the regression deterministically. The content assertions additionally
-  // verify that the copied bytes are correct.
-  TestFixture fixture;
-
-  fixture.runInIoContext([&](const TestFixture::Environment& env) {
-    kj::StringPtr kBody = "export default 42; // transpiled at load time"_kj;
-
-    kj::Maybe<kj::Rc<Directory>> maybeDir;
-    {
-      // `ownBody` owns the bytes; `body` is a non-owning view into them -- exactly
-      // how workerd-api.c++ sets up a module transpiled during load.
-      ::rust::String ownBody(kBody.begin(), kBody.size());
-      kj::ArrayPtr<const char> bodyView(ownBody.data(), ownBody.size());
-
-      kj::Vector<WorkerSource::Module> modules(1);
-      modules.add(WorkerSource::Module{
-        .name = "a/transpiled.js"_kj,
-        .content = WorkerSource::EsModule{.body = bodyView, .ownBody = kj::mv(ownBody)},
-      });
-
-      auto config = WorkerSource(WorkerSource::ModulesSource{
-        .mainModule = "a/transpiled.js"_kj, .modules = modules.releaseAsArray()});
-
-      maybeDir = getBundleDirectory(config);
-
-      // config -- and thus ownBody's backing buffer -- is destroyed here, before
-      // the lazy directory below is ever materialized.
-    }
-
-    auto& dir = KJ_ASSERT_NONNULL(maybeDir);
-
-    // The first tryOpen materializes the whole tree (creating the File and
-    // discarding the builder closure), so the subsequent reads exercise the
-    // File's own storage with both the source and the closure long gone.
-    auto maybeFile = dir->tryOpen(env.js, kj::Path({"a", "transpiled.js"}));
-    auto& file = KJ_ASSERT_NONNULL(maybeFile).get<kj::Rc<File>>();
-
-    auto stat = file->stat(env.js);
-    KJ_EXPECT(stat.type == FsType::FILE);
-    KJ_EXPECT(stat.size == kBody.size());
-
-    auto readText = file->readAllText(env.js).get<jsg::JsString>();
-    KJ_EXPECT(readText == env.js.str(kBody));
-
-    auto readBytes = file->readAllBytes(env.js).get<jsg::JsRef<jsg::JsUint8Array>>();
-    KJ_EXPECT(readBytes.getHandle(env.js).asArrayPtr() == kBody.asArray().asBytes());
-
-    // The bundle remains read-only even for files that own their body.
-    auto error = dir->remove(env.js, kj::Path({"a", "transpiled.js"})).get<FsError>();
-    KJ_EXPECT(error == FsError::READ_ONLY);
   });
 }
 

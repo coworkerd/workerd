@@ -14,6 +14,7 @@ import { constants } from 'node-internal:internal_zlib_constants';
 import { validateUint32 } from 'node-internal:validators';
 import { ERR_INVALID_ARG_TYPE } from 'node-internal:internal_errors';
 import { isAnyArrayBuffer } from 'node-internal:internal_types';
+import { emitWarning } from 'node-internal:internal_process';
 import {
   Zlib,
   Brotli,
@@ -42,6 +43,21 @@ const {
   ZSTD_DECODE,
 } = constants;
 
+const enableNodejsProcessV2 =
+  !!Cloudflare.compatibilityFlags['enable_nodejs_process_v2'];
+
+// Node encodes string input with Buffer.from(data, 'utf8'), which writes a
+// lone surrogate as U+FFFD. Without the flag the string goes to C++ as is,
+// which writes it as the surrogate's three bytes (WTF-8).
+const utf8StringInput =
+  !!Cloudflare.compatibilityFlags['zlib_string_utf8_standard'];
+
+function toInput(data: ArrayBufferView | string): ArrayBufferView | string {
+  return utf8StringInput && typeof data === 'string'
+    ? Buffer.from(data, 'utf8')
+    : data;
+}
+
 const ZlibMode = {
   DEFLATE: 1,
   INFLATE: 2,
@@ -57,10 +73,12 @@ export function crc32(
   value: number = 0
 ): number {
   validateUint32(value, 'value');
-  return zlibUtil.crc32(data, value);
+  return zlibUtil.crc32(toInput(data), value);
 }
 
-function validateInput(data: unknown): void {
+function validateInput(
+  data: ArrayBufferView | string
+): ArrayBufferView | string {
   if (
     typeof data !== 'string' &&
     !ArrayBuffer.isView(data) &&
@@ -72,6 +90,7 @@ function validateInput(data: unknown): void {
       data
     );
   }
+  return toInput(data);
 }
 
 function processChunk(
@@ -90,10 +109,11 @@ function processChunk(
 
 function zlibSyncImpl(
   data: ArrayBufferView | string,
-  options: ZlibOptions,
+  options: ZlibOptions | null | undefined,
   mode: (typeof ZlibMode)[keyof typeof ZlibMode]
 ): ZlibResult {
-  validateInput(data);
+  data = validateInput(data);
+  options ??= {};
   if (!options.info) {
     // Fast path, where we send the data directly to C++
     return Buffer.from(zlibUtil.zlibSync(data, options, mode));
@@ -106,58 +126,59 @@ function zlibSyncImpl(
 
 export function inflateSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, INFLATE);
 }
 
 export function deflateSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, DEFLATE);
 }
 
 export function gunzipSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, GUNZIP);
 }
 
 export function gzipSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, GZIP);
 }
 
 export function inflateRawSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, INFLATERAW);
 }
 
 export function deflateRawSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, DEFLATERAW);
 }
 
 export function unzipSync(
   data: ArrayBufferView | string,
-  options: ZlibOptions = {}
+  options?: ZlibOptions | null
 ): ZlibResult {
   return zlibSyncImpl(data, options, UNZIP);
 }
 
 export function brotliDecompressSync(
   data: ArrayBufferView | string,
-  options: BrotliOptions = {}
+  options?: BrotliOptions | null
 ): ZlibResult {
-  validateInput(data);
+  data = validateInput(data);
+  options ??= {};
   if (!options.info) {
     // Fast path, where we send the data directly to C++
     return Buffer.from(zlibUtil.brotliDecompressSync(data, options));
@@ -169,9 +190,10 @@ export function brotliDecompressSync(
 
 export function brotliCompressSync(
   data: ArrayBufferView | string,
-  options: BrotliOptions = {}
+  options?: BrotliOptions | null
 ): ZlibResult {
-  validateInput(data);
+  data = validateInput(data);
+  options ??= {};
   if (!options.info) {
     // Fast path, where we send the data directly to C++
     return Buffer.from(zlibUtil.brotliCompressSync(data, options));
@@ -182,13 +204,13 @@ export function brotliCompressSync(
 }
 
 function normalizeArgs(
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): [ZlibOptions, CompressCallback] {
   if (typeof options === 'function') {
     return [{}, options];
   } else if (typeof callback === 'function') {
-    return [options, callback];
+    return [options ?? {}, callback];
   }
 
   throw new ERR_INVALID_ARG_TYPE('callback', 'Function', callback);
@@ -221,14 +243,14 @@ function processChunkCaptureError(
 function zlibImpl(
   mode: (typeof ZlibMode)[keyof typeof ZlibMode],
   data: ArrayBufferView | string,
-  optionsOrCallback: ZlibOptions | CompressCallback,
+  optionsOrCallback: ZlibOptions | CompressCallback | null | undefined,
   callbackOrUndefined?: CompressCallback
 ): void {
   const [options, callback] = normalizeArgs(
     optionsOrCallback,
     callbackOrUndefined
   );
-  validateInput(data);
+  data = validateInput(data);
 
   if (!options.info) {
     // Fast path
@@ -251,7 +273,7 @@ function zlibImpl(
 
 export function inflate(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(INFLATE, data, options, callback);
@@ -259,7 +281,7 @@ export function inflate(
 
 export function unzip(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(UNZIP, data, options, callback);
@@ -267,7 +289,7 @@ export function unzip(
 
 export function inflateRaw(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(INFLATERAW, data, options, callback);
@@ -275,7 +297,7 @@ export function inflateRaw(
 
 export function gunzip(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(GUNZIP, data, options, callback);
@@ -283,7 +305,7 @@ export function gunzip(
 
 export function deflate(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(DEFLATE, data, options, callback);
@@ -291,7 +313,7 @@ export function deflate(
 
 export function deflateRaw(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(DEFLATERAW, data, options, callback);
@@ -299,7 +321,7 @@ export function deflateRaw(
 
 export function gzip(
   data: ArrayBufferView | string,
-  options: ZlibOptions | CompressCallback,
+  options: ZlibOptions | CompressCallback | null | undefined,
   callback?: CompressCallback
 ): void {
   zlibImpl(GZIP, data, options, callback);
@@ -307,14 +329,14 @@ export function gzip(
 
 export function brotliDecompress(
   data: ArrayBufferView | string,
-  optionsOrCallback: BrotliOptions | CompressCallback,
+  optionsOrCallback: BrotliOptions | CompressCallback | null | undefined,
   callbackOrUndefined?: CompressCallback
 ): void {
   const [options, callback] = normalizeArgs(
     optionsOrCallback,
     callbackOrUndefined
   );
-  validateInput(data);
+  data = validateInput(data);
 
   if (!options.info) {
     // Fast path
@@ -336,14 +358,14 @@ export function brotliDecompress(
 
 export function brotliCompress(
   data: ArrayBufferView | string,
-  optionsOrCallback: BrotliOptions | CompressCallback,
+  optionsOrCallback: BrotliOptions | CompressCallback | null | undefined,
   callbackOrUndefined?: CompressCallback
 ): void {
   const [options, callback] = normalizeArgs(
     optionsOrCallback,
     callbackOrUndefined
   );
-  validateInput(data);
+  data = validateInput(data);
 
   if (!options.info) {
     // Fast path
@@ -365,9 +387,10 @@ export function brotliCompress(
 
 export function zstdDecompressSync(
   data: ArrayBufferView | string,
-  options: ZstdOptions = {}
+  options?: ZstdOptions | null
 ): ZlibResult {
-  validateInput(data);
+  data = validateInput(data);
+  options ??= {};
   if (!options.info) {
     // Fast path, where we send the data directly to C++
     return Buffer.from(zlibUtil.zstdDecompressSync(data, options));
@@ -379,9 +402,10 @@ export function zstdDecompressSync(
 
 export function zstdCompressSync(
   data: ArrayBufferView | string,
-  options: ZstdOptions = {}
+  options?: ZstdOptions | null
 ): ZlibResult {
-  validateInput(data);
+  data = validateInput(data);
+  options ??= {};
   if (!options.info) {
     // Fast path, where we send the data directly to C++
     return Buffer.from(zlibUtil.zstdCompressSync(data, options));
@@ -393,14 +417,14 @@ export function zstdCompressSync(
 
 export function zstdDecompress(
   data: ArrayBufferView | string,
-  optionsOrCallback: ZstdOptions | CompressCallback,
+  optionsOrCallback: ZstdOptions | CompressCallback | null | undefined,
   callbackOrUndefined?: CompressCallback
 ): void {
   const [options, callback] = normalizeArgs(
     optionsOrCallback,
     callbackOrUndefined
   );
-  validateInput(data);
+  data = validateInput(data);
 
   if (!options.info) {
     // Fast path
@@ -422,14 +446,14 @@ export function zstdDecompress(
 
 export function zstdCompress(
   data: ArrayBufferView | string,
-  optionsOrCallback: ZstdOptions | CompressCallback,
+  optionsOrCallback: ZstdOptions | CompressCallback | null | undefined,
   callbackOrUndefined?: CompressCallback
 ): void {
   const [options, callback] = normalizeArgs(
     optionsOrCallback,
     callbackOrUndefined
   );
-  validateInput(data);
+  data = validateInput(data);
 
   if (!options.info) {
     // Fast path
@@ -448,62 +472,191 @@ export function zstdCompress(
 
   processChunkCaptureError(new ZstdCompress(options), data, callback);
 }
-export class Gzip extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, GZIP);
-  }
+// Node.js deprecated calling these constructors without `new` (DEP0184),
+// and warns once the first time it happens.
+let warnedInstantiation = false;
+function warnInstantiation(name: string): void {
+  if (warnedInstantiation || !enableNodejsProcessV2) return;
+  warnedInstantiation = true;
+  emitWarning(
+    `Instantiating ${name} without the 'new' keyword has been deprecated.`,
+    'DeprecationWarning',
+    'DEP0184'
+  );
 }
 
-export class Gunzip extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, GUNZIP);
-  }
+// The zlib and Brotli classes are function constructors, as in Node.js, so
+// they can be called without `new` and can initialize an object made by a
+// constructor that inherits from them. The zstd classes are ES classes, as
+// they are in Node.js.
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class Gzip extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class Deflate extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, DEFLATE);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function Gzip(this: Gzip, options?: ZlibOptions): Gzip {
+  if (!(this instanceof Gzip)) {
+    warnInstantiation('Gzip');
+    return new Gzip(options);
   }
+  Reflect.apply(Zlib, this, [options, GZIP]);
+  return this;
+}
+Object.setPrototypeOf(Gzip.prototype, Zlib.prototype);
+Object.setPrototypeOf(Gzip, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class Gunzip extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class DeflateRaw extends Zlib {
-  constructor(options?: ZlibOptions) {
-    if (options?.windowBits === 8) {
-      options.windowBits = 9;
-    }
-    super(options, DEFLATERAW);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function Gunzip(this: Gunzip, options?: ZlibOptions): Gunzip {
+  if (!(this instanceof Gunzip)) {
+    warnInstantiation('Gunzip');
+    return new Gunzip(options);
   }
+  Reflect.apply(Zlib, this, [options, GUNZIP]);
+  return this;
+}
+Object.setPrototypeOf(Gunzip.prototype, Zlib.prototype);
+Object.setPrototypeOf(Gunzip, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class Deflate extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class Inflate extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, INFLATE);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function Deflate(this: Deflate, options?: ZlibOptions): Deflate {
+  if (!(this instanceof Deflate)) {
+    warnInstantiation('Deflate');
+    return new Deflate(options);
   }
+  Reflect.apply(Zlib, this, [options, DEFLATE]);
+  return this;
+}
+Object.setPrototypeOf(Deflate.prototype, Zlib.prototype);
+Object.setPrototypeOf(Deflate, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class DeflateRaw extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class InflateRaw extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, INFLATERAW);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function DeflateRaw(
+  this: DeflateRaw,
+  options?: ZlibOptions
+): DeflateRaw {
+  if (options?.windowBits === 8) {
+    options.windowBits = 9;
   }
+  if (!(this instanceof DeflateRaw)) {
+    warnInstantiation('DeflateRaw');
+    return new DeflateRaw(options);
+  }
+  Reflect.apply(Zlib, this, [options, DEFLATERAW]);
+  return this;
+}
+Object.setPrototypeOf(DeflateRaw.prototype, Zlib.prototype);
+Object.setPrototypeOf(DeflateRaw, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class Inflate extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class Unzip extends Zlib {
-  constructor(options: ZlibOptions) {
-    super(options, UNZIP);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function Inflate(this: Inflate, options?: ZlibOptions): Inflate {
+  if (!(this instanceof Inflate)) {
+    warnInstantiation('Inflate');
+    return new Inflate(options);
   }
+  Reflect.apply(Zlib, this, [options, INFLATE]);
+  return this;
+}
+Object.setPrototypeOf(Inflate.prototype, Zlib.prototype);
+Object.setPrototypeOf(Inflate, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class InflateRaw extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class BrotliCompress extends Brotli {
-  constructor(options: BrotliOptions) {
-    super(options, BROTLI_ENCODE);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function InflateRaw(
+  this: InflateRaw,
+  options?: ZlibOptions
+): InflateRaw {
+  if (!(this instanceof InflateRaw)) {
+    warnInstantiation('InflateRaw');
+    return new InflateRaw(options);
   }
+  Reflect.apply(Zlib, this, [options, INFLATERAW]);
+  return this;
+}
+Object.setPrototypeOf(InflateRaw.prototype, Zlib.prototype);
+Object.setPrototypeOf(InflateRaw, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class Unzip extends Zlib {
+  constructor(options?: ZlibOptions);
 }
 
-export class BrotliDecompress extends Brotli {
-  constructor(options: BrotliOptions) {
-    super(options, BROTLI_DECODE);
+// @ts-expect-error TS2323 Cannot redeclare.
+export function Unzip(this: Unzip, options?: ZlibOptions): Unzip {
+  if (!(this instanceof Unzip)) {
+    warnInstantiation('Unzip');
+    return new Unzip(options);
   }
+  Reflect.apply(Zlib, this, [options, UNZIP]);
+  return this;
 }
+Object.setPrototypeOf(Unzip.prototype, Zlib.prototype);
+Object.setPrototypeOf(Unzip, Zlib);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class BrotliCompress extends Brotli {
+  constructor(options?: BrotliOptions);
+}
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export function BrotliCompress(
+  this: BrotliCompress,
+  options?: BrotliOptions
+): BrotliCompress {
+  if (!(this instanceof BrotliCompress)) {
+    warnInstantiation('BrotliCompress');
+    return new BrotliCompress(options);
+  }
+  Reflect.apply(Brotli, this, [options, BROTLI_ENCODE]);
+  return this;
+}
+Object.setPrototypeOf(BrotliCompress.prototype, Brotli.prototype);
+Object.setPrototypeOf(BrotliCompress, Brotli);
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export declare class BrotliDecompress extends Brotli {
+  constructor(options?: BrotliOptions);
+}
+
+// @ts-expect-error TS2323 Cannot redeclare.
+export function BrotliDecompress(
+  this: BrotliDecompress,
+  options?: BrotliOptions
+): BrotliDecompress {
+  if (!(this instanceof BrotliDecompress)) {
+    warnInstantiation('BrotliDecompress');
+    return new BrotliDecompress(options);
+  }
+  Reflect.apply(Brotli, this, [options, BROTLI_DECODE]);
+  return this;
+}
+Object.setPrototypeOf(BrotliDecompress.prototype, Brotli.prototype);
+Object.setPrototypeOf(BrotliDecompress, Brotli);
 
 export class ZstdCompress extends Zstd {
   constructor(options: ZstdOptions) {

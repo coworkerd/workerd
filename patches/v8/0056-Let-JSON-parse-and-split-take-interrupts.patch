@@ -12,7 +12,7 @@ every part in one runtime call; handle interrupts every 1,024 parts.
 String.prototype.replaceAll with a string replacement builds a ConsString
 per match without calling JavaScript; check the stack (and so interrupts)
 per match. ValueSerializer checked for termination once per object only;
-check before each string it flattens as well.
+check before flattening a string and before copying it into the output.
 
 A JSON array or a split with more elements than FixedArray::kMaxLength,
 and a JSON object with more properties than its dictionary can hold,
@@ -38,10 +38,10 @@ outgrows the largest array. A global atom match throws a RangeError when
 it counts more matches than the largest array holds.
 
 diff --git a/src/builtins/builtins-string-gen.cc b/src/builtins/builtins-string-gen.cc
-index d282fa8..570d937 100644
+index 5bdea8f..c75edf3 100644
 --- a/src/builtins/builtins-string-gen.cc
 +++ b/src/builtins/builtins-string-gen.cc
-@@ -1577,6 +1577,10 @@ TNode<JSArray> StringBuiltinsAssembler::StringToArray(
+@@ -1570,6 +1570,10 @@ TNode<JSArray> StringBuiltinsAssembler::StringToArray(
          [=, this] { return SmiMin(CAST(limit_number), subject_length); },
          [=] { return subject_length; });
      TNode<IntPtrT> length = SmiToIntPtr(length_smi);
@@ -102,10 +102,10 @@ index 250aa88..ad2d7b2 100644
      // b. Else,
      let replacement: String;
 diff --git a/src/json/json-parser.cc b/src/json/json-parser.cc
-index cc719ef..66aec05 100644
+index 96ca0ba..5d95cba 100644
 --- a/src/json/json-parser.cc
 +++ b/src/json/json-parser.cc
-@@ -146,6 +146,26 @@ static const constexpr uint8_t character_json_scan_flags[256] = {
+@@ -195,6 +195,26 @@ V8_INLINE void ScanUpTo8MoreDecimalDigits(const Char*& cursor, const Char* end,
      return ret;                                      \
    }
  
@@ -132,17 +132,17 @@ index cc719ef..66aec05 100644
  }  // namespace
  
  MaybeHandle<Object> JsonParseInternalizer::Internalize(
-@@ -1047,6 +1067,7 @@ bool JsonParser<Char>::ParseRawJson() {
+@@ -1019,6 +1039,7 @@ bool JsonParser<Char>::ParseRawJson() {
  template <typename Char>
  V8_INLINE MaybeHandle<Object> JsonParser<Char>::ParseJsonValueRecursive(
-     Handle<Map> feedback) {
+     DirectHandle<Map> feedback) {
 +  if (JsonParseInterrupted(isolate_)) return MaybeHandle<Object>();
    GetNextNonWhitespaceToken();
    switch (peek()) {
      case JsonToken::NUMBER:
-@@ -1109,6 +1130,11 @@ bool JsonParser<Char>::ParseJsonPropertyValue(const JsonString& key) {
-   Handle<Object> value;
-   if (V8_UNLIKELY(!ParseJsonValueRecursive().ToHandle(&value))) return false;
+@@ -1124,6 +1145,11 @@ bool JsonParser<Char>::ParseJsonPropertyValue(const JsonString& key,
+     return false;
+   }
    property_stack_.emplace_back(key, value);
 +  if (V8_UNLIKELY(property_stack_.size() > kMaxJsonObjectProperties)) {
 +    isolate_->Throw(
@@ -152,7 +152,33 @@ index cc719ef..66aec05 100644
    return true;
  }
  
-@@ -1384,6 +1410,19 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
+@@ -1176,6 +1202,12 @@ template <typename Char>
+ bool JsonParser<Char>::ParseFastJsonPropertyValue(
+     LocalCursor<Char>& cursor, const JsonString& key,
+     DirectHandle<DescriptorArray> descriptors, InternalIndex descriptor_index) {
++  // This path bypasses ParseJsonValueRecursive. Publish the cursor before
++  // servicing interrupts because the source string may move during GC.
++  if (V8_UNLIKELY(StackLimitCheck(isolate_).InterruptRequested())) {
++    auto suspend = cursor.Suspend();
++    if (JsonParseInterrupted(isolate_)) return false;
++  }
+   if (V8_UNLIKELY(!ExpectNext<JsonToken::COLON>(
+           cursor, MessageTemplate::kJsonParseExpectedColonAfterPropertyName))) {
+     return false;
+@@ -1271,6 +1303,12 @@ bool JsonParser<Char>::ParseFastJsonPropertyValue(
+       return false;
+   }
+   property_stack_.emplace_back(key, value);
++  if (V8_UNLIKELY(property_stack_.size() > kMaxJsonObjectProperties)) {
++    cursor.Release();
++    isolate_->Throw(
++        *factory()->NewRangeError(MessageTemplate::kTooManyProperties));
++    return false;
++  }
+   return true;
+ }
+ 
+@@ -1606,6 +1644,19 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
          smi_elements_.push_back(current_smi);
        }
      }
@@ -172,7 +198,7 @@ index cc719ef..66aec05 100644
      if (Check<JsonToken::COMMA>()) {
        GetNextNonWhitespaceToken();
        continue;
-@@ -1439,9 +1478,20 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
+@@ -1661,9 +1712,20 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
    }
    double_elements_.resize(0);
  
@@ -194,7 +220,7 @@ index cc719ef..66aec05 100644
    while (Check<JsonToken::COMMA>()) {
      Handle<Map> feedback;
      if (IsJSObject(*value)) {
-@@ -1455,7 +1505,7 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
+@@ -1677,7 +1739,7 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonArray() {
      if (V8_UNLIKELY(!ParseJsonValueRecursive(feedback).ToHandle(&value))) {
        return {};
      }
@@ -203,7 +229,7 @@ index cc719ef..66aec05 100644
    }
  
    EXPECT_RETURN_ON_ERROR(JsonToken::RBRACK,
-@@ -1519,6 +1569,7 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
+@@ -1741,6 +1803,7 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
      // objects and arrays will cause the loop to continue until a first member
      // is completed.
      while (true) {
@@ -211,7 +237,7 @@ index cc719ef..66aec05 100644
        GetNextNonWhitespaceToken();
        // The switch is immediately followed by 'break' so we can use 'break' to
        // break out of the loop, and 'continue' to continue the loop.
-@@ -1668,6 +1719,11 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
+@@ -1890,6 +1953,11 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
                  {});
  
              property_stack_.emplace_back(ScanJsonPropertyKey(&cont.current()));
@@ -223,7 +249,7 @@ index cc719ef..66aec05 100644
              if constexpr (should_track_json_source) {
                property_val_node_stack.emplace_back(Handle<Object>());
              }
-@@ -1730,6 +1786,15 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
+@@ -1952,6 +2020,15 @@ MaybeHandle<Object> JsonParser<Char>::ParseJsonValue() {
          case JsonContinuation::kArrayElement: {
            // Store the previous element on the stack.
            element_stack_.emplace_back(value);
@@ -240,25 +266,35 @@ index cc719ef..66aec05 100644
              element_val_node_stack.emplace_back(val_node);
            }
 diff --git a/src/objects/value-serializer.cc b/src/objects/value-serializer.cc
-index 7175792..20813bc 100644
+index e018f9d..f267c5d 100644
 --- a/src/objects/value-serializer.cc
 +++ b/src/objects/value-serializer.cc
-@@ -557,6 +557,10 @@ Maybe<bool> ValueSerializer::WriteObject(DirectHandle<Object> object) {
+@@ -616,7 +616,19 @@
  #endif  // V8_ENABLE_WEBASSEMBLY
      default:
        if (InstanceTypeChecker::IsString(instance_type)) {
-+        // Flattening a string allocates up to its length: a termination
-+        // requested meanwhile (a memory limit) takes effect before the next
-+        // one, as it does before the next object.
-+        STACK_CHECK(isolate_, Nothing<bool>());
-         WriteString(Cast<String>(object));
+-        WriteString(Cast<String>(object));
++        STACK_CHECK(isolate_);
++        auto string = String::Flatten(isolate_, Cast<String>(object));
++        // Flattening can queue the embedder's memory check. Service it before
++        // growing the output and copying the string, while all values are rooted.
++        StackLimitCheck check(isolate_);
++        if (V8_UNLIKELY(check.InterruptRequested())) {
++          if (IsExceptionHole(isolate_->stack_guard()->HandleInterrupts(
++                  StackGuard::InterruptLevel::kNoHeapWrites))) {
++            return Nothing<bool>();
++          }
++          STACK_CHECK(isolate_);
++        }
++        WriteString(string);
          return ThrowIfOutOfMemory();
        } else if (InstanceTypeChecker::IsJSReceiver(instance_type)) {
+         return WriteJSReceiver(Cast<JSReceiver>(object));
 diff --git a/src/runtime/runtime-regexp.cc b/src/runtime/runtime-regexp.cc
-index ec17453..7e13d4a 100644
+index 0e82fe7..d905450 100644
 --- a/src/runtime/runtime-regexp.cc
 +++ b/src/runtime/runtime-regexp.cc
-@@ -884,13 +884,23 @@ RUNTIME_FUNCTION(Runtime_StringSplit) {
+@@ -984,13 +984,23 @@ RUNTIME_FUNCTION(Runtime_StringSplit) {
  
    std::vector<int>* indices = GetRewoundRegexpIndicesList(isolate);
  
@@ -284,7 +320,7 @@ index ec17453..7e13d4a 100644
    // The list indices now contains the end of each part to create.
  
    // Create JSArray of substrings separated by separator.
-@@ -910,6 +920,16 @@ RUNTIME_FUNCTION(Runtime_StringSplit) {
+@@ -1010,6 +1020,16 @@ RUNTIME_FUNCTION(Runtime_StringSplit) {
    } else {
      int part_start = 0;
      FOR_WITH_HANDLE_SCOPE(isolate, int i = 0, i, i < part_count, i++) {
@@ -301,9 +337,9 @@ index ec17453..7e13d4a 100644
        int part_end = indices->at(i);
        DirectHandle<String> substring =
            isolate->factory()->NewProperSubString(subject, part_start, part_end);
-@@ -1410,9 +1430,29 @@ static Tagged<UnionOf<ExceptionHole, Null, FixedArray>> SearchRegExpMultiple(
-   const bool has_named_captures =
-       has_capture && re_data->has_capture_name_map();
+@@ -1509,9 +1529,29 @@ static Tagged<UnionOf<ExceptionHole, Null, FixedArray>> SearchRegExpMultiple(
+     capture_map = direct_handle(re_data->capture_name_map(), isolate);
+   }
  
 +  // Every match is collected before the replace function is first called:
 +  // handle interrupts every 1,024 matches, so that a termination requested
@@ -331,7 +367,7 @@ index ec17453..7e13d4a 100644
      match_start = current_match[0];
      builder.EnsureCapacity(isolate, kMaxBuilderEntriesPerRegExpMatch);
      if (match_end < match_start) {
-@@ -2542,7 +2582,12 @@ RUNTIME_FUNCTION(Runtime_RegExpMatchGlobalAtom) {
+@@ -2703,7 +2743,12 @@ RUNTIME_FUNCTION(Runtime_RegExpMatchGlobalAtom) {
    RegExp::SetLastMatchInfo(isolate, last_match_info, subject_handle,
                             kNumberOfCaptures, match_indices);
  
@@ -342,9 +378,9 @@ index ec17453..7e13d4a 100644
 +    THROW_NEW_ERROR_RETURN_FAILURE(
 +        isolate, NewRangeError(MessageTemplate::kInvalidArrayLength));
 +  }
-   auto elems = isolate->factory()->NewFixedArray(number_of_matches);
-   ObjectSlot dst_slot = elems->RawFieldOfFirstElement();
-   MemsetTagged(dst_slot, *pattern_handle, number_of_matches);
+   DirectHandle<FixedArray> elems;
+   if (HeapLayout::InReadOnlySpace(*pattern_handle)) {
+     // Common for single-char patterns. Initialize the elements in a single
 diff --git a/src/runtime/runtime-strings.cc b/src/runtime/runtime-strings.cc
 index 9d2ef19..bc17198 100644
 --- a/src/runtime/runtime-strings.cc
@@ -364,7 +400,7 @@ index 9d2ef19..bc17198 100644
    const int length =
        static_cast<int>(std::min(static_cast<uint32_t>(s->length()), limit));
 diff --git a/third_party/v8/builtins/array-sort.tq b/third_party/v8/builtins/array-sort.tq
-index 90e36b5..5b94c23 100644
+index 49779de..6ac147c 100644
 --- a/third_party/v8/builtins/array-sort.tq
 +++ b/third_party/v8/builtins/array-sort.tq
 @@ -123,6 +123,18 @@ macro ResetToGenericAccessor(
@@ -400,7 +436,7 @@ index 90e36b5..5b94c23 100644
  
    return workArrayLength;
  }
-@@ -1461,6 +1477,7 @@ transitioning macro CompactReceiverElementsIntoWorkArray(
+@@ -1466,6 +1482,7 @@ transitioning macro CompactReceiverElementsIntoWorkArray(
      }
  
      for (let i: Smi = 0; i < receiverLength; ++i) {

@@ -14,6 +14,8 @@
 #include "modules-new.h"
 #include "sandbox.h"
 
+#include <workerd/util/autogate.h>
+
 #include <v8-cppgc.h>
 #include <v8-initialization.h>
 
@@ -226,8 +228,21 @@ void V8System::init(kj::Own<v8::Platform> platformParam,
   // Enable source phase imports for WebAssembly modules
   v8::V8::SetFlagsFromString("--js-source-phase-imports");
 
+  // V8's flag is process-wide; the import_defer compatibility flag gates it per Worker.
+  v8::V8::SetFlagsFromString("--js-defer-import-eval");
+
   // Enable the WebAssembly compact import section encoding.
   v8::V8::SetFlagsFromString("--wasm-compact-imports");
+
+  // Compile the functions a Wasm module lists in its compilation-priority section with Liftoff
+  // while the module compiles, instead of on their first call. Our V8 patch adds this flag; unlike
+  // --wasm-compilation-hints it ignores optimization priorities and the instruction-frequency and
+  // call-target sections, so it queues no TurboFan work and doesn't change inlining. The patch
+  // also leaves the flag out of V8's flag hash, so the embedded compile caches, which
+  // gen-compile-cache builds without it, still match when the autogate turns it on.
+  if (util::Autogate::isEnabled(util::AutogateKey::WASM_COMPILATION_PRIORITY_HINTS)) {
+    v8::V8::SetFlagsFromString("--wasm-compilation-priority-hints");
+  }
 
   // Keep Liftoff code when V8 gets a memory pressure signal. By default V8 then drops the Liftoff
   // code of every Wasm module in the process, so every Worker running Wasm compiles the functions
@@ -235,18 +250,21 @@ void V8System::init(kj::Own<v8::Platform> platformParam,
   // modules that are no longer referenced.
   v8::V8::SetFlagsFromString("--noflush-liftoff-code");
 
-#ifndef V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
-  // Custom startup snapshots for the shared cage mode:
-  // Keep the read-only heap sealed for serializer-enabled isolates.
-  // Without multiple pointer-compression cages every isolate lives in the default IsolateGroup
-  // and so shares one read-only heap. By default V8 leaves the read-only
-  // space writable for a SnapshotCreator isolate and CreateBlob() promotes its
-  // AccessorInfo/InterceptorInfo objects (JSG getter/setter/interceptor callback addresses) into
-  // that shared space. The next zygote in the same process then has to serialize that same
-  // read-only space and encode those foreign callback addresses against its own
-  // external_references table, which only holds the callbacks it registered itself ->
-  // "Unknown external reference". With multiple cages each zygote owns its group and read-only
-  // heap, and whatever it promotes travels inside its own blob.
+  // Custom startup snapshots:
+  // Keep the read-only heap sealed for serializer-enabled isolates. By default V8 leaves the
+  // read-only space writable for a SnapshotCreator isolate, allocates its new internalized
+  // strings there, and has CreateBlob() promote its AccessorInfo/InterceptorInfo objects (JSG
+  // getter/setter/interceptor callback addresses) into it.
+  //
+  // Sealed, the read-only space is exactly the default snapshot's, so its pages stay shared with
+  // the snapshot file and a custom blob need not hold a copy of them: a V8 with
+  // Snapshot::kOmitReadOnlySnapshot leaves them out of the blob and takes them from the default
+  // snapshot when it creates an isolate from it.
+  //
+  // Without multiple pointer-compression cages it also has to be sealed: every isolate lives in
+  // the default IsolateGroup and shares one read-only heap, so the next SnapshotCreator isolate
+  // would serialize the promoted callback addresses against its own external_references table,
+  // which only holds the callbacks it registered itself -> "Unknown external reference".
   //
   // The flag is set unconditionally rather than only when the STARTUP_SNAPSHOT autogate is on:
   // V8 folds every non-default flag into the hash it stamps on code caches, and the embedded
@@ -255,7 +273,14 @@ void V8System::init(kj::Own<v8::Platform> platformParam,
   // runtime configurations and be rejected (kFlagsMismatch) in the other. V8 only consults the
   // flag for serializer-enabled isolates, so ordinary isolates are unaffected.
   v8::V8::SetFlagsFromString("--no-extensible-ro-snapshot");
-#endif
+
+  // V8 leaves the globals that depend on its flags (Error.stackTraceLimit, WebAssembly,
+  // SharedArrayBuffer, Temporal, the Iterator helpers behind shipped flags) out of a context it
+  // is serializing, and adds them to the context restored from the snapshot. A zygote's context
+  // has to look like any other to the top level it runs, and the Worker restored from it runs in
+  // this process, with these flags: have V8 install them in the zygote and keep them in the
+  // snapshot. Set unconditionally for the reason given above.
+  v8::V8::SetFlagsFromString("--snapshot-flag-dependent-globals");
 
 #ifdef __APPLE__
   // On macOS arm64, we find that V8 can be collecting pages that contain compiled code when
@@ -422,11 +447,7 @@ HeapTracer::HeapTracer(v8::Isolate* isolate)
   // the crash report names the throw site so the thrower can be fixed.
   isolate->AddGCEpilogueCallback(
       [](v8::Isolate* isolate, v8::GCType type, v8::GCCallbackFlags flags, void* data) noexcept {
-    auto& self = *static_cast<HeapTracer*>(data);
-    for (Wrappable* wrappable: self.detachLater) {
-      wrappable->detachWrapper(true);
-    }
-    self.detachLater.clear();
+    static_cast<HeapTracer*>(data)->detachDroppedWrappers();
   }, this, v8::GCType::kGCTypeAll);
 }
 
@@ -453,11 +474,14 @@ namespace {
 // `.begin()` pointer handed to V8 stays stable as references are appended (no reallocation).
 constexpr size_t kExternalReferencesCapacity = 16384;
 
-std::unique_ptr<v8::CppHeap> newCppHeap(V8PlatformWrapper* system) {
+std::unique_ptr<v8::CppHeap> newCppHeap(V8PlatformWrapper* system, const v8::IsolateGroup& group) {
   return jsg::runInV8Stack([&](jsg::V8StackScope& stackScope) {
     v8::CppHeapCreateParams heapParams{{}};
     heapParams.marking_support = cppgc::Heap::MarkingType::kAtomic;
     heapParams.sweeping_support = cppgc::Heap::SweepingType::kAtomic;
+    // The heap lives in the cppgc cage of the group and can only be attached to an isolate of
+    // that group.
+    heapParams.isolate_group = &group;
     return v8::CppHeap::Create(system, heapParams);
   });
 }
@@ -534,7 +558,7 @@ IsolateWithSnapshotCreator newIsolateWithSnapshotCreator(v8::Isolate::CreatePara
         }
         KJ_CASE_ONEOF(finalizedSnapshot, FinalizedSnapshot) {
           const SnapshotArtifact& artifact = *finalizedSnapshot.artifact;
-          KJ_REQUIRE(artifact.blob.data != nullptr, "snapshot artifact holds no blob");
+          KJ_REQUIRE(artifact.blob.raw_size > 0, "snapshot artifact holds no blob");
           params.snapshot_blob = &artifact.blob;
           params.external_references = artifact.externalReferences.begin();
         }
@@ -560,7 +584,7 @@ IsolateBase::IsolateBase(V8System& system,
     v8::IsolateGroup group,
     kj::Maybe<SnapshotConfig> snapshotConf)
     : v8System(system),
-      cppHeap(newCppHeap(const_cast<V8PlatformWrapper*>(system.platformWrapper.get()))),
+      cppHeap(newCppHeap(const_cast<V8PlatformWrapper*>(system.platformWrapper.get()), group)),
       snapshotCreator(kj::none),
       ptr([&]() {
         auto [isolate, maybeCreator] = newIsolateWithSnapshotCreator(
@@ -582,7 +606,6 @@ IsolateBase::IsolateBase(V8System& system,
     ptr->SetFatalErrorHandler(&fatalError);
     ptr->SetOOMErrorHandler(&oomError);
 
-    ptr->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
     ptr->SetData(SET_DATA_ISOLATE_BASE, this);
 
     ptr->SetModifyCodeGenerationFromStringsCallback(&modifyCodeGenCallback);
@@ -625,10 +648,13 @@ IsolateBase::IsolateBase(V8System& system,
       IsolateThreadExitScope::record(ptr);
       v8::HandleScope scope(ptr);
 
+      // The microtask queue lives in the isolate's cppgc heap, which only threads that have
+      // entered the isolate can access.
+      ptr->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+
       // Create opaqueTemplate
       auto opaqueTemplate = v8::FunctionTemplate::New(ptr, &throwIllegalConstructor);
       opaqueTemplate->ReadOnlyPrototype();
-      opaqueTemplate->InstanceTemplate()->SetInternalFieldCount(Wrappable::INTERNAL_FIELD_COUNT);
       // Opaque wrappers flow through v8::Promise::Resolver::Resolve(), whose thenable check does
       // Get(value, "then"). This shadowing property ends that lookup before Object.prototype, so
       // application code can't intercept it. It lives on the prototype rather than the instance
@@ -645,13 +671,13 @@ IsolateBase::IsolateBase(V8System& system,
 }
 
 void IsolateBase::setSnapshotDefaultContext(v8::Local<v8::Context> defaultContext,
-    uint32_t* badTagFieldsCount,
+    uint32_t* unexpectedFieldsCount,
     WrappablesSerializeMetadata* wrappablesMetadata) {
   KJ_REQUIRE(isPreparingSnapshot());
-  *badTagFieldsCount = 0;
+  *unexpectedFieldsCount = 0;
   KJ_ASSERT_NONNULL(snapshotCreator)
       ->SetDefaultContext(defaultContext,
-          v8::SerializeInternalFieldsCallback(&serializeInternalFields, badTagFieldsCount),
+          v8::SerializeInternalFieldsCallback(&serializeInternalFields, unexpectedFieldsCount),
           v8::SerializeContextDataCallback(),
           v8::SerializeAPIWrapperCallback(&serializeApiWrapperCallback, wrappablesMetadata));
 }
@@ -737,10 +763,12 @@ void IsolateBase::settleFinalizationRegistriesForSnapshot(Lock& js) {
 
 void IsolateBase::createSnapshotBlob(v8::Global<v8::Context> defaultContextHandle,
     kj::Vector<v8::Global<v8::FunctionTemplate>> extraTemplateHandles,
-    const uint32_t* badTagFieldsCount,
+    const uint32_t* unexpectedFieldsCount,
     WrappablesSerializeMetadata* wrappablesMetadata,
     kj::Vector<SnapshotArtifact::ListenerRecord> listenerRecords) {
   KJ_REQUIRE(isPreparingSnapshot());
+  // The top level may have caught the error it got.
+  KJ_REQUIRE(!wasmRefusedInZygote, "PREPARE_SNAPSHOT: the zygote tried to use WebAssembly");
   auto& artifact = mutableSnapshotArtifact();
   KJ_DASSERT(artifact.blob.data == nullptr, "snapshot artifact already holds a blob");
 
@@ -757,6 +785,16 @@ void IsolateBase::createSnapshotBlob(v8::Global<v8::Context> defaultContextHandl
   // (specifier, type, kind) -> index so the START_FROM_SNAPSHOT worker can build its entries
   // around the baked instances. Reset every handle in the same pass.
   bakeModuleRegistryIntoSnapshot(defaultContextHandle);
+
+  // 1b. Make the wrapper of every object another one's snapshotReferences() name reachable from
+  // that one's wrapper, so that CreateBlob() serializes both or neither.
+  {
+    v8::HandleScope scope(ptr);
+    auto context = defaultContextHandle.Get(ptr);
+    // It makes arrays, which V8 makes in the entered context.
+    v8::Context::Scope contextScope(context);
+    WrappablesSerializeMetadata::linkReferencedWrappers(ptr, heapTracer, context);
+  }
 
   // 2. Record the native side of every live wrapper while it still exists: a stateless type by
   // its tag alone, a stateful one as a clone. The Wrappables themselves are destroyed in step 3,
@@ -849,11 +887,15 @@ void IsolateBase::createSnapshotBlob(v8::Global<v8::Context> defaultContextHandl
   // reference it.
   artifact.blob =
       getSnapshotCreator()->CreateBlob(v8::SnapshotCreator::FunctionCodeHandling::kKeep);
+  // CreateBlob() returns the empty blob when it refuses the heap, after printing why. The zygote
+  // then fails like any other that can't be snapshotted, instead of taking the process with it.
+  KJ_REQUIRE(artifact.blob.raw_size > 0,
+      "PREPARE_SNAPSHOT: V8 refused to create the snapshot; it printed why");
 
-  KJ_REQUIRE(*badTagFieldsCount == 0,
-      "PREPARE_SNAPSHOT: aligned-pointer internal fields reachable from the context are not "
-      "workerd wrapper markers",
-      *badTagFieldsCount);
+  KJ_REQUIRE(*unexpectedFieldsCount == 0,
+      "PREPARE_SNAPSHOT: internal fields reachable from the context hold aligned pointers, which "
+      "the snapshot does not carry",
+      *unexpectedFieldsCount);
 
   wrappablesMetadata->checkCallbackFindings();
   wrappablesMetadata->dropUnreachableWrappables(artifact);
@@ -882,361 +924,10 @@ void IsolateBase::restoreConstructorTemplatesFromSnapshot() {
   });
 }
 
-namespace {
-// v8_flags.stack_trace_limit's default.
-constexpr int kDefaultStackTraceLimit = 10;
-
-// Fields of a property's entry in the record pinned into the snapshot. A DATA_DEFAULT entry has
-// them all; a FAIL_CLOSED or TEMPORAL one only PRESENT.
-constexpr kj::StringPtr PRESENT = "present"_kj;
-constexpr kj::StringPtr VALUE = "value"_kj;
-constexpr kj::StringPtr WRITABLE = "writable"_kj;
-constexpr kj::StringPtr ENUMERABLE = "enumerable"_kj;
-
-constexpr RestoreTimeHolder ALL_HOLDERS[] = {
-  RestoreTimeHolder::GLOBAL,
-  RestoreTimeHolder::ERROR_CTOR,
-  RestoreTimeHolder::ITERATOR_CTOR,
-  RestoreTimeHolder::ITERATOR_PROTOTYPE,
-  RestoreTimeHolder::DATE_PROTOTYPE,
-};
-
-// Key of the captured holders in the record pinned into the snapshot; not a table entry's name.
-constexpr kj::StringPtr HOLDERS = "holders"_kj;
-constexpr kj::StringPtr HOLDER_ERROR_CTOR = "Error"_kj;
-constexpr kj::StringPtr HOLDER_ITERATOR_CTOR = "Iterator"_kj;
-constexpr kj::StringPtr HOLDER_ITERATOR_PROTOTYPE = "Iterator.prototype"_kj;
-
-// The captured holders of one context: the zygote's (IsolateBase::zygoteRestoreTimeHolders), or
-// the ones the record carries into the restored context.
-struct Holders {
-  v8::Local<v8::Object> errorCtor;
-  v8::Local<v8::Object> iteratorCtor;
-  v8::Local<v8::Object> iteratorPrototype;
-};
-
-v8::Local<v8::Object> getHolder(
-    v8::Local<v8::Context> context, const Holders& holders, RestoreTimeHolder holder) {
-  switch (holder) {
-    case RestoreTimeHolder::GLOBAL:
-      return context->Global();
-    case RestoreTimeHolder::ERROR_CTOR:
-      return holders.errorCtor;
-    case RestoreTimeHolder::ITERATOR_CTOR:
-      return holders.iteratorCtor;
-    case RestoreTimeHolder::ITERATOR_PROTOTYPE:
-      return holders.iteratorPrototype;
-    case RestoreTimeHolder::DATE_PROTOTYPE: {
-      // A new Date's prototype is the realm's %Date.prototype%, whatever globalThis.Date is now.
-      auto date = check(v8::Date::New(context, 0)).As<v8::Object>();
-      return date->GetPrototype().As<v8::Object>();
-    }
-  }
-  KJ_UNREACHABLE;
-}
-
-// Captures the intrinsics before any JavaScript can rebind their global names.
-RestoreTimeHolderHandles captureHolders(Lock& js, v8::Local<v8::Context> context) {
-  auto isolate = js.v8Isolate;
-  auto get = [&](v8::Local<v8::Object> from, kj::StringPtr name) {
-    return check(from->Get(context, v8StrIntern(isolate, name))).As<v8::Object>();
-  };
-  auto global = context->Global();
-  auto iteratorCtor = get(global, "Iterator"_kj);
-  return RestoreTimeHolderHandles{
-    .context = v8::Global<v8::Context>(isolate, context),
-    .errorCtor = v8::Global<v8::Object>(isolate, get(global, "Error"_kj)),
-    .iteratorCtor = v8::Global<v8::Object>(isolate, iteratorCtor),
-    .iteratorPrototype = v8::Global<v8::Object>(isolate, get(iteratorCtor, "prototype"_kj)),
-  };
-}
-
-// The zygote's captured holders, which must be those of `context`.
-Holders zygoteHolders(v8::Isolate* isolate,
-    v8::Local<v8::Context> context,
-    const kj::Maybe<RestoreTimeHolderHandles>& captured) {
-  auto& handles =
-      KJ_REQUIRE_NONNULL(captured, "the zygote never captured its restore-time holders");
-  bool sameContext = handles.context.Get(isolate) == context;
-  KJ_REQUIRE(sameContext, "restore-time holders were captured for another context");
-  return Holders{
-    .errorCtor = handles.errorCtor.Get(isolate),
-    .iteratorCtor = handles.iteratorCtor.Get(isolate),
-    .iteratorPrototype = handles.iteratorPrototype.Get(isolate),
-  };
-}
-
-// The table entry a FAIL_CLOSED property's callback data names.
-const RestoreTimeGlobal& entryOf(v8::Local<v8::Data> data) {
-  auto index = data.As<v8::Value>().As<v8::Integer>()->Value();
-  KJ_ASSERT(index >= 0 && static_cast<size_t>(index) < kj::size(RESTORE_TIME_GLOBALS), index);
-  return RESTORE_TIME_GLOBALS[index];
-}
-
-// v8::Object has no IsExtensible(), and user code can replace the JavaScript Object.isExtensible.
-// Adding a property to a non-extensible object fails without throwing.
-void requireExtensible(
-    Lock& js, v8::Local<v8::Context> context, const Holders& holders, RestoreTimeHolder which) {
-  auto holder = getHolder(context, holders, which);
-  auto probe = v8::Symbol::New(js.v8Isolate);
-  bool added = check(holder->DefineOwnProperty(context, probe, v8::Undefined(js.v8Isolate)));
-  KJ_REQUIRE(added,
-      "startup snapshot: top-level code made an object non-extensible that V8 adds properties to "
-      "when the snapshot is restored",
-      jsNameOf(which));
-  check(holder->Delete(context, probe));
-}
-
-// Records the final state of a DATA_DEFAULT property under its name in `record` and removes it.
-void recordAndRemove(Lock& js,
-    v8::Local<v8::Context> context,
-    v8::Local<v8::Object> holder,
-    const RestoreTimeGlobal& entry,
-    JsObject record) {
-  auto isolate = js.v8Isolate;
-  auto name = v8StrIntern(isolate, entry.name);
-  // Null-prototype, so that reading it back does not consult the restored Object.prototype.
-  auto state = js.objNoProto();
-  v8::Local<v8::Value> descriptor = check(holder->GetOwnPropertyDescriptor(context, name));
-  if (descriptor->IsUndefined()) {
-    // The top level deleted it: the restored context deletes V8's default too.
-    state.set(js, PRESENT, js.boolean(false));
-  } else {
-    auto desc = descriptor.As<v8::Object>();
-    auto field = [&](kj::StringPtr key) {
-      return check(desc->Get(context, v8StrIntern(isolate, key)));
-    };
-    bool configurable = field("configurable"_kj)->IsTrue();
-    bool accessor = check(desc->HasOwnProperty(context, v8StrIntern(isolate, "get"_kj)));
-    KJ_REQUIRE(configurable && !accessor,
-        "startup snapshot: top-level code made a property non-configurable or an accessor that V8 "
-        "adds as a data property when the snapshot is restored",
-        jsNameOf(entry.holder), entry.name, configurable, accessor);
-    state.set(js, PRESENT, js.boolean(true));
-    state.set(js, VALUE, JsValue(field(VALUE)));
-    state.set(js, WRITABLE, JsValue(field(WRITABLE)));
-    state.set(js, ENUMERABLE, JsValue(field(ENUMERABLE)));
-    KJ_REQUIRE(check(holder->Delete(context, name)));
-  }
-  record.set(js, entry.name, state);
-}
-
-// Removes the zygote's FAIL_CLOSED property and records in `record` whether the top level deleted
-// it, which the restored context replays. A property the top level put in its place, after
-// deleting the zygote's or by defining over it, is one V8 would add a duplicate of on restore.
-void removeFailClosed(Lock& js,
-    v8::Local<v8::Context> context,
-    v8::Local<v8::Object> holder,
-    const RestoreTimeGlobal& entry,
-    JsObject record) {
-  auto isolate = js.v8Isolate;
-  auto name = v8StrIntern(isolate, entry.name);
-  auto state = js.objNoProto();
-  record.set(js, entry.name, state);
-  // Deleted by the top level: V8 adds it on restore, and the restored context deletes it again.
-  if (!check(holder->HasOwnProperty(context, name))) {
-    state.set(js, PRESENT, js.boolean(false));
-    return;
-  }
-  state.set(js, PRESENT, js.boolean(true));
-  // GetOwnPropertyDescriptor() reads a native data property through its getter, so the zygote's
-  // own property throws, while a JavaScript accessor comes back as {get, set} without being
-  // called and a data property as its value.
-  // NOLINTNEXTLINE(custom-raw-v8-trycatch): reset right after the probe it catches.
-  v8::TryCatch tryCatch(isolate);
-  v8::Local<v8::Value> descriptor;
-  bool ours = !holder->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor);
-  tryCatch.Reset();
-  KJ_REQUIRE(ours,
-      "startup snapshot: top-level code defined a property that V8 adds when the snapshot is restored",
-      jsNameOf(entry.holder), entry.name);
-  KJ_REQUIRE(check(holder->Delete(context, name)));
-}
-
-// A TEMPORAL name in a context without Temporal must still be absent: V8 replaces whatever the
-// top level put there on restore, and newContext() then deletes it.
-void requireAbsent(Lock& js,
-    v8::Local<v8::Context> context,
-    v8::Local<v8::Object> holder,
-    const RestoreTimeGlobal& entry) {
-  KJ_REQUIRE(!check(holder->HasOwnProperty(context, v8StrIntern(js.v8Isolate, entry.name))),
-      "startup snapshot: top-level code defined a property that the snapshot's restore replaces",
-      jsNameOf(entry.holder), entry.name);
-}
-
-}  // namespace
-
-kj::StringPtr jsNameOf(RestoreTimeHolder holder) {
-  switch (holder) {
-    case RestoreTimeHolder::GLOBAL:
-      return "globalThis"_kj;
-    case RestoreTimeHolder::ERROR_CTOR:
-      return "Error"_kj;
-    case RestoreTimeHolder::ITERATOR_CTOR:
-      return "Iterator"_kj;
-    case RestoreTimeHolder::ITERATOR_PROTOTYPE:
-      return "Iterator.prototype"_kj;
-    case RestoreTimeHolder::DATE_PROTOTYPE:
-      return "Date.prototype"_kj;
-  }
-  KJ_UNREACHABLE;
-}
-
-void IsolateBase::failClosedGetter(
-    v8::Local<v8::Name>, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  from(info.GetIsolate()).failClosed(entryOf(info.DataV2()));
-}
-
-void IsolateBase::failClosedSetter(
-    v8::Local<v8::Name>, v8::Local<v8::Value>, const v8::PropertyCallbackInfo<v8::Boolean>& info) {
-  from(info.GetIsolate()).failClosed(entryOf(info.DataV2()));
-}
-
-void IsolateBase::failClosed(const RestoreTimeGlobal& entry) {
-  if (restoreTimeGlobalUsed == kj::none) restoreTimeGlobalUsed = entry;
-  // A throw would replace a pending termination (a startup limit) and let the top level run on.
-  // The recorded use still fails the zygote.
-  if (ptr->IsExecutionTerminating()) return;
-  ptr->ThrowError(v8Str(ptr,
-      kj::str("startup snapshot: ", jsNameOf(entry.holder), ".", entry.name,
-          " cannot be used while preparing a startup snapshot")));
-}
-
-void IsolateBase::installRestoreTimeGlobalsForZygote(
-    Lock& js, v8::Local<v8::Context> context, bool hasTemporal) {
-  KJ_REQUIRE(isPreparingSnapshot());
-  zygoteHasTemporal = hasTemporal;
-  JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](Lock& js) {
-    auto isolate = js.v8Isolate;
-    zygoteRestoreTimeHolders = captureHolders(js, context);
-    auto holders = zygoteHolders(isolate, context, zygoteRestoreTimeHolders);
-
-    // The callbacks live in V8 AccessorInfo objects. Those go away with the properties before
-    // CreateBlob(); registering the callbacks anyway turns one that stays reachable into an
-    // ordinary failure of the zygote rather than a fatal unknown external reference.
-    registerExternalReference(reinterpret_cast<intptr_t>(&failClosedGetter));
-    registerExternalReference(reinterpret_cast<intptr_t>(&failClosedSetter));
-
-    for (size_t index = 0; index < kj::size(RESTORE_TIME_GLOBALS); ++index) {
-      auto& entry = RESTORE_TIME_GLOBALS[index];
-      auto holder = getHolder(context, holders, entry.holder);
-      auto name = v8StrIntern(isolate, entry.name);
-      switch (entry.kind) {
-        case RestoreTimeKind::DATA_DEFAULT:
-          // As Genesis::InstallSpecialObjects(): writable, enumerable, configurable.
-          KJ_REQUIRE(check(holder->CreateDataProperty(
-              context, name, v8::Integer::New(isolate, kDefaultStackTraceLimit))));
-          break;
-        case RestoreTimeKind::TEMPORAL:
-          if (!hasTemporal) break;
-          [[fallthrough]];
-        case RestoreTimeKind::FAIL_CLOSED:
-          // Non-enumerable, as V8 installs them.
-          KJ_REQUIRE(check(holder->SetNativeDataProperty(context, name, &failClosedGetter,
-              &failClosedSetter, v8::Integer::NewFromUnsigned(isolate, index), v8::DontEnum)));
-          break;
-      }
-    }
-  });
-}
-
-void IsolateBase::removeRestoreTimeGlobalsBeforeSnapshot(Lock& js, v8::Local<v8::Context> context) {
-  KJ_REQUIRE(isPreparingSnapshot());
-  // Whatever became of the error the property threw: the top level ran a feature test, a
-  // polyfill or a save-and-restore against a context that lacks what the restored one has.
-  KJ_IF_SOME(entry, restoreTimeGlobalUsed) {
-    KJ_FAIL_REQUIRE(
-        "startup snapshot: top-level code used a property that exists only once the snapshot is "
-        "restored, and went on after the error",
-        jsNameOf(entry.holder), entry.name);
-  }
-
-  JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](Lock& js) {
-    auto holders = zygoteHolders(js.v8Isolate, context, zygoteRestoreTimeHolders);
-    for (auto holder: ALL_HOLDERS) {
-      requireExtensible(js, context, holders, holder);
-    }
-
-    auto record = js.objNoProto();
-    for (auto& entry: RESTORE_TIME_GLOBALS) {
-      auto holder = getHolder(context, holders, entry.holder);
-      switch (entry.kind) {
-        case RestoreTimeKind::DATA_DEFAULT:
-          recordAndRemove(js, context, holder, entry, record);
-          break;
-        case RestoreTimeKind::FAIL_CLOSED:
-          removeFailClosed(js, context, holder, entry, record);
-          break;
-        case RestoreTimeKind::TEMPORAL:
-          if (zygoteHasTemporal) {
-            removeFailClosed(js, context, holder, entry, record);
-          } else {
-            requireAbsent(js, context, holder, entry);
-          }
-          break;
-      }
-    }
-    // The restored context finds its holders here, as the zygote captured them.
-    auto captured = js.objNoProto();
-    captured.set(js, HOLDER_ERROR_CTOR, JsObject(holders.errorCtor));
-    captured.set(js, HOLDER_ITERATOR_CTOR, JsObject(holders.iteratorCtor));
-    captured.set(js, HOLDER_ITERATOR_PROTOTYPE, JsObject(holders.iteratorPrototype));
-    record.set(js, HOLDERS, captured);
-    mutableSnapshotArtifact().restoreTimeGlobalsIndex =
-        pinIntoSnapshot(context, v8::Local<v8::Object>(record));
-  });
-  // CreateBlob() rejects live global handles.
-  zygoteRestoreTimeHolders = kj::none;
-}
-
 void IsolateBase::notifySnapshotContextReady(Lock& js) {
   KJ_REQUIRE(isStartingFromSnapshot());
   heapTracer.forEachLiveWrapper([&js](Wrappable& wrappable, v8::Object::Wrappable&,
                                     v8::CppHeapPointerTag) { wrappable.snapshotContextReady(js); });
-}
-
-void IsolateBase::replayRestoreTimeGlobalsAfterLoad(Lock& js, v8::Local<v8::Context> context) {
-  KJ_REQUIRE(isStartingFromSnapshot());
-  KJ_IF_SOME(index, finalizedSnapshotArtifact().restoreTimeGlobalsIndex) {
-    JSG_WITHIN_CONTEXT_SCOPE(js, context, [&](Lock& js) {
-      auto isolate = js.v8Isolate;
-      auto record = extractOnceFromSnapshot(context, index);
-      auto captured = check(record->Get(context, v8StrIntern(isolate, HOLDERS))).As<v8::Object>();
-      auto capturedHolder = [&](kj::StringPtr name) {
-        return check(captured->Get(context, v8StrIntern(isolate, name))).As<v8::Object>();
-      };
-      Holders holders;
-      holders.errorCtor = capturedHolder(HOLDER_ERROR_CTOR);
-      holders.iteratorCtor = capturedHolder(HOLDER_ITERATOR_CTOR);
-      holders.iteratorPrototype = capturedHolder(HOLDER_ITERATOR_PROTOTYPE);
-      for (auto& entry: RESTORE_TIME_GLOBALS) {
-        auto holder = getHolder(context, holders, entry.holder);
-        auto name = v8StrIntern(isolate, entry.name);
-        auto stateValue = check(record->Get(context, name));
-        // A TEMPORAL entry in a context without Temporal records nothing.
-        if (stateValue->IsUndefined()) continue;
-        auto state = stateValue.As<v8::Object>();
-        auto field = [&](kj::StringPtr key) {
-          return check(state->Get(context, v8StrIntern(isolate, key)));
-        };
-        if (entry.kind != RestoreTimeKind::DATA_DEFAULT) {
-          // What V8 added is what a normal context has, unless the top level deleted it.
-          if (!field(PRESENT)->IsTrue()) {
-            KJ_REQUIRE(check(holder->Delete(context, name)));
-          }
-          continue;
-        }
-        if (field(PRESENT)->IsTrue()) {
-          v8::PropertyDescriptor desc(field(VALUE), field(WRITABLE)->IsTrue());
-          desc.set_enumerable(field(ENUMERABLE)->IsTrue());
-          desc.set_configurable(true);
-          KJ_REQUIRE(check(holder->DefineProperty(context, name, desc)));
-        } else {
-          KJ_REQUIRE(check(holder->Delete(context, name)));
-        }
-      }
-    });
-  }
 }
 
 IsolateBase::~IsolateBase() noexcept(false) {
@@ -1306,7 +997,6 @@ void IsolateBase::dropWrappers(kj::FunctionParam<void()> drop) {
     KJ_DEFER(jsSerializeModeKey.Reset());
     KJ_DEFER(workerEnvObj.Reset());
     KJ_DEFER(workerExportsObj.Reset());
-    KJ_DEFER(zygoteRestoreTimeHolders = kj::none);
 
     // Make sure the TypeWrapper is destroyed under lock by declaring a new copy of the variable
     // that is destroyed before the lock is released.
@@ -1352,7 +1042,7 @@ v8::ModifyCodeGenerationFromStringsResult IsolateBase::modifyCodeGenCallback(
   // which contains no user-provided code. Compiling it produces only an empty function.
   //
   // isCodeLike is true for `new Function()` and false for `eval()` and calls with string
-  // arguments (edgeworker patches V8 to restore this for V8 >= 15.6, where upstream sets
+  // arguments (workerd patches V8 to restore this for V8 >= 15.6, where upstream sets
   // isCodeLike = false for no-argument calls). We guard on isCodeLike to prevent
   // `eval('(function anonymous(\\n) {\\n\\n})')` and `new Function('')` from matching.
   //
@@ -1396,6 +1086,9 @@ bool IsolateBase::allowWasmCallback(v8::Local<v8::Context> context, v8::Local<v8
   // Don't allow WASM unless arbitrary eval() is allowed.
   IsolateBase* self =
       static_cast<IsolateBase*>(v8::Isolate::GetCurrent()->GetData(SET_DATA_ISOLATE_BASE));
+  // With --snapshot-flag-dependent-globals V8 asks here before a zygote creates a WebAssembly
+  // object of any kind, a memory or a table included, not only before it compiles a module.
+  if (self->refuseWasmInZygote()) return false;
   return self->evalAllowed;
 }
 

@@ -3,8 +3,9 @@
 // MessageChannel and MessagePort, an approximation of the HTML standard's
 // that departs from it as follows:
 //
-// - Transfer lists are not supported. postMessage() converts and reads its
-//   options but throws for a non-empty list, and a port cannot be
+// - Ports cannot be transferred. postMessage() transfers ArrayBuffers, but
+//   throws when its transfer list holds a port (a DataCloneError, as the
+//   spec requires, when it is the port itself), and a port cannot be
 //   serialized, so it cannot be sent anywhere.
 // - A message that cannot be serialized makes postMessage() throw, rather
 //   than making the receiving port dispatch 'messageerror'. Instead, a
@@ -34,9 +35,11 @@
 // requires, where a JSG constructor's [[Prototype]] is Function.prototype;
 // both constructors' `prototype` is non-writable even without
 // immutable_api_prototypes; calling either without `new` throws the
-// language's TypeError rather than JSG's; and an array passed as
+// language's TypeError rather than JSG's; an array passed as
 // postMessage()'s options is recognized by Array.isArray(), which sees
-// through a proxy, where JSG's conversion does not.
+// through a proxy, where JSG's conversion does not; and the options'
+// `transfer` may be any iterable, as WebIDL allows, where JSG's conversion
+// takes only an array.
 //
 // src/tests/events/messagechannel/ specifies the behavior, and its AGENTS.md
 // indexes which test pins what.
@@ -46,11 +49,12 @@
 //
 // HOW IT FITS TOGETHER
 //
-// A port is a real EventTarget, extending the C++ one through
-// events/event-target-internals. Its listener-count hook on 'message' starts
+// A port is a real EventTarget, extending the one
+// events/event-target-internals gives. Its listener-count hook on 'message' starts
 // the port when the first listener arrives and returns it to queueing when
-// the last leaves. Messages are cloned with utils.cloneMessageData() and
-// dispatched from reactions scheduled with utils.queueReaction(), so a throw
+// the last leaves. Messages are cloned with
+// nativeOps('serialization').cloneMessageData() and dispatched from reactions
+// scheduled with nativeOps('util').queueReaction(), so a throw
 // that escapes a delivery is an unhandled rejection. Each port is branded
 // "workerd:MessagePort" so that C++ accepts it as a MessageEvent's source or
 // one of its ports.
@@ -66,7 +70,9 @@ import type {
   EventTargetInternals,
   ExceptionPolicy,
 } from '../events/event-target-internals';
+import type { IsObjectHelpers } from '../is-object';
 import type { RuntimeClassHelpers } from '../runtime-class';
+import type { WebIdlIterableHelpers } from '../webidl-iterable';
 import type {
   MessageChannel as PublishedMessageChannel,
   MessagePort as PublishedMessagePort,
@@ -75,21 +81,24 @@ import type {
 const {
   ArrayIsArray,
   ArrayPrototypePush,
+  DOMException,
   Error,
-  EventTargetPrototype,
   ObjectDefineProperties,
   ObjectGetOwnPropertyDescriptor,
   ObjectSetPrototypeOf,
   Symbol,
+  SymbolIterator,
   TypeError,
   WeakRef,
   WeakRefPrototypeDeref,
 } = primordials;
 
-const { cloneMessageData, getPrivateSymbol, queueReaction } = utils;
+const { cloneMessageData } = nativeOps('serialization');
+const { getPrivateSymbol, queueReaction } = nativeOps('util');
 
 const {
   EventTarget,
+  EventTargetPrototype,
   createTrustedEvent,
   createTrustedMessageEvent,
   dispatchEvent,
@@ -104,6 +113,9 @@ const {
   removeToStringTagUnlessFlagged,
   setNameAndLength,
 } = require('runtime-class') as RuntimeClassHelpers;
+const { isObject } = require('is-object') as IsObjectHelpers;
+const { appendElement, forEachOfIterable, kForOfMessages } =
+  require('webidl-iterable') as WebIdlIterableHelpers;
 
 // JSG's messages, so that misuse reads as it does with the runtime's C++
 // classes.
@@ -120,40 +132,58 @@ const kMessagePortBrand = getPrivateSymbol('workerd:MessagePort');
 // Lets MessageChannel construct the ports that `new MessagePort()` refuses.
 const kConstructPort: symbol = Symbol('kConstructPort');
 
-// Called with each element a transfer list is read for; see below.
-function ignoreElement(_element: unknown): void {}
-
-// The number of elements in a transfer list, converted as JSG converts a
-// sequence<any>: every element is read, so a getter on one runs.
-function transferListLength(list: unknown[]): number {
-  const length = list.length;
+// The elements of a transfer list that is an array, converted as JSG
+// converts a sequence<any>: every element is read, so a getter on one runs.
+function arrayTransferList(array: unknown[]): unknown[] {
+  const list: unknown[] = [];
+  const length = array.length;
   for (let i = 0; i < length; i++) {
-    ignoreElement(list[i]);
+    appendElement(list, array[i]);
   }
-  return length;
+  return list;
+}
+
+// The elements of a transfer list that is not an array, converted as WebIDL
+// converts any object to a sequence<any>: its @@iterator is called and
+// stepped to the end, reading each value.
+function iterableTransferList(iterable: unknown): unknown[] {
+  if (!isObject(iterable)) throw new TypeError(kBadTransfer);
+  const method = (iterable as Record<symbol, unknown>)[SymbolIterator];
+  if (typeof method !== 'function') throw new TypeError(kBadTransfer);
+  const list: unknown[] = [];
+  forEachOfIterable(
+    iterable,
+    method as (this: object) => unknown,
+    kForOfMessages,
+    (value) => {
+      appendElement(list, value);
+    }
+  );
+  return list;
 }
 
 // Converts postMessage()'s second argument, an optional
 // `(sequence<any> or PostMessageOptions)`, as JSG converts such a union, and
-// reports whether it names anything to transfer.
-function hasTransfer(options: unknown): boolean {
-  if (options === undefined || options === null) return false;
-  if (ArrayIsArray(options)) {
-    return transferListLength(options as unknown[]) > 0;
-  }
+// returns the objects it names to transfer, in an array of our own.
+function transferList(options: unknown): unknown[] {
+  if (options === undefined || options === null) return [];
+  if (ArrayIsArray(options)) return arrayTransferList(options as unknown[]);
   if (typeof options !== 'object' && typeof options !== 'function') {
     throw new TypeError(kBadOptions);
   }
   const transfer = (options as { transfer?: unknown }).transfer;
-  if (transfer === undefined) return false;
-  if (!ArrayIsArray(transfer)) throw new TypeError(kBadTransfer);
-  return transferListLength(transfer as unknown[]) > 0;
+  if (transfer === undefined) return [];
+  if (ArrayIsArray(transfer)) return arrayTransferList(transfer as unknown[]);
+  return iterableTransferList(transfer);
 }
 
 type PortState = 'pending' | 'started' | 'closed';
 
 // Binds two new ports so that each delivers what is posted to the other.
 let entangle: (port1: MessagePort, port2: MessagePort) => void;
+
+// Whether a value is a MessagePort.
+let isPort: (value: unknown) => boolean;
 
 // The brand check of every MessagePort method: any receiver that is not a
 // port, primitives and undefined included, is an illegal invocation.
@@ -177,14 +207,10 @@ class MessagePort extends (EventTargetHeritage as unknown as typeof EventTarget)
       port1.#peer = new WeakRef(port2);
       port2.#peer = new WeakRef(port1);
     };
+    isPort = (value): boolean =>
+      typeof value === 'object' && value !== null && #state in value;
     requirePort = (receiver): void => {
-      if (
-        typeof receiver !== 'object' ||
-        receiver === null ||
-        !(#state in receiver)
-      ) {
-        throw new TypeError(kIllegalInvocation);
-      }
+      if (!isPort(receiver)) throw new TypeError(kIllegalInvocation);
     };
   }
 
@@ -199,10 +225,25 @@ class MessagePort extends (EventTargetHeritage as unknown as typeof EventTarget)
 
   postMessage(data?: unknown, options?: unknown): void {
     requirePort(this);
-    if (hasTransfer(options)) throw new Error('Transfer list is not supported');
-    // Serialized first, even with no live peer: a value that cannot be
-    // cloned throws whether or not anything would receive it.
-    const clone = cloneMessageData(data);
+    // Ports cannot be transferred, though the serializer would call one
+    // merely uncloneable. The port itself is the spec's DataCloneError,
+    // whatever else the list holds.
+    const transfer = transferList(options);
+    let holdsPort = false;
+    for (let i = 0; i < transfer.length; i++) {
+      if (transfer[i] === this) {
+        throw new DOMException(
+          'Transfer list contains the source port.',
+          'DataCloneError'
+        );
+      }
+      if (isPort(transfer[i])) holdsPort = true;
+    }
+    if (holdsPort) throw new Error('Transfer list is not supported');
+    // Serialized first, even with no live peer: whether or not anything
+    // would receive it, a value that cannot be cloned throws, and a
+    // successful post detaches the transferred buffers.
+    const clone = cloneMessageData(data, transfer);
     const peer = this.#livePeer();
     if (peer !== undefined) peer.#deliver(clone);
   }
@@ -369,7 +410,9 @@ class MessageChannel {
 // The rest makes the classes look as JSG's do.
 
 const kSpecCompliantPropertyAttributes =
-  utils.getCompatFlags()['spec_compliant_property_attributes'] === true;
+  nativeOps('bootstrap').getCompatFlags()[
+    'spec_compliant_property_attributes'
+  ] === true;
 
 // JSG methods are enumerable, and their length counts no optional
 // parameters.

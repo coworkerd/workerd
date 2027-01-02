@@ -129,7 +129,7 @@ mod bridge {
     extern "Rust" {
         type TokioPort;
 
-        fn new_tokio_port() -> Box<TokioPort>;
+        fn new_tokio_port(max_blocking_threads: usize) -> Box<TokioPort>;
 
         /// Cancel every task spawned onto this thread's `LocalSet` (dropping their state now, on
         /// this thread). `TokioEventPort`'s destructor calls this before destroying the KJ event
@@ -149,6 +149,14 @@ mod bridge {
         /// Non-blocking: let the tokio scheduler run already-ready tasks for a bounded number of
         /// turns. Never sleeps. Returns the wake latch.
         fn poll(&self) -> bool;
+
+        /// `poll()` that yields to the scheduler once, giving ready tasks and the drivers an
+        /// opportunity to run.
+        fn poll_once(&self) -> bool;
+
+        /// Consume the wake latch without running tokio: returns `true` iff `wake()` was called
+        /// since the latch was last consumed. Loop thread only.
+        fn take_wake_latch(&self) -> bool;
 
         /// Set the wake latch and unblock a concurrent `wait_*`. Callable from any thread.
         fn wake(&self);
@@ -178,12 +186,17 @@ mod bridge {
         type TokioAsyncIoContext;
 
         #[cxx_name = "newTokioAsyncIoContext"]
-        fn new_tokio_async_io_context() -> Result<KjOwn<TokioAsyncIoContext>>;
+        fn new_tokio_async_io_context(
+            max_blocking_threads: usize,
+        ) -> Result<KjOwn<TokioAsyncIoContext>>;
 
         /// `Result`: the wait runs KJ events, and a `kj::Exception` thrown by one that nothing
         /// caught comes out of it.
         #[cxx_name = "blockOn"]
         fn block_on(self: Pin<&mut TokioAsyncIoContext>, task: Box<BlockOnTask>) -> Result<()>;
+
+        /// `kj::WaitScope::poll()`. `Result` as for `block_on`.
+        fn poll(self: Pin<&mut TokioAsyncIoContext>) -> Result<()>;
 
         /// Loop thread only: starts this thread's port's progress probe (`crate::Progress`), and
         /// arms it. Fails if no `TokioEventPort` drives this thread.

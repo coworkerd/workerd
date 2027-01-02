@@ -8,7 +8,10 @@
 export {
   echoRoundTrip,
   degenerateViewsWithHighWaterMark,
+  nativeWritableHasNoBackpressure,
   stringSizesWithHighWaterMark,
+  invalidChunkFailsOnlyItsWrite,
+  nativeEndsConvertReasonOnce,
   greetReadsToEof,
   echoByobReads,
   echoReadAtLeast,
@@ -22,9 +25,15 @@ export {
   nativePipeReleasesEndpoints,
   pipeOptionGetterLocksNativeEndpoint,
   cancelReadableSettlesSocket,
+  closeSettlesPendingRead,
   detachRejectsPendingWrites,
   detachClosesIdleWritable,
   largeEchoVolume,
   closeWithPipeCloseInFlight,
 } from 'socket-streams';
+export {
+  pendingSocketReadSettlesOnCloseAfterGc,
+  pendingSocketReadSettlesOnCancelAfterGc,
+  pendingSocketReadSettlesOnPeerEofAfterGc,
+} from 'gc';
 export { default } from 'socket-streams';

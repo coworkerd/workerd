@@ -1,6 +1,6 @@
 This document provides a checklist for reviewing Rust code in the workerd project. It covers style guidelines, common pitfalls, and critical patterns to watch for when ensuring code quality.
 
-See `../../src/rust/jsg/README.md` for additional context.
+See `../../src/rust/jsg/README.md` and the topic files beside it for additional context.
 
 ### CXX Bridge Safety
 
@@ -30,7 +30,7 @@ Unsafe code is concentrated at FFI boundaries. Review every `unsafe` block and `
   explaining why the type is safe to share across threads. For an object that resource state
   holds, check that nothing in it belongs to a thread or a KJ event loop, and that it is used and
   destroyed only under the isolate lock, or else safely without it: a resource whose `jsg::Rc`
-  outlives its isolate is dropped after `Dispose`, with no lock (`src/rust/jsg/README.md`
+  outlives its isolate is dropped after `Dispose`, with no lock (`src/rust/jsg/resources.md`
   §Dropping references). Elsewhere, a value that belongs to a KJ event loop rather than to its
   OS thread may be `Send` inside a `kj_rs::LoopChecked`, which checks the loop on every use; one
   tied to its OS thread, such as a `MutexGuard`, may not, since an embedder may run an event loop
@@ -61,7 +61,7 @@ Unsafe code is concentrated at FFI boundaries. Review every `unsafe` block and `
 
 ### Error Handling
 
-- **Always** ensure that library crates (e.g., `dns`, `net`, `transpiler`) use `thiserror` for
+- **Always** ensure that library crates (e.g., `dns`, `net`) use `thiserror` for
   domain-specific error types. These should implement `Display` and have descriptive error messages.
 - **Always** ensure that JSG-facing crates (e.g., `api`, `jsg`) use `jsg::Error` with an
   `ExceptionType` variant (e.g., `TypeError`, `RangeError`). Domain errors should implement
@@ -80,15 +80,13 @@ Unsafe code is concentrated at FFI boundaries. Review every `unsafe` block and `
 
 Rust types exposed to JavaScript via the JSG bindings follow these patterns:
 
-- **`_state: jsg::ResourceState`** is a required field on all resource types. It holds the opaque
-  pointers used by the C++ JSG layer to wrap/unwrap the Rust object.
 - **`#[jsg_resource]`** on the impl block registers the type as a JS-visible resource.
 - **`#[jsg_method]`** auto-converts Rust `snake_case` method names to JavaScript `camelCase`.
   Methods with a `&self` receiver are registered as instance methods on the prototype; methods
   without a receiver are registered as static methods on the constructor. Any other receiver is a
   compile error, since JavaScript can call back into the resource while a method runs; state that
   methods change belongs in `Cell` or `RefCell` fields or, when it holds a `jsg::Rc` or a
-  `TracedGlobal`, in `jsg::Cell` or `jsg::RefCell` fields (`src/rust/jsg/README.md` §Cells). A
+  `TracedGlobal`, in `jsg::Cell` or `jsg::RefCell` fields (`src/rust/jsg/resources.md` §Cells). A
   method or accessor can take `this: jsg::Rc<Self>` instead of `&self` to get a `jsg::Rc` of its
   resource, for example to hand to a callback. Flag state that a method shares with a callback through an `std::rc::Rc`;
   the callback should hold `this` (or `this.downgrade(lock)`) instead. Flag a
@@ -132,19 +130,21 @@ Rust types exposed to JavaScript via the JSG bindings follow these patterns:
   cause use-after-free when the child is collected prematurely. `Traced::trace` has no
   default; a struct with nothing to trace uses `#[jsg_traced]`, which checks that each field
   holds no GC references, rather than an empty `trace` next to a hand-written
-  `HoldsNoGcReferences`. `jsg::jsg_traced_unchecked!` makes the same claim without checking it;
+  `NoGcReferences` (`HoldsNoGcReferences` can't be implemented by hand: it is exactly `Traced` +
+  `NoGcReferences`). `jsg::jsg_traced_unchecked!` makes the same claim without checking it;
   accept it only for a type whose fields can't implement the marker, such as a wrapper of a type
-  from outside JSG.
+  from outside JSG. A type that GC must not drop, such as one holding a `kj_rs::LoopChecked`, and
+  that only an `IoOwned` holds, uses `#[jsg_no_gc_references]` and is not `Traced` at all.
 
 ### Rust JSG Safety Rules
 
-The rules, with reasons and examples, are in `src/rust/jsg/README.md` §Safety rules. Tests catch
-some violations, and the README says which. Reviewers flag these:
+The rules, with reasons and examples, are in `src/rust/jsg/safety.md`. Tests catch some
+violations, and that file says which. Reviewers flag these:
 
 - A C++ shim that passes a context to V8 without first checking
   `if (exceptionPending(isolate)) return ...;`, and without a comment saying why it needn't.
   Such an API takes a `v8::Local<v8::Context>` or uses the current one: a call, a property read
-  or write, a coercion, `Array::Iterate`, `ObjectTemplate::NewInstance`, `Function::New`,
+  or write, a coercion, `ObjectTemplate::NewInstance`, `Function::New`,
   `FunctionTemplate::GetFunction`, `Date::New`, `ArrayBuffer::Detach`, the promise APIs. While an
   exception or a termination is pending, V8 either clears it on entry, so it is lost and
   JavaScript runs on, or fails a debug check and in a release build runs on with it pending. Creating strings, numbers, objects, arrays, error objects and
@@ -153,7 +153,7 @@ some violations, and the README says which. Reviewers flag these:
   `IsExecutionTerminating()` check first. `isolate_throw_*` already check, and so do
   `Lock::throw_*` and `fast_api_throw_*`, which call them.
 - A `jsg::Error` from a call that ran JavaScript (`Function::call`, `Object::get`/`has`/`set`,
-  `Array::set`/`iterate`, a coercion) that is discarded with `.ok()`, `.is_ok()` or `unwrap_or*`,
+  `Array::get`/`set`, a coercion) that is discarded with `.ok()`, `.is_ok()` or `unwrap_or*`,
   or replaced with `map_err` or a custom `Into<jsg::Error>`. It may be the termination or a pending exception;
   it should be passed on with `?`, or caught with `Lock::try_catch`.
 - An empty result from an FFI shim that is treated as "terminating" without checking.
@@ -165,7 +165,10 @@ some violations, and the README says which. Reviewers flag these:
   that a hand-written `impl Traced` visits through `borrow()`. A `jsg::Rc` or `TracedGlobal` in
   a std cell field of a `#[jsg_resource]` or `#[jsg_struct]` does not compile; these are the
   paths the compiler cannot see ([#7976](https://github.com/cloudflare/workerd/issues/7976)).
-- A hand-written `impl HoldsNoGcReferences` on a type whose `trace` visits something.
+- A hand-written `impl NoGcReferences` on a type that holds a GC reference, `Traced` or not.
+  The compiler doesn't check these impls, so check each new one. io-context's `Untraced<T>` and
+  the REPL's `Checked<T>` claim it deliberately for every `T`; io-context's `SpanBuilder`, which
+  holds only a C++ object, is the sound pattern.
 - A `jsg::v8::Global` inside a type with a hand-written `impl Traced`.
 - New C++ JSG (`jsg::Lock`, `JSG_TRY`/`JSG_CATCH`, `jsg::check`, `JsExceptionThrown`,
   `createTunneledException`, `makeInternalError`, `jsg::Data`/`jsg::Value`) in a `.c++` or `.h`
@@ -192,7 +195,8 @@ some violations, and the README says which. Reviewers flag these:
   context via `run_in_context(|lock, ctx| { ... })`. Used for testing JSG resources.
 - **C++ KJ tests for Rust crates**: some crates have companion `.c++` test files using `kj_test()`.
   These test the C++ side of the FFI bridge.
-- **Inline `#[cfg(test)]` modules**: standard Rust unit tests for pure-Rust logic.
+- **`<module>-test.rs` files**: standard Rust unit tests for pure-Rust logic, beside the module
+  they test, never in an inline `#[cfg(test)]` module (see "UNIT TEST FILES" in `src/rust/AGENTS.md`).
 - All test targets run with `RUST_BACKTRACE=1` and `RUST_TEST_THREADS=1` (serial execution).
   A crate whose tests together take long splits them between Bazel test shards with
   `test_shard_count` (`wd_rust_crate`) or `shard_count` (`wd_rust_test`), each a process of its

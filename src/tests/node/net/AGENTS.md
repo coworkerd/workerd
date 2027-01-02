@@ -19,7 +19,7 @@ timeout and byte-accounting logic around them.
 
 ## Infrastructure
 
-A node sidecar (`tcp-servers.js`) runs eight TCP servers whose ports arrive
+A node sidecar (`tcp-servers.js`) runs seven TCP servers whose ports arrive
 through `fromEnvironment` bindings (plus `SIDECAR_HOSTNAME`):
 
 - **echo** (`NET_ECHO_PORT`): echoes every byte; ends after the client ends.
@@ -34,9 +34,6 @@ through `fromEnvironment` bindings (plus `SIDECAR_HOSTNAME`):
   (RST, no FIN) on the client's first bytes.
 - **trickle** (`NET_TRICKLE_PORT`): writes bytes 0..1999 (`i % 251`) one
   per millisecond, then ends.
-- **utf8-split** (`NET_UTF8_SPLIT_PORT`): writes `UTF8_SPLIT_TEXT`
-  (`servers.js`; 2-, 3- and 4-byte sequences) one byte per millisecond, so
-  every sequence is split at every boundary, then ends.
 
 Both cells need `experimental` (the `connect()` socket) and an `internet`
 network service allowing `private`.
@@ -181,8 +178,10 @@ network service allowing `private`.
 | `internal_stream_byob_return_view` (2024-05-13) | a BYOB read at EOF returns a zero-length view (the loop checks `done` first; unobservable here) | — |
 | `streams_enable_constructors`, `transformstream_enable_standard_constructor` | the interop tests' web streams (gate pinned in `src/tests/node/stream`) | — |
 
-`net-ts.wd-test` omits the streams-semantic flags; its variants prove the
-TypeScript implementation is indifferent to them.
+`net-ts.wd-test` omits the streams-semantic flags but
+`streams_byob_reader_detaches_buffer` and the two constructor flags, which
+the TypeScript implementation consults; its variants prove it indifferent
+to the others.
 
 ## Divergence ledger (C++ vs TypeScript)
 
@@ -209,7 +208,9 @@ TypeScript implementation is indifferent to them.
 
 ## Legacy (unflagged) behaviors
 
-Guarded by `net-cpp-legacy.wd-test` (C++ only):
+Guarded by `net-cpp-legacy.wd-test`, and by `net-ts-legacy.wd-test` under
+the TypeScript implementation, which consults
+`streams_byob_reader_detaches_buffer` as C++ does (parity):
 
 | Behavior | Asserted by |
 | --- | --- |

@@ -10,7 +10,7 @@
 // interceptor only for the result it hands the caller.
 
 import { deepStrictEqual, rejects, strictEqual } from 'node:assert';
-import { usingTsImpl } from 'which-impl';
+import { tsSpec } from 'which-impl';
 
 const enc = new TextEncoder();
 
@@ -137,6 +137,98 @@ export const thenGetterCancelsBranchDuringClose = {
         }
       }
     );
+  },
+};
+
+// The getter errors the source while close() settles A's read: the close is
+// complete by then, so the source has closed, the error() does nothing, and
+// both branches stay closed (parity).
+export const thenGetterErrorsSourceDuringClose = {
+  async test() {
+    const { controller, readerA, readerB, readA, readB } =
+      teedWithPendingReads();
+    let fired = 0;
+    let desiredSize;
+    await withThenGetter(
+      (result) => {
+        if (result.done === true && fired++ === 0) {
+          desiredSize = controller.desiredSize;
+          controller.error(new Error('nested'));
+        }
+      },
+      async () => {
+        controller.close();
+        for (const read of [readA, readB]) {
+          const result = await settled(read);
+          strictEqual(result.done, true);
+          strictEqual(result.value, undefined);
+        }
+      }
+    );
+    strictEqual(desiredSize, 0);
+    strictEqual(await settled(readerA.closed), undefined);
+    strictEqual(await settled(readerB.closed), undefined);
+  },
+};
+
+// The same with a third branch, C, holding a queued chunk. A and B have
+// closed: B's read, which the close had yet to settle when the getter ran,
+// still resolves done. C has chunks to drain, so the error() errors it in
+// TypeScript (ledger #18); C++ ignores it, as TypeScript does without
+// spec_compliant_streams, and C drains to a close.
+export const thenGetterErrorsSourceDuringPartialClose = {
+  async test() {
+    let controller;
+    const rs = new ReadableStream(
+      {
+        start(c) {
+          controller = c;
+        },
+      },
+      { highWaterMark: 2 }
+    );
+    const [a, rest] = rs.tee();
+    const [b, c] = rest.tee();
+    const readerA = a.getReader();
+    const readerB = b.getReader();
+    controller.enqueue('x');
+    for (const reader of [readerA, readerB]) {
+      deepStrictEqual(await settled(reader.read()), {
+        value: 'x',
+        done: false,
+      });
+    }
+    const readA = readerA.read();
+    const readB = readerB.read();
+    const nested = new Error('nested');
+    let fired = 0;
+    await withThenGetter(
+      (result) => {
+        if (result.done === true && fired++ === 0) controller.error(nested);
+      },
+      async () => {
+        controller.close();
+        for (const read of [readA, readB]) {
+          const result = await settled(read);
+          strictEqual(result.done, true);
+          strictEqual(result.value, undefined);
+        }
+      }
+    );
+    strictEqual(await settled(readerA.closed), undefined);
+    strictEqual(await settled(readerB.closed), undefined);
+    const readerC = c.getReader();
+    if (tsSpec) {
+      await rejects(settled(readerC.read()), (error) => error === nested);
+    } else {
+      deepStrictEqual(await settled(readerC.read()), {
+        value: 'x',
+        done: false,
+      });
+      const end = await settled(readerC.read());
+      strictEqual(end.done, true);
+      strictEqual(end.value, undefined);
+    }
   },
 };
 
@@ -346,7 +438,8 @@ export const thenGetterFiresOncePerRead = {
 
 // When the getter runs for a read waiting on enqueue() or close(): inside
 // the call, as the call resolves the read promise (spec; Node agrees),
-// versus once the call has returned (C++; ledger #16).
+// versus once the call has returned (C++, and TypeScript without
+// spec_compliant_streams; ledger #16).
 export const thenGetterTimingForWaitingRead = {
   async test() {
     for (const end of ['enqueue', 'close']) {
@@ -367,7 +460,7 @@ export const thenGetterTimingForWaitingRead = {
       );
       deepStrictEqual(
         events,
-        usingTsImpl ? ['getter', 'returned'] : ['returned', 'getter'],
+        tsSpec ? ['getter', 'returned'] : ['returned', 'getter'],
         end
       );
     }
@@ -408,7 +501,8 @@ export const thenGetterNotConsultedByPipeReads = {
 // once, answered from the queue or waiting for a chunk. A next() made while
 // another is still pending settles by adopting the promise of the step it
 // waited for, which looks `then` up a second time (WebIDL; Node agrees);
-// C++ looks it up once (ledger #24). The first next() waits for nothing.
+// C++, and TypeScript without spec_compliant_streams, look it up once
+// (ledger #24). The first next() waits for nothing.
 export const thenGetterPerIteratorNext = {
   async test() {
     const primed = async (chunks) => {
@@ -432,7 +526,7 @@ export const thenGetterPerIteratorNext = {
       });
       strictEqual(fired, 1);
     }
-    const chained = usingTsImpl ? 2 : 1;
+    const chained = tsSpec ? 2 : 1;
     {
       const { it } = await primed(['x', 'y', 'z']);
       const fired = await resultThenLookups(async () => {
@@ -454,10 +548,11 @@ export const thenGetterPerIteratorNext = {
 // An async-iterator return() looks `then` up once on a live iterator,
 // whose return steps settle with undefined. On a finished iterator, whose
 // last next() reported done or rejected, the return steps resolve with a
-// result object of their own before return() builds the caller's, so TS
-// looks it up twice (WebIDL); Node looks it up once, as C++ does after
-// done (ledger #26). After a rejected next(), C++ rejects return() with
-// the error (ledger #22).
+// result object of their own before return() builds the caller's, so
+// TypeScript with spec_compliant_streams looks it up twice (WebIDL); Node
+// looks it up once, as C++ and TypeScript without the flag do after done
+// (ledger #26). After a rejected next(), C++ and TypeScript without the
+// flag reject return() with the error (ledger #22).
 export const thenGetterPerIteratorReturn = {
   async test() {
     {
@@ -473,7 +568,7 @@ export const thenGetterPerIteratorReturn = {
         return [result];
       });
       deepStrictEqual(result, { value: 'v', done: true });
-      strictEqual(fired, usingTsImpl ? 2 : 1);
+      strictEqual(fired, tsSpec ? 2 : 1);
     };
     {
       const { rs, controller } = pushSource();
@@ -488,7 +583,7 @@ export const thenGetterPerIteratorReturn = {
       controller.error(boom);
       const it = rs.values();
       await rejects(it.next(), (e) => e === boom);
-      if (usingTsImpl) {
+      if (tsSpec) {
         await finished(it);
       } else {
         await rejects(it.return('v'), (e) => e === boom);

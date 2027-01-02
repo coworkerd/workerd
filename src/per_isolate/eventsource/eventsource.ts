@@ -25,32 +25,31 @@
 //
 // HOW IT FITS TOGETHER
 //
-// The EventSource extends the C++ EventTarget through
-// events/event-target-internals. An 'open' or 'message' listener exception
+// The EventSource extends the EventTarget events/event-target-internals
+// gives. An 'open' or 'message' listener exception
 // errors the EventSource out (fail fast) and an 'error' listener's is only
-// reported. Its I/O goes through a RequestIo (utils), bound to the request
-// that created it: every continuation first checks that it runs in that
+// reported. Its I/O goes through a RequestIo (nativeOps('io')), bound to the
+// request that created it: every continuation first checks that it runs in that
 // request, and throws if not. The stream is read with a reader of whichever
 // streams implementation is installed, captured below, and decoded with a
 // streaming TextDecoder before it is parsed. Messages are dispatched from the
-// reaction to the read that produced them, each only while the EventSource
-// is not closed, so closing it from a listener drops the rest of the messages
-// read with that one. A Durable Object's input gate holds them back: a native
-// body's read resumes through IoContext::run(), which takes the input lock,
-// and a JavaScript stream's chunks are enqueued under it already.
+// reaction to the read that produced them, each only while the EventSource is
+// not closed, so closing it from a listener drops the rest of the messages read
+// with that one. A Durable Object's input gate holds them back: a native body's
+// read resumes through IoContext::run(), which takes the input lock, and a
+// JavaScript stream's chunks are enqueued under it already.
 
+import type { AbortInternals } from '../abort/abort-internals';
 import type { EventTargetInternals } from '../events/event-target-internals';
 import type { MimeTypeModule } from '../mime/mime-type';
 import type { RuntimeClassHelpers } from '../runtime-class';
+import type { RuntimePrimordials } from '../runtime-primordials';
 import type {
   EventSource as PublishedEventSource,
   EventSourceEventSourceInit,
 } from './eventsource.public';
 
 const {
-  AbortController,
-  AbortControllerAbort,
-  AbortControllerSignalGet,
   ArrayPrototypePush,
   DOMException,
   DataViewPrototypeGetBuffer,
@@ -65,21 +64,11 @@ const {
   ObjectFreeze,
   ObjectGetOwnPropertyDescriptor,
   PromisePrototypeThen,
-  ResponseBodyGet,
-  ResponseHeadersGet,
-  ResponseOkGet,
-  ResponseRedirectedGet,
-  ResponseStatusGet,
-  ResponseUrlGet,
   StringPrototypeCharCodeAt,
   StringPrototypeIndexOf,
   StringPrototypeSlice,
   Symbol,
   SymbolDispose,
-  TextDecoder,
-  TextDecoderDecode,
-  TextEncoder,
-  TextEncoderEncode,
   TypeError,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteLength,
@@ -88,16 +77,22 @@ const {
   uncurryThis,
 } = primordials;
 
+const { encode: encodeUtf8 } = nativeOps('encoding').TextEncoderUtil;
+
 const {
-  createRequestIo,
-  isAnyArrayBuffer,
-  isArrayBufferView,
-  isDataView,
-  isFetcher,
-  markPromiseHandled,
-  parseUrl,
-  readableStreamState,
-} = utils;
+  ResponseBodyGet,
+  ResponseHeadersGet,
+  ResponseOkGet,
+  ResponseRedirectedGet,
+  ResponseStatusGet,
+  ResponseUrlGet,
+}: RuntimePrimordials = require('runtime-primordials');
+
+const { createRequestIo, isFetcher } = nativeOps('io');
+const { isAnyArrayBuffer, isArrayBufferView, isDataView } = nativeOps('types');
+const { markPromiseHandled } = nativeOps('util');
+const { parseUrl } = nativeOps('url');
+const { readableStreamState } = nativeOps('streams');
 
 const {
   EventTarget,
@@ -113,6 +108,8 @@ const { kIllegalInvocation, markAsRuntimeClass, setNameAndLength } =
   require('runtime-class') as RuntimeClassHelpers;
 
 const { MimeType } = require('mime/mime-type') as MimeTypeModule;
+const { newAbortController, AbortControllerAbort, AbortControllerSignalGet } =
+  require('abort/abort-internals') as AbortInternals;
 
 // Whichever streams implementation the bootstrap installed before
 // main-post.ts loads this module, before any user code runs; a Response body
@@ -132,6 +129,13 @@ const HeadersGet = uncurryThis(globalThis.Headers.prototype.get) as (
   headers: Headers,
   name: string
 ) => string | null;
+
+const TextDecoder = globalThis.TextDecoder;
+const TextDecoderDecode: (
+  decoder: TextDecoder,
+  input?: AllowSharedBufferSource,
+  options?: TextDecodeOptions
+) => string = uncurryThis(TextDecoder.prototype.decode);
 
 const kNoRequest =
   'An EventSource can only be created within the context of a worker request.';
@@ -157,9 +161,14 @@ const kEventStreamMimeType = 'text/event-stream';
 
 // What a draining read of each streams implementation throws for a chunk
 // that is not bytes; a non-byte chunk fails the EventSource with it.
+// cpp-compat (OP-U1): the TypeScript implementation throws the C++ text
+// without spec_compliant_streams. This module loads per context, from
+// main-post, where the flags are known.
+const kCompatFlags = nativeOps('bootstrap').getCompatFlags();
 const kNotBytes =
-  autogates['ts-web-streams'] === true ||
-  utils.getCompatFlags()['typescript_implemented_streams'] === true
+  (autogates['ts-web-streams'] === true ||
+    kCompatFlags['typescript_implemented_streams'] === true) &&
+  kCompatFlags['spec_compliant_streams'] === true
     ? 'This ReadableStream did not return bytes.'
     : 'Draining read encountered a value that cannot be converted to bytes';
 
@@ -305,12 +314,10 @@ class EventStreamParser {
   }
 }
 
-const encoder = new TextEncoder();
-
 // A chunk as bytes, as a draining read converts it: a string as its UTF-8,
 // any buffer or view as its bytes. Undefined for anything else.
 function chunkBytes(chunk: unknown): Uint8Array | undefined {
-  if (typeof chunk === 'string') return TextEncoderEncode(encoder, chunk);
+  if (typeof chunk === 'string') return encodeUtf8(chunk);
   if (isAnyArrayBuffer(chunk)) return new Uint8Array(chunk);
   if (isArrayBufferView(chunk)) {
     if (isDataView(chunk)) {
@@ -362,7 +369,7 @@ class EventSource extends EventTarget {
   #url: string | undefined = undefined;
   #origin: string | null = null;
   #fetcher: unknown = undefined;
-  #controller: AbortController = new AbortController();
+  #controller: AbortController = newAbortController();
   // The reader of the stream being read, if any.
   #reader: Reader | undefined = undefined;
   #lastEventId = '';
@@ -608,7 +615,7 @@ class EventSource extends EventTarget {
     this.#io.requireCurrent();
     if (this.#readyState === CLOSED) return;
     this.#readyState = CONNECTING;
-    this.#controller = new AbortController();
+    this.#controller = newAbortController();
     PromisePrototypeThen(
       this.#io.wait(
         this.#reconnectionTime,
@@ -798,7 +805,9 @@ class EventSource extends EventTarget {
 // The rest makes the class look as JSG's does.
 
 const kSpecCompliantPropertyAttributes =
-  utils.getCompatFlags()['spec_compliant_property_attributes'] === true;
+  nativeOps('bootstrap').getCompatFlags()[
+    'spec_compliant_property_attributes'
+  ] === true;
 
 const proto = EventSource.prototype;
 

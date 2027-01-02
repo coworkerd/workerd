@@ -371,6 +371,13 @@ struct BuildRtti<Configuration, jsg::NonCoercible<T>> {
   }
 };
 
+template <typename Configuration, typename T>
+struct BuildRtti<Configuration, jsg::Required<T>> {
+  static void build(Type::Builder builder, Builder<Configuration>& rtti) {
+    BuildRtti<Configuration, T>::build(builder, rtti);
+  }
+};
+
 // Maybe Types
 
 #define DECLARE_MAYBE_TYPE(T, SETTER)                                                              \
@@ -605,6 +612,8 @@ struct BuildRtti<Configuration, const T&> {
 
 // count all members in the structure
 struct MemberCounter {
+  static constexpr bool IS_RTTI_REGISTRY = true;  // See jsg::RttiRegistry.
+
   template <typename Type, typename GetNamedMethod, GetNamedMethod getNamedMethod>
   inline void registerWildcardProperty() { /* not a member */ }
 
@@ -708,6 +717,8 @@ struct MemberCounter {
 
 template <typename Self, typename Configuration>
 struct MembersBuilder {
+  static constexpr bool IS_RTTI_REGISTRY = true;  // See jsg::RttiRegistry.
+
   Structure::Builder structure;
   capnp::List<Member>::Builder members;
   Builder<Configuration>& rtti;

@@ -4,8 +4,8 @@
 
 #include "worker-entrypoint.h"
 
-#include <workerd/api/basics.h>
 #include <workerd/api/global-scope.h>
+#include <workerd/api/js-abort-signal.h>
 #include <workerd/api/util.h>
 #include <workerd/io/access-info.h>
 #include <workerd/io/entrypoint-invocation.h>
@@ -13,11 +13,13 @@
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 #include <workerd/io/limit-enforcer.h>
+#include <workerd/io/on-hibernate-event.h>
 #include <workerd/io/tracer.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/sentry.h>
 #include <workerd/util/strings.h>
+#include <workerd/util/strong-bool.h>
 #include <workerd/util/thread-scopes.h>
 #include <workerd/util/uncaught-exception-source.h>
 #include <workerd/util/use-perfetto-categories.h>
@@ -27,6 +29,9 @@
 #include <kj/compat/http.h>
 
 namespace workerd {
+
+WD_STRONG_BOOL(IsActor);
+WD_STRONG_BOOL(AllowRetiring);
 
 namespace {
 
@@ -71,7 +76,8 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
       Persistent fromPersistentStub,
       kj::Maybe<kj::String> clientAddress,
-      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment);
+      kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment,
+      kj::Maybe<SocketTlsInfo> clientTls);
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
@@ -101,6 +107,7 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
   ThreadContext& threadContext;
   kj::TaskSet& waitUntilTasks;
   kj::Maybe<kj::Canceler&> canceler;
+  kj::Maybe<kj::Canceler&> deferredProxyCanceler;
   kj::Maybe<kj::Own<IoContext::IncomingRequest>> incomingRequest;
   bool tunnelExceptions;
   bool isDynamicDispatch;
@@ -113,10 +120,9 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
   // Hacky members used to hold some temporary state while processing a request.
   // See gory details in WorkerEntrypoint::request().
 
-  kj::Maybe<kj::Promise<void>> proxyTask;
   kj::Maybe<kj::Own<WorkerInterface>> failOpenService;
   bool loggedExceptionEarlier = false;
-  kj::Maybe<jsg::Ref<api::AbortController>> abortController;
+  kj::Maybe<api::JsAbortSignal> requestSignal;
 
   void init(kj::Own<const Worker> worker,
       kj::Maybe<kj::Own<Worker::Actor>> actor,
@@ -128,13 +134,39 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
       kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
       kj::Maybe<kj::Own<AccessInfo>> accessInfo,
       kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
-      kj::Maybe<kj::String> clientAddress);
+      kj::Maybe<kj::String> clientAddress,
+      kj::Maybe<SocketTlsInfo> clientTls);
 
-  kj::Promise<void> requestImpl(kj::HttpMethod method,
+  struct HttpRequestParams {
+    kj::HttpMethod method;
+    kj::StringPtr url;
+    const kj::HttpHeaders& headers;
+    kj::AsyncInputStream& requestBody;
+    ResponseSentTracker& wrappedResponse;
+  };
+
+  struct DeferredProxyState {
+    kj::Promise<void> task;
+    kj::Own<RequestObserver> metrics;
+    kj::Maybe<BaseTracer&> workerTracer;
+    IsActor isActor;
+  };
+
+  kj::Promise<void> requestImpl(kj::Own<IoContext::IncomingRequest> incomingRequest,
+      kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       Response& response);
+
+  kj::Promise<kj::Maybe<DeferredProxyState>> runRequestHandler(
+      kj::Own<IoContext::IncomingRequest> incomingRequest, const HttpRequestParams& params);
+
+  kj::Promise<void> handleRequestException(kj::Exception exception,
+      IsActor isActor,
+      RequestObserver& metrics,
+      kj::Maybe<BaseTracer&> workerTracer,
+      const HttpRequestParams& params);
 
   kj::Promise<WorkerEntrypoint::AlarmResult> runAlarmImpl(
       kj::Own<IoContext::IncomingRequest> incomingRequest,
@@ -142,19 +174,49 @@ class WorkerEntrypoint final: public WorkerInterface, public kj::PtrTarget {
       uint32_t retryCount);
 
   template <typename T>
-  kj::Promise<T> wrapWithCanceler(kj::Promise<T> promise) {
-    KJ_IF_SOME(c, canceler) {
+  static kj::Promise<T> wrapWith(kj::Maybe<kj::Canceler&> target, kj::Promise<T> promise) {
+    KJ_IF_SOME(c, target) {
       return c.wrap(kj::mv(promise));
     } else {
       return kj::mv(promise);
     }
   }
 
+  template <typename T>
+  kj::Promise<T> wrapWithCanceler(kj::Promise<T> promise) {
+    return wrapWith(canceler, kj::mv(promise));
+  }
+
+  template <typename T>
+  kj::Promise<T> wrapWithDeferredProxyCanceler(kj::Promise<T> promise) {
+    return wrapWith(deferredProxyCanceler, kj::mv(promise));
+  }
+
+  void requireActorAdmitting(
+      Worker::Actor& actor, AllowRetiring allowRetiring = AllowRetiring::NO) {
+    actor.requireNotAborted();
+    if (!allowRetiring) {
+      actor.requireNotRetiring();
+    }
+  }
+
+  // Takes the one-shot IncomingRequest and checks actor admission before wrapping with a canceler,
+  // so refused events fail as NOT_DELIVERED even if abort() runs before the caller polls them.
+  // Not used by prewarm() (which doesn't run user code) or runScheduled() (which asserts non-actor).
+  kj::Own<IoContext::IncomingRequest> takeIncomingRequest(
+      kj::StringPtr methodName, AllowRetiring allowRetiring = AllowRetiring::NO) {
+    auto req = kj::mv(KJ_REQUIRE_NONNULL(incomingRequest, methodName, " can only be called once"));
+    incomingRequest = kj::none;
+    KJ_IF_SOME(actor, req->getContext().getActor()) {
+      requireActorAdmitting(actor, allowRetiring);
+    }
+    return req;
+  }
+
  public:  // For kj::heap() only; pretend this is private.
   WorkerEntrypoint(kj::Badge<WorkerEntrypoint> badge,
       ThreadContext& threadContext,
       kj::TaskSet& waitUntilTasks,
-      kj::Maybe<kj::Canceler&> canceler,
       bool tunnelExceptions,
       IsDynamicDispatch isDynamicDispatch,
       kj::Maybe<kj::String> entrypointName,
@@ -253,7 +315,8 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
     kj::Maybe<kj::String> clientAddress,
-    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment,
+    kj::Maybe<SocketTlsInfo> clientTls) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::construct()");
 
   // If this request came from a stored ("persistent") stub, re-verify that the target worker still
@@ -268,22 +331,16 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
         "allow_irrevocable_stub_storage compatibility flag enabled."));
   }
 
-  // Arrange to forcefully cancel work when the Actor is aborted.
-  kj::Maybe<kj::Canceler&> canceler;
-  KJ_IF_SOME(a, actor) {
-    canceler = a->getAbortCanceler();
-  }
-
   auto obj = kj::heap<WorkerEntrypoint>(kj::Badge<WorkerEntrypoint>(), threadContext,
-      waitUntilTasks, canceler, tunnelExceptions, isDynamicDispatch, kj::mv(entrypointName),
-      kj::mv(props), kj::mv(cfBlobJson), kj::mv(versionInfo));
+      waitUntilTasks, tunnelExceptions, isDynamicDispatch, kj::mv(entrypointName), kj::mv(props),
+      kj::mv(cfBlobJson), kj::mv(versionInfo));
   obj->outboundEnvironment = kj::mv(outboundEnvironment);
   auto wrapperMetrics = kj::addRef(*metrics);
   // Attachments belong to the original reference. Keep it with the incoming request's drain.
   obj->init(kj::mv(worker), kj::mv(actor), kj::mv(limitEnforcer), kj::mv(ioContextDependency),
       kj::mv(ioChannelFactory), kj::mv(metrics), kj::mv(workerTracer),
       kj::mv(maybeTriggerInvocationSpan), kj::mv(accessInfo), kj::mv(selfTokenFactory),
-      kj::mv(clientAddress));
+      kj::mv(clientAddress), kj::mv(clientTls));
   auto& wrapper = wrapperMetrics->wrapWorkerInterface(*obj);
   return kj::attachRef(wrapper, kj::mv(obj), kj::mv(wrapperMetrics));
 }
@@ -291,7 +348,6 @@ kj::Own<WorkerInterface> WorkerEntrypoint::construct(ThreadContext& threadContex
 WorkerEntrypoint::WorkerEntrypoint(kj::Badge<WorkerEntrypoint> badge,
     ThreadContext& threadContext,
     kj::TaskSet& waitUntilTasks,
-    kj::Maybe<kj::Canceler&> canceler,
     bool tunnelExceptions,
     IsDynamicDispatch isDynamicDispatch,
     kj::Maybe<kj::String> entrypointName,
@@ -300,7 +356,6 @@ WorkerEntrypoint::WorkerEntrypoint(kj::Badge<WorkerEntrypoint> badge,
     kj::Maybe<Worker::VersionInfo> versionInfo)
     : threadContext(threadContext),
       waitUntilTasks(waitUntilTasks),
-      canceler(canceler),
       tunnelExceptions(tunnelExceptions),
       isDynamicDispatch(isDynamicDispatch.toBool()),
       entrypointName(kj::mv(entrypointName)),
@@ -318,7 +373,8 @@ void WorkerEntrypoint::init(kj::Own<const Worker> worker,
     kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
-    kj::Maybe<kj::String> clientAddress) {
+    kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<SocketTlsInfo> clientTls) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::init()");
   // We need to construct the IoContext -- unless this is an actor and it already has a
   // IoContext, in which case we reuse it.
@@ -337,6 +393,11 @@ void WorkerEntrypoint::init(kj::Own<const Worker> worker,
 
   kj::Own<IoContext> context;
   KJ_IF_SOME(a, actor) {
+    // A request that got the actor before it aborted mustn't join its aborted IoContext, or create
+    // a new one after abort() released it, which would run the aborted actor's code again.
+    a.get()->requireNotAborted();
+    canceler = a.get()->getAbortCanceler();
+    deferredProxyCanceler = a.get()->getDeferredProxyCanceler();
     KJ_IF_SOME(rc, a.get()->getIoContext()) {
       context = kj::addRef(rc);
     } else {
@@ -349,7 +410,7 @@ void WorkerEntrypoint::init(kj::Own<const Worker> worker,
 
   incomingRequest = kj::heap<IoContext::IncomingRequest>(kj::mv(context), kj::mv(ioChannelFactory),
       kj::mv(metrics), kj::mv(workerTracer), kj::mv(maybeTriggerInvocationSpan), kj::mv(accessInfo),
-      kj::mv(selfTokenFactory), kj::mv(clientAddress))
+      kj::mv(selfTokenFactory), kj::mv(clientAddress), kj::mv(clientTls))
                         .attach(kj::mv(actor));
 }
 
@@ -382,11 +443,7 @@ tracing::FetchEventInfo buildFetchEventInfo(kj::HttpMethod method,
 
 kj::Exception exceptionToPropagate(bool isInternalException, kj::Exception&& exception) {
   if (isInternalException) {
-    // We've already logged it here, the only thing that matters to the client is that we failed
-    // due to an internal error. Note that this does not need to be labeled "remote." since jsg
-    // will sanitize it as an internal error. Note that we use `setDescription()` to preserve
-    // the exception type for `jsg::exceptionToJs(...)` downstream.
-    exception.setDescription(kj::str("worker_do_not_log; Request failed due to internal error"));
+    jsg::redactInternalRequestError(exception);
     return kj::mv(exception);
   } else {
     // We do not care how many remote capnp servers this went through since we are returning
@@ -394,18 +451,10 @@ kj::Exception exceptionToPropagate(bool isInternalException, kj::Exception&& exc
     // TODO(someday) We also do this stripping when making the tunneled exception for
     // `jsg::isTunneledException(...)`. It would be lovely if we could simply store some type
     // instead of `loggedExceptionEarlier`. It would save use some work.
-    kj::Maybe<kj::String> newDescription;
-    {
-      auto description = jsg::stripRemoteExceptionPrefix(exception.getDescription());
-      if (!description.startsWith("remote.")) {
-        // If we already were annotated as remote from some other worker entrypoint, no point
-        // adding an additional prefix.
-        newDescription = kj::str("remote.", description);
-      }
-    }
-    KJ_IF_SOME(description, newDescription) {
-      exception.setDescription(kj::mv(description));
-    }
+    //
+    // Not addRemoteExceptionPrefixIfTunneled(): an exception that isn't internal but isn't
+    // tunneled either, being marked as not worth logging, is marked as remote too.
+    jsg::addRemoteExceptionPrefix(exception);
     return kj::mv(exception);
   }
 }
@@ -417,9 +466,9 @@ bool isActorDispatchRejection(const kj::Exception& exception) {
       exception.getDetail(jsg::ACTOR_PREDECESSOR_REJECTED_DETAIL_ID) != kj::none;
 }
 
-void signalClientDisconnect(IoContext& context, jsg::Ref<api::AbortController> ctrl) {
-  context.addWaitUntil(context.run([ctrl = kj::mv(ctrl)](Worker::Lock& lock) mutable {
-    ctrl->getSignal()->triggerAbort(
+void signalClientDisconnect(IoContext& context, api::JsAbortSignal signal) {
+  context.addWaitUntil(context.run([signal = kj::mv(signal)](Worker::Lock& lock) mutable {
+    signal.triggerAbort(
         lock, JSG_KJ_EXCEPTION(DISCONNECTED, DOMAbortError, "The client has disconnected"));
   }));
 }
@@ -428,7 +477,7 @@ void signalClientDisconnect(IoContext& context, jsg::Ref<api::AbortController> c
 // callbacks and pending work. Only endpoint termination starts its drain.
 kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
     kj::TaskSet& waitUntilTasks,
-    kj::Maybe<jsg::Ref<api::AbortController>> abortController,
+    kj::Maybe<api::JsAbortSignal> requestSignal,
     kj::Promise<void> socket) {
   auto& incoming = *session;
   auto& context = incoming.getContext();
@@ -436,9 +485,9 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
   auto drain = kj::defer([session = kj::mv(session), &waitUntilTasks]() mutable {
     session->drainSocket(waitUntilTasks, kj::mv(session));
   });
-  auto disconnect = kj::defer([&context, controller = kj::mv(abortController)]() mutable {
-    KJ_IF_SOME(ctrl, controller) {
-      signalClientDisconnect(context, kj::mv(ctrl));
+  auto disconnect = kj::defer([&context, requestSignal = kj::mv(requestSignal)]() mutable {
+    KJ_IF_SOME(signal, requestSignal) {
+      signalClientDisconnect(context, kj::mv(signal));
     }
   });
 
@@ -447,8 +496,9 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
   // starts drain only after that final JS work has been scheduled.
   auto result = socket.then([]() -> kj::Maybe<kj::Exception> { return kj::none; },
       [](kj::Exception&& error) -> kj::Maybe<kj::Exception> { return kj::mv(error); });
-  return result.then([&incoming, &context, disconnect = kj::mv(disconnect)](
-                         kj::Maybe<kj::Exception> error) mutable {
+  return result
+      .then([&incoming, &context, disconnect = kj::mv(disconnect)](
+                kj::Maybe<kj::Exception> error) mutable {
     disconnect.cancel();
     auto reason = context.getAbortReason();
     if (reason == kj::none && error == kj::none) {
@@ -469,7 +519,8 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
       KJ_IF_SOME(tracer, incoming.getWorkerTracer()) {
         tracer.setReturn(context.now());
       }
-      incoming.getMetrics().reportFailure(exception, RequestObserver::FailureSource::DEFERRED_PROXY);
+      incoming.getMetrics().reportFailure(
+          exception, RequestObserver::FailureSource::DEFERRED_PROXY);
     } else {
       context.logUncaughtExceptionAsync(
           UncaughtExceptionSource::REQUEST_HANDLER, exception.clone(), kj::none);
@@ -479,7 +530,9 @@ kj::Promise<void> runOrdinaryWebSocket(kj::Own<IoContext::EventScope> session,
     auto internal = !jsg::isTunneledException(exception.getDescription()) &&
         !jsg::isDoNotLogException(exception.getDescription());
     kj::throwException(exceptionToPropagate(internal, kj::mv(exception)));
-  }).attach(kj::mv(drain)).eagerlyEvaluate(nullptr);
+  })
+      .attach(kj::mv(drain))
+      .eagerlyEvaluate(nullptr);
 }
 
 kj::Promise<void> WorkerEntrypoint::request(kj::HttpMethod method,
@@ -487,10 +540,24 @@ kj::Promise<void> WorkerEntrypoint::request(kj::HttpMethod method,
     const kj::HttpHeaders& headers,
     kj::AsyncInputStream& requestBody,
     Response& response) {
-  return wrapWithCanceler(requestImpl(method, url, headers, requestBody, response));
+  kj::Own<IoContext::IncomingRequest> incomingRequest;
+  KJ_TRY {
+    incomingRequest = takeIncomingRequest("request()"_kj);
+  }
+  KJ_CATCH(exception) {
+    return kj::mv(exception);
+  }
+  // Wrap the whole requestImpl() promise in deferredProxyCanceler before returning to the event
+  // loop (with the actor ref held inside the wrapped promise), and wrap Stage 1+2 separately in
+  // abortCanceler inside requestImpl(). This ensures Stage 3 deferred proxies (such as
+  // hibernatable WebSocket pipes) are covered continuously with no handoff gap and survive
+  // prepareForOnHibernate(), while abort() cancels both.
+  return wrapWithDeferredProxyCanceler(
+      requestImpl(kj::mv(incomingRequest), method, url, headers, requestBody, response));
 }
 
-kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
+kj::Promise<void> WorkerEntrypoint::requestImpl(kj::Own<IoContext::IncomingRequest> incomingRequest,
+    kj::HttpMethod method,
     kj::StringPtr url,
     const kj::HttpHeaders& headers,
     kj::AsyncInputStream& requestBody,
@@ -498,14 +565,48 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
   TRACE_EVENT("workerd", "WorkerEntrypoint::request()", "url", url.cStr(),
       PERFETTO_FLOW_FROM_POINTER(this));
 
+  auto wrappedResponse = kj::heap<ResponseSentTracker>(response);
+  HttpRequestParams params{
+    .method = method,
+    .url = url,
+    .headers = headers,
+    .requestBody = requestBody,
+    .wrappedResponse = *wrappedResponse,
+  };
+  auto deferred = co_await wrapWithCanceler(runRequestHandler(kj::mv(incomingRequest), params));
+  auto& state = KJ_UNWRAP_OR(deferred, co_return);
+
+  // ----- Stage 3: Wait for the deferred-proxy task. -----
+
+  TRACE_EVENT("workerd", "WorkerEntrypoint::request() finish proxying",
+      PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
+  // Now that the IoContext is dropped (unless it had waitUntil()s), we can finish proxying
+  // without pinning it or the isolate into memory.
+  KJ_TRY {
+    KJ_TRY {
+      co_await state.task;
+      // Let the completed awaiter's WebSocket ownership unwind before the HTTP request completes.
+      co_await kj::yield();
+    }
+    KJ_CATCH(e) {
+      state.metrics->reportFailure(e, RequestObserver::FailureSource::DEFERRED_PROXY);
+      // See the matching yield in stage 2's catch.
+      co_await kj::yield();
+      kj::throwException(kj::mv(e));
+    }
+  }
+  KJ_CATCH(exception) {
+    co_await handleRequestException(
+        kj::mv(exception), state.isActor, *state.metrics, state.workerTracer, params);
+  }
+}
+
+kj::Promise<kj::Maybe<WorkerEntrypoint::DeferredProxyState>> WorkerEntrypoint::runRequestHandler(
+    kj::Own<IoContext::IncomingRequest> incomingRequest, const HttpRequestParams& params) {
   // ----- Stage 1: Set up per-request state. -----
 
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "request() can only be called once"));
-  this->incomingRequest = kj::none;
   auto& context = incomingRequest->getContext();
-  auto wrappedResponse = kj::heap<ResponseSentTracker>(response);
-  bool isActor = context.getActor() != kj::none;
+  auto isActor = IsActor(context.getActor() != kj::none);
 
   // HACK: Capture workerTracer directly, it's unclear how to acquire the right tracer from context
   // when we need it (for DOs, IoContext may point to a different WorkerTracer by the time we use
@@ -513,7 +614,8 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
   // by IncomingRequest and PipelineTracer) so long enough.
   kj::Maybe<BaseTracer&> workerTracer;
   KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-    t.setEventInfo(*incomingRequest, buildFetchEventInfo(method, url, headers, cfBlobJson));
+    t.setEventInfo(*incomingRequest,
+        buildFetchEventInfo(params.method, params.url, params.headers, cfBlobJson));
     workerTracer = t;
   }
 
@@ -526,11 +628,9 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
       PERFETTO_TRACK_FROM_POINTER(&context), PERFETTO_FLOW_FROM_POINTER(this));
 
   KJ_TRY {
-    // Cancel any in-flight deferred-proxy task on the way out, including on cancellation of this
-    // request and including when the fail-open fallback (in the outer KJ_CATCH) runs. This is the
-    // outermost cleanup so that the proxy task is never left pinning the IoContext past this
-    // function. (It's a no-op when `proxyTask` was never set, e.g. if Stage 2 threw.)
-    KJ_DEFER({ proxyTask = kj::none; });
+    // Declared outside the drain scope so its destructor cancels any deferred-proxy task on
+    // failure or cancellation (after draining and before the outer catch / fail-open fallback).
+    kj::Maybe<kj::Promise<void>> proxyTask;
 
     // ----- Stage 2: Run the JS request handler. -----
 
@@ -560,13 +660,13 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         // already completed normally, or failed with an exception.
         // TODO(perf): Don't add a task to trigger the abort unless we know it has at least one
         // listener.
-        if (proxyTask == kj::none && !loggedExceptionEarlier && abortController != kj::none) {
-          signalClientDisconnect(context, KJ_ASSERT_NONNULL(abortController).addRef());
+        if (proxyTask == kj::none && !loggedExceptionEarlier && requestSignal != kj::none) {
+          signalClientDisconnect(context, kj::mv(KJ_ASSERT_NONNULL(requestSignal)));
         }
 
-        // Release reference to the AbortController.
+        // Release reference to the signal.
         // Either the waitUntilTask holds a reference to it, or it will never be triggered at all.
-        abortController = kj::none;
+        requestSignal = kj::none;
 
         incomingRequest->drain(waitUntilTasks, kj::mv(incomingRequest));
       });
@@ -574,27 +674,26 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
       kj::Maybe<kj::Promise<void>> ordinaryWebSocket;
       KJ_TRY {
         api::DeferredProxy<void> deferredProxy = co_await context.run(
-            [this, method, url, &headers, &requestBody, &wrappedResponse = *wrappedResponse,
+            [this, method = params.method, url = params.url, &headers = params.headers,
+                &requestBody = params.requestBody, &wrappedResponse = params.wrappedResponse,
                 entrypointName = entrypointName.clone(), access = incomingRequest->getAccess(),
                 metrics = kj::addRef(incomingRequest->getMetrics()),
-                &request = *incomingRequest](
-                    Worker::Lock& lock, IoContext& context) mutable {
+                &request = *incomingRequest](Worker::Lock& lock, IoContext& context) mutable {
           TRACE_EVENT_END("workerd", PERFETTO_TRACK_FROM_POINTER(&context));
           TRACE_EVENT(
               "workerd", "WorkerEntrypoint::request() run", PERFETTO_FLOW_FROM_POINTER(this));
           auto limitScope = request.enterActorEvent(lock);
           auto traceScope = context.makeRequestTraceScope(lock);
 
-          kj::Maybe<jsg::Ref<api::AbortSignal>> signal;
+          kj::Maybe<api::JsAbortSignal> signal;
           auto featureFlags = FeatureFlags::get(lock);
           if (featureFlags.getEnableRequestSignal()) {
             auto abortSignalFlag = featureFlags.getRequestSignalPassthrough()
-                ? api::AbortSignal::Flag::NONE
-                : api::AbortSignal::Flag::IGNORE_FOR_SUBREQUESTS;
+                ? api::JsAbortSignal::Flag::NONE
+                : api::JsAbortSignal::Flag::IGNORE_FOR_SUBREQUESTS;
             jsg::Lock& js = lock;
             signal.emplace(
-                abortController.emplace(js.alloc<api::AbortController>(js, abortSignalFlag))
-                    ->getSignal());
+                requestSignal.emplace(api::JsAbortSignal::create(js, abortSignalFlag)).addRef(js));
           }
 
           // Getting the handler finishes actor construction, so the claim sees a constructed actor
@@ -616,7 +715,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         TRACE_EVENT("workerd", "WorkerEntrypoint::request() deferred proxy step",
             PERFETTO_FLOW_FROM_POINTER(this));
         KJ_IF_SOME(socket, deferredProxy.ordinaryWebSocket) {
-          KJ_ASSERT(!isActor && wrappedResponse->isSent());
+          KJ_ASSERT(!isActor && params.wrappedResponse.isSent());
           // ServiceWorkerGlobalScope attaches request-body neutering to the HTTP proxy task.
           // Finish it here so that no reference to requestBody crosses the handoff.
           co_await deferredProxy.proxyTask;
@@ -624,7 +723,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         } else {
           proxyTask = kj::mv(deferredProxy.proxyTask);
           KJ_IF_SOME(t, workerTracer) {
-            auto httpResponseStatus = wrappedResponse->getHttpResponseStatus();
+            auto httpResponseStatus = params.wrappedResponse.getHttpResponseStatus();
             if (httpResponseStatus != 0) {
               t.setReturn(context.now(), tracing::FetchResponseInfo(httpResponseStatus));
             } else {
@@ -691,141 +790,141 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
         auto session = incomingRequest->detachWebSocket();
         incomingRequest = nullptr;
         metricsForProxyTask->takeOrdinaryWebSocket(runOrdinaryWebSocket(
-            kj::mv(session), waitUntilTasks, kj::mv(abortController), kj::mv(socket)));
-        co_return;
+            kj::mv(session), waitUntilTasks, kj::mv(requestSignal), kj::mv(socket)));
+        co_return kj::none;
       }
     }  // Abort signal + drain, unless the local WebSocket owns the event scope.
 
-    // ----- Stage 3: Wait for the deferred-proxy task (if any). -----
-
     KJ_IF_SOME(p, proxyTask) {
-      TRACE_EVENT("workerd", "WorkerEntrypoint::request() finish proxying",
-          PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
-      // Now that the IoContext is dropped (unless it had waitUntil()s), we can finish proxying
-      // without pinning it or the isolate into memory.
-      KJ_TRY {
-        co_await p;
-        // Match the continuation boundary in the old promise chain. This lets the completed
-        // awaiter's WebSocket ownership unwind before the HTTP request handler completes.
-        co_await kj::yield();
-      }
-      KJ_CATCH(e) {
-        metricsForProxyTask->reportFailure(e, RequestObserver::FailureSource::DEFERRED_PROXY);
-        // See the matching yield in stage 2's catch.
-        co_await kj::yield();
-        kj::throwException(kj::mv(e));
-      }
+      co_return DeferredProxyState{
+        .task = kj::mv(p),
+        .metrics = kj::mv(metricsForProxyTask),
+        .workerTracer = workerTracer,
+        .isActor = isActor,
+      };
     }
+    co_return kj::none;
   }
   KJ_CATCH(exception) {
-    // ----- Stage 4: Handle whatever exception escaped the stages above. -----
+    co_await handleRequestException(
+        kj::mv(exception), isActor, *metricsForCatch, workerTracer, params);
+    co_return kj::none;
+  }
+}
 
-    TRACE_EVENT("workerd", "WorkerEntrypoint::request() exception",
-        PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
+kj::Promise<void> WorkerEntrypoint::handleRequestException(kj::Exception exception,
+    IsActor isActor,
+    RequestObserver& metricsForCatch,
+    kj::Maybe<BaseTracer&> workerTracer,
+    const HttpRequestParams& params) {
+  // ----- Stage 4: Handle whatever exception escaped the stages above. -----
 
-    // Stage 1 called `delivered()`, so exceptions reaching this catch are post-delivery failures.
-    markExceptionAsDelivered(exception);
+  TRACE_EVENT("workerd", "WorkerEntrypoint::request() exception",
+      PERFETTO_TERMINATING_FLOW_FROM_POINTER(this));
 
-    auto isInternalException = !jsg::isTunneledException(exception.getDescription()) &&
-        !jsg::isDoNotLogException(exception.getDescription());
-    if (!loggedExceptionEarlier) {
-      // This exception seems to have originated during the deferred proxy task, so it was not
-      // logged to the IoContext earlier.
-      if (exception.getType() != kj::Exception::Type::DISCONNECTED && isInternalException) {
-        LOG_EXCEPTION("workerEntrypoint", exception);
-      } else {
-        KJ_LOG(INFO, exception);  // Run with --verbose to see exception logs.
-      }
-    }
+  // Stage 1 called `delivered()`, so exceptions reaching this catch are post-delivery failures.
+  markExceptionAsDelivered(exception);
 
-    if (wrappedResponse->isSent()) {
-      // Can't fail open if a response was already started.
-      failOpenService = kj::none;
-    }
-
-    auto sendSyntheticStatus = [&](uint statusCode, kj::StringPtr statusText) {
-      KJ_TRY {
-        if (wrappedResponse->isSent()) return;
-        kj::HttpHeaders errorHeaders(threadContext.getHeaderTable());
-        wrappedResponse->send(statusCode, statusText, errorHeaders, static_cast<uint64_t>(0));
-        KJ_IF_SOME(t, workerTracer) {
-          t.setReturn(
-              kj::none, tracing::FetchResponseInfo(wrappedResponse->getHttpResponseStatus()));
-        }
-      }
-      KJ_CATCH(e) {
-        markExceptionAsDelivered(e);
-        kj::throwException(kj::mv(e));
-      }
-    };
-
-    // Decide what to do with the exception. Exactly one of these branches runs:
-    //   1. Actor -> tunnel exception back to the caller.
-    //   2. Fail-open service configured -> retry the request through it.
-    //   3. `tunnelExceptions` set (worker-to-worker) -> tunnel exception back to the caller.
-    //   4. Otherwise -> synthesize a 5xx response.
-
-    if (isActor) {
-      // Reaching this catch means the request reached the actor (we are past
-      // `delivered()` in Stage 1), so user code may have run. Annotate every failure, whatever its
-      // type, so the caller-side actor-call classifier knows it must not be retried, even if it is
-      // retryable. Preserve not-delivered only for a predecessor rejection, which occurs before the
-      // fetch handler runs, though possibly after the actor constructor. Set before
-      // exceptionToPropagate() so the detail survives the internal-exception description rewrite
-      // and serializes back across the RPC boundary.
-      if (!jsg::isActorPredecessorRejection(exception)) {
-        exception.releaseDetail(jsg::REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID);
-        exception.setDetail(jsg::REQUEST_DELIVERED_TO_ACTOR_DETAIL_ID, kj::heapArray<kj::byte>(0));
-      }
-      // TODO(cleanup): We'd really like to tunnel exceptions any time a worker is calling another
-      // worker, not just for actors (and W2W below), but getting that right will require cleaning
-      // up error handling more generally.
-      auto propagated = exceptionToPropagate(isInternalException, kj::mv(exception));
-      // See the matching yield in stage 2's catch.
-      co_await kj::yield();
-      kj::throwException(kj::mv(propagated));
-    }
-
-    KJ_IF_SOME(service, failOpenService) {
-      // We're catching the exception, but metrics should still indicate an exception.
-      metricsForCatch->reportFailure(exception);
-
-      auto serviceOwn = kj::mv(service);
-      metricsForCatch->setFailedOpen(true);
-      KJ_TRY {
-        co_await serviceOwn->request(method, url, headers, requestBody, *wrappedResponse);
-      }
-      KJ_CATCH(e) {
-        metricsForCatch->setFailedOpen(false);
-        // Avoid logging recognized external errors here, such as invalid headers returned from
-        // the server.
-        if (e.getType() != kj::Exception::Type::DISCONNECTED &&
-            !jsg::isTunneledException(e.getDescription()) &&
-            !jsg::isDoNotLogException(e.getDescription())) {
-          LOG_EXCEPTION("failOpenFallback", e);
-        }
-        sendSyntheticStatus(500, "Internal Server Error"_kj);
-      }
-      co_return;
-    }
-
-    if (tunnelExceptions) {
-      // Like with the isActor check, we want to return exceptions back to the caller. This case
-      // must happen after fail-open handling so that fail-open continues to operate normally.
-      auto propagated = exceptionToPropagate(isInternalException, kj::mv(exception));
-      // See the matching yield in stage 2's catch.
-      co_await kj::yield();
-      kj::throwException(kj::mv(propagated));
-    }
-
-    // We're catching the exception and replacing it with 5xx, but metrics should still indicate
-    // an exception.
-    metricsForCatch->reportFailure(exception);
-    if (exception.getType() == kj::Exception::Type::OVERLOADED) {
-      sendSyntheticStatus(503, "Service Unavailable"_kj);
+  auto isInternalException = !jsg::isTunneledException(exception.getDescription()) &&
+      !jsg::isDoNotLogException(exception.getDescription());
+  if (!loggedExceptionEarlier) {
+    // This exception seems to have originated during the deferred proxy task, so it was not
+    // logged to the IoContext earlier.
+    if (exception.getType() != kj::Exception::Type::DISCONNECTED && isInternalException) {
+      LOG_EXCEPTION("workerEntrypoint", exception);
     } else {
+      KJ_LOG(INFO, exception);  // Run with --verbose to see exception logs.
+    }
+  }
+
+  if (params.wrappedResponse.isSent()) {
+    // Can't fail open if a response was already started.
+    failOpenService = kj::none;
+  }
+
+  auto sendSyntheticStatus = [&](uint statusCode, kj::StringPtr statusText) {
+    KJ_TRY {
+      if (params.wrappedResponse.isSent()) return;
+      kj::HttpHeaders errorHeaders(threadContext.getHeaderTable());
+      params.wrappedResponse.send(statusCode, statusText, errorHeaders, static_cast<uint64_t>(0));
+      KJ_IF_SOME(t, workerTracer) {
+        t.setReturn(
+            kj::none, tracing::FetchResponseInfo(params.wrappedResponse.getHttpResponseStatus()));
+      }
+    }
+    KJ_CATCH(e) {
+      markExceptionAsDelivered(e);
+      kj::throwException(kj::mv(e));
+    }
+  };
+
+  // Decide what to do with the exception. Exactly one of these branches runs:
+  //   1. Actor -> tunnel exception back to the caller.
+  //   2. Fail-open service configured -> retry the request through it.
+  //   3. `tunnelExceptions` set (worker-to-worker) -> tunnel exception back to the caller.
+  //   4. Otherwise -> synthesize a 5xx response.
+
+  if (isActor) {
+    // Reaching this catch means the request reached the actor (we are past
+    // `delivered()` in Stage 1), so user code may have run. Annotate every failure, whatever its
+    // type, so the caller-side actor-call classifier knows it must not be retried, even if it is
+    // retryable. Preserve not-delivered only for a predecessor rejection, which occurs before the
+    // fetch handler runs, though possibly after the actor constructor. Set before
+    // exceptionToPropagate() so the detail survives the internal-exception description rewrite
+    // and serializes back across the RPC boundary.
+    if (!jsg::isActorPredecessorRejection(exception)) {
+      exception.releaseDetail(jsg::REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID);
+      exception.setDetail(jsg::REQUEST_DELIVERED_TO_ACTOR_DETAIL_ID, kj::heapArray<kj::byte>(0));
+    }
+    // TODO(cleanup): We'd really like to tunnel exceptions any time a worker is calling another
+    // worker, not just for actors (and W2W below), but getting that right will require cleaning
+    // up error handling more generally.
+    auto propagated = exceptionToPropagate(isInternalException, kj::mv(exception));
+    // See the matching yield in stage 2's catch.
+    co_await kj::yield();
+    kj::throwException(kj::mv(propagated));
+  }
+
+  KJ_IF_SOME(service, failOpenService) {
+    // We're catching the exception, but metrics should still indicate an exception.
+    metricsForCatch.reportFailure(exception);
+
+    auto serviceOwn = kj::mv(service);
+    metricsForCatch.setFailedOpen(true);
+    KJ_TRY {
+      co_await serviceOwn->request(
+          params.method, params.url, params.headers, params.requestBody, params.wrappedResponse);
+    }
+    KJ_CATCH(e) {
+      metricsForCatch.setFailedOpen(false);
+      // Avoid logging recognized external errors here, such as invalid headers returned from
+      // the server.
+      if (e.getType() != kj::Exception::Type::DISCONNECTED &&
+          !jsg::isTunneledException(e.getDescription()) &&
+          !jsg::isDoNotLogException(e.getDescription())) {
+        LOG_EXCEPTION("failOpenFallback", e);
+      }
       sendSyntheticStatus(500, "Internal Server Error"_kj);
     }
+    co_return;
+  }
+
+  if (tunnelExceptions) {
+    // Like with the isActor check, we want to return exceptions back to the caller. This case
+    // must happen after fail-open handling so that fail-open continues to operate normally.
+    auto propagated = exceptionToPropagate(isInternalException, kj::mv(exception));
+    // See the matching yield in stage 2's catch.
+    co_await kj::yield();
+    kj::throwException(kj::mv(propagated));
+  }
+
+  // We're catching the exception and replacing it with 5xx, but metrics should still indicate
+  // an exception.
+  metricsForCatch.reportFailure(exception);
+  if (exception.getType() == kj::Exception::Type::OVERLOADED) {
+    sendSyntheticStatus(503, "Service Unavailable"_kj);
+  } else {
+    sendSyntheticStatus(500, "Internal Server Error"_kj);
   }
 }
 
@@ -836,9 +935,13 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
     kj::HttpConnectSettings settings) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::connect()");
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "connect() can only be called once"));
-  this->incomingRequest = kj::none;
+  kj::Own<IoContext::IncomingRequest> incomingRequest;
+  KJ_TRY {
+    incomingRequest = takeIncomingRequest("connect()"_kj);
+  }
+  KJ_CATCH(exception) {
+    return kj::mv(exception);
+  }
   auto& context = incomingRequest->getContext();
   auto featureFlags = context.getWorker().getIsolate().getApi().getFeatureFlags();
 
@@ -894,14 +997,15 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
                    weakResponse = wrappedResponse->addWeak(),
                    entrypointName = entrypointName.clone(), versionInfo = kj::mv(versionInfo),
                    host = kj::str(host), clientAddress = kj::mv(incomingRequestRef.clientAddress),
+                   clientTls = kj::mv(incomingRequestRef.clientTls),
                    access = incomingRequestRef.getAccess(),
                    settings = kj::mv(settings)](Worker::Lock& lock, IoContext& context) mutable {
     auto traceScope = context.makeRequestTraceScope(lock);
 
     auto& self = KJ_REQUIRE_NONNULL(weakThis.tryGet(), "WorkerEntrypoint destroyed before connect");
     auto& response = KJ_REQUIRE_NONNULL(weakResponse.tryGet(), "response destroyed before connect");
-    return lock.getGlobalScope().connect(kj::mv(host), kj::mv(clientAddress), headers, connection,
-        response, kj::mv(settings), lock,
+    return lock.getGlobalScope().connect(kj::mv(host), kj::mv(clientAddress), kj::mv(clientTls),
+        headers, connection, response, kj::mv(settings), lock,
         lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(self.props),
             context.getActor(), kj::mv(access), self.isDynamicDispatch));
   })
@@ -1045,39 +1149,18 @@ kj::Promise<WorkerInterface::ScheduledResult> WorkerEntrypoint::runScheduled(
   // calling context->drain(). We don't ever send scheduled events to actors. If we do, we'll have
   // to think more about this.
 
-  if (util::Autogate::isEnabled(util::AutogateKey::RUST_ENTRYPOINT_SCHEDULED)) {
-    // Not wrapped with the canceler, which is set only for an actor's events. The event is
-    // cancelled by dropping the promise: that drops the Rust future, then the promise of
-    // finishScheduled(), which owns the IncomingRequest.
-    return entrypoint::runScheduled(
-        kj::heap(entrypoint::Invocation{
-          .request = kj::mv(incomingRequest),
-          .waitUntilTasks = waitUntilTasks,
-          .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
-          .versionInfo = kj::mv(versionInfo),
-          .props = kj::mv(props),
-        }),
-        scheduledTime, cron);
-  }
-
-  double eventTime = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-
-  KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-    t.setEventInfo(*incomingRequest, tracing::ScheduledEventInfo(eventTime, kj::str(cron)));
-  }
-
-  incomingRequest->delivered("scheduled"_kj);
-
-  entrypoint::startScheduledInWaitUntil(context, scheduledTime, kj::str(cron),
-      entrypointName.clone(), kj::mv(versionInfo), kj::mv(props), incomingRequest->getAccess());
-
-  static auto constexpr waitForFinished = [](kj::Own<IoContext::IncomingRequest> request)
-      -> kj::Promise<WorkerInterface::ScheduledResult> {
-    TRACE_EVENT("workerd", "WorkerEntrypoint::runScheduled() waitForFinished()");
-    return request->finishScheduled(kj::mv(request));
-  };
-
-  return wrapWithCanceler(waitForFinished(kj::mv(incomingRequest)));
+  // Not wrapped with the canceler, which is set only for an actor's events. The event is
+  // cancelled by dropping the promise: that drops the Rust future, then the promise of
+  // finishScheduled(), which owns the IncomingRequest.
+  return entrypoint::runScheduled(
+      kj::heap(entrypoint::Invocation{
+        .request = kj::mv(incomingRequest),
+        .waitUntilTasks = waitUntilTasks,
+        .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
+        .versionInfo = kj::mv(versionInfo),
+        .props = kj::mv(props),
+      }),
+      scheduledTime, cron);
 }
 
 kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
@@ -1095,6 +1178,20 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
 
   TRACE_EVENT("workerd", "WorkerEntrypoint::runAlarmImpl()");
 
+  if (util::Autogate::isEnabled(util::AutogateKey::RUST_ENTRYPOINT_ALARM)) {
+    // WorkerEntrypoint::runAlarm() still wraps the promise with the canceler and reports the
+    // return event.
+    co_return co_await entrypoint::runAlarm(
+        kj::heap(entrypoint::Invocation{
+          .request = kj::mv(incomingRequest),
+          .waitUntilTasks = waitUntilTasks,
+          .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
+          .versionInfo = kj::mv(versionInfo),
+          .props = kj::mv(props),
+        }),
+        scheduledTime, retryCount);
+  }
+
   auto& context = incomingRequest->getContext();
   auto& actor = KJ_REQUIRE_NONNULL(context.getActor(), "alarm() should only work with actors");
 
@@ -1106,7 +1203,8 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
     auto outcome = co_await promise;
     co_return AlarmResult{.retry = outcome.retry,
       .retryCountsAgainstLimit = outcome.retryCountsAgainstLimit,
-      .outcome = outcome.outcome};
+      .outcome = outcome.outcome,
+      .deduplicated = true};
   }
 
   // There isn't a pre-existing alarm, we can set event info and call `delivered()` (which emits
@@ -1147,27 +1245,14 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
       });
 
       KJ_TRY {
-        auto result = co_await context.run(
-            [scheduledTime, retryCount, &incomingRequest = *incomingRequest,
-                entrypointName = entrypointName.clone(), versionInfo = kj::mv(versionInfo),
-                props = kj::mv(props)](Worker::Lock& lock, IoContext& context) mutable {
-          auto traceScope = context.makeRequestTraceScope(lock);
-          auto limitScope = incomingRequest.enterActorEvent(lock);
-
-          // If we have an invalid timeout, set it to the default value of 15 minutes.
-          auto timeout = context.getLimitEnforcer().getAlarmLimit();
-          if (timeout == 0 * kj::MILLISECONDS) {
-            LOG_NOSENTRY(WARNING, "Invalid alarm timeout value. Using 15 minutes", timeout);
-            timeout = 15 * kj::MINUTES;
-          }
-
-          auto handler = lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-              context.getActor(), incomingRequest.getAccess());
-          // runAlarm()'s continuation refers to the handler, which may be a per-event heap copy.
-          return lock.getGlobalScope()
-              .runAlarm(scheduledTime, timeout, retryCount, incomingRequest, lock, handler)
-              .attach(kj::mv(handler));
-        });
+        auto result =
+            co_await entrypoint::runAlarmHandler(*incomingRequest, scheduledTime, retryCount,
+                entrypoint::HandlerLookup{
+                  .entrypointName = entrypointName.clone(),
+                  .versionInfo = kj::mv(versionInfo),
+                  .props = kj::mv(props),
+                  .access = incomingRequest->getAccess(),
+                });
 
         // The alarm handler was successfully complete. We must guarantee this same alarm does not
         // run again.
@@ -1211,9 +1296,7 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarm(
     kj::Date scheduledTime, uint32_t retryCount) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::runAlarm()");
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "runAlarm() can only be called once"));
-  this->incomingRequest = kj::none;
+  auto incomingRequest = takeIncomingRequest("runAlarm()"_kj);
 
   auto& context = incomingRequest->getContext();
   auto result =
@@ -1224,27 +1307,41 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarm(
   co_return result;
 }
 
+kj::Promise<kj::Maybe<kj::Date>> abandonAlarmImpl(
+    kj::Own<Worker::Actor> actor, SpanParent span, kj::Date scheduledTime) {
+  auto& persistent = KJ_ASSERT_NONNULL(actor->getPersistent());
+  auto inputLock = co_await actor->getInputGate().wait(kj::mv(span));
+  co_return co_await persistent.abandonAlarm(scheduledTime);
+}
+
 kj::Promise<kj::Maybe<kj::Date>> WorkerEntrypoint::abandonAlarm(kj::Date scheduledTime) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::abandonAlarm()");
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
   // This does not require running the user's alarm handler -- it's a pure actor-state cleanup.
-  // Access the actor directly from the IoContext without going through the JS dispatch machinery.
+  // Access the actor directly from the IoContext without going through the JS dispatch machinery,
+  // while still serializing on the actor's InputGate and canceling if the actor is aborted.
   auto& req =
       KJ_REQUIRE_NONNULL(incomingRequest, "abandonAlarm() called without an incoming request");
-  auto& actor = KJ_REQUIRE_NONNULL(
-      req->getContext().getActor(), "abandonAlarm() should only work with actors");
-  auto& persistent = KJ_REQUIRE_NONNULL(
-      actor.getPersistent(), "abandonAlarm() requires actor with persistent storage");
-  return persistent.abandonAlarm(scheduledTime);
+  auto& context = req->getContext();
+  auto& actor =
+      KJ_REQUIRE_NONNULL(context.getActor(), "abandonAlarm() should only work with actors");
+  KJ_TRY {
+    requireActorAdmitting(actor);
+  }
+  KJ_CATCH(exception) {
+    return kj::mv(exception);
+  }
+  KJ_REQUIRE(
+      actor.getPersistent() != kj::none, "abandonAlarm() requires actor with persistent storage");
+  return wrapWithCanceler(
+      abandonAlarmImpl(kj::addRef(actor), context.getCurrentTraceSpan(), scheduledTime));
 }
 
 kj::Promise<void> WorkerEntrypoint::bench(
     bench::BenchParams::Reader params, bench::BenchReport::Group::Builder report) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::bench()");
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "bench() can only be called once"));
-  this->incomingRequest = kj::none;
+  auto incomingRequest = takeIncomingRequest("bench()"_kj);
 
   // Rust reports the event to the tracer, delivers it, calls the handler's bench() in
   // IoContext::run() and waits for its group, then drains the request (see entrypoint/bench.rs).
@@ -1277,9 +1374,13 @@ kj::Promise<void> WorkerEntrypoint::bench(
 kj::Promise<bool> WorkerEntrypoint::test() {
   TRACE_EVENT("workerd", "WorkerEntrypoint::test()");
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "test() can only be called once"));
-  this->incomingRequest = kj::none;
+  kj::Own<IoContext::IncomingRequest> incomingRequest;
+  KJ_TRY {
+    incomingRequest = takeIncomingRequest("test()"_kj);
+  }
+  KJ_CATCH(exception) {
+    return kj::mv(exception);
+  }
 
   // Rust reports the event to the tracer, delivers it, calls the handler's test() in a waitUntil
   // task and waits for the request to finish (see entrypoint/test.rs).
@@ -1296,9 +1397,14 @@ kj::Promise<WorkerInterface::CustomEvent::Result> WorkerEntrypoint::customEvent(
     kj::Own<CustomEvent> event) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::customEvent()", "type", event->getType());
   KJ_REQUIRE(outboundEnvironment == kj::none, "an outbound policy accepts only fetch events");
-  auto incomingRequest =
-      kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "customEvent() can only be called once"));
-  this->incomingRequest = kj::none;
+  kj::Own<IoContext::IncomingRequest> incomingRequest;
+  KJ_TRY {
+    incomingRequest = takeIncomingRequest(
+        "customEvent()"_kj, AllowRetiring(event->getType() == OnHibernateCustomEvent::TYPE));
+  }
+  KJ_CATCH(exception) {
+    return kj::mv(exception);
+  }
 
   // Set event info BEFORE calling run() to ensure onset event is reported before
   // any user code executes (particularly important for actors whose constructors may run
@@ -1341,14 +1447,15 @@ kj::Own<WorkerInterface> newWorkerEntrypoint(ThreadContext& threadContext,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
     Persistent fromPersistentStub,
     kj::Maybe<kj::String> clientAddress,
-    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment) {
+    kj::Maybe<OutboundPolicyEnvironment> outboundEnvironment,
+    kj::Maybe<SocketTlsInfo> clientTls) {
   return WorkerEntrypoint::construct(threadContext, kj::mv(worker), kj::mv(entrypointName),
       kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), kj::mv(ioContextDependency),
       kj::mv(ioChannelFactory), kj::mv(metrics), waitUntilTasks, tunnelExceptions,
       kj::mv(workerTracer), kj::mv(cfBlobJson), kj::mv(versionInfo),
       kj::mv(maybeTriggerInvocationSpan), isDynamicDispatch, kj::mv(accessInfo),
       kj::mv(selfTokenFactory), fromPersistentStub, kj::mv(clientAddress),
-      kj::mv(outboundEnvironment));
+      kj::mv(outboundEnvironment), kj::mv(clientTls));
 }
 
 }  // namespace workerd

@@ -281,9 +281,9 @@ impl<'a> Union<'a> {
                 // Higher-ranked, as for a `#[jsg_struct]`: a variant that holds a GC
                 // reference leaves the union without the impl.
                 #[automatically_derived]
-                impl<#(#impl_lifetime)*> jsg::HoldsNoGcReferences for #self_type
+                impl<#(#impl_lifetime)*> jsg::NoGcReferences for #self_type
                 where
-                    #(for<'__jsgl> #marker_types: jsg::HoldsNoGcReferences,)*
+                    #(for<'__jsgl> #marker_types: jsg::NoGcReferences,)*
                 {
                 }
             }
@@ -295,6 +295,12 @@ impl<'a> Union<'a> {
                     match self {
                         #(Self::#variant_names(value) => jsg::Traced::trace(value, visitor),)*
                     }
+                }
+
+                // What the marker says, as for a `#[jsg_struct]`.
+                fn holds_gc_references() -> bool {
+                    use jsg::DropCheckFallback as _;
+                    !jsg::DropCheck::<Self>::HOLDS_NO_GC_REFERENCES
                 }
             }
 

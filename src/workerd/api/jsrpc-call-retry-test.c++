@@ -21,11 +21,6 @@ enum class FailurePattern {
   DELIVERED,
 };
 
-enum class ReplayReservation {
-  ACCEPT,
-  REJECT,
-};
-
 // What the attempt after the failing ones connects to.
 enum class Replacement {
   RECEIVER,
@@ -57,6 +52,7 @@ constexpr kj::StringPtr RECEIVER_SOURCE = R"JS(
 
   export default class extends WorkerEntrypoint {
     echo(value) { return value; }
+    get nested() { return { echo(value) { return value + 1; } }; }
     makeChild() { return new Child(); }
     async pendingChild() {
       await scheduler.wait(1);
@@ -93,13 +89,15 @@ struct RetryTestState {
   bool allowSingleUseClients = false;
   uint singleUseClients = 0;
   ActorCallPayloadReplayable expectedPayload = ActorCallPayloadReplayable::YES;
-  ReplayReservation replayReservation = ReplayReservation::ACCEPT;
+  size_t replayReservationLimit = kj::maxValue;
   // Tracked and reserved replay memory still held.
   size_t replayMemoryBytes = 0;
   kj::Maybe<size_t> lastReservationBytes;
   kj::Maybe<size_t> lastTrackedBytes;
   // `replayMemoryBytes` when the retry outcome was recorded, the first step after reentry.
   kj::Maybe<size_t> replayMemoryBytesAtOutcome;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> failureObserved;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> successObserved;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> replacementStarted;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> replacementCanceled;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<kj::Own<WorkerInterface>>>> replacementFulfiller;
@@ -287,9 +285,19 @@ class RetryCallObserver final: public OutgoingActorCallObserver {
       ++state.committedAttempts;
     }
   }
+  void recordSuccess() override {
+    KJ_IF_SOME(fulfiller, state.successObserved) {
+      fulfiller->fulfill();
+      state.successObserved = kj::none;
+    }
+  }
   void recordFailureAwaitingRetryDecision(kj::Exception&) override {
     ++state.pendingFailureClassifications;
     classificationPending = true;
+    KJ_IF_SOME(fulfiller, state.failureObserved) {
+      fulfiller->fulfill();
+      state.failureObserved = kj::none;
+    }
   }
 
  private:
@@ -349,7 +357,7 @@ class RetryObserver final: public RequestObserver {
 kj::Maybe<kj::Own<void>> reserveReplayMemory(RetryTestState& state, size_t bytes) {
   ++state.reservationAttempts;
   state.lastReservationBytes = bytes;
-  if (state.replayReservation == ReplayReservation::REJECT) return kj::none;
+  if (bytes > state.replayReservationLimit) return kj::none;
   return holdReplayMemory(state, bytes);
 }
 
@@ -590,8 +598,14 @@ jsg::Ref<JsRpcPromise> unwrapJsRpcPromise(jsg::Lock& js, jsg::JsValue value) {
   return KJ_REQUIRE_NONNULL(object.tryUnwrapAs<JsRpcPromise>(js));
 }
 
-jsg::JsFunction getRpcFunction(jsg::Lock& js, Fetcher& fetcher, kj::StringPtr name) {
+jsg::JsFunction getRpcFunction(jsg::Lock& js,
+    Fetcher& fetcher,
+    kj::StringPtr name,
+    kj::Maybe<kj::StringPtr> child = kj::none) {
   auto method = KJ_REQUIRE_NONNULL(fetcher.getRpcMethodForTestOnly(js, kj::str(name)));
+  KJ_IF_SOME(part, child) {
+    method = KJ_REQUIRE_NONNULL(method->getProperty(js, kj::str(part)));
+  }
   auto& handler = KJ_REQUIRE_NONNULL(js.tryGetTypeHandler<jsg::Ref<JsRpcProperty>>());
   return KJ_REQUIRE_NONNULL(
       jsg::JsValue(handler.wrap(js, kj::mv(method))).tryCast<jsg::JsFunction>());
@@ -957,7 +971,8 @@ KJ_TEST("claim rejection after pipeline commitment preserves the original discon
 
 KJ_TEST("claim rejection breaks session pipelines with a disconnect") {
   auto io = kj::setupAsyncIo();
-  auto session = kj::heap<JsRpcSessionCustomEvent>(JsRpcSessionCustomEvent::WORKER_RPC_EVENT_TYPE);
+  auto session =
+      kj::refcounted<JsRpcSessionCustomEvent>(JsRpcSessionCustomEvent::WORKER_RPC_EVENT_TYPE);
   auto cap = session->getCap();
   auto request = cap.callRequest();
   request.setMethodName("echo");
@@ -1018,7 +1033,7 @@ KJ_TEST("failed replay memory reservation disables actor RPC retries") {
   auto io = kj::setupAsyncIo();
   capnp::MallocMessageBuilder flagsMessage;
   RetryTestState state;
-  state.replayReservation = ReplayReservation::REJECT;
+  state.replayReservationLimit = 0;
   PausingTimerChannel timer;
   TestFixture receiver(makeReceiverParams(io.waitScope));
   TestFixture sender(makeSenderParams(io.waitScope, makeRetryFlags(flagsMessage), timer, state));
@@ -1158,6 +1173,80 @@ KJ_TEST("disposing an actor RPC promise during backoff cancels the call without 
   KJ_EXPECT(state.replayMemoryBytes == 0);
 }
 
+KJ_TEST("disposing an actor RPC promise as its first attempt fails does not accept a retry") {
+  auto io = kj::setupAsyncIo();
+  capnp::MallocMessageBuilder flagsMessage;
+  RetryTestState state;
+  PausingTimerChannel timer;
+  TestFixture receiver(makeReceiverParams(io.waitScope));
+  TestFixture sender(
+      makeSenderParams(io.waitScope, makeDisposeCancelsFlags(flagsMessage), timer, state));
+  auto failureObserved = kj::newPromiseAndFulfiller<void>();
+  state.failureObserved = kj::mv(failureObserved.fulfiller);
+
+  sender.runInIoContext([&](const TestFixture::Environment& env) {
+    // Register `awaitIo` before starting the call so `dispose()` runs after the first attempt
+    // settles natively, but before `handleFailedJsRpcCallAttempt()` processes the failure.
+    auto targetPromise = kj::heap<kj::Maybe<JsRpcPromise&>>();
+    auto disposed = env.context.awaitIo(env.js, kj::mv(failureObserved.promise),
+        [targetPromise = targetPromise.get()](
+            jsg::Lock& js) { KJ_REQUIRE_NONNULL(*targetPromise).dispose(js); });
+    auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1);
+    auto function = getRpcFunction(env.js, *fetcher, "echo"_kj);
+    auto value = function.call(env.js, env.js.undefined(), env.js.num(42));
+    auto promise = unwrapJsRpcPromise(env.js, value);
+    *targetPromise = *promise;
+    auto rejected = env.context.awaitJs(env.js, expectDisposed(env.js, value));
+    return kj::joinPromises(
+        kj::arr(env.context.awaitJs(env.js, kj::mv(disposed)), kj::mv(rejected)))
+        .attach(kj::mv(targetPromise), kj::mv(promise), kj::mv(fetcher));
+  });
+
+  KJ_EXPECT(state.metadata.size() == 1);
+  KJ_EXPECT(state.acceptedRetries == 0);
+  KJ_EXPECT(state.observedRetries == 0);
+  KJ_EXPECT(state.outcomes.empty());
+  KJ_EXPECT(state.pendingFailureClassifications == 0);
+  KJ_EXPECT(state.finalizedFailureClassifications == 1);
+  KJ_EXPECT(state.replayMemoryBytes == 0);
+}
+
+KJ_TEST("disposing an actor RPC promise as its retry succeeds records cancellation") {
+  auto io = kj::setupAsyncIo();
+  capnp::MallocMessageBuilder flagsMessage;
+  RetryTestState state;
+  PausingTimerChannel timer;
+  TestFixture receiver(makeReceiverParams(io.waitScope));
+  TestFixture sender(
+      makeSenderParams(io.waitScope, makeDisposeCancelsFlags(flagsMessage), timer, state));
+  auto successObserved = kj::newPromiseAndFulfiller<void>();
+  state.successObserved = kj::mv(successObserved.fulfiller);
+
+  sender.runInIoContext([&](const TestFixture::Environment& env) {
+    auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1);
+    auto function = getRpcFunction(env.js, *fetcher, "echo"_kj);
+    auto value = function.call(env.js, env.js.undefined(), env.js.num(42));
+    auto promise = unwrapJsRpcPromise(env.js, value);
+    // `recordSuccess()` fires when the retry resolves natively, before `awaitJsRpcCallAttempt()`
+    // reenters JS. Disposing here must reject with AbortError and record CANCELED, not RECOVERED.
+    auto disposed = env.context.awaitIo(env.js, kj::mv(successObserved.promise),
+        [promise = promise.addRef()](jsg::Lock& js) mutable { promise->dispose(js); });
+    auto rejected = env.context.awaitJs(env.js, expectDisposed(env.js, value));
+    return kj::joinPromises(
+        kj::arr(env.context.awaitJs(env.js, kj::mv(disposed)), kj::mv(rejected)))
+        .attach(kj::mv(promise), kj::mv(fetcher));
+  });
+
+  KJ_EXPECT(state.metadata.size() == 2);
+  KJ_EXPECT(state.acceptedRetries == 1);
+  KJ_EXPECT(state.observedRetries == 1);
+  KJ_ASSERT(state.outcomes.size() == 1);
+  KJ_EXPECT(state.outcomes[0] == ActorRetryOutcome::CANCELED);
+  KJ_EXPECT(state.pendingFailureClassifications == 0);
+  KJ_EXPECT(state.finalizedFailureClassifications == 1);
+  KJ_EXPECT(state.replayMemoryBytes == 0);
+}
+
 KJ_TEST("actor RPC property reads retry on a fresh session") {
   auto io = kj::setupAsyncIo();
   capnp::MallocMessageBuilder flagsMessage;
@@ -1191,7 +1280,7 @@ KJ_TEST("argument-free actor RPC reserves memory for retained metadata") {
   auto io = kj::setupAsyncIo();
   capnp::MallocMessageBuilder flagsMessage;
   RetryTestState state;
-  state.replayReservation = ReplayReservation::REJECT;
+  state.replayReservationLimit = 0;
   PausingTimerChannel timer;
   TestFixture receiver(makeReceiverParams(io.waitScope));
   TestFixture sender(makeSenderParams(io.waitScope, makeRetryFlags(flagsMessage), timer, state));
@@ -1364,6 +1453,58 @@ KJ_TEST("configured retry count limits actor RPC retries") {
   KJ_EXPECT(state.replayMemoryBytes == 0);
 }
 
+KJ_TEST("a nested actor RPC reserves its parent property and name before retrying") {
+  auto io = kj::setupAsyncIo();
+  capnp::MallocMessageBuilder flagsMessage;
+  RetryTestState state;
+  PausingTimerChannel timer;
+  TestFixture receiver(makeReceiverParams(io.waitScope));
+  TestFixture sender(makeSenderParams(io.waitScope, makeRetryFlags(flagsMessage), timer, state));
+
+  // Measure the direct call so the boundary doesn't depend on the layout of the retry state.
+  state.replayReservationLimit = 0;
+  sender.runInIoContext([&](const TestFixture::Environment& env) {
+    auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1);
+    auto function = getRpcFunction(env.js, *fetcher, "echo"_kj);
+    auto result = function.call(env.js, env.js.undefined(), env.js.num(41));
+    return env.context.awaitJs(env.js, expectDisconnect(env.js, result));
+  });
+  auto nestedBytes =
+      KJ_REQUIRE_NONNULL(state.lastReservationBytes) + sizeof(JsRpcProperty) + "nested"_kj.size();
+  // The fixture disconnects the first attempt recorded in metadata.
+  state.metadata.clear();
+  state.replayReservationLimit = nestedBytes - 1;
+  sender.runInIoContext([&](const TestFixture::Environment& env) {
+    auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1);
+    auto function = getRpcFunction(env.js, *fetcher, "nested"_kj, "echo"_kj);
+    auto result = function.call(env.js, env.js.undefined(), env.js.num(41));
+    return env.context.awaitJs(env.js, expectDisconnect(env.js, result));
+  });
+  KJ_EXPECT(state.lastReservationBytes == nestedBytes);
+  KJ_EXPECT(state.rejectedReservations == 2);
+  KJ_EXPECT(state.acceptedRetries == 0);
+
+  state.metadata.clear();
+  state.replayReservationLimit = nestedBytes;
+  sender.runInIoContext([&](const TestFixture::Environment& env) {
+    auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1);
+    auto function = getRpcFunction(env.js, *fetcher, "nested"_kj, "echo"_kj);
+    auto result = function.call(env.js, env.js.undefined(), env.js.num(41));
+    auto checked = env.js.toPromise(result).then(env.js, [](jsg::Lock& js, jsg::Value value) {
+      // Calling the top-level echo instead would return 41.
+      KJ_EXPECT(jsg::JsValue(value.getHandle(js)).strictEquals(js.num(42)));
+    });
+    return env.context.awaitJs(env.js, kj::mv(checked));
+  });
+
+  KJ_ASSERT(state.metadata.size() == 2);
+  KJ_EXPECT(state.metadata[0].nonce == state.metadata[1].nonce);
+  KJ_EXPECT(state.acceptedRetries == 1);
+  KJ_EXPECT(state.reservationAttempts == 3);
+  KJ_EXPECT(state.lastTrackedBytes == state.lastReservationBytes);
+  KJ_EXPECT(state.replayMemoryBytes == 0);
+}
+
 KJ_TEST("zero configured retries disables nested actor RPC retries") {
   auto io = kj::setupAsyncIo();
   capnp::MallocMessageBuilder flagsMessage;
@@ -1375,11 +1516,7 @@ KJ_TEST("zero configured retries disables nested actor RPC retries") {
   sender.runInIoContext([&](const TestFixture::Environment& env) {
     auto fetcher = makeRetryFetcher(env, receiver, state, FailurePattern::AMBIGUOUS, 1,
         Replacement::RECEIVER, UserDefinedRetryPolicy{.maxRetries = 0});
-    auto property = KJ_REQUIRE_NONNULL(fetcher->getRpcMethodForTestOnly(env.js, kj::str("nested")));
-    auto method = KJ_REQUIRE_NONNULL(property->getProperty(env.js, kj::str("echo")));
-    auto& handler = KJ_REQUIRE_NONNULL(env.js.tryGetTypeHandler<jsg::Ref<JsRpcProperty>>());
-    auto function = KJ_REQUIRE_NONNULL(
-        jsg::JsValue(handler.wrap(env.js, kj::mv(method))).tryCast<jsg::JsFunction>());
+    auto function = getRpcFunction(env.js, *fetcher, "nested"_kj, "echo"_kj);
     auto rejected =
         expectDisconnect(env.js, function.call(env.js, env.js.undefined(), env.js.num(42)));
     return env.context.awaitJs(env.js, kj::mv(rejected)).attach(kj::mv(fetcher));

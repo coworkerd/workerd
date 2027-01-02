@@ -43,6 +43,30 @@ KJ_TEST("clock reads and clearTimeout work before the first timer is scheduled")
   test.expectTimeoutCount(0);
 }
 
+KJ_TEST("scheduler.wait preserves equal-deadline order with and without an abort signal") {
+  TimerTest test(R"JS(
+    import { DurableObject } from 'cloudflare:workers';
+    globalThis.events = '';
+    export default class extends DurableObject {
+      async fetch() {
+        const {signal} = new AbortController();
+        await Promise.all([
+          scheduler.wait(10, {signal}).then(() => events += 'a'),
+          scheduler.wait(10).then(() => events += 'b'),
+          new Promise(resolve => setTimeout(resolve, 10)).then(() => events += 'c'),
+          scheduler.wait(10, {signal}).then(() => events += 'd'),
+          scheduler.wait(10, {}).then(() => events += 'e'),
+          scheduler.wait(10, {signal: AbortSignal.any([])}).then(() => events += 'f'),
+        ]);
+        return new Response('OK');
+      }
+    }
+  )JS"_kj);
+  test.advanceTo(10);
+  test.expectEvents("abcdef");
+  test.expectDone();
+}
+
 KJ_TEST("a queue change retries a deadline whose timer wait failed to arm") {
   TimerTest test(R"JS(
     import { DurableObject } from 'cloudflare:workers';
@@ -1075,6 +1099,98 @@ KJ_TEST("an interval is rescheduled after its callback throws") {
   test.advanceTo(35);
   test.expectDone();
   test.expectTimeoutCount(0);
+}
+
+KJ_TEST("cleared timers release their state") {
+  TimerTest test(R"JS(
+    import { DurableObject } from 'cloudflare:workers';
+    globalThis.events = '';
+    export default class extends DurableObject {
+      async fetch() {
+        clearTimeout(setTimeout(() => events += 'timeout;', 10));
+        clearInterval(setInterval(() => events += 'interval;', 10));
+        const outer = setTimeout(() => events += 'outer;', 10);
+        await this.ctx.blockConcurrencyWhile(async () => {
+          await scheduler.wait(20);
+          clearTimeout(outer);
+        });
+        await scheduler.wait(10);
+        return new Response('OK');
+      }
+    }
+  )JS"_kj);
+
+  // The outer timer and the critical section's wait.
+  test.expectTimeoutEntryCount(2);
+  // The outer timer has fired, but its callback waits for the critical section.
+  test.advanceTo(10);
+  test.expectTimeoutEntryCount(2);
+  // Clearing it releases its state although its callback never ran.
+  test.advanceTo(20);
+  test.expectTimeoutEntryCount(1);
+  test.advanceTo(30);
+  test.expectDone();
+  test.expectTimeoutEntryCount(0);
+  test.expectTimeoutCount(0);
+  test.expectEvents("");
+}
+
+KJ_TEST("unawaited scheduler.wait is canceled when IoContext is destroyed") {
+  test::TestTimerChannel timer(test::TimerClock::CLAMPED);
+  TestFixture fixture({
+    .mainModuleSource = R"JS(
+      globalThis.events = '';
+      export default {
+        async fetch() {
+          scheduler.wait(10).then(() => {
+            events += 'fired;';
+          });
+          return new Response('not waiting');
+        },
+      };
+    )JS"_kj,
+    .useRealTimers = false,
+    .ioChannelFactory = kj::Function<kj::Rc<IoChannelFactory>(TimerChannel&)>(
+        [&timer](TimerChannel&) -> kj::Rc<IoChannelFactory> {
+    return kj::rc<TestFixture::DummyIoChannelFactory>(timer);
+  }),
+  });
+
+  // Complete a request so its stateless IoContext is destroyed while the timer is still pending.
+  {
+    auto entrypoint = fixture.makeWorkerEntrypoint();
+    kj::HttpHeaderTable headerTable;
+    kj::HttpHeaders headers(headerTable);
+    kj::NullStream body;
+    struct Response final: public kj::HttpService::Response {
+      uint statusCode = 0;
+      kj::Own<kj::AsyncOutputStream> send(
+          uint code, kj::StringPtr, const kj::HttpHeaders&, kj::Maybe<uint64_t>) override {
+        statusCode = code;
+        return kj::heap<kj::NullStream>();
+      }
+      kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+        KJ_UNIMPLEMENTED();
+      }
+    } response;
+    entrypoint->request(kj::HttpMethod::GET, "https://example.com", headers, body, response)
+        .wait(fixture.getWaitScope());
+    KJ_EXPECT(response.statusCode == 200);
+  }
+  fixture.pollEventLoop();
+
+  // Advance well past the scheduled 10 ms deadline; the canceled timer must not fire.
+  timer.advanceTo(100);
+  fixture.pollEventLoop();
+
+  fixture.enterWorkerLock([](Worker::Lock& lock) {
+    jsg::Lock& js = lock;
+    js.withinHandleScope([&]() {
+      v8::Context::Scope contextScope(lock.getContext());
+      auto events = js.global().get(js, "events"_kj).toString(js);
+      KJ_EXPECT(events == ""_kj, events);
+    });
+  });
 }
 
 }  // namespace

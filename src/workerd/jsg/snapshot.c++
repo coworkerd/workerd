@@ -15,12 +15,52 @@
 
 namespace workerd::jsg {
 
+namespace {
+
+// The private property linkReferencedWrappers() gives an owner's wrapper.
+v8::Local<v8::Private> referencedWrappersKey(v8::Isolate* isolate) {
+  return v8::Private::ForApi(isolate, v8StrIntern(isolate, "jsg:snapshotReferencedWrappers"_kj));
+}
+
+}  // namespace
+
 SnapshotArtifact::~SnapshotArtifact() noexcept(false) {
   // v8::SnapshotCreator::CreateBlob() allocates the data with `new[]` and hands over ownership.
   delete[] blob.data;
 }
 
-constexpr size_t internalFieldTagSizeInBytes = sizeof(Wrappable::WORKERD_WRAPPABLE_TAG);
+void WrappablesSerializeMetadata::linkReferencedWrappers(
+    v8::Isolate* isolate, HeapTracer& tracer, v8::Local<v8::Context> context) {
+  struct Link {
+    v8::Local<v8::Object> owner;
+    kj::Vector<v8::Local<v8::Value>> referenced;
+  };
+  // Handles only, while iterating: an allocation on the V8 heap could start a GC that sweeps a
+  // wrapper the iteration has yet to reach. The handles keep the wrappers alive afterwards.
+  kj::Vector<Link> links;
+  tracer.forEachLiveWrapper(
+      [&](Wrappable& wrappable, v8::Object::Wrappable&, v8::CppHeapPointerTag) {
+    auto references = wrappable.snapshotReferences();
+    if (references.size() == 0) return;
+    KJ_IF_SOME(owner, wrappable.tryGetHandle(isolate)) {
+      kj::Vector<v8::Local<v8::Value>> referenced;
+      for (auto reference: references) {
+        // tryGetHandle() only reads, though it is not const.
+        KJ_IF_SOME(handle, const_cast<Wrappable*>(reference)->tryGetHandle(isolate)) {
+          referenced.add(handle);
+        }
+      }
+      if (referenced.size() > 0) {
+        links.add(Link{.owner = owner, .referenced = kj::mv(referenced)});
+      }
+    }
+  });
+  auto key = referencedWrappersKey(isolate);
+  for (auto& link: links) {
+    auto array = v8::Array::New(isolate, link.referenced.begin(), link.referenced.size());
+    check(link.owner->SetPrivate(context, key, array));
+  }
+}
 
 // The zygote's half of the live-wrappable transfer, under the isolate lock and before
 // destroyLiveWrappableInstances(). A snapshotClone() that throws propagates out of
@@ -156,6 +196,8 @@ void WrappableDeserializeMetadata::preallocateCppgcShims(Lock& js,
 }
 
 void WrappableDeserializeMetadata::relinkReferences(const SnapshotArtifact& artifact) {
+  auto context = isolate->GetCurrentContext();
+  auto key = referencedWrappersKey(isolate);
   for (auto i: kj::indices(slots)) {
     auto& references = artifact.liveWrappables[i].references;
     if (references.size() == 0 || !slots[i].linked) continue;
@@ -168,6 +210,11 @@ void WrappableDeserializeMetadata::relinkReferences(const SnapshotArtifact& arti
       restored.add(target);
     }
     instances[i]->snapshotRelink(restored.finish());
+    KJ_IF_SOME(wrapper, instances[i]->tryGetHandle(isolate)) {
+      // The edge served only the serializer; the instance holds its references from here on.
+      // Deleting a private property calls no JavaScript and cannot fail on a wrapper.
+      check(wrapper->DeletePrivate(context, key));
+    }
   }
 }
 
@@ -264,53 +311,20 @@ void deserializeApiWrapperCallback(
 }
 
 v8::StartupData serializeInternalFields(v8::Local<v8::Object> holder, int index, void* data) {
-  auto& badTagFieldsCount = *static_cast<uint32_t*>(data);
-  const void* field = holder->GetAlignedPointerFromInternalField(
-      index, static_cast<v8::EmbedderDataTypeTag>(index));
-  if (field == nullptr) return {nullptr, 0};
-
-  if (index != Wrappable::WRAPPABLE_TAG_FIELD_INDEX ||
-      (field != &Wrappable::WORKERD_WRAPPABLE_TAG &&
-          field != &Wrappable::WORKERD_RUST_WRAPPABLE_TAG)) {
-    ++badTagFieldsCount;
-    return {nullptr, 0};
+  auto& unexpectedFieldsCount = *static_cast<uint32_t*>(data);
+  // workerd stores no pointers in internal fields. V8 only reports a pointer stored with the tag
+  // it is read with, so this catches pointers stored with the default tag, at any index, and misses
+  // ones stored with another tag, though V8 still clears those from the snapshot.
+  if (holder->GetAlignedPointerFromInternalField(index, v8::kEmbedderDataTypeTagDefault) !=
+      nullptr) {
+    ++unexpectedFieldsCount;
   }
-
-  // Encode the type = wrappable tag | rust wrappable tag.
-  auto* payload = new char[internalFieldTagSizeInBytes];
-  memcpy(payload, field, internalFieldTagSizeInBytes);
-  return {payload, internalFieldTagSizeInBytes};
+  return {nullptr, 0};
 }
 
 void deserializeInternalFields(
     v8::Local<v8::Object> holder, int index, v8::StartupData payload, void* data) {
-  auto& metadata = *static_cast<WrappableDeserializeMetadata*>(data);
-  metadata.inCallback = true;
-  KJ_DEFER(metadata.inCallback = false);
-  if (index != Wrappable::WRAPPABLE_TAG_FIELD_INDEX ||
-      payload.raw_size != internalFieldTagSizeInBytes) {
-    ++metadata.badTagFieldsCount;
-    return;
-  }
-
-  using TagType = kj::RemoveConst<decltype(Wrappable::WORKERD_WRAPPABLE_TAG)>;
-  TagType marker = 0;
-  memcpy(&marker, payload.data, internalFieldTagSizeInBytes);
-  TagType* tagPtr = nullptr;
-  switch (marker) {
-    case Wrappable::WORKERD_WRAPPABLE_TAG:
-      tagPtr = const_cast<TagType*>(&Wrappable::WORKERD_WRAPPABLE_TAG);
-      break;
-    case Wrappable::WORKERD_RUST_WRAPPABLE_TAG:
-      tagPtr = const_cast<TagType*>(&Wrappable::WORKERD_RUST_WRAPPABLE_TAG);
-      break;
-    default:
-      ++metadata.badTagFieldsCount;
-      return;
-  }
-
-  holder->SetAlignedPointerInInternalField(
-      index, tagPtr, static_cast<v8::EmbedderDataTypeTag>(index));
+  ++static_cast<WrappableDeserializeMetadata*>(data)->unexpectedFieldsCount;
 }
 
 }  // namespace workerd::jsg

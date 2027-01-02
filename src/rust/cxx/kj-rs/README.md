@@ -36,10 +36,20 @@ Tests live in [`tests/`](tests/) and run as part of:
 bazel test //src/rust/cxx/...
 ```
 
+## Yielding to the event loop
+
+`kj_rs::yield_now().await` is `co_await kj::yield()`: the future resumes in a later turn, after
+the events already queued. Don't use `tokio::task::yield_now()` in a future that KJ drives. With
+no tokio runtime entered it wakes the waker and returns `Pending` once, which yields only if the
+next poll waits for that wake, and kj-rs also polls a future when C++ first awaits it, woken or
+not. capnp-kj polls a server's call once before C++ awaits it, so a Rust server whose call starts
+with tokio's yield runs on in the turn that dispatched the call. `tests/yield-test.c++` shows
+both.
+
 ## Event-loop-bound values in `Send` futures
 
 An embedder may run a KJ event loop, with its tasks, on different OS threads between turns, so
-`IoContext::await_io` and `IoContext::await_io_and_run` require `Send` futures and callbacks to
+`IoContextRef::await_io` and `IoContextRef::await_io_and_run` require `Send` futures and callbacks to
 rule out OS-thread-pinned state (`MutexGuard`, `Rc` cloned from a `thread_local!`, etc.). The
 futures of bridged C++ promises are `!Send`, as is a `KjOwn<T>` unless `T` is `Send`, which an
 opaque C++ type is not by default, so they cannot accidentally cross into `tokio::spawn` or JSG
@@ -72,6 +82,6 @@ resources; two opt-in wrappers bridge them into `Send` futures that stay on the 
 | Where the KJ value lives | What to use |
 | --- | --- |
 | Single-loop task (`kj_rs_tokio::spawn` / `LocalSet`, `server/`) | Plain `!Send` `KjFuture` and `KjOwn<T>` directly (no wrapper needed) |
-| `IoContext::await_io` / `await_io_and_run` future or callback | `KjFuture::into_send()` for C++ `async fn`; `LoopChecked<KjOwn<T>>` inside the binding's wrapper struct for KJ objects |
-| JSG resource (`#[jsg_resource]`) or promise reaction | `IoOwned<T>` (`IoContext::add_object` / `add_span`), never a bare `LoopChecked` or `SendKjFuture` |
+| `IoContextRef::await_io` / `await_io_and_run` future or callback | `KjFuture::into_send()` for C++ `async fn`; `LoopChecked<KjOwn<T>>` inside the binding's wrapper struct for KJ objects |
+| JSG resource (`#[jsg_resource]`) or promise reaction | `IoOwned<T>` (`IoContextRef::add_object` / `add_span`), never a bare `LoopChecked` or `SendKjFuture` |
 | `tokio::spawn` (multi-threaded or outliving the KJ loop) | Do **not** use `SendKjFuture` or `LoopChecked` — dropping them off-loop aborts |

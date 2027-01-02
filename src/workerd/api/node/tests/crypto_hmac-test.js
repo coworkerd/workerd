@@ -480,8 +480,11 @@ export const hmac_correctness_tests = {
       },
     ];
 
-    for (const { key, data, hmac } of rfc2202_sha1)
-      testHmac('sha1', key, data, hmac);
+    // Like Node, 'dss1' and 'DSS1' are aliases of SHA-1.
+    for (const algo of ['sha1', 'dss1', 'DSS1']) {
+      for (const { key, data, hmac } of rfc2202_sha1)
+        testHmac(algo, key, data, hmac);
+    }
   },
 };
 
@@ -538,6 +541,11 @@ export const hmac_misc_tests = {
         () => crypto.createHmac('sha7', 'key'),
         /Digest method not supported/
       );
+      // Only 'dss1' and 'DSS1' alias SHA-1, not other casings.
+      assert.throws(
+        () => crypto.createHmac('Dss1', 'key'),
+        /Digest method not supported/
+      );
     }
 
     {
@@ -563,5 +571,85 @@ export const hmacDigestAfterStreamEnd = {
     assert.strictEqual(hmac.read().toString('hex'), expected);
     assert.strictEqual(hmac.digest('hex'), expected);
     assert.strictEqual(hmac.digest('hex'), '');
+  },
+};
+
+export const hmacSharedArrayBufferKey = {
+  test() {
+    // Node accepts a SharedArrayBuffer key, like an ArrayBuffer.
+    const sab = new SharedArrayBuffer(3);
+    new Uint8Array(sab).set(Buffer.from('key'));
+    const expected = crypto
+      .createHmac('sha256', 'key')
+      .update('abc')
+      .digest('hex');
+    assert.strictEqual(
+      crypto.createHmac('sha256', sab).update('abc').digest('hex'),
+      expected
+    );
+  },
+};
+
+export const hmacOpenSslShaAliases = {
+  test() {
+    // Node (OpenSSL 3) accepts these names for the same digests.
+    const cases = {
+      sha1: ['SHA-1', 'sha-1', 'ssl3-sha1', '1.3.14.3.2.26'],
+      sha224: ['sha-224', 'SHA2-224'],
+      sha256: ['SHA-256', 'sha2-256', 'Sha256', '2.16.840.1.101.3.4.2.1'],
+      sha384: ['sha-384', 'sha2-384'],
+      sha512: ['sha-512', 'SHA2-512'],
+      'sha512-256': ['sha-512/256', 'SHA2-512/256'],
+    };
+    for (const [canonical, aliases] of Object.entries(cases)) {
+      const expected = crypto
+        .createHmac(canonical, 'key')
+        .update('data')
+        .digest('hex');
+      for (const name of aliases) {
+        assert.strictEqual(
+          crypto.createHmac(name, 'key').update('data').digest('hex'),
+          expected,
+          name
+        );
+      }
+    }
+    assert.throws(() => crypto.createHmac('SHA512/256', 'key'), {
+      message: /Digest method not supported/,
+    });
+  },
+};
+
+// Like Node.js, digest() returns a Buffer for a falsy encoding or one it
+// doesn't recognise, and matches the encodings it knows in any case.
+export const hmacDigestUnknownEncoding = {
+  test() {
+    const digest = (encoding) =>
+      crypto.createHmac('sha256', 'key').update('data').digest(encoding);
+    const expected = digest();
+    const unknown = ['bogus', 'BUFFER', 'Buffer', 1, '', null, 0, false];
+    for (const encoding of unknown) {
+      const actual = digest(encoding);
+      assert.ok(Buffer.isBuffer(actual), String(encoding));
+      assert.deepStrictEqual(actual, expected, String(encoding));
+    }
+    for (const encoding of ['HEX', 'Base64', 'UCS-2', 'Latin1']) {
+      assert.strictEqual(
+        digest(encoding),
+        expected.toString(encoding),
+        encoding
+      );
+    }
+    assert.strictEqual(
+      digest({ toString: () => 'hex' }),
+      expected.toString('hex')
+    );
+    assert.throws(() => digest(Symbol('hex')), TypeError);
+
+    // After finalization, digest() returns an empty Buffer or string.
+    const h = crypto.createHmac('sha256', 'key');
+    h.digest();
+    assert.strictEqual(h.digest('bogus'), '');
+    assert.deepStrictEqual(h.digest(''), Buffer.from(''));
   },
 };

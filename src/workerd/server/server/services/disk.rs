@@ -194,6 +194,12 @@ impl DiskDirectoryService {
     pub fn writable_path(&self) -> Option<&str> {
         self.0.writable.then(|| self.0.root.to_str()).flatten()
     }
+
+    /// The directory's root path when the service is writable.
+    #[must_use]
+    pub(crate) fn writable_root(&self) -> Option<&Path> {
+        self.0.writable.then_some(self.0.root.as_path())
+    }
 }
 
 impl Channel for DiskDirectoryService {
@@ -204,6 +210,35 @@ impl Channel for DiskDirectoryService {
     fn token(&self, _usage: TokenUsage) -> Result<KjOwn<PendingToken>> {
         Err(not_transferable("DiskDirectoryService"))
     }
+}
+
+/// The directory a `disk` service's `path` names: `path` from the process's working directory,
+/// as the kernel reports it, which `$PWD` doesn't change.
+pub fn disk_root(path: &str) -> std::io::Result<PathBuf> {
+    Ok(std::env::current_dir()?.join(path))
+}
+
+/// The directory Durable Object storage on the disk service at `root` ([`disk_root`]) opens.
+///
+/// The worker factory opens `root` through KJ (`kj::Path::evalNative()` in
+/// `factory_new_actor_storage`), which takes `.` and `..` lexically, without following symlinks.
+/// None for a `..` above the root, which KJ refuses.
+#[must_use]
+pub fn storage_root(root: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for part in root.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ => return None,
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => parts.push(part),
+        }
+    }
+    Some(parts.iter().collect())
 }
 
 /// `path_override` is the CLI's `--directory-path` for this service.
@@ -223,9 +258,7 @@ pub fn make_disk_directory_service(
             ));
         }
     };
-    let root = std::env::current_dir()
-        .map_err(|e| io_kj_error(&e))?
-        .join(&path);
+    let root = disk_root(&path).map_err(|e| io_kj_error(&e))?;
     if !root.is_dir() {
         return Err(kj::failed!("Directory named \"{name}\" not found: {path}"));
     }
@@ -315,6 +348,11 @@ impl Temporary {
         drop(file);
         std::fs::rename(&self.0, path).map_err(|e| io_kj_error(&e))
     }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl Drop for Temporary {
@@ -338,6 +376,52 @@ async fn write_replacing(path: &Path, mut body: Pin<&mut AsyncInputStream>) -> R
     temp.rename(file, path)
 }
 
+/// Whether an error from opening `path` for HTTP `GET` reading reflects a concurrent disappearance
+/// of the target.
+///
+/// On Windows, opening a file that is already delete-pending (unlinked while another handle is
+/// open) reports Win32 `ERROR_ACCESS_DENIED` (`PermissionDenied`). A follow-up `symlink_metadata`
+/// returns `NotFound` or `PermissionDenied` for a disappeared or delete-pending file, while
+/// returning `Ok(_)` for an existing file whose read ACL denies access, allowing real ACL denials
+/// to propagate instead of returning 404. (Background KV cache cleanup in `services::kv_blob_cache`
+/// uses `is_sweep_missing_race` instead.)
+fn is_open_missing_race(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    cfg!(windows)
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(meta_err)
+                if matches!(
+                    meta_err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                )
+        )
+}
+
+/// Whether an error from removing `path` for HTTP `DELETE` reflects a concurrent disappearance of
+/// the target.
+///
+/// Unlike [`is_open_missing_race`], which treats both `NotFound` and `PermissionDenied`
+/// (delete-pending) from a follow-up `symlink_metadata` as a read miss on Windows, `remove` only
+/// maps Windows `PermissionDenied` to `Ok(false)` if `symlink_metadata` confirms `NotFound`.
+/// Callers such as KV blob GC treat HTTP 404 from `DELETE` as proof that the blob is gone and drop
+/// its `garbage` row, so a delete-pending file or real ACL denial must propagate instead of
+/// returning 404.
+fn is_remove_missing_race(path: &Path, err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    cfg!(windows)
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 /// Removes a file, or a directory and everything in it; false when there was nothing there.
 fn remove(path: &Path) -> Result<bool> {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -345,13 +429,16 @@ fn remove(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(io_kj_error(&e)),
     };
-    if metadata.is_dir() {
+    let removed = if metadata.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => Ok(true),
+        Err(e) if is_remove_missing_race(path, &e) => Ok(false),
+        Err(e) => Err(io_kj_error(&e)),
     }
-    .map_err(|e| io_kj_error(&e))?;
-    Ok(true)
 }
 
 struct DiskRequest(Rc<Disk>);
@@ -366,6 +453,45 @@ impl DiskRequest {
         response: ServiceResponse<'_>,
     ) -> Result<()> {
         let table = header_table(&self.0.factory);
+        // Open before sending headers so a concurrent removal turns into 404 rather than an error
+        // mid-response, and so `Content-Length` and `Last-Modified` match the opened handle.
+        // `HEAD` stays stat-only per `DiskDirectory` in `workerd.capnp`.
+        let (file, opened_meta) = if method == Method::GET {
+            match std::fs::File::open(path) {
+                Ok(file) => {
+                    let meta = file.metadata().map_err(|e| io_kj_error(&e))?;
+                    if meta.is_dir() {
+                        drop(file);
+                        return self.directory(method, path, &meta, response).await;
+                    }
+                    if !meta.is_file() {
+                        drop(file);
+                        let none = Headers::new(table);
+                        return send_error(response, 406, "Not Acceptable", &none).await;
+                    }
+                    (Some(file), Some(meta))
+                }
+                Err(e) => {
+                    // On Windows, `File::open` reports `PermissionDenied` when `path` was
+                    // concurrently replaced by a directory.
+                    if cfg!(windows)
+                        && e.kind() == std::io::ErrorKind::PermissionDenied
+                        && let Ok(meta) = std::fs::metadata(path)
+                        && meta.is_dir()
+                    {
+                        return self.directory(method, path, &meta, response).await;
+                    }
+                    if is_open_missing_race(path, &e) {
+                        let none = Headers::new(table);
+                        return send_error(response, 404, "Not Found", &none).await;
+                    }
+                    return Err(io_kj_error(&e));
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let metadata = opened_meta.as_ref().unwrap_or(metadata);
         let size = metadata.len();
         let mut headers = http::HeaderMap::new();
         headers.insert(
@@ -385,6 +511,7 @@ impl DiskRequest {
         {
             match parse_range(&String::from_utf8_lossy(header), size) {
                 Range::Unsatisfiable => {
+                    drop(file);
                     let mut headers = http::HeaderMap::new();
                     headers.insert(
                         http::header::CONTENT_RANGE,
@@ -416,10 +543,9 @@ impl DiskRequest {
         );
         let headers = kj_headers(table, &headers)?;
         let mut out = response.send(status, text, HeadersRef::from(&*headers), Some(length))?;
-        if method == Method::HEAD {
+        let Some(mut file) = file else {
             return Ok(());
-        }
-        let mut file = std::fs::File::open(path).map_err(|e| io_kj_error(&e))?;
+        };
         copy_file(&mut file, start, length, &mut out).await
     }
 

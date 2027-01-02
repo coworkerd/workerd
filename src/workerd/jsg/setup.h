@@ -6,7 +6,6 @@
 // Public API for setting up JavaScript context. Only high-level code needs to include this file.
 
 #include "async-context.h"
-#include "dom-exception.h"
 #include "jsg.h"
 #include "snapshot.h"
 #include "v8-platform-wrapper.h"
@@ -26,6 +25,10 @@
 
 #include <atomic>
 #include <typeindex>
+
+namespace v8 {
+class ValueDeserializer;
+}
 
 namespace workerd::jsg {
 
@@ -105,113 +108,6 @@ class V8System {
       JitCodeEventTracking);
 };
 
-// Properties V8 adds to a context only when it is not building a startup snapshot.
-//
-// V8's bootstrapper adds some properties to a context only in an isolate that is not building a
-// snapshot: Genesis::InstallSpecialObjects() (Error.stackTraceLimit, WebAssembly), which
-// Bootstrapper::InstallExtensions() skips in a serializer-enabled isolate, and
-// Genesis::InitializeExperimentalGlobal() (the Iterator helpers behind shipped flags,
-// SharedArrayBuffer), skipped there too. Both run on every context a normal isolate creates,
-// including one deserialized from a snapshot, through JSObject::AddProperty(), which assumes the
-// property is absent and the holder extensible: a name already present on a fast-mode holder
-// (Error, Iterator, Iterator.prototype) trips a release-mode CHECK in DescriptorArray::Append(),
-// a non-extensible holder the CHECK on AddDataProperty()'s result, and a name already present on
-// the dictionary-mode global object silently becomes a duplicate dictionary entry. The CHECKs
-// abort the process from inside v8::Context::New() of the Worker started from the snapshot,
-// after the zygote has succeeded, where nothing can catch them.
-//
-// The zygote's own top level creates those conditions, prompted by the very absence of the
-// properties: a write to Error.stackTraceLimit creates an own property,
-// `if (!Iterator.concat) Iterator.concat = ...` installs a polyfill a normal isolate never
-// would, `typeof WebAssembly === 'undefined'` bakes a wrong feature test into the snapshot, and
-// Object.freeze(Error) makes a holder non-extensible. Without Error.stackTraceLimit, new Error()
-// in the zygote also captures no stack at all (Isolate::GetStackTraceLimit() reads it as a data
-// property).
-//
-// IsolateBase makes the zygote context look like a normal isolate's before any JavaScript runs in
-// it, and look like what V8 expects again right before creating the snapshot:
-// * Error.stackTraceLimit is installed as the data property V8 installs. Its final state is
-//   recorded into the snapshot and the property removed. The restored context replays the
-//   recorded state after V8 has re-added the default. Node's mksnapshot does the same.
-// * Every other such property is installed as a native data property whose getter and setter
-//   throw and record the use on the isolate: top-level code can neither use nor capture it, so
-//   instead of baking a wrong feature test in, the zygote fails and the Worker starts without a
-//   snapshot. Catching the error, letting it reject a promise, or reading the property from C++
-//   under a v8::TryCatch changes nothing: the recorded use fails the zygote before CreateBlob().
-//   The property is removed before CreateBlob(). Deleting it is not a use: the deletion is
-//   recorded, and the restored context deletes what V8 added.
-// Either way, a property the top level (re)defined so that V8 cannot re-add it, and a
-// non-extensible holder, fail the zygote.
-//
-// Temporal is installed differently: InitializeGlobal_harmony_temporal() (part of
-// InitializeExperimentalGlobal()) defines it with JSObject::SetAccessor(), which replaces a
-// property of the same name instead of tripping a CHECK, so a top-level polyfill would be silently
-// overwritten on restore. In a context that has Temporal its names are FAIL_CLOSED. In one that
-// does not (NewContextOptions::enableTemporal is false, and newContext() deletes what V8
-// installed), they are absent in the zygote as in a normal context, and a property the top level
-// defines under one of them fails the zygote.
-
-// The intrinsic a restore-time property lives on; see RestoreTimeHolderHandles for how the zygote
-// captures them before any JavaScript runs.
-enum class RestoreTimeHolder {
-  GLOBAL,
-  ERROR_CTOR,
-  ITERATOR_CTOR,
-  ITERATOR_PROTOTYPE,
-  // Not captured: read as the prototype of a new v8::Date, which is the realm's intrinsic.
-  DATE_PROTOTYPE,
-};
-
-enum class RestoreTimeKind {
-  // Installed in the zygote as the data property V8 installs; its final state is recorded and
-  // replayed on the restored context.
-  DATA_DEFAULT,
-  // Installed in the zygote as a native data property whose getter and setter throw and record
-  // the use; a recorded use fails the zygote before the snapshot.
-  FAIL_CLOSED,
-  // FAIL_CLOSED in a context that has Temporal; absent, and required to stay so, in one that does
-  // not.
-  TEMPORAL,
-};
-
-struct RestoreTimeGlobal {
-  RestoreTimeHolder holder;
-  kj::StringPtr name;
-  RestoreTimeKind kind;
-};
-
-// Every property V8 adds on restore and not in the zygote, for the V8 version and flags workerd
-// builds with.
-constexpr RestoreTimeGlobal RESTORE_TIME_GLOBALS[] = {
-  // Genesis::InstallSpecialObjects()
-  {RestoreTimeHolder::ERROR_CTOR, "stackTraceLimit"_kj, RestoreTimeKind::DATA_DEFAULT},
-  {RestoreTimeHolder::GLOBAL, "WebAssembly"_kj, RestoreTimeKind::FAIL_CLOSED},
-  // Genesis::InitializeExperimentalGlobal()
-  {RestoreTimeHolder::GLOBAL, "SharedArrayBuffer"_kj, RestoreTimeKind::FAIL_CLOSED},
-  {RestoreTimeHolder::ITERATOR_CTOR, "concat"_kj, RestoreTimeKind::FAIL_CLOSED},
-  {RestoreTimeHolder::ITERATOR_CTOR, "zip"_kj, RestoreTimeKind::FAIL_CLOSED},
-  {RestoreTimeHolder::ITERATOR_CTOR, "zipKeyed"_kj, RestoreTimeKind::FAIL_CLOSED},
-  {RestoreTimeHolder::ITERATOR_PROTOTYPE, "join"_kj, RestoreTimeKind::FAIL_CLOSED},
-  {RestoreTimeHolder::ITERATOR_PROTOTYPE, "includes"_kj, RestoreTimeKind::FAIL_CLOSED},
-  // Genesis::InitializeGlobal_harmony_temporal(), from InitializeExperimentalGlobal()
-  {RestoreTimeHolder::GLOBAL, "Temporal"_kj, RestoreTimeKind::TEMPORAL},
-  {RestoreTimeHolder::DATE_PROTOTYPE, "toTemporalInstant"_kj, RestoreTimeKind::TEMPORAL},
-};
-
-// The holder's JavaScript name ("globalThis", "Error", "Iterator.prototype", ...).
-kj::StringPtr jsNameOf(RestoreTimeHolder holder);
-
-// The holders a zygote captures before any JavaScript runs in its context, so that user code
-// rebinding their global names (`globalThis.Error = ...`) cannot divert the checks from the
-// objects V8 adds to. The global object and Date.prototype need no capture: they are reached
-// through the context and through a new Date.
-struct RestoreTimeHolderHandles {
-  v8::Global<v8::Context> context;
-  v8::Global<v8::Object> errorCtor;
-  v8::Global<v8::Object> iteratorCtor;
-  v8::Global<v8::Object> iteratorPrototype;
-};
-
 // Base class of Isolate<T> containing parts that don't need to be templated, to avoid code
 // bloat.
 class IsolateBase {
@@ -236,6 +132,9 @@ class IsolateBase {
       Lock& js, std::type_index type, jsg::Object& instance, Serializer& serializer) = 0;
   virtual kj::Maybe<v8::Local<v8::Object>> deserialize(
       Lock& js, uint tag, Deserializer& deserializer) = 0;
+  // Whether a type registered with the TypeWrapper reads `tag`. False before the TypeWrapper is
+  // instantiated.
+  virtual bool hasDeserializer(uint tag) = 0;
 
   // Registers the TypeHandler singleton for a type registered with this isolate, keyed by
   // typeid(TypeHandler<T>). Called during isolate construction (see jsg::Isolate's
@@ -328,8 +227,7 @@ class IsolateBase {
   }
 
   inline void setAllowEval(kj::Badge<Lock>, bool allow) {
-    if (alwaysAllowEval) return;
-    evalAllowed = allow;
+    setAllowEvalImpl(allow);
   }
 
   inline bool isEvalAllowed(kj::Badge<Lock>) const {
@@ -498,6 +396,28 @@ class IsolateBase {
     return disposeHook != nullptr;
   }
 
+  // A function that reads, for Deserializer::readApiObject(), the object of a type that the
+  // TypeWrapper doesn't know (a Rust JSG resource) whose tag `deser`'s data has just named.
+  // Returns Just(false) if it knows no type for `tag`, Just(true) once it has set `result`, or
+  // Nothing if reading threw, with the exception pending. Passes `afterRead` each callback that
+  // the type's reader leaves until the whole value is read, as the reader adds it, so that it runs
+  // in order with those of the other objects in the value, as Deserializer::afterRead() (ser.h)
+  // runs them. Each returns false if it throws, leaving the exception pending. Called with
+  // JavaScript execution disallowed, before the TypeWrapper's deserializers, so that a type it
+  // knows takes precedence. The Rust JSG Realm, of which an isolate has at most one, installs one
+  // while it is attached to the isolate, and removes it by passing null.
+  using DeserializeHook = v8::Maybe<bool> (*)(v8::Isolate* isolate,
+      uint32_t tag,
+      v8::ValueDeserializer& deser,
+      kj::FunctionParam<void(kj::Function<bool(v8::Isolate*)>)>& afterRead,
+      v8::Local<v8::Object>& result);
+  void setDeserializeHook(DeserializeHook hook) {
+    deserializeHook = hook;
+  }
+  DeserializeHook getDeserializeHook() const {
+    return deserializeHook;
+  }
+
   // Running totals of code V8 has generated in this isolate, from the JIT code event handler.
   // Only counts additions; code that V8 later flushes or collects is not subtracted. Zero when
   // JIT code event tracking is disabled.
@@ -585,6 +505,14 @@ class IsolateBase {
     return wasmSourceUrlSupportEnabled;
   }
 
+  void setImportDeferEnabled() {
+    importDeferEnabled = true;
+  }
+
+  bool isImportDeferEnabled() const {
+    return importDeferEnabled;
+  }
+
   bool getUsingFastJsgStruct() const {
     return usingFastJsgStruct;
   }
@@ -662,24 +590,6 @@ class IsolateBase {
     return value;
   }
 
-  // Zygote, right after `context` is created and before any JavaScript runs in it: captures the
-  // holders and installs the properties. `hasTemporal` is the context's
-  // NewContextOptions::enableTemporal.
-  void installRestoreTimeGlobalsForZygote(
-      Lock& js, v8::Local<v8::Context> context, bool hasTemporal);
-
-  // Zygote, after its top level has run and before CreateBlob(): records what the top level left
-  // of Error.stackTraceLimit into the snapshot, and removes every property so that V8 can add them
-  // on restore. Throws when the top level used a FAIL_CLOSED property, whether or not it caught
-  // the error, and when V8 could not add one (the top level defined a property in its place, made
-  // Error.stackTraceLimit non-configurable or an accessor, or made a holder non-extensible); the
-  // zygote then fails and the Worker starts without a snapshot.
-  void removeRestoreTimeGlobalsBeforeSnapshot(Lock& js, v8::Local<v8::Context> context);
-
-  // Restored context, right after v8::Context::New() has re-added the defaults and before any
-  // JavaScript runs in it: re-applies the state the zygote recorded.
-  void replayRestoreTimeGlobalsAfterLoad(Lock& js, v8::Local<v8::Context> context);
-
   // Restored context, once the embedder has populated its embedder-data slots and before any
   // JavaScript runs in it: calls Wrappable::snapshotContextReady() on every object with a live
   // wrapper. The caller has entered the context.
@@ -698,10 +608,10 @@ class IsolateBase {
   }
 
   // Registers the context the snapshot is built around. It takes a v8::Local, so the caller is
-  // inside a handle scope. `badTagFieldsCount` and `wrappablesMetadata` are the data of the
+  // inside a handle scope. `unexpectedFieldsCount` and `wrappablesMetadata` are the data of the
   // serializer callbacks; both must stay alive until createSnapshotBlob() has checked them.
   void setSnapshotDefaultContext(v8::Local<v8::Context> defaultContext,
-      uint32_t* badTagFieldsCount,
+      uint32_t* unexpectedFieldsCount,
       WrappablesSerializeMetadata* wrappablesMetadata);
 
   // Zygote only, right after its top level has run and before anything of the context is
@@ -721,7 +631,7 @@ class IsolateBase {
   void settleFinalizationRegistriesForSnapshot(Lock& js);
 
   // Serializes the isolate into the SnapshotArtifact passed at isolate creation.
-  // `badTagFieldsCount` and `wrappablesMetadata` are the objects given to
+  // `unexpectedFieldsCount` and `wrappablesMetadata` are the objects given to
   // setSnapshotDefaultContext(); the metadata records the live wrappers right before CreateBlob()
   // and both are checked afterwards. No JavaScript runs from the moment the metadata records the
   // wrappers until CreateBlob() returns; the caller runs
@@ -735,9 +645,21 @@ class IsolateBase {
   // replay. Collected at the io layer because jsg cannot see api::EventTarget.
   void createSnapshotBlob(v8::Global<v8::Context> defaultContextHandle,
       kj::Vector<v8::Global<v8::FunctionTemplate>> extraTemplateHandles,
-      const uint32_t* badTagFieldsCount,
+      const uint32_t* unexpectedFieldsCount,
       WrappablesSerializeMetadata* wrappablesMetadata,
       kj::Vector<SnapshotArtifact::ListenerRecord> listenerRecords = {});
+
+  // Unless the embedder's V8 can carry them (MutableSnapshot::canHoldWasm), a snapshot cannot
+  // hold a WebAssembly object. Returns whether this is a zygote that therefore must not create
+  // one, and records the attempt: the Worker starts without a snapshot. V8 asks
+  // allowWasmCallback() before JavaScript creates one, but not when C++ does through V8's API, so
+  // such code asks here first (Lock::requireWasmObjectAllowed()).
+  bool refuseWasmInZygote() {
+    if (!isPreparingSnapshot()) return false;
+    if (KJ_REQUIRE_NONNULL(snapshotConfig).get<MutableSnapshot>().canHoldWasm) return false;
+    wasmRefusedInZygote = true;
+    return true;
+  }
 
   void registerExternalReference(intptr_t addr) {
     if (!isPreparingSnapshot()) return;
@@ -809,17 +731,6 @@ class IsolateBase {
 
   static void buildEmbedderGraph(v8::Isolate* isolate, v8::EmbedderGraph* graph, void* data);
 
-  // Getter and setter of a FAIL_CLOSED restore-time property; the callback data is the property's
-  // index in RESTORE_TIME_GLOBALS. Both call failClosed().
-  static void failClosedGetter(
-      v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value>& info);
-  static void failClosedSetter(v8::Local<v8::Name> property,
-      v8::Local<v8::Value> value,
-      const v8::PropertyCallbackInfo<v8::Boolean>& info);
-  // Records the use of `entry` in `restoreTimeGlobalUsed` and throws a JavaScript error, unless
-  // execution is terminating (a throw would replace the termination).
-  void failClosed(const RestoreTimeGlobal& entry);
-
   // The internals of a jsg::Ref<T> to be deleted.
   class RefToDelete {
    public:
@@ -870,22 +781,11 @@ class IsolateBase {
   //    to serialize a startup snapshot.
   //  * FinalizedSnapshot: an isolate initialized from a previously-produced snapshot blob.
   kj::Maybe<SnapshotConfig> snapshotConfig;
-  // The first FAIL_CLOSED restore-time property the zygote's top level used, if any. Set by the
-  // property's getter or setter; removeRestoreTimeGlobalsBeforeSnapshot() fails the zygote on it.
-  kj::Maybe<const RestoreTimeGlobal&> restoreTimeGlobalUsed;
-
-  // Whether the zygote's context has Temporal, which decides how the RestoreTimeKind::TEMPORAL
-  // entries are handled. Set by installRestoreTimeGlobalsForZygote().
-  bool zygoteHasTemporal = false;
-
-  // The zygote context's restore-time holders, from installRestoreTimeGlobalsForZygote() until
-  // removeRestoreTimeGlobalsBeforeSnapshot() stores them in the record it pins into the snapshot,
-  // where the restored context finds them. Not kept in the context's embedder data, which has no
-  // slots to spare in every embedder's V8 build.
-  kj::Maybe<RestoreTimeHolderHandles> zygoteRestoreTimeHolders;
   // When true, evalAllowed is true and switching it to false is a no-op.
   bool alwaysAllowEval = false;
   bool evalAllowed = false;
+  // Whether this zygote was refused a WebAssembly object; see refuseWasmInZygote().
+  bool wasmRefusedInZygote = false;
 
   // When > 0, we take the "safe" path in unwrap() to avoid calling Get() which can invoke
   // user-defined getters, triggering the `DisallowJavascriptExecution` scope constructed
@@ -913,6 +813,7 @@ class IsolateBase {
   bool usingFastJsgStruct = false;
   bool wasmEsmIntegrationBuiltinsEnabled = false;
   bool wasmSourceUrlSupportEnabled = false;
+  bool importDeferEnabled = false;
   bool extraMicrotaskCheckpointRequested = false;
 
   uint moduleEvaluationDepth = 0;
@@ -946,7 +847,7 @@ class IsolateBase {
   kj::HashMap<TypeHandlerKey, const void*> typeHandlerRegistry;
 
   // FunctionTemplate used by Wrappable::attachOpaqueWrapper(). Just a constructor for an empty
-  // object with 2 internal fields.
+  // API wrapper object.
   v8::Global<v8::FunctionTemplate> opaqueTemplate;
 
   // The private symbol that getJsSerializeModeKey() returns.
@@ -993,6 +894,8 @@ class IsolateBase {
 
   DisposeHook disposeHook = nullptr;
   void* disposeHookData = nullptr;
+
+  DeserializeHook deserializeHook = nullptr;
 
   struct CodeBlockInfo {
     size_t size = 0;
@@ -1104,6 +1007,13 @@ class IsolateBase {
   friend class IsolateThreadExitScope;
 
   friend bool getCaptureThrowsAsRejections(v8::Isolate* isolate);
+  friend bool isEvalAllowed(v8::Isolate* isolate);
+  friend void setAllowEval(v8::Isolate* isolate, bool allow);
+
+  inline void setAllowEvalImpl(bool allow) {
+    if (alwaysAllowEval) return;
+    evalAllowed = allow;
+  }
   friend kj::Maybe<kj::StringPtr> getJsStackTrace(void* ucontext, kj::ArrayPtr<char> scratch);
 
   friend kj::Exception createTunneledException(
@@ -1211,7 +1121,7 @@ class Isolate: public IsolateBase {
   }
 
   // Legacy isolate constructor that creates a new IsolateGroup for the new
-  // Isolate.  Currently used by non-sandboxing edgeworker, but deprecated.
+  // Isolate.  Still used by some embedders that don't sandbox isolates, but deprecated.
   template <typename MetaConfiguration>
   explicit Isolate(V8System& system,
       MetaConfiguration&& configuration,
@@ -1323,6 +1233,11 @@ class Isolate: public IsolateBase {
     } else {
       return kj::none;
     }
+  }
+  bool hasDeserializer(uint tag) override {
+    // Every wrapper registers the same types.
+    auto* wrapper = wrappers[0].get();
+    return wrapper != nullptr && wrapper->deserializerMap.find(tag) != kj::none;
   }
 
   // Before you can execute code in your Isolate you must lock it to the current thread by
@@ -1460,10 +1375,10 @@ class Isolate: public IsolateBase {
       abortOnGc = kj::none;
       jsg::setAlignedPointerInEmbedderData(
           context.getHandle(v8Isolate), jsg::ContextPointerSlot::EXTENDED_CONTEXT_WRAPPER, wrapper);
-      KJ_REQUIRE(metadata.badTagFieldsCount == 0,
-          "START_FROM_SNAPSHOT: internal fields in the deserialized context are not workerd "
-          "wrapper markers",
-          metadata.badTagFieldsCount);
+      KJ_REQUIRE(metadata.unexpectedFieldsCount == 0,
+          "START_FROM_SNAPSHOT: the deserialized context has internal fields with serialized "
+          "values, which workerd never writes",
+          metadata.unexpectedFieldsCount);
       if (jsgIsolate.isStartingFromSnapshot()) {
         {
           // snapshotRelink() runs with the new context entered.
@@ -1471,15 +1386,6 @@ class Isolate: public IsolateBase {
           metadata.relinkReferences(jsgIsolate.finalizedSnapshotArtifact());
         }
         metadata.releaseSlotsWithChecks();
-      }
-      // V8 leaves some properties out of a context built in a serializer-enabled isolate and
-      // adds them to a context restored from the snapshot, see
-      // IsolateBase::installRestoreTimeGlobalsForZygote().
-      if (jsgIsolate.isPreparingSnapshot()) {
-        jsgIsolate.installRestoreTimeGlobalsForZygote(
-            *this, context.getHandle(v8Isolate), options.enableTemporal);
-      } else if (jsgIsolate.isStartingFromSnapshot()) {
-        jsgIsolate.replayRestoreTimeGlobalsAfterLoad(*this, context.getHandle(v8Isolate));
       }
       return context;
     }
@@ -1542,47 +1448,6 @@ class Isolate: public IsolateBase {
 
    private:
     Isolate& jsgIsolate;
-
-    JsObject newCppDomException(
-        kj::String name, kj::String message, kj::Maybe<kj::String> maybeStack) override {
-      return JsObject(withinHandleScope([&]() -> v8::Local<v8::Object> {
-        v8::Local<v8::FunctionTemplate> tmpl = jsgIsolate.getWrapperByContext(*this)->getTemplate(
-            v8Isolate, static_cast<DOMException*>(nullptr));
-        KJ_DASSERT(!tmpl.IsEmpty());
-        v8::Local<v8::Object> obj = check(tmpl->InstanceTemplate()->NewInstance(v8Context()));
-        v8::Local<v8::String> stackName = str("stack"_kjc);
-
-        KJ_IF_SOME(stack, maybeStack) {
-          v8::PropertyDescriptor prop(str(stack), true);
-          prop.set_enumerable(true);
-          jsg::check(obj->DefineProperty(v8Context(), stackName, prop));
-        } else {
-          v8::Exception::CaptureStackTrace(v8Context(), obj);
-          v8::PropertyDescriptor prop;
-          prop.set_enumerable(true);
-          jsg::check(obj->DefineProperty(v8Context(), stackName, prop));
-        }
-
-        auto de = alloc<DOMException>(kj::mv(message), kj::mv(name));
-        // Wrapping through the TypeWrapper would do this, so that serialize() can read `stack`.
-        de->jsgInitReflection(*jsgIsolate.getWrapperByContext(*this));
-        de.attachWrapper(v8Isolate, obj, TypeWrapper::template wrappableTag<DOMException>());
-
-        return obj;
-      }));
-    }
-
-    kj::Maybe<DomExceptionInfo> tryGetCppDomExceptionInfo(const JsValue& value) override {
-      KJ_IF_SOME(domException,
-          jsgIsolate.getWrapperByContext(*this)->tryUnwrap(
-              *this, v8Context(), value, static_cast<DOMException*>(nullptr), kj::none)) {
-        return DomExceptionInfo{
-          .name = kj::str(domException.getName()),
-          .message = kj::str(domException.getMessage()),
-        };
-      }
-      return kj::none;
-    }
 
     virtual kj::Maybe<Object&> getInstance(
         v8::Local<v8::Object> obj, const std::type_info& type) override {

@@ -7,12 +7,13 @@ import { strict as assert } from 'node:assert';
 import unsafe from 'workerd:unsafe';
 
 // Whether the streams are the TypeScript implementation (the TS_WEB_STREAMS
-// autogate), whose lock errors are worded differently. User code cannot read
+// autogate) with spec_compliant_streams, whose lock errors are worded
+// differently; without the flag, it uses C++'s wording. User code cannot read
 // an autogate, but unlike a JSG class, a TypeScript class's source text is not
 // [native code].
-const usingTsStreams = !Function.prototype.toString
-  .call(ReadableStream)
-  .includes('[native code]');
+const usingTsSpecStreams =
+  !Function.prototype.toString.call(ReadableStream).includes('[native code]') &&
+  globalThis.Cloudflare.compatibilityFlags['spec_compliant_streams'] === true;
 
 // Basic connectivity and GET test
 export const oneRequest = {
@@ -135,21 +136,29 @@ export const multipleConcurrentRequests = {
     const socket = connect(`localhost:${env.HTTP_SOCKET_SERVER_PORT}`);
     const httpClient = await internalNewHttpClient(socket);
 
+    // Issue two pipelined requests concurrently. The first resolves once its
+    // headers arrive, while the second waits in kj's HttpInputStreamImpl until
+    // the first response body finishes. Aborting the first request
+    // deterministically drops its unread body (triggering abortRead() and
+    // rejecting the second request with an internal error).
     // TODO(cleanup) when multiple fetches are enabled make sure this message is changed
-    await assert.rejects(
-      Promise.all([
-        httpClient.fetch('https://example.com/ping', {
-          signal: AbortSignal.timeout(500),
-        }),
-        httpClient.fetch('https://example.com/json', {
-          signal: AbortSignal.timeout(500),
-        }),
-      ]),
-      {
-        name: 'Error',
-        message: /internal error/,
-      }
-    );
+    const controller = new AbortController();
+    const first = httpClient.fetch('https://example.com/ping', {
+      signal: controller.signal,
+    });
+    const second = httpClient.fetch('https://example.com/json');
+    const secondRejection = assert.rejects(second, {
+      name: 'Error',
+      message: /internal error/,
+    });
+
+    await Promise.all([
+      secondRejection,
+      first.then((response1) => {
+        assert.equal(response1.status, 200);
+        controller.abort();
+      }),
+    ]);
   },
 };
 
@@ -170,7 +179,7 @@ export const socketFetcherUnusable = {
       },
       {
         name: 'TypeError',
-        message: usingTsStreams
+        message: usingTsSpecStreams
           ? 'Cannot get a writer for a stream that is locked'
           : 'This WritableStream is currently locked to a writer.',
       }
@@ -182,7 +191,7 @@ export const socketFetcherUnusable = {
       },
       {
         name: 'TypeError',
-        message: usingTsStreams
+        message: usingTsSpecStreams
           ? 'Cannot get a reader for a stream that is locked'
           : 'This ReadableStream is currently locked to a reader.',
       }

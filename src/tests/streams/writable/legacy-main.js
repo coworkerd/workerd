@@ -6,5 +6,7 @@
 
 export {
   legacyConstructorThrows,
+  legacyArgumentsConvertBeforeTheGate,
   legacyGlobalsStillExist,
 } from 'legacy-ctor-gate';
+export { legacyAttributesAreOwnProperties } from 'legacy-api-surface';
