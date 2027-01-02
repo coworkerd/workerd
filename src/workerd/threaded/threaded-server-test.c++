@@ -18,6 +18,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
+#include <capnp/schema.h>
 #include <kj/encoding.h>
 #include <kj/test.h>
 #include <kj/timer.h>
@@ -29,6 +30,117 @@ extern char** environ;
 
 namespace workerd {
 namespace {
+
+KJ_TEST("resident HTTP splits large heads across bounded frames without splitting the response") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::HttpHeaderTable table;
+  using namespace coworkerd::resident_http;
+  for (size_t meta : {32769u, 34850u, 65536u, 82981u, 98304u}) {
+    auto pipe = kj::newTwoWayPipe();
+    uint64_t starts = 1;
+    ResidentHttpReply reply(*pipe.ends[0], starts);
+    kj::HttpHeaders headers(table);
+    const std::string x(17408, 'a');
+    const bool wide = meta >= 82981;
+    const std::string y(meta - 34 - x.size() - (wide ? 4 : 0), 'b');
+    headers.addPtrPtr("x", x.c_str());
+    headers.addPtrPtr("y", y.c_str());
+    auto body = reply.send(200, "OK", headers, uint64_t{10});
+    kj::Vector<kj::byte> bytes;
+    while (bytes.size() < meta) {
+      kj::byte header[5];
+      pipe.ends[1]->read(kj::arrayPtr(header, 5)).wait(wait);
+      uint32_t n;
+      memcpy(&n, header + 1, sizeof(n));
+      KJ_REQUIRE(n == kj::min(FRAME_PAYLOAD, meta - bytes.size()));
+      KJ_REQUIRE(header[0] == (bytes.size() + n == meta ? 'H' : 'h'));
+      size_t pos = bytes.size();
+      bytes.resize(pos + n);
+      pipe.ends[1]->read(bytes.asPtr().slice(pos)).wait(wait);
+    }
+    // The complete header must be observable before the first body write.
+    KJ_EXPECT(memcmp(bytes.begin() + 27, x.data(), x.size()) == 0);
+    KJ_EXPECT(memcmp(bytes.begin() + meta - y.size() - 2, y.data(), y.size()) == 0);
+    auto writing = body->write("helloworld"_kj.asBytes()).eagerlyEvaluate(nullptr);
+    kj::byte data[15];
+    pipe.ends[1]->read(kj::arrayPtr(data, 15)).wait(wait);
+    writing.wait(wait);
+    KJ_EXPECT(data[0] == 'B' && memcmp(data + 5, "helloworld", 10) == 0);
+    reply.finish().wait(wait);
+    const kj::byte footer[] = {'Z', 0, 0, 0, 0};
+    auto ending = reply.terminal(kj::arrayPtr(footer, 5)).eagerlyEvaluate(nullptr);
+    pipe.ends[1]->read(kj::arrayPtr(data, 5)).wait(wait);
+    ending.wait(wait);
+    KJ_EXPECT(memcmp(data, footer, 5) == 0);
+  }
+}
+
+KJ_TEST("resident HTTP sends full metadata and preserves the following body and terminal bytes") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::HttpHeaderTable table;
+  using namespace coworkerd::resident_http;
+  for (size_t meta: {32763u, 32764u, 32767u, 32768u, 128u}) {
+    auto bus = std::make_shared<Bus>();
+    auto remote = std::make_shared<Bus>();
+    auto pipe = kj::newTwoWayPipe();
+    bus->wire = kj::mv(pipe.ends[0]);
+    remote->wire = kj::mv(pipe.ends[1]);
+    auto opened = kj::newPromiseAndFulfiller<Stream>();
+    remote->accept = [&](Stream input) { opened.fulfiller->fulfill(kj::mv(input)); };
+    auto reading = remote->readLoop().eagerlyEvaluate(nullptr);
+    auto lane = bus->open();
+    uint64_t starts = 1;
+    ResidentHttpReply reply(*lane, starts);
+    kj::HttpHeaders headers(table);
+    std::string value(meta - 29, 'a');
+    headers.addPtrPtr("x", value.c_str());
+    const bool empty = meta == 32763 || meta == 32764;
+    kj::Maybe<uint64_t> length;
+    if (empty) length = uint64_t{0};
+    auto body = reply.send(200, "OK", headers, length);
+    Stream input;
+    auto readFrame = [&](char expected) {
+      if (input.get() == nullptr) input = opened.promise.wait(wait);
+      kj::byte head[5];
+      input->read(kj::arrayPtr(head, 5)).wait(wait);
+      KJ_REQUIRE(head[0] == expected);
+      uint32_t n;
+      memcpy(&n, head + 1, 4);
+      KJ_REQUIRE(n <= 32768);
+      auto bytes = kj::heapArray<kj::byte>(n);
+      if (n) input->read(bytes.asPtr()).wait(wait);
+      return bytes;
+    };
+    const bool delayed = meta == 128;
+    if (delayed) {
+      // The producer cannot emit an event before the consumer sees H.
+      KJ_REQUIRE(opened.promise.poll(wait));
+      KJ_REQUIRE(readFrame('H').size() == meta);
+    }
+    if (!empty) {
+      body->write(kj::StringPtr("hello").asBytes()).wait(wait);
+      body->write(kj::StringPtr("world").asBytes()).wait(wait);
+    }
+    reply.finish().wait(wait);
+    const kj::byte footer[] = {'Z', 0, 0, 0, 0};
+    reply.terminal(kj::arrayPtr(footer, 5)).wait(wait);
+    std::string received;
+    if (!delayed) {
+      auto head = readFrame('H');
+      KJ_REQUIRE(head.size() >= meta);
+      received.append(reinterpret_cast<const char*>(head.begin() + meta), head.size() - meta);
+    }
+    while (!empty && received.size() < 10) {
+      auto part = readFrame('B');
+      KJ_REQUIRE(part.size() > 0);
+      received.append(reinterpret_cast<const char*>(part.begin()), part.size());
+    }
+    KJ_EXPECT(received == (empty ? "" : "helloworld"));
+    KJ_EXPECT(readFrame('Z').size() == 0);
+  }
+}
 
 struct TestPlatform {
   kj::Own<v8::Platform> base = jsg::defaultPlatform(2);
@@ -5976,6 +6088,355 @@ KJ_TEST("the thirty-third subrequest waits for its own invocation") {
   held.clear();
   next = nullptr;
   KJ_EXPECT(invocation->active == 0 && neighbor->active == 1);
+}
+
+KJ_TEST("an ordinary binding dial belongs to the channel, each event to its own caller") {
+  ThreadedServer server{1, "", "p0:1", -1, {}, {}, &initializeV8()};
+  ThreadState state;
+  std::shared_ptr<Slot> resident;
+  state.ordinaryResident = &resident;
+  auto& wait = state.io.waitScope;
+  auto& timer = state.io.provider->getTimer();
+  auto listener = state.io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  const auto before = server.resources->memoryReserved.load();
+  auto start = [&] {
+    return openBinding(state, kj::str("127.0.0.1:", listener->getPort()),
+        kj::str("test-event"), {}, &server).eagerlyEvaluate(nullptr);
+  };
+  auto accept = [&] {
+    auto socket = listener->accept().wait(wait);
+    kj::byte buffer[1024];
+    KJ_REQUIRE(socket->tryRead(buffer, 1, sizeof(buffer)).wait(wait) > 0);
+    return socket;
+  };
+  // Cancel a lone waiter while CONNECT is pending. It must not leave an
+  // entry, consume a slot, or retain an fd for a request that no longer exists.
+  {
+    auto only = start();
+    auto peer = accept();
+    KJ_EXPECT(state.bindingChannels.size() == 1 && server.ordinaryDescriptorsReserved == 1);
+    only = nullptr;
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+  {
+    auto first = start();
+    auto second = start();
+    auto peer = accept();
+    KJ_REQUIRE(state.bindingChannels.size() == 1);
+    KJ_EXPECT(state.bindingChannels.begin()->second->waiters == 2);
+    first = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    auto response = "HTTP/1.1 200 Connection Established\r\n\r\n"_kj;
+    peer->write(response.asBytes()).wait(wait);
+    auto call = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(second)).wait(wait);
+    auto other = timer.timeoutAfter(2 * kj::SECONDS, start()).wait(wait);
+    KJ_EXPECT(call.get() != other.get() && server.ordinaryDescriptorsReserved == 1);
+    // Idle expiry drops only the directory reference. Both live requests
+    // still have a valid transport and its memory is still charged.
+    timer.timeoutAfter(3 * kj::SECONDS, state.tasks.onEmpty()).wait(wait);
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 1);
+    KJ_EXPECT(server.resources->memoryReserved.load() > before);
+    call = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 1);
+    other = nullptr;
+    KJ_EXPECT(server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+  {
+    auto pending = start();
+    auto peer = accept();
+    auto rejected = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"_kj;
+    peer->write(rejected.asBytes()).wait(wait);
+    KJ_EXPECT_THROW_MESSAGE("node binding CONNECT failed", pending.wait(wait));
+    KJ_EXPECT(state.bindingChannels.empty() && server.ordinaryDescriptorsReserved == 0);
+    KJ_EXPECT(server.resources->memoryReserved.load() == before);
+  }
+}
+
+KJ_TEST("a dispatched JS session returns the caller's own stream and releases its grant") {
+  using Pusher = rpc::JsValue::ExternalPusher;
+  using Source = Pusher::InputStream;
+  struct Input final: Source::Server {};
+  struct Caller final: Pusher::Server {
+    explicit Caller(capnp::CapabilityServerSet<Source>& sources): sources(sources) {}
+    capnp::CapabilityServerSet<Source>& sources;
+    kj::Promise<void> pushByteStream(PushByteStreamContext context) override {
+      context.getResults().setSource(sources.add(kj::heap<Input>()));
+      return kj::READY_NOW;
+    }
+  };
+  struct Method final: rpc::JsRpcTarget::Server {
+    kj::Promise<void> call(CallContext context) override {
+      auto pusher = context.getParams().getResultsStreamHandler().getExternalPusher();
+      auto source = pusher.pushByteStreamRequest().sendForPipeline().getSource();
+      context.getResults().initResult().initExternals(1)[0].initReadableStream().setStream(kj::mv(source));
+      return kj::READY_NOW;
+    }
+  };
+  struct Dispatch final: rpc::EventDispatcher::Server {
+    kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+      context.getResults().setTopLevel(kj::heap<Method>());
+      return kj::READY_NOW;
+    }
+  };
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  uint released = 0;
+  capnp::CapabilityServerSet<Source> sources;
+  Source::Client returned(nullptr);
+  {
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->start = std::make_shared<ExecutionStart>();
+    work->completion->settle = [&] { ++released; };
+    auto service = capnp::membrane(rpc::EventDispatcher::Client(kj::heap<Dispatch>()),
+        kj::refcounted<DispatchExports>(kj::mv(work)));
+    auto session = service.jsRpcSessionRequest().send();
+    auto req = session.getTopLevel().callRequest();
+    req.getResultsStreamHandler().setExternalPusher(kj::heap<Caller>(sources));
+    auto answer = req.send().wait(wait);
+    returned = answer.getResult().getExternals()[0].getReadableStream().getStream();
+    KJ_EXPECT(sources.getLocalServer(returned).wait(wait) != kj::none);
+    KJ_EXPECT(released == 0);
+  }
+  // Keeping this local source alive cannot pin a remote execution.
+  if (!state.tasks.isEmpty()) state.tasks.onEmpty().wait(wait);
+  KJ_EXPECT(released == 1);
+}
+
+KJ_TEST("delivered GET and JS receipts confirm settlement only after the last real owner") {
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  enum class Mode { IDLE, BACKGROUND, REVOKED, DELEGATED };
+  for (auto mode: {Mode::IDLE, Mode::BACKGROUND, Mode::REVOKED, Mode::DELEGATED}) {
+    KJ_CONTEXT(static_cast<int>(mode));
+    uint settled = 0;
+    auto registry = std::make_shared<ExecutionAttemptRegistry>();
+    auto record = std::make_shared<ExecutionAttemptRecord>("delivered");
+    registry->emplace(12, record);
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->registry = registry;
+    work->sequence = 12;
+    work->start = record->start;
+    work->start->begin();
+    work->backgroundLifetime = BackgroundLifetime::ACTOR;
+    work->completion->settle = [&] { ++settled; };
+    auto& tasks = work->completion->background;
+    auto retained = kj::refcounted<DispatchExports>(kj::mv(work));
+    auto revocation = kj::refcounted<ExecutionRevocation>(std::make_shared<ExecutionAbort>(), record->abort);
+    auto nested = std::make_shared<int>(0);
+    std::weak_ptr<void> budget = nested;
+    auto finish = [&] { return retained->finishIfIdle(*revocation, budget); };
+    KJ_EXPECT(!finish());
+    nested.reset();
+    auto another = retained->addRef();
+    KJ_EXPECT(!finish());
+    another = nullptr;
+    record->start->holdAnsweredForTest = true;
+    KJ_EXPECT(!finish());
+    record->start->holdAnsweredForTest = false;
+    KJ_EXPECT(settled == 0 && registry->contains(12));
+    if (mode == Mode::IDLE) {
+      tasks.add(kj::READY_NOW);
+      KJ_EXPECT(retained->needsDrainTurn() && !finish());
+      kj::yield().wait(wait);
+      KJ_EXPECT(!retained->needsDrainTurn());
+      KJ_EXPECT(finish() && settled == 1 && registry->empty());
+      KJ_EXPECT(record->start->exports == nullptr && !finish());
+    } else if (mode == Mode::BACKGROUND) {
+      auto tail = kj::newPromiseAndFulfiller<void>();
+      tasks.add(kj::mv(tail.promise));
+      kj::yield().wait(wait);
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
+      retained = nullptr;
+      wait.poll();
+      KJ_EXPECT(settled == 0 && registry->contains(12));
+      tail.fulfiller->fulfill();
+    } else if (mode == Mode::DELEGATED) {
+      // A child can still own caller cancellation on the node even after
+      // this event's local background queue and budget have emptied.
+      record->start->delegated = true;
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
+    } else {
+      record->abort->cancel(KJ_EXCEPTION(DISCONNECTED, "delivery revoked"));
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
+    }
+    retained = nullptr;
+    wait.poll();
+    KJ_EXPECT(settled == 1 && registry->empty());
+  }
+}
+
+KJ_TEST("delivered JS primitive hint preserves the workerd CallResults layout") {
+  // A new upstream field must be reconciled with the private transport
+  // view, even if both structures still occupy the same number of words.
+  auto wire = capnp::Schema::from<rpc::JsRpcTarget::CallResults>().getFields();
+  auto view = capnp::Schema::from<api::JsRpcPipelineInfo>().getFields();
+  KJ_REQUIRE(wire.size() == 4 && view.size() == 5);
+  for (uint i = 0; i < wire.size(); ++i) {
+    auto original = wire[i].getProto();
+    auto mirror = view[i].getProto();
+    KJ_EXPECT(original.getName() == mirror.getName());
+    KJ_EXPECT(original.getSlot().getOffset() == mirror.getSlot().getOffset());
+  }
+  capnp::MallocMessageBuilder message;
+  auto result = message.initRoot<rpc::JsRpcTarget::CallResults>();
+  result.initResult().initV8Serialized(1)[0] = 42;
+  auto hint = capnp::AnyStruct::Builder(kj::mv(result)).as<api::JsRpcPipelineInfo>();
+  KJ_EXPECT(!hint.getPrimitivePipeline());
+  hint.setPrimitivePipeline(true);
+  auto original = message.getRoot<rpc::JsRpcTarget::CallResults>();
+  KJ_EXPECT(!original.getHasDisposer() && original.getResult().getV8Serialized()[0] == 42);
+  original.setHasDisposer(true);
+  KJ_EXPECT(hint.getPrimitivePipeline() && hint.getHasDisposer());
+}
+
+KJ_TEST("delivered JS values preserve the real pipeline or resume the original method once") {
+  using Target = rpc::JsRpcTarget;
+  using Pusher = rpc::JsValue::ExternalPusher;
+  enum class Mode { VALUE, PRIMITIVE, LARGE, DISPOSER, EXTERNAL, PUSH, FAILED, OVERLOADED };
+  struct Counts {
+    uint calls = 0, followups = 0, pushes = 0, settled = 0;
+    size_t charged = 0;
+  };
+  struct Caller final: Pusher::Server {
+    explicit Caller(Counts& counts): counts(counts) {}
+    kj::Promise<void> pushAbortSignal(PushAbortSignalContext) override {
+      ++counts.pushes;
+      return kj::READY_NOW;
+    }
+    Counts& counts;
+  };
+  struct Followup final: Target::Server {
+    explicit Followup(Counts& counts): counts(counts) {}
+    kj::Promise<void> call(CallContext context) override {
+      KJ_REQUIRE(context.getParams().getMethodName() == "follow");
+      ++counts.followups;
+      return kj::READY_NOW;
+    }
+    Counts& counts;
+  };
+  struct Method final: Target::Server {
+    Method(Mode mode, Counts& counts): mode(mode), counts(counts) {}
+    kj::Promise<void> call(CallContext context) override {
+      KJ_REQUIRE(context.getParams().getMethodName() == "read");
+      ++counts.calls;
+      if (mode == Mode::FAILED) KJ_FAIL_REQUIRE("delivered JS fixture failure");
+      if (mode == Mode::PUSH) {
+        // The real pusher is available only after the receipt and resume.
+        auto caller = context.getParams().getResultsStreamHandler().getExternalPusher();
+        co_await caller.pushAbortSignalRequest().send();
+      }
+      auto answer = context.getResults();
+      answer.setCallPipeline(kj::heap<Followup>(counts));
+      answer.setHasDisposer(mode == Mode::DISPOSER);
+      auto value = answer.initResult();
+      value.initV8Serialized(mode == Mode::LARGE ? 4096 : 1)[0] = 42;
+      if (mode == Mode::EXTERNAL || mode == Mode::PUSH) value.initExternals(1);
+      // A hint alone cannot override any of the normal inline checks.
+      capnp::AnyStruct::Builder(kj::mv(answer)).as<api::JsRpcPipelineInfo>().setPrimitivePipeline(
+          mode != Mode::VALUE);
+    }
+    Mode mode;
+    Counts& counts;
+  };
+  ThreadState state;
+  auto& timer = state.io.provider->getTimer();
+  auto& wait = state.io.waitScope;
+  for (auto mode: {Mode::VALUE, Mode::PRIMITIVE, Mode::LARGE, Mode::DISPOSER, Mode::EXTERNAL,
+           Mode::PUSH, Mode::FAILED, Mode::OVERLOADED}) {
+    KJ_CONTEXT(static_cast<int>(mode));
+    Counts counts;
+    auto bulk = std::make_shared<coworkerd::native::BulkTransport>(kj::none,
+        [&](size_t bytes, bool outgoing) -> kj::Own<void> {
+      KJ_REQUIRE(outgoing);
+      if (mode == Mode::OVERLOADED) kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "fixture"));
+      counts.charged += bytes;
+      return kj::heap<size_t>(bytes).attach(kj::defer([&, bytes] { counts.charged -= bytes; }));
+    });
+    auto abort = std::make_shared<ExecutionAbort>();
+    auto revocation = kj::refcounted<ExecutionRevocation>(std::make_shared<ExecutionAbort>(), abort);
+    auto deferred = kj::newPromiseAndFulfiller<Pusher::Client>();
+    Target::Client target(kj::heap<Method>(mode, counts));
+    auto request = target.callRequest();
+    request.setMethodName("read");
+    request.getResultsStreamHandler().setExternalPusher(Pusher::Client(kj::mv(deferred.promise)));
+    auto delivered = kj::heap<DeliveredMethod>(request.send(), kj::mv(deferred.fulfiller));
+    kj::Own<void> credit;
+    auto cutoff = threaded::deadlineAfter(mode == Mode::PUSH ? 1 * kj::MILLISECONDS : 2 * kj::SECONDS);
+    auto captured = delivered->tryInline(timer, cutoff, *revocation, bulk, credit).wait(wait);
+    KJ_REQUIRE(captured == (mode == Mode::VALUE || mode == Mode::PRIMITIVE));
+    if (captured) {
+      capnp::MallocMessageBuilder actionMessage, receipt;
+      auto action = actionMessage.initRoot<threaded::rpc::NativeObjectAction>();
+      action.initMethod().setMethodName("read");
+      auto prepared = receipt.initRoot<threaded::rpc::NativeExecutionOpenResult>().initPrepared();
+      const std::string id(64, 'a');
+      KJ_EXPECT(!delivered->writePrimitive(prepared, action.asReader(), id));
+      action.setPrimitiveOwner("another");
+      KJ_EXPECT(!delivered->writePrimitive(prepared, action.asReader(), id));
+      KJ_EXPECT(!prepared.hasMethodValue());
+      action.setPrimitiveOwner(id.c_str());
+      KJ_REQUIRE(delivered->writePrimitive(prepared, action.asReader(), id) == (mode == Mode::PRIMITIVE));
+      auto work = kj::heap<ExecutionAttemptResources>(state);
+      work->start = std::make_shared<ExecutionStart>();
+      work->completion->settle = [&] { ++counts.settled; };
+      if (mode == Mode::PRIMITIVE) {
+        KJ_REQUIRE(prepared.hasMethodValue() && !prepared.hasMethod() && !prepared.hasSession());
+        auto answer = prepared.asReader().getMethodValue();
+        KJ_EXPECT(answer.totalSize().capCount == 0 && !answer.hasCallPipeline() &&
+            answer.getResult().getV8Serialized()[0] == 42);
+        KJ_EXPECT(capnp::AnyStruct::Reader(kj::mv(answer)).as<api::JsRpcPipelineInfo>().getPrimitivePipeline());
+        KJ_EXPECT(counts.charged > 0);
+        auto pending = kj::newPromiseAndFulfiller<void>();
+        work->backgroundLifetime = BackgroundLifetime::ACTOR;
+        work->completion->background.add(kj::mv(pending.promise));
+        auto retained = kj::refcounted<DispatchExports>(kj::mv(work));
+        delivered = nullptr;
+        credit = nullptr;
+        retained = nullptr;
+        wait.poll();
+        KJ_EXPECT(counts.charged == 0 && counts.settled == 0);
+        pending.fulfiller->fulfill();
+      } else {
+        KJ_EXPECT(!prepared.hasMethodValue());
+        auto policy = kj::refcounted<DispatchExports>(kj::mv(work))->jsPolicy(kj::mv(credit));
+        auto result = delivered->result();
+        KJ_EXPECT(result.getResult().getV8Serialized()[0] == 42);
+        auto pipeline = capnp::membrane(
+            capnp::membrane(result.getCallPipeline(), kj::mv(policy)), revocation->addRef());
+        delivered = nullptr;
+        KJ_EXPECT(counts.charged > 0 && counts.settled == 0 && bulk->writeCredits().senders == 0);
+        auto follow = pipeline.callRequest();
+        follow.setMethodName("follow");
+        follow.send().wait(wait);
+        abort->cancel(KJ_EXCEPTION(DISCONNECTED, "fixture revoked"));
+        wait.poll();
+        KJ_EXPECT_THROW_MESSAGE("fixture revoked", pipeline.callRequest().send().wait(wait));
+      }
+    } else {
+      KJ_EXPECT(credit.get() == nullptr);
+      Target::Client resume(kj::mv(delivered));
+      auto claim = resume.callRequest();
+      claim.getResultsStreamHandler().setExternalPusher(kj::heap<Caller>(counts));
+      auto pending = timer.timeoutAfter(2 * kj::SECONDS, claim.send().dropPipeline());
+      if (mode == Mode::FAILED) {
+        KJ_EXPECT_THROW_MESSAGE("delivered JS fixture failure", pending.wait(wait));
+      } else {
+        auto reply = pending.wait(wait);
+        KJ_EXPECT(reply.getHasDisposer() == (mode == Mode::DISPOSER));
+        KJ_EXPECT(reply.getResult().getV8Serialized().size() == (mode == Mode::LARGE ? 4096u : 1u));
+        auto follow = reply.getCallPipeline().callRequest();
+        follow.setMethodName("follow");
+        follow.send().wait(wait);
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(counts.calls == 1 &&
+        counts.followups == (mode == Mode::FAILED || mode == Mode::PRIMITIVE ? 0u : 1u));
+    KJ_EXPECT(counts.pushes == (mode == Mode::PUSH ? 1u : 0u));
+    KJ_EXPECT(counts.charged == 0 && counts.settled == (captured ? 1u : 0u));
+  }
 }
 
 KJ_TEST("child subrequest memory and descriptors admit recursive calls and return credit") {
@@ -13314,6 +13775,94 @@ KJ_TEST("on the new registry a loaded module's source is charged to the Worker")
   }
 }
 
+KJ_TEST("a delivered GET captures only a finished value and preserves the original request at cutoff") {
+  enum class Mode { COMPLETE, PAUSE, STREAM, FAILED, OVERLOADED };
+  struct Handler final: WorkerInterface {
+    Handler(Mode mode, uint& calls, kj::Promise<void> resume)
+        : mode(mode), calls(calls), resume(kj::mv(resume)) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&, Response& response) override {
+      ++calls;
+      KJ_REQUIRE(method == kj::HttpMethod::GET && url == "http://test/original");
+      if (mode == Mode::FAILED) KJ_FAIL_REQUIRE("delivered GET fixture failure");
+      kj::Maybe<uint64_t> size;
+      if (mode != Mode::STREAM) size = uint64_t{4};
+      auto output = response.send(202, "Accepted", headers, size);
+      co_await output->write("ab"_kj.asBytes());
+      if (mode == Mode::PAUSE) co_await resume;
+      const kj::ArrayPtr<const kj::byte> pieces[] = {"c"_kj.asBytes(), "d"_kj.asBytes()};
+      co_await output->write(kj::arrayPtr(pieces, 2));
+    }
+    kj::Promise<void> connect(kj::StringPtr, const kj::HttpHeaders&, kj::AsyncIoStream&,
+        ConnectResponse&, kj::HttpConnectSettings) override { KJ_UNREACHABLE; }
+    kj::Promise<void> prewarm(kj::StringPtr) override { KJ_UNREACHABLE; }
+    kj::Promise<ScheduledResult> runScheduled(kj::Date, kj::StringPtr) override { KJ_UNREACHABLE; }
+    kj::Promise<AlarmResult> runAlarm(kj::Date, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<CustomEvent::Result> customEvent(kj::Own<CustomEvent>) override { KJ_UNREACHABLE; }
+    Mode mode;
+    uint& calls;
+    kj::Promise<void> resume;
+  };
+  auto io = kj::setupAsyncIo();
+  auto& timer = io.provider->getTimer();
+  auto& wait = io.waitScope;
+  kj::HttpHeaderTable table;
+  capnp::MallocMessageBuilder input;
+  auto get = input.initRoot<threaded::rpc::ShortHttpRequest>();
+  get.setUrl("http://test/original");
+  auto header = get.initHeaders(1)[0];
+  header.setName("X-Test");
+  header.setValue("test");
+  for (auto mode: {Mode::COMPLETE, Mode::PAUSE, Mode::STREAM, Mode::FAILED, Mode::OVERLOADED}) {
+    KJ_CONTEXT(static_cast<int>(mode));
+    uint calls = 0, marked = 0;
+    auto resume = kj::newPromiseAndFulfiller<void>();
+    auto execution = std::make_shared<ExecutionStart>();
+    if (mode == Mode::OVERLOADED) {
+      execution->bulk = std::make_shared<coworkerd::native::BulkTransport>(
+          kj::none, [](size_t, bool) -> kj::Own<void> {
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "fixture exhausted native window"));
+      });
+    }
+    auto revocation = kj::refcounted<ExecutionRevocation>(
+        std::make_shared<ExecutionAbort>(), std::make_shared<ExecutionAbort>());
+    DeliveredGet delivered(kj::heap<Handler>(mode, calls, kj::mv(resume.promise)),
+        DurableResponseMark([&](auto) { ++marked; return true; }), execution, table, get.asReader(), true);
+    wait.poll();
+    auto cutoff = threaded::deadlineAfter(mode == Mode::PAUSE ? 1 * kj::MILLISECONDS : 2 * kj::SECONDS);
+    auto captured = delivered.tryInline(timer, cutoff, *revocation).wait(wait);
+    KJ_REQUIRE(captured == (mode == Mode::COMPLETE));
+    if (captured) {
+      capnp::MallocMessageBuilder output;
+      auto value = output.initRoot<threaded::rpc::ShortHttpValue>();
+      delivered.writeValue(value);
+      KJ_EXPECT(value.getStatus() == 202 && value.getStatusText() == "Accepted");
+      KJ_REQUIRE(value.getHeaders().size() == 1);
+      KJ_EXPECT(value.getHeaders()[0].getValue() == "test");
+      KJ_EXPECT(value.getBody().asChars() == "abcd"_kj.asArray());
+    } else {
+      if (mode == Mode::PAUSE) {
+        KJ_EXPECT(marked == 0);
+        resume.fulfiller->fulfill();
+        wait.poll();
+      }
+      auto client = kj::newHttpClient(delivered);
+      auto claim = client->request(kj::HttpMethod::GET, "http://test/claim", kj::HttpHeaders(table));
+      auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(claim.response));
+      if (mode == Mode::FAILED) {
+        KJ_EXPECT_THROW_MESSAGE("delivered GET fixture failure", response.wait(wait));
+      } else {
+        auto reply = response.wait(wait);
+        KJ_EXPECT(reply.statusCode == 202);
+        KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, reply.body->readAllText()).wait(wait) == "abcd");
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(execution->began && calls == 1);
+    KJ_EXPECT(marked == (mode == Mode::FAILED ? 0u : 1u));
+  }
+}
+
 // A durable process loads a Worker's Durable Object class through the same compiler: the class
 // loads and keeps its state on both registries.
 KJ_TEST("a Durable Object class loads in a durable home on both registries") {
@@ -13321,6 +13870,8 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       "import { label } from './label.js';\n",
       "export class Store extends DurableObject {\n",
       "  deliveries = 0;\n",
+      "  read() { return { count: ++this.deliveries }; }\n",
+      "  scalar() { return this.deliveries; }\n",
       "  fetch(request) {\n",
       "    return new Response([registry, label, this.env.LABEL, request.cf.invocationId,\n",
       "        ++this.deliveries].join(':'));\n",
@@ -13334,6 +13885,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     KJ_CONTEXT(selection.date, selection.flag);
     // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
+    kj::AutoCloseFd manager(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
     state.durableHome = 1;
@@ -13347,10 +13899,11 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     kj::HttpServer sourceServer(timer, *state.headers, sourceService);
     auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
     auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
-    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", manager.get(),
       kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
     auto& server = *serverStorage;
     server.ready = true;
+    server.managerWake = manager.get();
     auto home = std::make_unique<ThreadedServer::Thread>();
     kj::AutoCloseFd homeWake(home->wake);
     home->homeId = 1;
@@ -13364,9 +13917,9 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
     auto loadFields = kj::str(R"("mainModule":"index.js",)", compatibilityFields(selection),
         R"("variables":[{"name":"LABEL","type":"text","value":"loaded"}],)");
-    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+    uint64_t tree = 0;
+    auto fill = [&](auto& request, uint64_t sequence, uint64_t instance, kj::StringPtr version) {
       auto invocation = kj::str("registry-", sequence);
-      auto request = session.openRequest();
       auto attempt = request.initAttempt();
       endpoint.write(attempt.initEndpoint());
       attempt.setInvocationId(invocation);
@@ -13385,6 +13938,10 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
           namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
           "definition":"definition","className":"Store","invocationId":")", invocation,
           R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+    };
+    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+      auto request = session.openRequest();
+      fill(request, sequence, instance, version);
       return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
     };
     auto deliver = [&](uint64_t sequence, uint64_t instance, uint64_t deliveries) {
@@ -13394,6 +13951,8 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         const auto result = reply.getResult();
         KJ_REQUIRE(result.isPrepared());
         confirmed = result.getPrepared().getResidentInstance();
+        tree = result.getPrepared().getObjectTree();
+        KJ_REQUIRE(tree != 0);
         KJ_REQUIRE(confirmed != 0 && state.durableSlot != nullptr && confirmed == state.durableSlot->instance);
         auto dispatcher = result.getPrepared().getDispatcher();
         auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
@@ -13427,6 +13986,156 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     // A legacy sender can still supply the complete environment. Neither rejected open ran
     // the handler, replaced its actor, or changed which environment the copy sees.
     KJ_EXPECT(deliver(5, 0, 3) == instance);
+    auto send = [&](auto& channel, uint64_t sequence, uint64_t address, bool inlineGet = false) {
+      auto request = channel.deliverRequest();
+      fill(request, sequence, instance, "v1");
+      request.setObjectTree(address);
+      request.setBudgetTicket(sequence);
+      request.setInlineGet(inlineGet);
+      request.initAction().initGet().setUrl("http://test/object");
+      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    };
+    auto checkSettled = [&](auto result, uint64_t sequence) {
+      KJ_EXPECT(result.getPrepared().getSettled());
+      KJ_EXPECT(std::count(server.budgetReleases.begin(), server.budgetReleases.end(), sequence) == 1);
+      auto cancel = session.cancelRequest();
+      cancel.setAttempt(result.getAttempt());
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, cancel.send().dropPipeline()).wait(wait);
+      KJ_EXPECT(reply.getDisposition() == threaded::rpc::NativeExecutionCancelDisposition::UNKNOWN);
+    };
+    // Knowing the ID alone on a different registration cannot address an actor.
+    threaded::rpc::NativeExecutionSession::Client other = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    for (uint64_t seq: {6, 7}) {
+      auto reply = seq == 6 ? send(other, seq, tree) : send(session, seq, tree + 1);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isRefused());
+      KJ_EXPECT(result.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+    }
+    {
+      auto reply = send(session, 8, tree);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isPrepared());
+      auto prepared = result.getPrepared();
+      KJ_EXPECT(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher() && !prepared.getSettled());
+      // No consumer has requested the response. The actual operation must
+      // already have entered the application. Drop the receipt unclaimed.
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(9, instance, 5) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 1 && server.budgetReleases.front() == 8);
+    {
+      auto reply = send(session, 10, tree, true);
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto prepared = reply.getResult().getPrepared();
+      KJ_REQUIRE(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasHttp() != prepared.hasHttpValue() && !prepared.hasDispatcher());
+      auto expected = kj::str(registryName(selection), ":store:loaded:registry-10:6");
+      if (prepared.hasHttpValue()) {
+        auto value = prepared.getHttpValue();
+        KJ_EXPECT(value.getStatus() == 200 && value.getBody().asChars() == expected.asArray());
+        checkSettled(reply.getResult(), 10);
+      } else {
+        KJ_EXPECT(!prepared.getSettled());
+        // The real worker can exceed the cutoff on a slow test host.
+        auto http = state.http.capnpToKj(prepared.getHttp());
+        auto client = kj::newHttpClient(*http);
+        auto call = client->request(kj::HttpMethod::GET, "http://test/object", kj::HttpHeaders(*state.headers));
+        auto response = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(call.response)).wait(wait);
+        KJ_EXPECT(response.statusCode == 200);
+        KJ_EXPECT(timer.timeoutAfter(2 * kj::SECONDS, response.body->readAllText()).wait(wait) == expected);
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(11, instance, 7) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 2 && server.budgetReleases.back() == 10);
+    struct Pusher final: rpc::JsValue::ExternalPusher::Server {};
+    auto primitive = [](rpc::JsRpcTarget::CallResults::Reader answer) {
+      return capnp::AnyStruct::Reader(kj::mv(answer)).as<api::JsRpcPipelineInfo>().getPrimitivePipeline();
+    };
+    auto follow = [&](rpc::JsRpcTarget::CallResults::Reader answer) {
+      KJ_EXPECT(!primitive(answer));
+      KJ_REQUIRE(answer.hasCallPipeline() && !answer.getHasDisposer() &&
+          answer.getResult().getExternals().size() == 0);
+      auto next = answer.getCallPipeline().callRequest();
+      next.setMethodName("count");
+      next.getOperation().setGetProperty();
+      next.getResultsStreamHandler().setExternalPusher(kj::heap<Pusher>());
+      auto value = timer.timeoutAfter(2 * kj::SECONDS, next.send().dropPipeline()).wait(wait);
+      KJ_EXPECT(value.getResult().getV8Serialized().size() != 0);
+      KJ_EXPECT(primitive(value));
+    };
+    for (bool inlineMethod: {false, true}) {
+      const uint64_t sequence = inlineMethod ? 13 : 12;
+      auto request = session.deliverRequest();
+      fill(request, sequence, instance, "v1");
+      request.setObjectTree(tree);
+      request.setBudgetTicket(sequence);
+      request.setInlineMethod(inlineMethod);
+      request.initAction().initMethod().setMethodName("read");
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto prepared = reply.getResult().getPrepared();
+      KJ_REQUIRE(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasSession() && prepared.hasMethod() != prepared.hasMethodValue() &&
+          !prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher() && !prepared.getSettled());
+      if (prepared.hasMethodValue()) {
+        KJ_REQUIRE(inlineMethod);
+        follow(prepared.getMethodValue());
+      } else {
+        auto resume = prepared.getMethod().callRequest();
+        resume.getResultsStreamHandler().setExternalPusher(kj::heap<Pusher>());
+        auto answer = timer.timeoutAfter(2 * kj::SECONDS, resume.send().dropPipeline()).wait(wait);
+        follow(answer);
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(14, instance, 10) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 4);
+    for (uint64_t sequence: {15, 16}) {
+      auto request = session.deliverRequest();
+      fill(request, sequence, instance, "v1");
+      request.setObjectTree(tree);
+      request.setBudgetTicket(sequence);
+      request.setInlineMethod(true);
+      auto action = request.initAction();
+      action.initMethod().setMethodName("scalar");
+      if (sequence == 16) action.setPrimitiveOwner(objectId.c_str());
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto prepared = reply.getResult().getPrepared();
+      KJ_REQUIRE(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasMethod() != prepared.hasMethodValue());
+      if (prepared.hasMethodValue()) {
+        auto value = prepared.getMethodValue();
+        KJ_EXPECT(primitive(value) && value.getResult().getV8Serialized().size() > 0);
+        KJ_EXPECT(value.hasCallPipeline() == (sequence == 15) && prepared.hasSession() == (sequence == 15));
+        if (sequence == 16) {
+          KJ_EXPECT(reply.getResult().totalSize().capCount == 0);
+          checkSettled(reply.getResult(), sequence);
+        } else {
+          KJ_EXPECT(!prepared.getSettled());
+        }
+      } else {
+        KJ_EXPECT(!prepared.getSettled());
+        // A busy worker may exceed the inline cutoff. Its original method
+        // and session must still be usable regardless of the offer.
+        KJ_REQUIRE(prepared.hasSession());
+        auto resume = prepared.getMethod().callRequest();
+        resume.getResultsStreamHandler().setExternalPusher(kj::heap<Pusher>());
+        auto answer = timer.timeoutAfter(2 * kj::SECONDS, resume.send().dropPipeline()).wait(wait);
+        KJ_EXPECT(primitive(answer) && answer.hasCallPipeline());
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(17, instance, 11) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 6);
+    for (uint64_t id: {12, 13, 15, 16}) {
+      KJ_EXPECT(std::count(server.budgetReleases.begin(), server.budgetReleases.end(), id) == 1);
+    }
+    KJ_EXPECT(server.durableAdmission->state().active == 0 && server.durableAdmission->state().waiting == 0);
     KJ_EXPECT(sourceService.fetches == 1);
   }
 }
