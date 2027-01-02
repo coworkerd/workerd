@@ -2048,6 +2048,11 @@ wd_test(
 )
 
 wd_test(
+    src = "stored-exceptions-test.wd-test",
+    data = ["stored-exceptions-test.js"],
+)
+
+wd_test(
     src = "websocket-hibernation-attachments-test.wd-test",
     args = ["--experimental"],
     data = ["websocket-hibernation-attachments-test.js"],

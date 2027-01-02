@@ -311,6 +311,16 @@ struct SerTestContext: public ContextGlobalObject {
     return result;
   }
 
+  // Exercise the writer independently. A read failure must not look like a rejected write.
+  bool storageMatchesSerializer(Lock& js, JsValue in) {
+    Serializer storage(js, {.forStorage = true});
+    storage.write(js, in);
+    auto stored = storage.release();
+    Serializer ordinary(js);
+    ordinary.write(js, in);
+    return stored.data == ordinary.release().data;
+  }
+
   // Like roundTrip(), but with class instances not serializable, as for RPC.
   JsValue roundTripStrict(Lock& js, JsValue in) {
     auto content = ({
@@ -474,6 +484,7 @@ struct SerTestContext: public ContextGlobalObject {
     JSG_METHOD(clearModules);
     JSG_METHOD(getPrivateSymbol);
     JSG_METHOD(roundTrip);
+    JSG_METHOD(storageMatchesSerializer);
     JSG_METHOD(roundTripStrict);
     JSG_METHOD(roundTripTwo);
     JSG_METHOD(roundTripTruncated);
@@ -684,6 +695,20 @@ KJ_TEST("serialization") {
                 "obj.bar = bar;\n"
                 "roundTrip(obj).bar.val.bar.val.bar.val.i",
       "number", "321");
+}
+
+KJ_TEST("storage rejects references to unfinished host objects only") {
+  Evaluator<SerTestContext, SerTestIsolate> e(v8System);
+
+  // The same graph is readable from its plain parent, but not from the box.
+  e.expectEval(R"(
+    const parent = {};
+    const box = new Box(parent);
+    parent.child = box;
+    const sameBytes = storageMatchesSerializer([parent, box]);
+    try { storageMatchesSerializer(box); } catch (e) { [sameBytes, e.name].join(); }
+  )",
+      "string", "true,DataCloneError");
 }
 
 KJ_TEST("serialization of API objects by a serializer outside C++ JSG") {

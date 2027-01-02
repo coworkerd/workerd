@@ -39,6 +39,7 @@ kj::Array<kj::byte> serializeV8Value(jsg::Lock& js, kj::StringPtr key, const jsg
         .version = 15,
         .omitHeader = false,
         .externalHandler = externalHandler,
+        .forStorage = true,
       });
   serializer.write(js, value);
   auto released = serializer.release();

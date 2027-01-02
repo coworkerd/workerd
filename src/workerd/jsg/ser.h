@@ -246,6 +246,10 @@ class Serializer final: v8::ValueSerializer::Delegate {
     // ExternalHandler, if any. Typically this would be allocated on the stack just before the
     // Serializer.
     kj::Maybe<ExternalHandler&> externalHandler;
+
+    // Storage and WebSocket attachments can outlive their writer. Only emit
+    // values that the current and previous kernels can read.
+    bool forStorage = false;
   };
 
   struct Released {
@@ -395,6 +399,7 @@ class Serializer final: v8::ValueSerializer::Delegate {
   size_t dataCapacity = 0;
   bool treatClassInstancesAsPlainObjects;
   bool treatErrorsAsHostObjects = false;
+  bool forStorage = false;
 
   // The prototype of `Object`, which IsHostObject() checks objects against. Empty for a Serializer
   // that writes to another delegate's serializer.

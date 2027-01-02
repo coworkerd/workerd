@@ -219,6 +219,7 @@ void WebSocket::serializeAttachment(jsg::Lock& js, jsg::JsValue attachment) {
       jsg::Serializer::Options{
         .version = 15,
         .omitHeader = false,
+        .forStorage = true,
       });
   serializer.write(js, attachment);
   auto released = serializer.release();

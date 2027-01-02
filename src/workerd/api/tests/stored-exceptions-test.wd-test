@@ -1,0 +1,20 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = (
+      compatibilityFlags = ["nodejs_compat", "enhanced_error_serialization"],
+      modules = [
+        (name = "worker", esModule = embed "stored-exceptions-test.js"),
+      ],
+      durableObjectNamespaces = [
+        (className = "Records", uniqueKey = "stored-exceptions", enableSql = true),
+      ],
+      durableObjectStorage = (localDisk = "TEST_TMPDIR"),
+      bindings = [
+        (name = "ns", durableObjectNamespace = "Records"),
+      ],
+    )),
+    (name = "TEST_TMPDIR", disk = (writable = true)),
+  ],
+);

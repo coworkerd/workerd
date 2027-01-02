@@ -246,10 +246,12 @@ Serializer::Serializer(Lock& js, Options options)
     : externalHandler(options.externalHandler),
       treatClassInstancesAsPlainObjects(options.treatClassInstancesAsPlainObjects),
       treatErrorsAsHostObjects(js.isUsingEnhancedErrorSerialization()),
+      forStorage(options.forStorage),
       ser(ownedSer.emplace(js.v8Isolate, static_cast<v8::ValueSerializer::Delegate*>(this))) {
 #ifdef KJ_DEBUG
   kj::requireOnStack(this, "jsg::Serializer must be allocated on the stack");
 #endif
+  if (forStorage) ser.SetRejectHostObjectCycles(true);
   prototypeOfObject = js.obj().getPrototype(js);
   jsSerializeModeKey = IsolateBase::getJsSerializeModeKey(js.v8Isolate);
   if (externalHandler != kj::none) {
@@ -492,6 +494,10 @@ void Serializer::writeRustObject(Lock& js, v8::Local<v8::Object> object, Wrappab
 void Serializer::writeDomException(Lock& js, v8::Local<v8::DOMException> domException) {
   JsObject object(domException.As<v8::Object>());
   bool isQuotaExceededError = domException->IsQuotaExceededError();
+  // A 0.7.20 owner rejects the QuotaExceededError tag. Enable persistent
+  // writes only once all possible owners and rollback kernels can read it.
+  JSG_REQUIRE(!forStorage || !isQuotaExceededError, DOMDataCloneError,
+      "QuotaExceededError cannot be stored. Store its fields as a plain object.");
   writeRawUint32(isQuotaExceededError ? SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR
                                       : SERIALIZATION_TAG_DOM_EXCEPTION_V3);
   writeLengthDelimited(JsString(domException->Name()).toString(js));
