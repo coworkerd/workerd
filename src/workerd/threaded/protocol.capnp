@@ -272,6 +272,9 @@ struct NativeObjectAction @0xc4e220ca15d778e9 {
     get @0 :ShortHttpRequest;
     method @1 :Worker.JsRpcTarget.CallParams;
   }
+  # Optional on inline methods. The node can supply the empty error target
+  # for this exact object's primitive results. Omitted by legacy senders.
+  primitiveOwner @2 :Text;
 }
 
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
@@ -302,7 +305,8 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       # The response is final for this operation, including a zero-byte body.
       httpValue @15 :ShortHttpValue;
       # A negotiated method can return its single completed value instead
-      # of method. The result pipeline and session both remain live.
+      # of method. Only an opted-in primitive may omit both the result
+      # pipeline and the session. All other results keep both live.
       methodValue @16 :Worker.JsRpcTarget.CallResults;
     }
     refused :group {

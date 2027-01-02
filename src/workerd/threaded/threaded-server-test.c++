@@ -6231,7 +6231,7 @@ KJ_TEST("delivered JS primitive hint preserves the workerd CallResults layout") 
 KJ_TEST("delivered JS values preserve the real pipeline or resume the original method once") {
   using Target = rpc::JsRpcTarget;
   using Pusher = rpc::JsValue::ExternalPusher;
-  enum class Mode { VALUE, LARGE, DISPOSER, EXTERNAL, PUSH, FAILED, OVERLOADED };
+  enum class Mode { VALUE, PRIMITIVE, LARGE, DISPOSER, EXTERNAL, PUSH, FAILED, OVERLOADED };
   struct Counts {
     uint calls = 0, followups = 0, pushes = 0, settled = 0;
     size_t charged = 0;
@@ -6270,6 +6270,9 @@ KJ_TEST("delivered JS values preserve the real pipeline or resume the original m
       auto value = answer.initResult();
       value.initV8Serialized(mode == Mode::LARGE ? 4096 : 1)[0] = 42;
       if (mode == Mode::EXTERNAL || mode == Mode::PUSH) value.initExternals(1);
+      // A hint alone cannot override any of the normal inline checks.
+      capnp::AnyStruct::Builder(kj::mv(answer)).as<api::JsRpcPipelineInfo>().setPrimitivePipeline(
+          mode != Mode::VALUE);
     }
     Mode mode;
     Counts& counts;
@@ -6277,7 +6280,7 @@ KJ_TEST("delivered JS values preserve the real pipeline or resume the original m
   ThreadState state;
   auto& timer = state.io.provider->getTimer();
   auto& wait = state.io.waitScope;
-  for (auto mode: {Mode::VALUE, Mode::LARGE, Mode::DISPOSER, Mode::EXTERNAL,
+  for (auto mode: {Mode::VALUE, Mode::PRIMITIVE, Mode::LARGE, Mode::DISPOSER, Mode::EXTERNAL,
            Mode::PUSH, Mode::FAILED, Mode::OVERLOADED}) {
     KJ_CONTEXT(static_cast<int>(mode));
     Counts counts;
@@ -6299,24 +6302,55 @@ KJ_TEST("delivered JS values preserve the real pipeline or resume the original m
     kj::Own<void> credit;
     auto cutoff = threaded::deadlineAfter(mode == Mode::PUSH ? 1 * kj::MILLISECONDS : 2 * kj::SECONDS);
     auto captured = delivered->tryInline(timer, cutoff, *revocation, bulk, credit).wait(wait);
-    KJ_REQUIRE(captured == (mode == Mode::VALUE));
+    KJ_REQUIRE(captured == (mode == Mode::VALUE || mode == Mode::PRIMITIVE));
     if (captured) {
+      capnp::MallocMessageBuilder actionMessage, receipt;
+      auto action = actionMessage.initRoot<threaded::rpc::NativeObjectAction>();
+      action.initMethod().setMethodName("read");
+      auto prepared = receipt.initRoot<threaded::rpc::NativeExecutionOpenResult>().initPrepared();
+      const std::string id(64, 'a');
+      KJ_EXPECT(!delivered->writePrimitive(prepared, action.asReader(), id));
+      action.setPrimitiveOwner("another");
+      KJ_EXPECT(!delivered->writePrimitive(prepared, action.asReader(), id));
+      KJ_EXPECT(!prepared.hasMethodValue());
+      action.setPrimitiveOwner(id.c_str());
+      KJ_REQUIRE(delivered->writePrimitive(prepared, action.asReader(), id) == (mode == Mode::PRIMITIVE));
       auto work = kj::heap<ExecutionAttemptResources>(state);
       work->start = std::make_shared<ExecutionStart>();
       work->completion->settle = [&] { ++counts.settled; };
-      auto policy = kj::refcounted<DispatchExports>(kj::mv(work))->jsPolicy(kj::mv(credit));
-      auto result = delivered->result();
-      KJ_EXPECT(result.getResult().getV8Serialized()[0] == 42);
-      auto pipeline = capnp::membrane(
-          capnp::membrane(result.getCallPipeline(), kj::mv(policy)), revocation->addRef());
-      delivered = nullptr;
-      KJ_EXPECT(counts.charged > 0 && counts.settled == 0 && bulk->writeCredits().senders == 0);
-      auto follow = pipeline.callRequest();
-      follow.setMethodName("follow");
-      follow.send().wait(wait);
-      abort->cancel(KJ_EXCEPTION(DISCONNECTED, "fixture revoked"));
-      wait.poll();
-      KJ_EXPECT_THROW_MESSAGE("fixture revoked", pipeline.callRequest().send().wait(wait));
+      if (mode == Mode::PRIMITIVE) {
+        KJ_REQUIRE(prepared.hasMethodValue() && !prepared.hasMethod() && !prepared.hasSession());
+        auto answer = prepared.asReader().getMethodValue();
+        KJ_EXPECT(answer.totalSize().capCount == 0 && !answer.hasCallPipeline() &&
+            answer.getResult().getV8Serialized()[0] == 42);
+        KJ_EXPECT(capnp::AnyStruct::Reader(kj::mv(answer)).as<api::JsRpcPipelineInfo>().getPrimitivePipeline());
+        KJ_EXPECT(counts.charged > 0);
+        auto pending = kj::newPromiseAndFulfiller<void>();
+        work->backgroundLifetime = BackgroundLifetime::ACTOR;
+        work->completion->background.add(kj::mv(pending.promise));
+        auto retained = kj::refcounted<DispatchExports>(kj::mv(work));
+        delivered = nullptr;
+        credit = nullptr;
+        retained = nullptr;
+        wait.poll();
+        KJ_EXPECT(counts.charged == 0 && counts.settled == 0);
+        pending.fulfiller->fulfill();
+      } else {
+        KJ_EXPECT(!prepared.hasMethodValue());
+        auto policy = kj::refcounted<DispatchExports>(kj::mv(work))->jsPolicy(kj::mv(credit));
+        auto result = delivered->result();
+        KJ_EXPECT(result.getResult().getV8Serialized()[0] == 42);
+        auto pipeline = capnp::membrane(
+            capnp::membrane(result.getCallPipeline(), kj::mv(policy)), revocation->addRef());
+        delivered = nullptr;
+        KJ_EXPECT(counts.charged > 0 && counts.settled == 0 && bulk->writeCredits().senders == 0);
+        auto follow = pipeline.callRequest();
+        follow.setMethodName("follow");
+        follow.send().wait(wait);
+        abort->cancel(KJ_EXCEPTION(DISCONNECTED, "fixture revoked"));
+        wait.poll();
+        KJ_EXPECT_THROW_MESSAGE("fixture revoked", pipeline.callRequest().send().wait(wait));
+      }
     } else {
       KJ_EXPECT(credit.get() == nullptr);
       Target::Client resume(kj::mv(delivered));
@@ -6335,7 +6369,8 @@ KJ_TEST("delivered JS values preserve the real pipeline or resume the original m
       }
     }
     wait.poll();
-    KJ_EXPECT(counts.calls == 1 && counts.followups == (mode == Mode::FAILED ? 0u : 1u));
+    KJ_EXPECT(counts.calls == 1 &&
+        counts.followups == (mode == Mode::FAILED || mode == Mode::PRIMITIVE ? 0u : 1u));
     KJ_EXPECT(counts.pushes == (mode == Mode::PUSH ? 1u : 0u));
     KJ_EXPECT(counts.charged == 0 && counts.settled == (captured ? 1u : 0u));
   }
@@ -13773,6 +13808,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       "export class Store extends DurableObject {\n",
       "  deliveries = 0;\n",
       "  read() { return { count: ++this.deliveries }; }\n",
+      "  scalar() { return this.deliveries; }\n",
       "  fetch(request) {\n",
       "    return new Response([registry, label, this.env.LABEL, request.cf.invocationId,\n",
       "        ++this.deliveries].join(':'));\n",
@@ -13985,7 +14021,39 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     wait.poll();
     KJ_EXPECT(deliver(14, instance, 10) == instance);
     KJ_EXPECT(server.budgetReleases.size() == 4);
-    for (uint64_t id: {12, 13}) {
+    for (uint64_t sequence: {15, 16}) {
+      auto request = session.deliverRequest();
+      fill(request, sequence, instance, "v1");
+      request.setObjectTree(tree);
+      request.setBudgetTicket(sequence);
+      request.setInlineMethod(true);
+      auto action = request.initAction();
+      action.initMethod().setMethodName("scalar");
+      if (sequence == 16) action.setPrimitiveOwner(objectId.c_str());
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+      KJ_REQUIRE(reply.getResult().isPrepared());
+      auto prepared = reply.getResult().getPrepared();
+      KJ_REQUIRE(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasMethod() != prepared.hasMethodValue());
+      if (prepared.hasMethodValue()) {
+        auto value = prepared.getMethodValue();
+        KJ_EXPECT(primitive(value) && value.getResult().getV8Serialized().size() > 0);
+        KJ_EXPECT(value.hasCallPipeline() == (sequence == 15) && prepared.hasSession() == (sequence == 15));
+        if (sequence == 16) KJ_EXPECT(reply.getResult().totalSize().capCount == 0);
+      } else {
+        // A busy worker may exceed the inline cutoff. Its original method
+        // and session must still be usable regardless of the offer.
+        KJ_REQUIRE(prepared.hasSession());
+        auto resume = prepared.getMethod().callRequest();
+        resume.getResultsStreamHandler().setExternalPusher(kj::heap<Pusher>());
+        auto answer = timer.timeoutAfter(2 * kj::SECONDS, resume.send().dropPipeline()).wait(wait);
+        KJ_EXPECT(primitive(answer) && answer.hasCallPipeline());
+      }
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(17, instance, 11) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 6);
+    for (uint64_t id: {12, 13, 15, 16}) {
       KJ_EXPECT(std::count(server.budgetReleases.begin(), server.budgetReleases.end(), id) == 1);
     }
     KJ_EXPECT(server.durableAdmission->state().active == 0 && server.durableAdmission->state().waiting == 0);

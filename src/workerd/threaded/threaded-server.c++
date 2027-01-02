@@ -13250,8 +13250,8 @@ class DeliveredMethod final: public rpc::JsRpcTarget::Server {
     if (size.wordCount > 512 || size.capCount != 1) co_return false;
     if (bulk) {
       try {
-        // Include the session and the pipeline. The exported pair owns this
-        // reservation, never a write-window token that could block its use.
+        // Include the possible session and pipeline. Keep this reservation
+        // until the bounded primitive is copied or the last export drops.
         credit = bulk->reservePacked(size.wordCount * sizeof(capnp::word), 2, true);
       } catch (const kj::Exception& error) {
         if (error.getType() != kj::Exception::Type::OVERLOADED) throw;
@@ -13262,6 +13262,21 @@ class DeliveredMethod final: public rpc::JsRpcTarget::Server {
   }
 
   Results::Reader result() { return KJ_ASSERT_NONNULL(reply); }
+
+  // Only after tryInline() has checked the value, revocation and credit.
+  // No capability may escape when the receiving node supplies the empty
+  // speculative target. A missing or mismatched offer keeps normal RPC.
+  bool writePrimitive(threaded::rpc::NativeExecutionOpenResult::Prepared::Builder prepared,
+      threaded::rpc::NativeObjectAction::Reader action, const std::string& objectId) {
+    if (!action.hasPrimitiveOwner() || action.getPrimitiveOwner() != objectId.c_str()) return false;
+    auto answer = result();
+    if (!capnp::AnyStruct::Reader(result()).as<api::JsRpcPipelineInfo>().getPrimitivePipeline() ||
+        answer.getResult().getV8Serialized().size() == 0) return false;
+    auto value = prepared.initMethodValue();
+    value.setResult(answer.getResult());
+    capnp::AnyStruct::Builder(kj::mv(value)).as<api::JsRpcPipelineInfo>().setPrimitivePipeline(true);
+    return true;
+  }
 
   kj::Promise<void> call(CallContext context) override {
     KJ_REQUIRE(pusher.get() != nullptr, "delivered method already consumed");
@@ -14047,6 +14062,14 @@ public:
           const bool completed = inlineMethod &&
               (co_await started.method->tryInline(timer, cutoff, *revocation, bulk, replyCredit)) &&
               !revocation->revoked();
+          if (completed && started.method->writePrimitive(prepared, delivery.getAction(), route.key.objectId)) {
+            // The value was copied while replyCredit was held. Drop the
+            // method before its session. DispatchExports still drains the
+            // actor's waitUntil tasks and owns the original budget ticket.
+            started.method = nullptr;
+            started.session = kj::none;
+            co_return;
+          }
           auto js = retained->jsPolicy(kj::mv(replyCredit));
           auto publishJs = [&](auto client) {
             client = capnp::membrane(kj::mv(client), js->addRef());
