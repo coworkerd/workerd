@@ -3791,6 +3791,7 @@ class Invocation final: public kj::HttpService {
   using HttpOutcome = coworkerd::resident_http::Outcome;
   HttpOutcome httpOutcome = HttpOutcome::UNCERTAIN;
   LimitCause httpCause = LimitCause::NONE;
+  kj::String httpUnsupported;
   kj::Maybe<RequestEnd> attemptEnd;
 
   Invocation(ThreadedServer &server, ThreadState &state, kj::TaskSet& background,
@@ -14552,7 +14553,7 @@ class LimitedResponse final: public kj::HttpService::Response {
 static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& background,
     PreparedInvocation prepared, kj::HttpMethod method, kj::StringPtr url,
     const kj::HttpHeaders& headers, kj::AsyncInputStream& body, LimitedResponse& checkedResponse,
-    LimitCause* httpCause = nullptr) {
+    Invocation* direct = nullptr) {
   auto &invocation = prepared.invocation;
   auto &entry = prepared.entry;
   kj::Maybe<kj::Exception> failure;
@@ -14565,14 +14566,17 @@ static kj::Promise<void> runHttpEntry(ThreadState& state, kj::TaskSet& backgroun
   } catch (const kj::Exception &error) {
     failure = error.clone();
   }
-  if (httpCause) {
-    *httpCause = invocation->slot->limits->memoryState->load() == LimitCause::MEMORY
+  if (direct) {
+    direct->httpCause = invocation->slot->limits->memoryState->load() == LimitCause::MEMORY
         ? LimitCause::MEMORY : invocation->measurement.limitCause.load();
   }
   KJ_IF_SOME(error, failure) {
     // The library converts native refusals to JS errors. Preserve the refusal
     // recorded by our own channels, without interpreting application messages.
     KJ_IF_SOME(feature, invocation->measurement.unsupportedFeature) {
+      // Keep only the native feature name. Never classify application text.
+      if (direct && feature.size() <= coworkerd::resident_http::MAX_FEATURE)
+        direct->httpUnsupported = kj::str(feature);
       unsupported(feature);
     }
     kj::throwRecoverableException(kj::mv(error));
@@ -14609,10 +14613,14 @@ struct ResidentHttpReply final : kj::HttpService::Response {
     });
     putNumber(uint16_t(0));
     sent = true;
-    framePrefix(0);
-    // Commit headers before the next I/O wait, even if an SSE producer
-    // waits for the client to see them before producing its first chunk.
-    deferFlush();
+    if (prefix.size() > FRAME_HEADER + MAX_PAYLOAD) {
+      // A large response is already known to need more than one write.
+      // Start it now, even if the first body byte depends on the client.
+      flush = writeLargeHead().eagerlyEvaluate(nullptr);
+    } else {
+      framePrefix(0);
+      deferFlush();
+    }
     return kj::heap<Body>(*this);
   }
 
@@ -14660,8 +14668,24 @@ struct ResidentHttpReply final : kj::HttpService::Response {
   using Bytes = kj::ArrayPtr<const kj::byte>;
   using Pieces = kj::ArrayPtr<const Bytes>;
   static constexpr size_t FRAME_HEADER = 5;
-  static constexpr size_t MAX_HEADERS = 32768;
-  static constexpr size_t MAX_PAYLOAD = 32768;
+  static constexpr size_t MAX_HEADERS = coworkerd::resident_http::MAX_RESPONSE_HEAD;
+  static constexpr size_t MAX_PAYLOAD = coworkerd::resident_http::FRAME_PAYLOAD;
+
+  kj::Promise<void> writeLargeHead() {
+    auto rest = prefix.asPtr().slice(FRAME_HEADER);
+    while (rest.size()) {
+      const auto n = static_cast<uint32_t>(kj::min(rest.size(), MAX_PAYLOAD));
+      kj::byte header[FRAME_HEADER];
+      header[0] = rest.size() > n ? 'h' : 'H';
+      std::memcpy(header + 1, &n, sizeof(n));
+      Bytes parts[] = {kj::arrayPtr(header, FRAME_HEADER), rest.first(n)};
+      co_await stream.write(kj::arrayPtr(parts, 2));
+      rest = rest.slice(n);
+    }
+    // Do not retain the large metadata buffer for a long-lived stream.
+    prefix = kj::Vector<kj::byte>(FRAME_HEADER);
+    prefix.resize(FRAME_HEADER);
+  }
 
   struct Body final : kj::AsyncOutputStream {
     explicit Body(ResidentHttpReply& reply) : reply(reply) {}
@@ -14682,7 +14706,12 @@ struct ResidentHttpReply final : kj::HttpService::Response {
 
   void putString(kj::StringPtr value) {
     KJ_REQUIRE(value.size() <= MAX_HEADERS, "wire string too large");
-    putNumber(static_cast<uint16_t>(value.size()));
+    if (value.size() < UINT16_MAX) {
+      putNumber(static_cast<uint16_t>(value.size()));
+    } else {
+      putNumber(uint16_t{UINT16_MAX});
+      putNumber(static_cast<uint32_t>(value.size()));
+    }
     KJ_REQUIRE(value.size() <= FRAME_HEADER + MAX_HEADERS - prefix.size(), "wire headers too large");
     prefix.addAll(value.asBytes());
   }
@@ -14872,6 +14901,7 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
   kj::NullStream body;
   ResidentHttpReply reply(stream, shape.starts);
   Outcome outcome = Outcome::COMPLETE;
+  kj::String feature;
   bool cancelled = false;
   {
     auto start = std::make_shared<ExecutionStart>();
@@ -14898,13 +14928,22 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
         co_return co_await refuse(invocation.httpOutcome);
       }
       co_await reply.finish();
-    } catch (const kj::Exception&) {
+    } catch (const kj::Exception& error) {
       // Only native measurements may attest a limit. Never parse JS exception text.
       switch (invocation.httpCause) {
         case LimitCause::CPU: outcome = Outcome::CPU; break;
         case LimitCause::MEMORY: outcome = Outcome::MEMORY; break;
         case LimitCause::PROCESS_MEMORY: outcome = Outcome::PRESSURE; break;
-        default: outcome = Outcome::UNCERTAIN; break;
+        default: {
+          outcome = Outcome::UNCERTAIN;
+          KJ_IF_SOME(code, error.getDetail(jsg::COWORKERD_CODE_DETAIL_ID)) {
+            if (code == "NOT_SUPPORTED"_kj.asBytes()) {
+              outcome = Outcome::UNSUPPORTED;
+              feature = kj::mv(invocation.httpUnsupported);
+            }
+          }
+          break;
+        }
       }
     }
   }
@@ -14917,7 +14956,16 @@ static kj::Promise<void> wireCall(ThreadedServer& server, ThreadState& state, Th
   if (!cancelled) {
     const kj::byte footer[] = {static_cast<kj::byte>(outcome), 0, 0, 0, 0};
     try {
-      co_await reply.terminal(kj::arrayPtr(footer, 5));
+      if (feature.size()) {
+        auto message = kj::heapArray<kj::byte>(5 + feature.size());
+        message[0] = static_cast<kj::byte>(outcome);
+        const auto n = static_cast<uint32_t>(feature.size());
+        std::memcpy(message.begin() + 1, &n, sizeof(n));
+        std::memcpy(message.begin() + 5, feature.begin(), n);
+        co_await reply.terminal(message.asPtr());
+      } else {
+        co_await reply.terminal(kj::arrayPtr(footer, 5));
+      }
     } catch (const kj::Exception& e) {
       deliveryError = e.clone();
     }
@@ -15155,7 +15203,7 @@ kj::Promise<void> Invocation::request(kj::HttpMethod method,
   }
   LimitedResponse checkedResponse(response, *prepared.invocation, nullptr, execution.get());
   co_await runHttpEntry(state, background, kj::mv(prepared), method, url, headers, body, checkedResponse,
-      directStarts ? &httpCause : nullptr);
+      directStarts ? this : nullptr);
 }
 
 // The child settles before the node's lease deadline so it can deliver a

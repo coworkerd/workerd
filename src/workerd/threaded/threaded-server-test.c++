@@ -30,6 +30,51 @@ extern char** environ;
 namespace workerd {
 namespace {
 
+KJ_TEST("resident HTTP splits large heads across bounded frames without splitting the response") {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  kj::HttpHeaderTable table;
+  using namespace coworkerd::resident_http;
+  for (size_t meta : {32769u, 34850u, 65536u, 82981u, 98304u}) {
+    auto pipe = kj::newTwoWayPipe();
+    uint64_t starts = 1;
+    ResidentHttpReply reply(*pipe.ends[0], starts);
+    kj::HttpHeaders headers(table);
+    const std::string x(17408, 'a');
+    const bool wide = meta >= 82981;
+    const std::string y(meta - 34 - x.size() - (wide ? 4 : 0), 'b');
+    headers.addPtrPtr("x", x.c_str());
+    headers.addPtrPtr("y", y.c_str());
+    auto body = reply.send(200, "OK", headers, uint64_t{10});
+    kj::Vector<kj::byte> bytes;
+    while (bytes.size() < meta) {
+      kj::byte header[5];
+      pipe.ends[1]->read(kj::arrayPtr(header, 5)).wait(wait);
+      uint32_t n;
+      memcpy(&n, header + 1, sizeof(n));
+      KJ_REQUIRE(n == kj::min(FRAME_PAYLOAD, meta - bytes.size()));
+      KJ_REQUIRE(header[0] == (bytes.size() + n == meta ? 'H' : 'h'));
+      size_t pos = bytes.size();
+      bytes.resize(pos + n);
+      pipe.ends[1]->read(bytes.asPtr().slice(pos)).wait(wait);
+    }
+    // The complete header must be observable before the first body write.
+    KJ_EXPECT(memcmp(bytes.begin() + 27, x.data(), x.size()) == 0);
+    KJ_EXPECT(memcmp(bytes.begin() + meta - y.size() - 2, y.data(), y.size()) == 0);
+    auto writing = body->write("helloworld"_kj.asBytes()).eagerlyEvaluate(nullptr);
+    kj::byte data[15];
+    pipe.ends[1]->read(kj::arrayPtr(data, 15)).wait(wait);
+    writing.wait(wait);
+    KJ_EXPECT(data[0] == 'B' && memcmp(data + 5, "helloworld", 10) == 0);
+    reply.finish().wait(wait);
+    const kj::byte footer[] = {'Z', 0, 0, 0, 0};
+    auto ending = reply.terminal(kj::arrayPtr(footer, 5)).eagerlyEvaluate(nullptr);
+    pipe.ends[1]->read(kj::arrayPtr(data, 5)).wait(wait);
+    ending.wait(wait);
+    KJ_EXPECT(memcmp(data, footer, 5) == 0);
+  }
+}
+
 KJ_TEST("resident HTTP sends full metadata and preserves the following body and terminal bytes") {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
