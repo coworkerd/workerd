@@ -9114,13 +9114,83 @@ PropsMessage writeNativeProps(ThreadState &state, Frankenvalue &props) {
   return message;
 }
 
+// A direct binding is offered only by the node owning this ordinary plan.
+// Dispatch carries the actual GET. A late or streaming response continues
+// the same operation. Never re-enter the old service after submission.
+class DirectBindingGet {
+  static constexpr size_t LIMIT = 16 * 1024;
+  ThreadState& state;
+  threaded::rpc::Bootstrap::Client node;
+  kj::String descriptor;
+
+ public:
+  DirectBindingGet(ThreadState& state, rpc::WorkerdBootstrap::Client& bootstrap, kj::StringPtr descriptor)
+      : state(state), node(bootstrap.castAs<threaded::rpc::Bootstrap>()), descriptor(kj::str(descriptor)) {}
+
+  static bool accepts(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body) {
+    if (method != kj::HttpMethod::GET || !url.size() || url.size() > LIMIT - 64 ||
+        body.tryGetLength().orDefault(1) != 0 || headers.get(kj::HttpHeaderId::UPGRADE) != kj::none ||
+        headers.get(kj::HttpHeaderId::TRANSFER_ENCODING) != kj::none ||
+        headers.get(kj::HttpHeaderId::CONTENT_LENGTH).orDefault("0") != "0") return false;
+    for (unsigned char c: url) if (c <= ' ' || c == 127) return false;
+    size_t left = LIMIT - 64 - url.size();
+    bool fits = true;
+    headers.forEach([&](kj::StringPtr key, kj::StringPtr value) {
+      if (left < 32 || key.size() > left - 32 || value.size() > left - 32 - key.size()) fits = false;
+      else left -= 32 + key.size() + value.size();
+    });
+    return fits;
+  }
+
+  kj::Promise<void> request(kj::StringPtr url, const kj::HttpHeaders& fields,
+      kj::AsyncInputStream& body, kj::HttpService::Response& response) {
+    auto request = node.objectGetRequest();
+    request.setCfBlobJson(descriptor);
+    auto get = request.initRequest();
+    get.setUrl(url);
+    auto list = get.initHeaders(fields.size());
+    unsigned index = 0;
+    fields.forEach([&](kj::StringPtr key, kj::StringPtr value) {
+      auto item = list[index++];
+      item.setName(key);
+      item.setValue(value);
+    });
+    auto receipt = co_await request.send();
+    auto reply = receipt.getReply();
+    if (reply.isStream()) {
+      KJ_REQUIRE(reply.hasStream(), "missing continuation for object GET");
+      auto inner = state.http.capnpToKj(reply.getStream());
+      co_return co_await inner->request(kj::HttpMethod::GET, url, fields, body, response);
+    }
+    KJ_REQUIRE(reply.isValue() && reply.hasValue() &&
+        reply.getValue().totalSize().wordCount <= 2 * LIMIT / sizeof(capnp::word),
+        "invalid object GET reply");
+    auto value = reply.getValue();
+    auto status = value.getStatus();
+    auto text = value.getStatusText();
+    auto bytes = value.getBody();
+    KJ_REQUIRE(status >= 200 && status <= 599 && kj::HttpHeaders::isValidHeaderValue(text) &&
+        bytes.size() <= LIMIT && ((status != 204 && status != 304) || bytes.size() == 0),
+        "invalid object GET status or length");
+    kj::HttpHeaders headers(*state.headers);
+    for (auto field: value.getHeaders()) {
+      KJ_REQUIRE(field.getName().size() > 0);
+      headers.addPtrPtr(field.getName(), field.getValue());
+    }
+    auto out = response.send(status, text, headers, bytes.size());
+    if (bytes.size()) co_await out->write(bytes);
+  }
+};
+
+
 class NodeBindingDispatcher final: public rpc::EventDispatcher::Server {
  public:
   NodeBindingDispatcher(
-      rpc::WorkerdBootstrap::Client bootstrap, kj::String envelope, PropsMessage props)
+      rpc::WorkerdBootstrap::Client bootstrap, kj::String envelope, PropsMessage props, bool directObject)
       : bootstrap(kj::mv(bootstrap)),
         envelope(kj::mv(envelope)),
-        props(kj::mv(props)) {}
+        props(kj::mv(props)), directObject(directObject) {}
   rpc::EventDispatcher::Client startEvent(bool http) {
     if (props.get() != nullptr) {
       auto request = bootstrap.castAs<threaded::rpc::Bootstrap>().startNativeEventRequest();
@@ -9136,6 +9206,17 @@ class NodeBindingDispatcher final: public rpc::EventDispatcher::Server {
     return context.tailCall(startEvent(true).getHttpServiceRequest());
   }
   kj::Promise<void> jsRpcSession(JsRpcSessionContext context) override {
+    if (directObject && props.get() == nullptr) {
+      auto request = bootstrap.castAs<threaded::rpc::Bootstrap>().objectSessionRequest();
+      request.setCfBlobJson(envelope);
+      // Forward both promises without waiting for admission. The first call
+      // can pipeline immediately and a rejected session must never be replayed.
+      auto session = request.send();
+      auto results = context.getResults();
+      results.setTopLevel(session.getTopLevel());
+      results.setSession(session.getSession());
+      return kj::READY_NOW;
+    }
     auto session = startEvent(false).jsRpcSessionRequest().send();
     auto bind = session.getTopLevel().callRequest();
     bind.setMethodName(envelope);
@@ -9150,6 +9231,7 @@ class NodeBindingDispatcher final: public rpc::EventDispatcher::Server {
   rpc::WorkerdBootstrap::Client bootstrap;
   kj::String envelope;
   PropsMessage props;
+  bool directObject;
 };
 
 struct BindingConnection {
@@ -9229,7 +9311,7 @@ kj::Promise<std::shared_ptr<BindingConnection>> connectBinding(ThreadState& stat
 
 kj::Promise<kj::Own<WorkerInterface>> openBinding(
     ThreadState &state, kj::String addressText, kj::String envelope, PropsMessage props = {},
-    ThreadedServer* subrequestServer = nullptr) {
+    ThreadedServer* subrequestServer = nullptr, kj::Own<DirectBindingGet>* direct = nullptr) {
   KJ_REQUIRE(addressText.size() != 0, "missing node binding socket");
   auto& timer = state.io.provider->getTimer();
   std::shared_ptr<BindingConnection> connection;
@@ -9277,8 +9359,12 @@ kj::Promise<kj::Own<WorkerInterface>> openBinding(
     connection = co_await connectBinding(state, kj::mv(addressText), subrequestServer);
     bootstrap = connection->rpc.bootstrap().castAs<rpc::WorkerdBootstrap>();
   }
+  if (direct) {
+    KJ_REQUIRE(props.get() == nullptr);
+    *direct = kj::heap<DirectBindingGet>(state, bootstrap, envelope);
+  }
   rpc::EventDispatcher::Client dispatcher = kj::heap<NodeBindingDispatcher>(
-      kj::mv(bootstrap), kj::mv(envelope), kj::mv(props));
+      kj::mv(bootstrap), kj::mv(envelope), kj::mv(props), direct != nullptr);
   kj::Own<WorkerInterface> result = kj::heap<RpcWorkerInterface>(
       state.http, state.bytes, getUnsupportedFrankenvalueHandler(), kj::mv(dispatcher));
   co_return result.attach(kj::mv(connection));
@@ -9763,15 +9849,19 @@ struct SubrequestPermit {
 
 class SubrequestWorker final: public WorkerInterface {
  public:
-  SubrequestWorker(std::shared_ptr<SubrequestPermit> permit, kj::Own<WorkerInterface> target)
-      : permit(std::move(permit)),
-        target(kj::mv(target)) {}
+  SubrequestWorker(std::shared_ptr<SubrequestPermit> permit, kj::Own<WorkerInterface> target,
+      kj::Own<DirectBindingGet> direct = {})
+      : permit(std::move(permit)), target(kj::mv(target)), direct(kj::mv(direct)) {}
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders &headers,
       kj::AsyncInputStream &body,
       Response &response) override {
     auto active = std::move(permit);
+    if (direct.get() && DirectBindingGet::accepts(method, url, headers, body)) {
+      auto get = kj::mv(direct);
+      return get->request(url, headers, body, response).attach(kj::mv(get), std::move(active));
+    }
     return target->request(method, url, headers, body, response).attach(std::move(active));
   }
   kj::Promise<void> connect(kj::StringPtr host,
@@ -9812,6 +9902,7 @@ class SubrequestWorker final: public WorkerInterface {
  private:
   std::shared_ptr<SubrequestPermit> permit;
   kj::Own<WorkerInterface> target;
+  kj::Own<DirectBindingGet> direct;
 };
 
 struct InvocationLogBuffer {
@@ -10092,6 +10183,7 @@ struct InvocationLogFlush final: ThreadState::PendingLogFlush, InvocationLogBuff
 };
 
 struct Channels final: IoChannelFactory, ConsoleLogSink {
+  bool directObjectBindings = false;
   bool usesSocketTunnel() const override { return true; }
   Channels(
       ThreadState &state, ThreadedServer &server, std::shared_ptr<Slot> slot, kj::StringPtr input,
@@ -10300,12 +10392,14 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
   }
 
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
-      bool egress, kj::String descriptor, PropsMessage props = {}) {
+      bool egress, kj::String descriptor, PropsMessage props = {}, bool directObject = false) {
     // Latch the governing event's route before admission can suspend this call.
     auto bindingAddress =
         egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(bindingNodeOwner()));
     uint64_t bytes = sizeof(SubrequestPermit) + sizeof(SubrequestWorker) +
         descriptor.size() + bindingAddress.size();
+    kj::Own<DirectBindingGet> direct;
+    if (directObject) bytes += sizeof(DirectBindingGet) + descriptor.size() + (32u << 10);
     if (props.get() != nullptr) {
       for (auto segment: props->getSegmentsForOutput()) bytes += segment.asBytes().size();
     }
@@ -10318,8 +10412,8 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
         ? co_await openEgress(state, kj::str(server.egressAddress.c_str()), kj::mv(descriptor), &server,
               &permit->invocation)
         : co_await openBinding(
-              state, kj::mv(bindingAddress), kj::mv(descriptor), kj::mv(props), &server);
-    co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target));
+              state, kj::mv(bindingAddress), kj::mv(descriptor), kj::mv(props), &server, directObject ? &direct : nullptr);
+    co_return kj::heap<SubrequestWorker>(std::move(permit), kj::mv(target), kj::mv(direct));
   }
   kj::Own<WorkerInterface> startSubrequest(uint channel, SubrequestMetadata metadata) override {
     return startRequest(channel, kj::mv(metadata), kj::none);
@@ -10416,7 +10510,7 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
         auto envelope = current->objectEnvelope(channel, id,
             actorName.map([](auto& name) { return name.asPtr(); }));
         return newPromisedWorkerInterface(
-            current->queuedRequest(false, kj::mv(envelope)).attach(current.addRef()));
+            current->queuedRequest(false, kj::mv(envelope), {}, current->directObjectBindings).attach(current.addRef()));
       }
       return current->startRequest(
           channel, kj::mv(metadata), props.map([](Frankenvalue &value) { return value.clone(); }));
@@ -10807,6 +10901,7 @@ struct InstalledPlan {
   kj::String cfPrefix, cfMiddle, cfSuffix, identityPrefix, identitySuffix;
   kj::String processId, generationText, order, routes;
   uint32_t installedLimit;
+  bool directObjectBindings = false;
   bool shared, sequenced;
   std::string_view lease, parts[4];
   bool expiry[3];
@@ -10956,6 +11051,7 @@ struct PlanCall {
                       digit(1), piece(2), digit(2), piece(3), p.cfSuffix);
     auto identity = kj::str(p.identityPrefix, quoted, p.identitySuffix);
     auto channels = kj::rc<Channels>(state, server, slot, p.routes, owner);
+    channels->directObjectBindings = p.directObjectBindings;
     channels->document.sharedTarget = p.shared;
     channels->document.origin = kj::heap<OrdinaryOrigin>(OrdinaryOrigin{
         ChannelParent{kj::mv(treeId), kj::mv(quoted), kj::str(p.order), kj::mv(expires), p.sequenced},
@@ -12605,6 +12701,8 @@ struct ExecutionAbort {
     }
   }
 
+  bool canceled() const { return reason != kj::none; }
+
 private:
   kj::Maybe<kj::Exception> reason;
   kj::List<Link, &Link::link> listeners;
@@ -12657,6 +12755,7 @@ public:
   kj::Promise<void> whenRevoked(std::shared_ptr<ExecutionAbort> owner = {}) {
     return ExecutionAbort::watch(attempt, session, std::move(owner));
   }
+  bool revoked() const { return attempt->canceled() || session->canceled(); }
 
 private:
   std::shared_ptr<ExecutionAbort> session;
@@ -12751,7 +12850,11 @@ class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted
   };
 
 public:
-  kj::Own<capnp::MembranePolicy> jsPolicy() { return kj::refcounted<JsSession>(addRef()); }
+  kj::Own<capnp::MembranePolicy> jsPolicy(kj::Own<void> replyCredit = {}) {
+    auto owner = addRef();
+    if (replyCredit.get() != nullptr) owner = kj::mv(owner).attach(kj::mv(replyCredit));
+    return kj::refcounted<JsSession>(kj::mv(owner));
+  }
   explicit DispatchExports(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
     this->work->start->exports = this;
   }
@@ -12890,17 +12993,13 @@ private:
   kj::Own<ExecutionAttemptResources> work;
 };
 
-struct DeliveredOperation {
-  kj::Maybe<capnp::HttpService::Client> http;
-  kj::Maybe<rpc::JsRpcTarget::Client> method;
-  kj::Maybe<rpc::JsRpcSession::Client> session;
-};
-
-// A GET already belongs to its DurableHttp. The later HTTP request only
-// supplies a consumer for that execution's response. If headers arrive
-// first, suspend writes on the real sink, without buffering a body.
+// A delivered GET belongs to exactly one DurableHttp. A negotiated reply
+// can carry a complete, fixed-size response. Otherwise the HTTP capability
+// supplies a consumer for the same execution, including any prefix we own.
 class DeliveredGet final: public kj::HttpService {
   struct Exchange final: public kj::HttpService::Response {
+    static constexpr size_t BODY_LIMIT = 16 << 10;
+    static constexpr size_t METADATA_LIMIT = 16 << 10;
     using Output = kj::Own<kj::AsyncOutputStream>;
     struct Pending {
       uint status;
@@ -12912,9 +13011,10 @@ class DeliveredGet final: public kj::HttpService {
 
     Exchange(kj::Own<WorkerInterface> worker, kj::Maybe<DurableResponseMark> mark,
         std::shared_ptr<ExecutionStart> execution, const kj::HttpHeaderTable& table,
-        threaded::rpc::ShortHttpRequest::Reader get)
-        : service(kj::mv(worker), kj::none, kj::mv(mark), std::move(execution)),
+        threaded::rpc::ShortHttpRequest::Reader get, bool inlineGet)
+        : bulk(execution->bulk), service(kj::mv(worker), kj::none, kj::mv(mark), std::move(execution)),
           url(kj::str(get.getUrl())), headers(table) {
+      if (inlineGet) probe = kj::newPromiseAndFulfiller<void>();
       KJ_REQUIRE(url.size() != 0, "missing object URL");
       for (unsigned char c: url) {
         KJ_REQUIRE(c > ' ' && c != 127, "invalid object URL");
@@ -12935,6 +13035,84 @@ class DeliveredGet final: public kj::HttpService {
       return service.request(kj::HttpMethod::GET, url, headers, empty, *this);
     }
 
+    // Like the peer's ShortHttpValue, allow for list tags, text terminators,
+    // pointer sections and word padding. Never wait for a bulk window.
+    bool capture(uint status, kj::StringPtr text, const kj::HttpHeaders& fields,
+        kj::Maybe<uint64_t> length) {
+      if (probe == kj::none || status < 200 || status > 599 ||
+          !kj::HttpHeaders::isValidHeaderValue(text) || text.size() > METADATA_LIMIT - 64 ||
+          length.orDefault(BODY_LIMIT + 1) > BODY_LIMIT) return false;
+      auto size = KJ_ASSERT_NONNULL(length);
+      if ((status == 204 || status == 304) && size != 0) return false;
+      size_t bytes = 64 + text.size();
+      bool fits = true;
+      fields.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        const auto left = METADATA_LIMIT - bytes;
+        if (left < 32 || name.size() > left - 32 || value.size() > left - 32 - name.size()) fits = false;
+        else bytes += 32 + name.size() + value.size();
+      });
+      if (!fits) return false;
+      if (bulk) {
+        try {
+          KJ_IF_SOME(credit, bulk->tryReserveBodyChunk(bytes + size)) {
+            held = kj::mv(credit);
+          } else {
+            return false;
+          }
+        } catch (const kj::Exception& error) {
+          if (error.getType() != kj::Exception::Type::OVERLOADED) throw;
+          return false;
+        }
+      }
+      body = kj::heapArray<kj::byte>(size);
+      return true;
+    }
+
+    void stream() {
+      KJ_IF_SOME(signal, probe) {
+        if (signal.fulfiller->isWaiting()) signal.fulfiller->fulfill();
+        probe = kj::none;
+      }
+    }
+
+    struct Writer final: kj::AsyncOutputStream {
+      Writer(Exchange& exchange, Output sink): exchange(exchange), sink(kj::mv(sink)) {}
+      kj::Promise<void> write(kj::ArrayPtr<const kj::byte> bytes) override {
+        if (exchange.probe == kj::none || bytes.size() > exchange.body.size() - exchange.used) {
+          exchange.stream();
+          return sink->write(bytes);
+        }
+        append(bytes);
+        return kj::READY_NOW;
+      }
+      kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+        if (exchange.probe == kj::none) return sink->write(pieces);
+        auto left = exchange.body.size() - exchange.used;
+        for (auto piece: pieces) {
+          if (piece.size() > left) {
+            exchange.stream();
+            return sink->write(pieces);
+          }
+          left -= piece.size();
+        }
+        for (auto piece: pieces) append(piece);
+        return kj::READY_NOW;
+      }
+      kj::Promise<void> whenWriteDisconnected() override { return sink->whenWriteDisconnected(); }
+      void abortWrite(kj::Exception&& error) override {
+        exchange.stream();
+        if (exchange.pending != kj::none) exchange.aborted = kj::mv(error);
+        else sink->abortWrite(kj::mv(error));
+      }
+      void append(kj::ArrayPtr<const kj::byte> bytes) {
+        if (bytes.size() == 0) return;
+        std::memcpy(exchange.body.begin() + exchange.used, bytes.begin(), bytes.size());
+        exchange.used += bytes.size();
+      }
+      Exchange& exchange;
+      Output sink;
+    };
+
     Output send(uint status, kj::StringPtr text, const kj::HttpHeaders& fields,
         kj::Maybe<uint64_t> length) override {
       KJ_REQUIRE(!started, "second object response");
@@ -12942,43 +13120,93 @@ class DeliveredGet final: public kj::HttpService {
       if (consumer != nullptr) return consumer->send(status, text, fields, length);
       auto pipe = kj::newPromiseAndFulfiller<Output>();
       pending = Pending{status, kj::str(text), fields.clone(), length, kj::mv(pipe.fulfiller)};
-      return kj::newPromisedStream(kj::mv(pipe.promise));
+      auto sink = kj::newPromisedStream(kj::mv(pipe.promise));
+      if (capture(status, text, fields, length)) return kj::heap<Writer>(*this, kj::mv(sink));
+      stream();
+      return kj::mv(sink);
     }
 
     kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
       KJ_FAIL_REQUIRE("unexpected upgrade for delivered GET");
     }
 
-    void claim(kj::HttpService::Response& response) {
+    kj::Promise<void> claim(kj::HttpService::Response& response) {
       consumer = &response;
       KJ_IF_SOME(p, pending) {
-        p.sink->fulfill(response.send(p.status, p.text, p.fields, p.length));
+        auto out = response.send(p.status, p.text, p.fields, p.length);
+        // Later writes are blocked on the promised stream until the prefix
+        // reaches this consumer. No caller buffers are borrowed across RPCs.
+        if (used) co_await out->write(body.first(used));
+        KJ_IF_SOME(error, aborted) { out->abortWrite(kj::mv(error)); }
+        p.sink->fulfill(kj::mv(out));
         pending = kj::none;
+        body = nullptr;
+        held = nullptr;
       }
     }
 
+    std::shared_ptr<coworkerd::native::BulkTransport> bulk;
     DurableHttp service;
     kj::String url;
     kj::HttpHeaders headers;
     kj::NullStream empty;
     kj::HttpService::Response* consumer = nullptr;
     kj::Maybe<Pending> pending;
+    kj::Maybe<kj::PromiseFulfillerPair<void>> probe;
+    kj::Maybe<kj::Exception> aborted;
+    kj::Own<void> held;
+    kj::Array<kj::byte> body;
+    size_t used = 0;
     bool started = false;
   };
 
  public:
   DeliveredGet(kj::Own<WorkerInterface> worker, kj::Maybe<DurableResponseMark> mark,
       std::shared_ptr<ExecutionStart> execution, const kj::HttpHeaderTable& table,
-      threaded::rpc::ShortHttpRequest::Reader get)
-      : exchange(kj::heap<Exchange>(kj::mv(worker), kj::mv(mark), std::move(execution), table, get)),
+      threaded::rpc::ShortHttpRequest::Reader get, bool inlineGet)
+      : exchange(kj::heap<Exchange>(kj::mv(worker), kj::mv(mark), std::move(execution), table, get, inlineGet)),
         running(exchange->start().eagerlyEvaluate(nullptr)) {}
+
+  kj::Promise<bool> tryInline(kj::Timer& timer, kj::TimePoint cutoff, ExecutionRevocation& revocation) {
+    KJ_IF_SOME(probe, exchange->probe) {
+      // Only observe the backend here. A cutoff, user exception or failed
+      // write must leave the original result available to the one claimant.
+      auto backend = kj::mv(running).fork();
+      running = backend.addBranch();
+      auto defer = kj::mv(probe.promise).exclusiveJoin(timer.atTime(cutoff))
+          .exclusiveJoin(revocation.whenRevoked().catch_([](kj::Exception&&) {}));
+      auto complete = co_await backend.addBranch()
+          .then([] { return true; }, [](kj::Exception&&) { return false; })
+          .exclusiveJoin(defer.then([] { return false; }));
+      if (complete && exchange->probe != kj::none && exchange->pending != kj::none &&
+          exchange->used == exchange->body.size() && kj::systemPreciseMonotonicClock().now() < cutoff) {
+        co_return true;
+      }
+      exchange->stream();
+    }
+    co_return false;
+  }
+
+  void writeValue(threaded::rpc::ShortHttpValue::Builder value) {
+    auto& response = KJ_ASSERT_NONNULL(exchange->pending);
+    value.setStatus(response.status);
+    value.setStatusText(response.text);
+    auto headers = value.initHeaders(response.fields.size());
+    uint i = 0;
+    response.fields.forEach([&](kj::StringPtr name, kj::StringPtr contents) {
+      auto header = headers[i++];
+      header.setName(name);
+      header.setValue(contents);
+    });
+    value.setBody(exchange->body.asPtr());
+  }
 
   kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
       kj::AsyncInputStream&, Response& response) override {
     KJ_REQUIRE(exchange.get() != nullptr, "delivered GET already consumed");
     auto state = kj::mv(exchange);
     auto task = kj::mv(running);
-    state->claim(response);
+    co_await state->claim(response);
     co_await task;
     KJ_REQUIRE(state->started, "delivered GET ended without a response");
   }
@@ -12995,7 +13223,43 @@ class DeliveredMethod final: public rpc::JsRpcTarget::Server {
  public:
   DeliveredMethod(capnp::RemotePromise<Results> sent, kj::Own<kj::PromiseFulfiller<Pusher>> pusher)
       : pusher(kj::mv(pusher)), pipeline(sent.getCallPipeline()),
-        reply(sent.dropPipeline().eagerlyEvaluate(nullptr)) {}
+        ready(sent.dropPipeline().then([this](capnp::Response<Results> result) {
+          reply = kj::mv(result);
+        }).fork()) {}
+
+  // Losing this race only drops the observer. Both the pending operation
+  // and its actual exception or response remain owned by the continuation.
+  kj::Promise<bool> tryInline(kj::Timer& timer, kj::TimePoint cutoff, ExecutionRevocation& revocation,
+      const std::shared_ptr<coworkerd::native::BulkTransport>& bulk, kj::Own<void>& credit) {
+    auto defer = timer.atTime(cutoff).exclusiveJoin(revocation.whenRevoked().catch_([](kj::Exception&&) {}));
+    auto complete = co_await ready.addBranch()
+        .then([] { return true; }, [](kj::Exception&&) { return false; })
+        .exclusiveJoin(defer.then([] { return false; }));
+    if (!complete || revocation.revoked() || kj::systemPreciseMonotonicClock().now() >= cutoff) {
+      co_return false;
+    }
+    auto value = result();
+    // A stream can be pushed out of band without embedding its capability
+    // in the result. Such a call must still receive the original pusher.
+    if (!value.hasResult() || value.getHasDisposer() || value.hasObsolete3() ||
+        !value.hasCallPipeline() || value.getResult().getExternals().size() != 0 ||
+        value.getResult().getV8Serialized().size() > 512 * sizeof(capnp::word)) co_return false;
+    auto size = value.totalSize();
+    if (size.wordCount > 512 || size.capCount != 1) co_return false;
+    if (bulk) {
+      try {
+        // Include the session and the pipeline. The exported pair owns this
+        // reservation, never a write-window token that could block its use.
+        credit = bulk->reservePacked(size.wordCount * sizeof(capnp::word), 2, true);
+      } catch (const kj::Exception& error) {
+        if (error.getType() != kj::Exception::Type::OVERLOADED) throw;
+        co_return false;
+      }
+    }
+    co_return true;
+  }
+
+  Results::Reader result() { return KJ_ASSERT_NONNULL(reply); }
 
   kj::Promise<void> call(CallContext context) override {
     KJ_REQUIRE(pusher.get() != nullptr, "delivered method already consumed");
@@ -13010,32 +13274,38 @@ class DeliveredMethod final: public rpc::JsRpcTarget::Server {
     capnp::PipelineBuilder<Results> builder;
     builder.setCallPipeline(kj::mv(pipeline));
     context.setPipeline(builder.build());
-    auto completion = kj::mv(reply);
-    auto result = co_await completion;
-    context.setResults(result);
+    // After handoff, cancelling the claim cancels the operation even if a
+    // spent continuation capability is still retained by the caller.
+    auto completion = kj::mv(ready);
+    co_await completion.addBranch();
+    context.setResults(result());
+    reply = kj::none;
   }
 
  private:
   kj::Own<kj::PromiseFulfiller<Pusher>> pusher;
   rpc::JsRpcTarget::Client pipeline;
-  kj::Promise<capnp::Response<Results>> reply;
+  kj::Maybe<capnp::Response<Results>> reply;
+  kj::ForkedPromise<void> ready;
+};
+
+struct DeliveredOperation {
+  kj::Own<DeliveredGet> http;
+  kj::Own<DeliveredMethod> method;
+  kj::Maybe<rpc::JsRpcSession::Client> session;
 };
 
 DeliveredOperation startDeliveredOperation(ThreadState& state, kj::Own<WorkerInterface> worker,
     kj::Maybe<DurableResponseMark> mark, std::shared_ptr<ExecutionStart> execution,
-    threaded::rpc::NativeObjectAction::Reader action) {
+    threaded::rpc::NativeObjectAction::Reader action, bool inlineGet) {
   DeliveredOperation result;
   if (action.isGet()) {
     auto get = action.getGet();
     auto size = get.totalSize();
     KJ_REQUIRE(size.capCount == 0 && size.wordCount <= 16 * 1024 / sizeof(capnp::word),
         "invalid delivered GET");
-    auto bulk = execution->bulk;
-    auto http = state.http.kjToCapnp(kj::heap<DeliveredGet>(
-        kj::mv(worker), kj::mv(mark), std::move(execution), *state.headers, get));
-    if (bulk) http = kj::heap<coworkerd::native::HttpBridge>(
-        kj::mv(http), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
-    result.http = kj::mv(http);
+    result.http = kj::heap<DeliveredGet>(
+        kj::mv(worker), kj::mv(mark), std::move(execution), *state.headers, get, inlineGet);
     return result;
   }
 
@@ -13068,8 +13338,7 @@ DeliveredOperation startDeliveredOperation(ThreadState& state, kj::Own<WorkerInt
   // the actual event. It resolves only when the event's references are gone.
   result.session = rpc::JsRpcSession::Client(completed.then(
       [worker = kj::mv(worker)](auto) { return rpc::JsRpcSession::Client(nullptr); }));
-  result.method = rpc::JsRpcTarget::Client(
-      kj::heap<DeliveredMethod>(request.send(), kj::mv(deferred.fulfiller)));
+  result.method = kj::heap<DeliveredMethod>(request.send(), kj::mv(deferred.fulfiller));
   return result;
 }
 
@@ -13303,6 +13572,7 @@ public:
             try {
               plan = std::make_shared<InstalledPlan>(document->original, server, state,
                   *owner->resident, endpoint.ownerIncarnation, endpoint.nodeOwner, endpoint.sessionIncarnation);
+              plan->directObjectBindings = params.getDirectObjectBindings();
             } catch (const kj::Exception&) {
               // A plan is optional. Never interrupt the admitted ordinary request.
               plan.reset();
@@ -13746,24 +14016,52 @@ public:
                                      execution = record->start](auto completed) {
           return server.markDurableResponse(state, ticket, completed, execution.get());
         });
+        const bool inlineGet = delivery.getInlineGet() && delivery.getAction().isGet();
+        const bool inlineMethod = delivery.getInlineMethod() && delivery.getAction().isMethod();
+        const auto cutoff = inlineGet || inlineMethod
+            ? kj::min(expires, threaded::deadlineAfter(kj::MILLISECONDS)) : expires;
         auto started = startDeliveredOperation(state, kj::mv(entry), kj::mv(mark),
-            record->start, delivery.getAction());
+            record->start, delivery.getAction(), inlineGet);
         auto prepared = result.initPrepared();
+        prepared.setInlineJsValues(true);
         prepared.setBudgetAccepted(true);
         prepared.setResidentInstance(confirmedInstance);
         prepared.setObjectTree(tree);
-        KJ_IF_SOME(http, started.http) {
+        if (started.http.get() != nullptr) {
+          // Cancellation can win between the handler completing and this
+          // continuation. In that case only export the revoked membrane.
+          if (inlineGet && (co_await started.http->tryInline(timer, cutoff, *revocation)) &&
+              !revocation->revoked()) {
+            started.http->writeValue(prepared.initHttpValue());
+            co_return;
+          }
+          auto http = state.http.kjToCapnp(kj::mv(started.http));
+          if (bulk) http = kj::heap<coworkerd::native::HttpBridge>(
+              kj::mv(http), bulk, coworkerd::native::HttpSide::EXECUTOR);
           auto live = capnp::membrane(kj::mv(http), retained->addRef());
           prepared.setHttp(capnp::membrane(kj::mv(live), kj::mv(revocation)));
         } else {
-          auto js = retained->jsPolicy();
+          kj::Own<void> replyCredit;
+          const bool completed = inlineMethod &&
+              (co_await started.method->tryInline(timer, cutoff, *revocation, bulk, replyCredit)) &&
+              !revocation->revoked();
+          auto js = retained->jsPolicy(kj::mv(replyCredit));
           auto publishJs = [&](auto client) {
             client = capnp::membrane(kj::mv(client), js->addRef());
             client = capnp::membrane(kj::mv(client), revocation->addRef());
             if (values.get()) client = capnp::membrane(kj::mv(client), values->addRef());
             return client;
           };
-          prepared.setMethod(publishJs(kj::mv(KJ_REQUIRE_NONNULL(started.method))));
+          if (completed) {
+            // Only the value is capability-free. Keep the real pipeline on
+            // the same reversible membrane as the session, including expiry.
+            auto answer = started.method->result();
+            auto value = prepared.initMethodValue();
+            value.setResult(answer.getResult());
+            value.setCallPipeline(publishJs(answer.getCallPipeline()));
+          } else {
+            prepared.setMethod(publishJs(rpc::JsRpcTarget::Client(kj::mv(started.method))));
+          }
           prepared.setSession(publishJs(kj::mv(KJ_REQUIRE_NONNULL(started.session))));
         }
         co_return;
@@ -13777,6 +14075,7 @@ public:
       }
     }
     auto prepared = result.initPrepared();
+    prepared.setInlineJsValues(true);
     // Either grant has the same lifetime, cancellation and value boundaries.
     auto publish = [&](auto client) {
       auto retained = capnp::membrane(kj::mv(client),
