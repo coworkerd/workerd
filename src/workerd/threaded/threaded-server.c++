@@ -4091,6 +4091,30 @@ std::vector<std::weak_ptr<Slot>> residentSnapshot(const Registry &registry, cons
   return snapshot;
 }
 
+// A home can share an authenticated transport across many objects. Record
+// only the monotonic admission IDs which this session has actually opened.
+// The regular mailbox still checks the full Key, Open and process generation.
+// An address is never reassigned within a process (DurableAdmission::queueImpl).
+struct ObjectReceivers {
+  std::array<uint64_t, 64> trees = {};
+
+  bool knows(uint64_t tree) const {
+    return tree != 0 && std::find(trees.begin(), trees.end(), tree) != trees.end();
+  }
+
+  bool remember(uint64_t tree, const ThreadState& state) {
+    if (knows(tree)) return true;
+    for (auto& current: trees) {
+      if (!current || !state.durableRoots.contains(current)) {
+        current = tree;
+        return true;
+      }
+    }
+    // Reaching the bound never invalidates a live address or rejects a call.
+    return false;
+  }
+};
+
 struct ThreadedServer {
   struct Engine {
     kj::Own<v8::Platform> basePlatform = jsg::defaultPlatform(16);
@@ -6947,7 +6971,8 @@ struct ThreadedServer {
       // wait and still rejects a changed open or an unavailable home.
       auto homeId = durableAdmission->registrationHome(route.key, route.open);
       const bool unassigned = !homeId;
-      const server::DurableAdmission::Resources amount{.descriptors = 1};
+      const server::DurableAdmission::Resources amount{
+        .descriptors = 1, .memory = sizeof(ObjectReceivers)};
       auto total = amount;
       DurableRegistration* binding = nullptr;
       AdmissionTime lease;
@@ -11904,20 +11929,7 @@ uint64_t residentTenantObject(const ThreadState& state, Json::Reader input, cons
       ? slot->instance : 0;
 }
 
-kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
-    ThreadedServer& server, ThreadState& state, kj::TaskSet& background,
-    DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
-    kj::Own<JsonDoc> document, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd,
-    std::shared_ptr<ExecutionStart> execution = {}) {
-  if ((server.durableLog && !server.durableLog->ready()) || refuseDurableWalOpenForTest()) {
-    kj::throwRecoverableException(durableOpenRefusal(
-        KJ_EXCEPTION(OVERLOADED, "durable WAL channel unavailable"), OpenRefusal::WAL_UNAVAILABLE));
-  }
-  // The native session already decoded this document to authorize the home.
-  // Own that same snapshot across admission waits. A separately shared cold
-  // load still takes its own input because it can outlive this attempt.
-  auto& descriptor = document->original;
-  auto input = document->get();
+void validateDurableDescriptor(Json::Reader input, const DurableRoute& route) {
   auto selection = field(input, "rootSelection");
   auto plan = field(input, "rootPlan");
   const auto kind = text(plan, "kind");
@@ -11934,6 +11946,25 @@ kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
     kj::throwRecoverableException(durableOpenRefusal(
         KJ_EXCEPTION(FAILED, "durable routing descriptor mismatch"), OpenRefusal::INVALID_DURABLE_ROUTE));
   }
+}
+
+kj::Promise<rpc::EventDispatcher::Client> prepareDurableAttempt(
+    ThreadedServer& server, ThreadState& state, kj::TaskSet& background,
+    DurableRoute route, server::DurableAdmission::Ticket ticket, std::shared_ptr<DurableAttemptScope> scope,
+    kj::Own<JsonDoc> document, Frankenvalue props, BudgetLifetime budgetLifetime, kj::Maybe<int> legacySqlFd,
+    std::shared_ptr<ExecutionStart> execution = {}) {
+  if ((server.durableLog && !server.durableLog->ready()) || refuseDurableWalOpenForTest()) {
+    kj::throwRecoverableException(durableOpenRefusal(
+        KJ_EXCEPTION(OVERLOADED, "durable WAL channel unavailable"), OpenRefusal::WAL_UNAVAILABLE));
+  }
+  // The native session already decoded this document to authorize the home.
+  // Own that same snapshot across admission waits. A separately shared cold
+  // load still takes its own input because it can outlive this attempt.
+  auto& descriptor = document->original;
+  auto input = document->get();
+  validateDurableDescriptor(input, route);
+  auto plan = field(input, "rootPlan");
+  const auto kind = text(plan, "kind");
   const bool platformDatabase = kind == "platformDurable" && productPlatformPlan(plan) &&
       route.open.className == "SqlDatabase";
   const auto sqlWalFrameLimitBytes = platformDatabase && server.durableLog
@@ -12473,6 +12504,7 @@ class DispatchExports final: public capnp::MembranePolicy, public kj::Refcounted
   };
 
 public:
+  kj::Own<capnp::MembranePolicy> jsPolicy() { return kj::refcounted<JsSession>(addRef()); }
   explicit DispatchExports(kj::Own<ExecutionAttemptResources> work): work(kj::mv(work)) {
     this->work->start->exports = this;
   }
@@ -12483,7 +12515,7 @@ public:
     // reversible boundary. The one-way lifetime of HTTP imports would leave
     // the caller with a proxy for its own input stream on the return trip.
     if (interfaceId == capnp::typeId<rpc::EventDispatcher>() && methodId == 9) {
-      return capnp::membrane(kj::mv(target), kj::refcounted<JsSession>(addRef()));
+      return capnp::membrane(kj::mv(target), jsPolicy());
     }
     return kj::none;
   }
@@ -12611,6 +12643,196 @@ private:
   kj::Own<ExecutionAttemptResources> work;
 };
 
+struct DeliveredOperation {
+  kj::Maybe<capnp::HttpService::Client> http;
+  kj::Maybe<rpc::JsRpcTarget::Client> method;
+  kj::Maybe<rpc::JsRpcSession::Client> session;
+};
+
+// A GET already belongs to its DurableHttp. The later HTTP request only
+// supplies a consumer for that execution's response. If headers arrive
+// first, suspend writes on the real sink, without buffering a body.
+class DeliveredGet final: public kj::HttpService {
+  struct Exchange final: public kj::HttpService::Response {
+    using Output = kj::Own<kj::AsyncOutputStream>;
+    struct Pending {
+      uint status;
+      kj::String text;
+      kj::HttpHeaders fields;
+      kj::Maybe<uint64_t> length;
+      kj::Own<kj::PromiseFulfiller<Output>> sink;
+    };
+
+    Exchange(kj::Own<WorkerInterface> worker, kj::Maybe<DurableResponseMark> mark,
+        std::shared_ptr<ExecutionStart> execution, const kj::HttpHeaderTable& table,
+        threaded::rpc::ShortHttpRequest::Reader get)
+        : service(kj::mv(worker), kj::none, kj::mv(mark), std::move(execution)),
+          url(kj::str(get.getUrl())), headers(table) {
+      KJ_REQUIRE(url.size() != 0, "missing object URL");
+      for (unsigned char c: url) {
+        KJ_REQUIRE(c > ' ' && c != 127, "invalid object URL");
+      }
+      for (auto item: get.getHeaders()) {
+        KJ_REQUIRE(item.getName().size() != 0, "empty object header name");
+        // The RPC input is released as soon as the admission receipt leaves.
+        // A delayed handler still owns the original header bytes.
+        headers.add(kj::str(item.getName()), kj::str(item.getValue()));
+      }
+      KJ_REQUIRE(headers.get(kj::HttpHeaderId::UPGRADE) == kj::none &&
+          headers.get(kj::HttpHeaderId::TRANSFER_ENCODING) == kj::none &&
+          headers.get(kj::HttpHeaderId::CONTENT_LENGTH).orDefault("0") == "0",
+          "object delivery requires a bodyless GET without upgrade");
+    }
+
+    kj::Promise<void> start() {
+      return service.request(kj::HttpMethod::GET, url, headers, empty, *this);
+    }
+
+    Output send(uint status, kj::StringPtr text, const kj::HttpHeaders& fields,
+        kj::Maybe<uint64_t> length) override {
+      KJ_REQUIRE(!started, "second object response");
+      started = true;
+      if (consumer != nullptr) return consumer->send(status, text, fields, length);
+      auto pipe = kj::newPromiseAndFulfiller<Output>();
+      pending = Pending{status, kj::str(text), fields.clone(), length, kj::mv(pipe.fulfiller)};
+      return kj::newPromisedStream(kj::mv(pipe.promise));
+    }
+
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
+      KJ_FAIL_REQUIRE("unexpected upgrade for delivered GET");
+    }
+
+    void claim(kj::HttpService::Response& response) {
+      consumer = &response;
+      KJ_IF_SOME(p, pending) {
+        p.sink->fulfill(response.send(p.status, p.text, p.fields, p.length));
+        pending = kj::none;
+      }
+    }
+
+    DurableHttp service;
+    kj::String url;
+    kj::HttpHeaders headers;
+    kj::NullStream empty;
+    kj::HttpService::Response* consumer = nullptr;
+    kj::Maybe<Pending> pending;
+    bool started = false;
+  };
+
+ public:
+  DeliveredGet(kj::Own<WorkerInterface> worker, kj::Maybe<DurableResponseMark> mark,
+      std::shared_ptr<ExecutionStart> execution, const kj::HttpHeaderTable& table,
+      threaded::rpc::ShortHttpRequest::Reader get)
+      : exchange(kj::heap<Exchange>(kj::mv(worker), kj::mv(mark), std::move(execution), table, get)),
+        running(exchange->start().eagerlyEvaluate(nullptr)) {}
+
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response& response) override {
+    KJ_REQUIRE(exchange.get() != nullptr, "delivered GET already consumed");
+    auto state = kj::mv(exchange);
+    auto task = kj::mv(running);
+    state->claim(response);
+    co_await task;
+    KJ_REQUIRE(state->started, "delivered GET ended without a response");
+  }
+
+ private:
+  kj::Own<Exchange> exchange;
+  kj::Promise<void> running;  // Cancel before destroying the borrowed request inputs.
+};
+
+class DeliveredMethod final: public rpc::JsRpcTarget::Server {
+  using Results = rpc::JsRpcTarget::CallResults;
+  using Pusher = rpc::JsValue::ExternalPusher::Client;
+
+ public:
+  DeliveredMethod(capnp::RemotePromise<Results> sent, kj::Own<kj::PromiseFulfiller<Pusher>> pusher)
+      : pusher(kj::mv(pusher)), pipeline(sent.getCallPipeline()),
+        reply(sent.dropPipeline().eagerlyEvaluate(nullptr)) {}
+
+  kj::Promise<void> call(CallContext context) override {
+    KJ_REQUIRE(pusher.get() != nullptr, "delivered method already consumed");
+    auto handler = context.getParams().getResultsStreamHandler();
+    KJ_REQUIRE(handler.hasExternalPusher(), "missing delivered method result pusher");
+    pusher->fulfill(handler.getExternalPusher());
+    pusher = nullptr;
+    context.releaseParams();
+
+    // Speculative calls must be able to run while the original value is
+    // still pending. The normal result path preserves failures and disposers.
+    capnp::PipelineBuilder<Results> builder;
+    builder.setCallPipeline(kj::mv(pipeline));
+    context.setPipeline(builder.build());
+    auto completion = kj::mv(reply);
+    auto result = co_await completion;
+    context.setResults(result);
+  }
+
+ private:
+  kj::Own<kj::PromiseFulfiller<Pusher>> pusher;
+  rpc::JsRpcTarget::Client pipeline;
+  kj::Promise<capnp::Response<Results>> reply;
+};
+
+DeliveredOperation startDeliveredOperation(ThreadState& state, kj::Own<WorkerInterface> worker,
+    kj::Maybe<DurableResponseMark> mark, std::shared_ptr<ExecutionStart> execution,
+    threaded::rpc::NativeObjectAction::Reader action) {
+  DeliveredOperation result;
+  if (action.isGet()) {
+    auto get = action.getGet();
+    auto size = get.totalSize();
+    KJ_REQUIRE(size.capCount == 0 && size.wordCount <= 16 * 1024 / sizeof(capnp::word),
+        "invalid delivered GET");
+    auto bulk = execution->bulk;
+    auto http = state.http.kjToCapnp(kj::heap<DeliveredGet>(
+        kj::mv(worker), kj::mv(mark), std::move(execution), *state.headers, get));
+    if (bulk) http = kj::heap<coworkerd::native::HttpBridge>(
+        kj::mv(http), std::move(bulk), coworkerd::native::HttpSide::EXECUTOR);
+    result.http = kj::mv(http);
+    return result;
+  }
+
+  KJ_REQUIRE(action.isMethod() && action.hasMethod(), "missing delivered object method");
+  auto params = action.getMethod();
+  auto size = params.totalSize();
+  KJ_REQUIRE(size.capCount == 0 && size.wordCount <= 512 &&
+      !params.getResultsStreamHandler().hasExternalPusher(), "invalid delivered method");
+  auto event = kj::heap<api::JsRpcSessionCustomEvent>(
+      api::JsRpcSessionCustomEvent::WORKER_RPC_EVENT_TYPE, kj::none);
+  auto target = event->getCap();
+  auto request = target.callRequest(size);
+  if (params.isMethodName()) request.setMethodName(params.getMethodName());
+  else request.setMethodPath(params.getMethodPath());
+  auto op = params.getOperation();
+  if (op.isGetProperty()) {
+    request.getOperation().setGetProperty();
+  } else {
+    KJ_REQUIRE(op.isCallWithArgs(), "invalid delivered method operation");
+    if (op.hasCallWithArgs()) request.getOperation().setCallWithArgs(op.getCallWithArgs());
+  }
+  if (params.hasCallerSpanContext()) request.setCallerSpanContext(params.getCallerSpanContext());
+  auto deferred = kj::newPromiseAndFulfiller<rpc::JsValue::ExternalPusher::Client>();
+  request.getResultsStreamHandler().setExternalPusher(
+      rpc::JsValue::ExternalPusher::Client(kj::mv(deferred.promise)));
+
+  execution->begin();
+  auto completed = worker->customEvent(kj::mv(event));
+  // As in JsRpcSessionCustomEvent::receiveRpc(), dropping this session cancels
+  // the actual event. It resolves only when the event's references are gone.
+  result.session = rpc::JsRpcSession::Client(completed.then(
+      [worker = kj::mv(worker)](auto) { return rpc::JsRpcSession::Client(nullptr); }));
+  result.method = rpc::JsRpcTarget::Client(
+      kj::heap<DeliveredMethod>(request.send(), kj::mv(deferred.fulfiller)));
+  return result;
+}
+
+
+bool acceptsObjectAction(const ThreadState::DurableRoot& root, bool persistent) {
+  return root.actor.get() != nullptr && root.tree && !root.resetting && !root.closeRequested &&
+      !root.admissionClosing && !root.idleClosing && !root.adopting &&
+      (!persistent || root.socketsRestored);
+}
+
 class RegisteredExecutionBootstrap final: public threaded::rpc::NativeExecutionSession::Server {
 public:
   RegisteredExecutionBootstrap(ThreadedServer& server, ThreadState& state, ThreadedServer::OrdinaryOwner* owner,
@@ -12622,16 +12844,30 @@ public:
         firstOrdinaryOpen(kj::mv(firstOrdinaryOpen)) {}
 
   kj::Promise<void> open(OpenContext context) override {
+    auto task = receive(context.getParams(), {}, context.getResults().initResult());
+    return kj::mv(task).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> deliver(DeliverContext context) override {
+    auto params = context.getParams();
+    KJ_REQUIRE(!owner && params.getObjectTree() && params.getResidentInstance() &&
+        params.getBudgetTicket() && params.hasAction(), "invalid object delivery");
+    auto task = receive({}, params, context.getResults().initResult());
+    return kj::mv(task).attach(kj::mv(context));
+  }
+
+  kj::Promise<void> receive(threaded::rpc::NativeExecutionSession::OpenParams::Reader params,
+      threaded::rpc::NativeExecutionSession::DeliverParams::Reader delivery,
+      threaded::rpc::NativeExecutionOpenResult::Builder result) {
     using Refusal = threaded::rpc::NativeExecutionRefusal;
     using Owner = threaded::rpc::NativeResourceOwner;
     using Resource = threaded::rpc::NativeResource;
     using Admission = server::DurableAdmission;
-    auto params = context.getParams();
-    auto attempt = params.getAttempt();
+    const auto tree = delivery.getObjectTree();
+    auto attempt = tree ? delivery.getAttempt() : params.getAttempt();
     KJ_REQUIRE(attempt.getInvocationId().size() > 0 && attempt.getSequence() > lastSequence,
         "duplicate or invalid native execution attempt");
     lastSequence = attempt.getSequence();
-    auto result = context.getResults().initResult();
     result.setAttempt(attempt);
     auto refuse = [&](Refusal reason, Owner owner = Owner::UNSPECIFIED, Resource resource = Resource::UNSPECIFIED) {
       auto refusal = result.initRefused();
@@ -12655,21 +12891,22 @@ public:
       refuse(Refusal::FENCED);
       co_return;
     }
-    const auto residentInstance = params.getResidentInstance();
+    const auto residentInstance = tree ? delivery.getResidentInstance() : params.getResidentInstance();
     if (residentInstance != 0 && params.getOrdinaryReselected()) {
       refuse(Refusal::FENCED);
       co_return;
     }
-    if (params.getCfBlobJson().size() == 0) {
+    auto descriptor = tree ? delivery.getCfBlobJson() : params.getCfBlobJson();
+    if (descriptor.size() == 0) {
       refuse(Refusal::UNAVAILABLE);
       co_return;
     }
     // The transport is attached to a copy or home before it admits an invocation.
-    auto document = kj::heap<JsonDoc>(params.getCfBlobJson());
+    auto document = kj::heap<JsonDoc>(descriptor);
     auto input = document->get();
     KJ_REQUIRE(text(input, "invocationId") == attempt.getInvocationId(),
         "native execution descriptor names a different attempt");
-    auto size = params.totalSize();
+    auto size = tree ? delivery.totalSize() : params.totalSize();
     const auto bytes = size.wordCount * sizeof(capnp::word);
     if (bytes > (128ull << 10) || size.capCount > 64) {
       refuse(Refusal::CAPACITY, Owner::PROCESS, Resource::ENVELOPE);
@@ -12705,7 +12942,7 @@ public:
     rpc::EventDispatcher::Client dispatcher = nullptr;
     kj::Maybe<capnp::HttpService::Client> directHttp;
     bool budgetAccepted = false;
-    uint64_t confirmedInstance = 0;
+    uint64_t confirmedInstance = 0, confirmedTree = 0;
     if (owner != nullptr) {
       const auto route = ordinaryRouteKey(input);
       // Confirm only a successfully loaded version on this owner. The route
@@ -12835,7 +13072,25 @@ public:
       if (!database) work->backgroundLifetime = BackgroundLifetime::ACTOR;
       const bool sql = database && field(input, "sqlDeadlineMonotonicNs").isString();
       const bool alarm = field(input, "durableAlarm").isObject();
-      const auto budgetTicket = params.getBudgetTicket();
+      const auto budgetTicket = tree ? delivery.getBudgetTicket() : params.getBudgetTicket();
+      if (tree && (!receivers || !receivers->knows(tree))) {
+        refuse(Refusal::FENCED);
+        co_return;
+      }
+      auto activeRoot = [&]() -> ThreadState::DurableRoot* {
+        auto found = state.durableRoots.find(tree);
+        if (found == state.durableRoots.end() || !acceptsObjectAction(found->second, !!state.wal))
+          return nullptr;
+        auto& current = found->second;
+        if (current.tree->tree != tree || current.tree->slot.lock() != state.durableSlot ||
+            current.tree->uniqueKey != route.uniqueKey.c_str() ||
+            current.tree->storageId != route.storageId.c_str()) return nullptr;
+        return &current;
+      };
+      if (tree && (!activeRoot() || database)) {
+        refuse(Refusal::FENCED);
+        co_return;
+      }
       if (database && !alarm && (!sql || budgetTicket == 0)) {
         refuse(Refusal::UNAVAILABLE);
         co_return;
@@ -12937,6 +13192,10 @@ public:
             refuse(Refusal::UNAVAILABLE);
             co_return;
           }
+          if (tree && (home.pressure.resetting() || invalidCopy)) {
+            refuse(Refusal::FENCED);
+            co_return;
+          }
           if (home.pressure.resetting() || invalidCopy) {
             const auto* root = closingRoot();
             // Keep an authenticated event on its home while the exact tree or
@@ -12961,7 +13220,7 @@ public:
             // that turn after installing the waiter, even if no other event arrives.
             if (invalidCopy && !home.pressure.resetting()) server.wake(found->second->wake);
           } else if (auto admission = server.durableAdmission->queueForHome(
-                         route.key, route.open, state.durableHome, bytes, deadline, now, true, database, true);
+                         route.key, route.open, state.durableHome, bytes, deadline, now, tree == 0, database, true);
                      !admission.ticket) {
             if (admission.status == Admission::Status::OVERLOADED) {
               const auto reason = admission.refusal != nullptr ? admission.refusal : "";
@@ -12997,6 +13256,10 @@ public:
               refuse(Refusal::LEASE_EXPIRED);
               co_return;
             } else {
+              if (tree) {
+                refuse(Refusal::FENCED);
+                co_return;
+              }
               // Idle retirement and resource resets fence this tree during teardown.
               // Keep the open on its current home while that exact tree settles.
               auto* root = closingRoot();
@@ -13011,6 +13274,11 @@ public:
               admissionReady = root->availability->ready.addBranch();
             }
           } else {
+            if (tree && admission.ticket->tree != tree) {
+              KJ_ASSERT(server.durableAdmission->refuseWaiting(*admission.ticket, false));
+              refuse(Refusal::FENCED);
+              co_return;
+            }
             const auto placementBinding = database && admission.needsHome && binding ? binding->id : 0;
             const char* placementRefusal = nullptr;
             const auto placement = server.reserveDurableHome(
@@ -13117,17 +13385,48 @@ public:
       reserved.reset();
       KJ_ASSERT(state.durableAttempts[ticket.tree].emplace(ticket.event, scope).second);
       if (sql) scope->sqlCancellation = server.sqlCancellations.track(budgetTicket, attempt);
-      auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->completion->background,
-          std::move(route), ticket, scope, kj::mv(document), kj::mv(props), kj::mv(budget), kj::none, record->start));
+      kj::Own<WorkerInterface> entry;
       const auto prepareBy = waitingThroughReset ? recoveryBy : deadline;
       const auto liveNow = Admission::Clock::now();
       const auto expires = threaded::executionDeadline(
           prepareBy, liveNow, kj::systemPreciseMonotonicClock().now());
       auto& timer = state.io.provider->getTimer();
-      preparation = timer.timeoutAt(expires, kj::mv(preparation));
       try {
-        dispatcher = co_await kj::mv(preparation).exclusiveJoin(revocation->whenRevoked()
-            .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
+        if (tree) {
+          // Queue in exactly the same mailbox. Never reopen the actor or
+          // adopt sockets here. A stale receiver is a pre-entry fence.
+          validateDurableDescriptor(input, route);
+          auto ordered = scope->preparing.wrap(server.admitDurableEvent(state, route, ticket, false));
+          co_await timer.timeoutAt(expires, kj::mv(ordered)).exclusiveJoin(revocation->whenRevoked());
+          auto* root = activeRoot();
+          if (!root || state.ownerDraining || residentTenantObject(state, input, route) != residentInstance) {
+            refuse(Refusal::FENCED);
+            co_return;
+          }
+          if (server.executionDraining.load(std::memory_order_acquire)) {
+            refuse(Refusal::RETIRING);
+            co_return;
+          }
+          auto slot = state.durableSlot;
+          if (slot->limits->memoryState->load() == LimitCause::MEMORY) {
+            refuse(Refusal::UNAVAILABLE);
+            co_return;
+          }
+          if ((server.durableLog && !server.durableLog->ready()) || refuseDurableWalOpenForTest()) {
+            refuse(Refusal::WAL_UNAVAILABLE);
+            co_return;
+          }
+          auto credit = server.prepareSlot(slot, true);
+          entry = prepareInvocation(state, work->completion->background, server, slot, input,
+              document->original, kj::mv(budget), Frankenvalue(), std::move(credit), nullptr,
+              endpoint.nodeOwner, kj::refcounted<RequestObserver>(), kj::addRef(*root->actor),
+              kj::none, {}).entry;
+        } else {
+          auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->completion->background,
+              std::move(route), ticket, scope, kj::mv(document), kj::mv(props), kj::mv(budget), kj::none, record->start));
+          dispatcher = co_await timer.timeoutAt(expires, kj::mv(preparation)).exclusiveJoin(revocation->whenRevoked()
+              .then([]() -> rpc::EventDispatcher::Client { KJ_FAIL_REQUIRE("execution cancellation resolved"); }));
+        }
       } catch (const kj::Exception& error) {
         // The event dispatcher has not left the owner. These internal
         // failures prove that the application handler cannot have started.
@@ -13162,6 +13461,47 @@ public:
       }
       budgetAccepted = budgetTicket != 0;
       confirmedInstance = record->start->residentInstance;
+      if (tree) {
+        if (record->start->canceled || preparedAt >= deadline) {
+          refuse(Refusal::LEASE_EXPIRED);
+          co_return;
+        }
+        // Point of no return. No error from here can produce a retryable
+        // receipt, including a lost response or a synchronous user error.
+        auto retained = kj::refcounted<DispatchExports>(kj::mv(work));
+        DurableResponseMark mark([&server = server, &state = state, ticket,
+                                     execution = record->start](auto completed) {
+          return server.markDurableResponse(state, ticket, completed, execution.get());
+        });
+        auto started = startDeliveredOperation(state, kj::mv(entry), kj::mv(mark),
+            record->start, delivery.getAction());
+        auto prepared = result.initPrepared();
+        prepared.setBudgetAccepted(true);
+        prepared.setResidentInstance(confirmedInstance);
+        prepared.setObjectTree(tree);
+        KJ_IF_SOME(http, started.http) {
+          auto live = capnp::membrane(kj::mv(http), retained->addRef());
+          prepared.setHttp(capnp::membrane(kj::mv(live), kj::mv(revocation)));
+        } else {
+          auto js = retained->jsPolicy();
+          auto publishJs = [&](auto client) {
+            client = capnp::membrane(kj::mv(client), js->addRef());
+            client = capnp::membrane(kj::mv(client), revocation->addRef());
+            if (values.get()) client = capnp::membrane(kj::mv(client), values->addRef());
+            return client;
+          };
+          prepared.setMethod(publishJs(kj::mv(KJ_REQUIRE_NONNULL(started.method))));
+          prepared.setSession(publishJs(kj::mv(KJ_REQUIRE_NONNULL(started.session))));
+        }
+        co_return;
+      }
+      if (confirmedInstance) {
+        auto root = state.durableRoots.find(ticket.tree);
+        if (root != state.durableRoots.end() && acceptsObjectAction(root->second, !!state.wal)) {
+          if (!receivers) receivers = std::make_unique<ObjectReceivers>();
+          if (receivers->remember(ticket.tree, state)) confirmedTree = ticket.tree;
+        }
+      }
     }
     auto prepared = result.initPrepared();
     // Either grant has the same lifetime, cancellation and value boundaries.
@@ -13182,6 +13522,7 @@ public:
       prepared.setDispatcher(publish(kj::mv(dispatcher)));
     }
     prepared.setBudgetAccepted(budgetAccepted);
+    prepared.setObjectTree(confirmedTree);
     if (confirmedInstance != 0) prepared.setResidentInstance(confirmedInstance);
   }
 
@@ -13233,6 +13574,7 @@ private:
   std::shared_ptr<ExecutionAttemptRegistry> attempts = std::make_shared<ExecutionAttemptRegistry>();
   std::shared_ptr<coworkerd::native::BulkTransport> bulk;
   kj::Own<ExecutionTransportCredit> firstOrdinaryOpen;
+  std::unique_ptr<ObjectReceivers> receivers;
   uint64_t lastSequence = 0;
   bool observingDrain = false;
 };

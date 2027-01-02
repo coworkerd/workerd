@@ -231,6 +231,26 @@ enum NativeResource @0xb0015c042e8fab25 {
   residentObjects @7;
 }
 
+struct PeerHeader {
+  name @0 :Text;
+  value @1 :Text;
+}
+
+struct ShortHttpRequest {
+  url @0 :Text;
+  headers @1 :List(PeerHeader);
+}
+
+
+# A bounded first operation, never a lease or a reference to a prior event.
+# Results that require an external pusher wait for the original caller.
+struct NativeObjectAction @0xc4e220ca15d778e9 {
+  union {
+    get @0 :ShortHttpRequest;
+    method @1 :Worker.JsRpcTarget.CallParams;
+  }
+}
+
 struct NativeExecutionOpenResult @0x869a06fd588662bc {
   attempt @0 :NativeExecutionAttempt;
   union {
@@ -246,6 +266,12 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       http @8 :import "/capnp/compat/http-over-capnp.capnp".HttpService;
       # Both ends of this socket offer can deliver a complete message directly.
       directMessages @9 :Bool;
+      # Only this exact authenticated session and resident root install
+      # a nonzero receiver. A deliver response returns the running result,
+      # not a dispatcher or permission to execute a second operation.
+      objectTree @10 :UInt64;
+      method @11 :Worker.JsRpcTarget;
+      session @12 :Worker.JsRpcSession;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
@@ -291,6 +317,12 @@ interface NativeExecutionSession @0xab2cb2ee744535f9 {
   # Installed once per session. The child calls the observer after fencing opens.
   # The response confirms that the observer acknowledged the notification.
   observeDrain @2 (observer :NativeExecutionDrainObserver) -> () $Cxx.allowCancellation;
+  # A zero objectTree in an open receipt means no support. Never probe by
+  # executing an operation. Only an authenticated pre-entry refusal permits
+  # reselection. The same attempt sequence, budget and cancellation apply.
+  deliver @3 (attempt :NativeExecutionAttempt, cfBlobJson :Text, budgetTicket :UInt64,
+              residentInstance :UInt64, objectTree :UInt64, action :NativeObjectAction)
+      -> (result :NativeExecutionOpenResult) $Cxx.allowCancellation;
 }
 
 interface NativeExecutionDrainObserver @0xdbb3f96b35a336ee {

@@ -13448,6 +13448,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     KJ_CONTEXT(selection.date, selection.flag);
     // DispatchExports can settle on ThreadState's event loop during teardown. Keep the
     // server alive until that loop and all of its queued callbacks have been destroyed.
+    kj::AutoCloseFd manager(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
     std::unique_ptr<ThreadedServer> serverStorage;
     ThreadState state;
     state.durableHome = 1;
@@ -13461,10 +13462,11 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     kj::HttpServer sourceServer(timer, *state.headers, sourceService);
     auto listening = sourceServer.listenHttp(*listener).eagerlyEvaluate(nullptr);
     auto sourceAddress = kj::str("127.0.0.1:", listener->getPort());
-    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", -1,
+    serverStorage.reset(new ThreadedServer{1, sourceAddress.cStr(), "d0:1", manager.get(),
       kj::newInMemoryDirectory(kj::nullClock()), {}, &initializeV8()});
     auto& server = *serverStorage;
     server.ready = true;
+    server.managerWake = manager.get();
     auto home = std::make_unique<ThreadedServer::Thread>();
     kj::AutoCloseFd homeWake(home->wake);
     home->homeId = 1;
@@ -13478,9 +13480,9 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
     auto loadFields = kj::str(R"("mainModule":"index.js",)", compatibilityFields(selection),
         R"("variables":[{"name":"LABEL","type":"text","value":"loaded"}],)");
-    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+    uint64_t tree = 0;
+    auto fill = [&](auto& request, uint64_t sequence, uint64_t instance, kj::StringPtr version) {
       auto invocation = kj::str("registry-", sequence);
-      auto request = session.openRequest();
       auto attempt = request.initAttempt();
       endpoint.write(attempt.initEndpoint());
       attempt.setInvocationId(invocation);
@@ -13499,6 +13501,10 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
           namespaceId.c_str(), R"(","generation":"1","dataEpoch":"1","shardEpoch":"1","openId":"1",
           "definition":"definition","className":"Store","invocationId":")", invocation,
           R"(","expiresMonotonicNs":")", nowNs() + 5'000'000'000, "\"}}"));
+    };
+    auto open = [&](uint64_t sequence, uint64_t instance, kj::StringPtr version) {
+      auto request = session.openRequest();
+      fill(request, sequence, instance, version);
       return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
     };
     auto deliver = [&](uint64_t sequence, uint64_t instance, uint64_t deliveries) {
@@ -13508,6 +13514,8 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         const auto result = reply.getResult();
         KJ_REQUIRE(result.isPrepared());
         confirmed = result.getPrepared().getResidentInstance();
+        tree = result.getPrepared().getObjectTree();
+        KJ_REQUIRE(tree != 0);
         KJ_REQUIRE(confirmed != 0 && state.durableSlot != nullptr && confirmed == state.durableSlot->instance);
         auto dispatcher = result.getPrepared().getDispatcher();
         auto service = dispatcher.getHttpServiceRequest().send().wait(wait).getHttp();
@@ -13541,6 +13549,38 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
     // A legacy sender can still supply the complete environment. Neither rejected open ran
     // the handler, replaced its actor, or changed which environment the copy sees.
     KJ_EXPECT(deliver(5, 0, 3) == instance);
+    auto send = [&](auto& channel, uint64_t sequence, uint64_t address) {
+      auto request = channel.deliverRequest();
+      fill(request, sequence, instance, "v1");
+      request.setObjectTree(address);
+      request.setBudgetTicket(sequence);
+      request.initAction().initGet().setUrl("http://test/object");
+      return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
+    };
+    // Knowing the ID alone on a different registration cannot address an actor.
+    threaded::rpc::NativeExecutionSession::Client other = kj::heap<RegisteredExecutionBootstrap>(
+        server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
+    for (uint64_t seq: {6, 7}) {
+      auto reply = seq == 6 ? send(other, seq, tree) : send(session, seq, tree + 1);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isRefused());
+      KJ_EXPECT(result.getRefused().getReason() == threaded::rpc::NativeExecutionRefusal::FENCED);
+    }
+    {
+      auto reply = send(session, 8, tree);
+      auto result = reply.getResult();
+      KJ_REQUIRE(result.isPrepared());
+      auto prepared = result.getPrepared();
+      KJ_EXPECT(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
+          prepared.hasHttp() && !prepared.hasDispatcher());
+      // No consumer has requested the response. The actual operation must
+      // already have entered the application. Drop the receipt unclaimed.
+      timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
+    }
+    wait.poll();
+    KJ_EXPECT(deliver(9, instance, 5) == instance);
+    KJ_EXPECT(server.budgetReleases.size() == 1 && server.budgetReleases.front() == 8);
+    KJ_EXPECT(server.durableAdmission->state().active == 0 && server.durableAdmission->state().waiting == 0);
     KJ_EXPECT(sourceService.fetches == 1);
   }
 }
