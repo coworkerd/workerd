@@ -6207,8 +6207,8 @@ KJ_TEST("a dispatched JS session returns the caller's own stream and releases it
 KJ_TEST("delivered GET and JS receipts confirm settlement only after the last real owner") {
   ThreadState state;
   auto& wait = state.io.waitScope;
-  enum class Mode { IDLE, BACKGROUND, REVOKED };
-  for (auto mode: {Mode::IDLE, Mode::BACKGROUND, Mode::REVOKED}) {
+  enum class Mode { IDLE, BACKGROUND, REVOKED, DELEGATED };
+  for (auto mode: {Mode::IDLE, Mode::BACKGROUND, Mode::REVOKED, Mode::DELEGATED}) {
     KJ_CONTEXT(static_cast<int>(mode));
     uint settled = 0;
     auto registry = std::make_shared<ExecutionAttemptRegistry>();
@@ -6252,6 +6252,11 @@ KJ_TEST("delivered GET and JS receipts confirm settlement only after the last re
       wait.poll();
       KJ_EXPECT(settled == 0 && registry->contains(12));
       tail.fulfiller->fulfill();
+    } else if (mode == Mode::DELEGATED) {
+      // A child can still own caller cancellation on the node even after
+      // this event's local background queue and budget have emptied.
+      record->start->delegated = true;
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
     } else {
       record->abort->cancel(KJ_EXCEPTION(DISCONNECTED, "delivery revoked"));
       KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));

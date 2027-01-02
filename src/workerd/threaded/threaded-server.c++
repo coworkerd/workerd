@@ -3764,6 +3764,9 @@ struct ExecutionStart {
   bool began = false;
   bool canceled = false;
   bool holdAnsweredForTest = false;
+  // A child's response can precede its own waitUntil and lease release.
+  // Only the node can observe the last such release.
+  bool delegated = false;
   kj::Maybe<kj::Function<void()>> detachDurableForeground;
   void begin() {
     KJ_REQUIRE(!canceled, "native execution attempt was canceled before execution");
@@ -10222,6 +10225,10 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
   ThreadedServer &server;
   std::shared_ptr<Slot> slot;
   std::weak_ptr<void> budgetLifetime;
+  std::weak_ptr<ExecutionStart> delivery;
+  void noteChild() const {
+    if (auto start = delivery.lock()) start->delegated = true;
+  }
   const uint64_t nodeOwner;
   uint64_t sequence = 0;
   // Permits and active waiters own the queue. A quiet connection has
@@ -10376,7 +10383,10 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
         "}");
     return envelope(selfTarget(), "", false, kj::mv(object));
   }
-  uint64_t bindingNodeOwner() const {
+  // Runs before a child can suspend or escape this event. Captured channels
+  // can be used from a later event, so cover the governing event as well.
+  uint64_t beginChild() const {
+    noteChild();
     if (state.durableHome == 0) return nodeOwner;
     KJ_IF_SOME(context, IoContext::tryCurrent()) {
       const auto outgoing = context.getActorOutgoingContext();
@@ -10387,6 +10397,7 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
         auto* event = dynamic_cast<Channels*>(&factory);
         KJ_REQUIRE(event != nullptr && event->slot == slot && &event->state == &state,
             "actor binding event belongs to a different home");
+        event->noteChild();
         return event->nodeOwner;
       }
     }
@@ -10395,9 +10406,10 @@ struct Channels final: IoChannelFactory, ConsoleLogSink {
 
   kj::Promise<kj::Own<WorkerInterface>> queuedRequest(
       bool egress, kj::String descriptor, PropsMessage props = {}, bool directObject = false) {
-    // Latch the governing event's route before admission can suspend this call.
+    // Egress already selected the governing event's channels in startRequest.
+    if (egress) noteChild();
     auto bindingAddress =
-        egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(bindingNodeOwner()));
+        egress ? kj::str("") : kj::str(server.bindingAddresses.forOwner(beginChild()));
     uint64_t bytes = sizeof(SubrequestPermit) + sizeof(SubrequestWorker) +
         descriptor.size() + bindingAddress.size();
     kj::Own<DirectBindingGet> direct;
@@ -11077,7 +11089,8 @@ PreparedInvocation prepareInvocation(ThreadState &state,
     kj::Maybe<kj::Own<Worker::Actor>> actor = kj::none,
     kj::Maybe<kj::StringPtr> localActorClass = kj::none,
     std::shared_ptr<SqlExecutionBudget> sqlDeadline = {},
-    bool ingressHttp = false, PlanCall* planned=nullptr) {
+    bool ingressHttp = false, PlanCall* planned=nullptr,
+    std::weak_ptr<ExecutionStart> delivery = {}) {
   const bool plainPlan=planned && raw.size()==0;
   auto outboundEnvironment = plainPlan ? kj::Maybe<OutboundPolicyEnvironment>(kj::none)
                                        : readOutboundPolicyEnvironment(input);
@@ -11136,6 +11149,7 @@ PreparedInvocation prepareInvocation(ThreadState &state,
   auto& identity=parts.identity;
   auto& channels=parts.channels;
   channels->budgetLifetime = budgetLifetime;
+  channels->delivery = std::move(delivery);
   const auto retained = channels->document.retainedBytes();
   const auto released = raw.size() > retained ? raw.size() - retained : 0;
   // Native HTTP ingress only consumes console logs. Request tracking and metering use
@@ -11984,7 +11998,7 @@ kj::Own<WorkerInterface> LocalFacet::startRequest(IoChannelFactory::SubrequestMe
   KJ_REQUIRE(tree->slot.lock() == channels.slot, "facet request must stay on the original home");
   return newPromisedWorkerInterface(
       open(kj::str(channels.document.original), kj::heap<Invocation>(*this),
-          channels.budgetLifetime.lock(), channels.bindingNodeOwner()));
+          channels.budgetLifetime.lock(), channels.beginChild()));
 }
 
 kj::Promise<void> LocalFacet::initialize(kj::String descriptor) {
@@ -12891,6 +12905,7 @@ public:
     if (work.get() == nullptr || isShared() || socket.get() != nullptr ||
         work->backgroundLifetime != BackgroundLifetime::ACTOR || !work->registry ||
         !work->start->began || work->start->canceled || work->start->holdAnsweredForTest ||
+        work->start->delegated ||
         work->completion->state.stopping || work->completion->settle == kj::none ||
         !work->completion->background.isEmpty() || revocation.revoked() || !budget.expired()) {
       return false;
@@ -14007,7 +14022,7 @@ public:
           entry = prepareInvocation(state, work->completion->background, server, slot, input,
               document->original, kj::mv(budget), Frankenvalue(), std::move(credit), nullptr,
               endpoint.nodeOwner, kj::refcounted<RequestObserver>(), kj::addRef(*root->actor),
-              kj::none, {}).entry;
+              kj::none, {}, false, nullptr, record->start).entry;
         } else {
           auto preparation = scope->preparing.wrap(prepareDurableAttempt(server, state, work->completion->background,
               std::move(route), ticket, scope, kj::mv(document), kj::mv(props), kj::mv(budget), kj::none, record->start));
