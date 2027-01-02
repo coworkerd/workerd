@@ -2767,6 +2767,72 @@ KJ_TEST("SQLite conflict rollback blocks later writes until the platform transac
   KJ_EXPECT(db.run("SELECT sum(id) FROM ledger").getInt(0) == 4);
 }
 
+KJ_TEST("SQLite reports an oversized row after rolling back a platform savepoint") {
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::WalTransactionLimit limit(1024 * 1024);
+  SqliteDatabase::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+  int rollbacks = 0;
+  SqliteDatabase db(vfs, kj::Path({"db"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  db.run("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; "
+         "CREATE TABLE ledger(id INTEGER PRIMARY KEY, a BLOB, b BLOB)");
+  limit.setPageSize(4096);
+  auto wal = dir->openFile(kj::Path({"db-wal"}));
+  auto before = wal->readAllBytes();
+
+  for (bool batch: {false, true}) {
+    limit.begin();
+    db.run("SAVEPOINT ledger");
+    db.onRollback([&] { ++rollbacks; });
+    if (batch) {
+      db.run("INSERT INTO ledger VALUES (2, zeroblob(65536), NULL)");
+      auto memoryScope = db.enterMemoryScope();
+      KJ_REQUIRE(sqlite3_db_cacheflush(db) == SQLITE_OK);
+      KJ_ASSERT(wal->stat().size > before.size());
+    }
+    // Both values fit separately. SQLite rejects the assembled row and drops the savepoint.
+    KJ_EXPECT_THROW_MESSAGE("SQLITE_TOOBIG",
+        db.run("INSERT INTO ledger VALUES (4, zeroblob(?1), zeroblob(?1))",
+            SqliteDatabase::MAX_ROW_LENGTH / 2 + 1));
+    KJ_ASSERT(sqlite3_get_autocommit(db));
+    KJ_EXPECT(!db.observedCriticalError());
+    KJ_EXPECT(limit.isRefusingWrites() && !limit.wasRefused() && !limit.wasMemoryRefused());
+    KJ_EXPECT_THROW_MESSAGE(
+        "database or disk is full", db.run("INSERT INTO ledger(id) VALUES (99)"));
+    db.rollbackWalTransaction();
+    limit.end(db, /*rolledBack=*/true);
+    KJ_EXPECT(rollbacks == (batch ? 2 : 1));
+    KJ_EXPECT(wal->readAllBytes() == before.asPtr());
+    KJ_EXPECT(db.run("SELECT count(*) FROM ledger").getInt(0) == 0);
+  }
+
+  limit.begin();
+  db.run("SAVEPOINT ledger; INSERT INTO ledger(id) VALUES (3); RELEASE ledger");
+  limit.end(db);
+  KJ_EXPECT(db.run("SELECT id FROM ledger").getInt(0) == 3);
+}
+
+KJ_TEST("SQLite still flags an oversized row that destroys an enclosing transaction") {
+  for (auto outer: {"BEGIN"_kj, "SAVEPOINT outer_txn"_kj}) {
+    auto dir = kj::newInMemoryDirectory(kj::nullClock());
+    SqliteDatabase::WalTransactionLimit limit(1024 * 1024);
+    SqliteDatabase::Vfs vfs(*dir, {.walTransactionLimit = &limit});
+    SqliteDatabase db(vfs, kj::Path({"db"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    db.run("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; CREATE TABLE t(a BLOB, b BLOB)");
+    limit.setPageSize(4096);
+    db.run({.regulator = SqliteDatabase::TRUSTED}, outer);
+    limit.begin();
+    KJ_DEFER(limit.abandon(db));
+    db.run("SAVEPOINT inner_txn");
+    KJ_EXPECT_THROW_MESSAGE("SQLITE_TOOBIG",
+        db.run("INSERT INTO t VALUES (zeroblob(?1), zeroblob(?1))",
+            SqliteDatabase::MAX_ROW_LENGTH / 2 + 1));
+    KJ_ASSERT(sqlite3_get_autocommit(db));
+    KJ_EXPECT(db.observedCriticalError());
+    db.rollbackWalTransaction();
+    limit.end(db, /*rolledBack=*/true);
+  }
+}
+
 KJ_TEST("SQLite meters materialized columns and accounts for open connections independently") {
   static constexpr size_t capacity = 512 * 1024;
   auto dir = kj::newInMemoryDirectory(kj::nullClock());

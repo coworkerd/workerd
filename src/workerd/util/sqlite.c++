@@ -1269,6 +1269,11 @@ void SqliteDatabase::handleCriticalError(int code,
   }
   if (platformTransaction && !savepoints.empty()) {
     limit->noteStatementRollback();
+    // The platform owns the outer savepoint and will settle the rollback before reporting
+    // the row-size error. A nested rollback could also have destroyed a caller's transaction.
+    if (platformCanSettle && code == SQLITE_TOOBIG && !inTransaction && savepoints.size() == 1) {
+      return;
+    }
   }
   // The platform rolls back and settles a conflict clause itself. A standalone
   // WAL writer must restore its caches before its next proposal.
@@ -1280,8 +1285,8 @@ void SqliteDatabase::handleCriticalError(int code,
     }
   }
 
-  // Any other unexpected return to autocommit, including SQLITE_TOOBIG, loses
-  // the entire transaction. Fail output even if the application catches the error.
+  // Any other unexpected return to autocommit loses the entire transaction. Fail output even
+  // if the application catches the error.
   criticalErrorOccurred = true;
   KJ_IF_SOME(cb, onCriticalErrorCallback) {
     if (budgetInterrupted && maybeException == kj::none) {
