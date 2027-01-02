@@ -12877,7 +12877,31 @@ public:
   kj::Own<capnp::MembranePolicy> addRef() override { return kj::addRef(*this); }
   capnp::Capability::Client importExternal(capnp::Capability::Client external) override { return external; }
 
+  // An actor enqueues its incoming-request drain even when waitUntil is
+  // empty. Give already-ready cleanup a turn, never wait for a live task.
+  bool needsDrainTurn() {
+    return work.get() != nullptr && work->completion.get() != nullptr &&
+        !work->completion->state.stopping && !work->completion->background.isEmpty();
+  }
+
+  // Called only from the delivery continuation after destroying the real
+  // handler/session. A false result leaves the usual asynchronous drain in
+  // charge. A true result means both settlement and registry removal ran.
+  bool finishIfIdle(const ExecutionRevocation& revocation, const std::weak_ptr<void>& budget) {
+    if (work.get() == nullptr || isShared() || socket.get() != nullptr ||
+        work->backgroundLifetime != BackgroundLifetime::ACTOR || !work->registry ||
+        !work->start->began || work->start->canceled || work->start->holdAnsweredForTest ||
+        work->completion->state.stopping || work->completion->settle == kj::none ||
+        !work->completion->background.isEmpty() || revocation.revoked() || !budget.expired()) {
+      return false;
+    }
+    work->start->exports = nullptr;
+    work = nullptr;
+    return true;
+  }
+
   ~DispatchExports() noexcept(false) {
+    if (work.get() == nullptr) return;
     work->start->exports = nullptr;
     // After a confirmed handoff the socket has its own cancellation sources.
     // Retire this attempt now. A late HTTP cancel can only return UNKNOWN.
@@ -13674,6 +13698,9 @@ public:
       };
       KJ_DEFER(releaseHome());
       auto budget = server.retainDurableBudget(budgetTicket);
+      // A nested operation can own the budget beyond the initial event.
+      std::weak_ptr<void> deliveredBudget;
+      if (tree) deliveredBudget = budget;
       auto scope = std::make_shared<DurableAttemptScope>();
       scope->revoke = [abort = record->abort](const kj::Exception& reason) { abort->cancel(reason); };
       std::optional<Admission::Ticket> reserved;
@@ -14050,6 +14077,9 @@ public:
           if (inlineGet && (co_await started.http->tryInline(timer, cutoff, *revocation)) &&
               !revocation->revoked()) {
             started.http->writeValue(prepared.initHttpValue());
+            started.http = nullptr;
+            if (retained->needsDrainTurn()) co_await kj::yield();
+            prepared.setSettled(retained->finishIfIdle(*revocation, deliveredBudget));
             co_return;
           }
           auto http = state.http.kjToCapnp(kj::mv(started.http));
@@ -14068,6 +14098,9 @@ public:
             // actor's waitUntil tasks and owns the original budget ticket.
             started.method = nullptr;
             started.session = kj::none;
+            replyCredit = nullptr;
+            if (retained->needsDrainTurn()) co_await kj::yield();
+            prepared.setSettled(retained->finishIfIdle(*revocation, deliveredBudget));
             co_return;
           }
           auto js = retained->jsPolicy(kj::mv(replyCredit));

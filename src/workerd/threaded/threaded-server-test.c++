@@ -6204,6 +6204,64 @@ KJ_TEST("a dispatched JS session returns the caller's own stream and releases it
   KJ_EXPECT(released == 1);
 }
 
+KJ_TEST("delivered GET and JS receipts confirm settlement only after the last real owner") {
+  ThreadState state;
+  auto& wait = state.io.waitScope;
+  enum class Mode { IDLE, BACKGROUND, REVOKED };
+  for (auto mode: {Mode::IDLE, Mode::BACKGROUND, Mode::REVOKED}) {
+    KJ_CONTEXT(static_cast<int>(mode));
+    uint settled = 0;
+    auto registry = std::make_shared<ExecutionAttemptRegistry>();
+    auto record = std::make_shared<ExecutionAttemptRecord>("delivered");
+    registry->emplace(12, record);
+    auto work = kj::heap<ExecutionAttemptResources>(state);
+    work->registry = registry;
+    work->sequence = 12;
+    work->start = record->start;
+    work->start->begin();
+    work->backgroundLifetime = BackgroundLifetime::ACTOR;
+    work->completion->settle = [&] { ++settled; };
+    auto& tasks = work->completion->background;
+    auto retained = kj::refcounted<DispatchExports>(kj::mv(work));
+    auto revocation = kj::refcounted<ExecutionRevocation>(std::make_shared<ExecutionAbort>(), record->abort);
+    auto nested = std::make_shared<int>(0);
+    std::weak_ptr<void> budget = nested;
+    auto finish = [&] { return retained->finishIfIdle(*revocation, budget); };
+    KJ_EXPECT(!finish());
+    nested.reset();
+    auto another = retained->addRef();
+    KJ_EXPECT(!finish());
+    another = nullptr;
+    record->start->holdAnsweredForTest = true;
+    KJ_EXPECT(!finish());
+    record->start->holdAnsweredForTest = false;
+    KJ_EXPECT(settled == 0 && registry->contains(12));
+    if (mode == Mode::IDLE) {
+      tasks.add(kj::READY_NOW);
+      KJ_EXPECT(retained->needsDrainTurn() && !finish());
+      kj::yield().wait(wait);
+      KJ_EXPECT(!retained->needsDrainTurn());
+      KJ_EXPECT(finish() && settled == 1 && registry->empty());
+      KJ_EXPECT(record->start->exports == nullptr && !finish());
+    } else if (mode == Mode::BACKGROUND) {
+      auto tail = kj::newPromiseAndFulfiller<void>();
+      tasks.add(kj::mv(tail.promise));
+      kj::yield().wait(wait);
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
+      retained = nullptr;
+      wait.poll();
+      KJ_EXPECT(settled == 0 && registry->contains(12));
+      tail.fulfiller->fulfill();
+    } else {
+      record->abort->cancel(KJ_EXCEPTION(DISCONNECTED, "delivery revoked"));
+      KJ_EXPECT(!finish() && settled == 0 && registry->contains(12));
+    }
+    retained = nullptr;
+    wait.poll();
+    KJ_EXPECT(settled == 1 && registry->empty());
+  }
+}
+
 KJ_TEST("delivered JS primitive hint preserves the workerd CallResults layout") {
   // A new upstream field must be reconciled with the private transport
   // view, even if both structures still occupy the same number of words.
@@ -13932,6 +13990,14 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       request.initAction().initGet().setUrl("http://test/object");
       return timer.timeoutAfter(2 * kj::SECONDS, request.send().dropPipeline()).wait(wait);
     };
+    auto checkSettled = [&](auto result, uint64_t sequence) {
+      KJ_EXPECT(result.getPrepared().getSettled());
+      KJ_EXPECT(std::count(server.budgetReleases.begin(), server.budgetReleases.end(), sequence) == 1);
+      auto cancel = session.cancelRequest();
+      cancel.setAttempt(result.getAttempt());
+      auto reply = timer.timeoutAfter(2 * kj::SECONDS, cancel.send().dropPipeline()).wait(wait);
+      KJ_EXPECT(reply.getDisposition() == threaded::rpc::NativeExecutionCancelDisposition::UNKNOWN);
+    };
     // Knowing the ID alone on a different registration cannot address an actor.
     threaded::rpc::NativeExecutionSession::Client other = kj::heap<RegisteredExecutionBootstrap>(
         server, state, nullptr, endpoint, std::make_shared<ExecutionAbort>());
@@ -13947,7 +14013,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       KJ_REQUIRE(result.isPrepared());
       auto prepared = result.getPrepared();
       KJ_EXPECT(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
-          prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher());
+          prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher() && !prepared.getSettled());
       // No consumer has requested the response. The actual operation must
       // already have entered the application. Drop the receipt unclaimed.
       timer.afterDelay(10 * kj::MILLISECONDS).wait(wait);
@@ -13965,7 +14031,9 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       if (prepared.hasHttpValue()) {
         auto value = prepared.getHttpValue();
         KJ_EXPECT(value.getStatus() == 200 && value.getBody().asChars() == expected.asArray());
+        checkSettled(reply.getResult(), 10);
       } else {
+        KJ_EXPECT(!prepared.getSettled());
         // The real worker can exceed the cutoff on a slow test host.
         auto http = state.http.capnpToKj(prepared.getHttp());
         auto client = kj::newHttpClient(*http);
@@ -14007,7 +14075,7 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
       auto prepared = reply.getResult().getPrepared();
       KJ_REQUIRE(prepared.getBudgetAccepted() && prepared.getObjectTree() == tree &&
           prepared.hasSession() && prepared.hasMethod() != prepared.hasMethodValue() &&
-          !prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher());
+          !prepared.hasHttp() && !prepared.hasHttpValue() && !prepared.hasDispatcher() && !prepared.getSettled());
       if (prepared.hasMethodValue()) {
         KJ_REQUIRE(inlineMethod);
         follow(prepared.getMethodValue());
@@ -14039,8 +14107,14 @@ KJ_TEST("a Durable Object class loads in a durable home on both registries") {
         auto value = prepared.getMethodValue();
         KJ_EXPECT(primitive(value) && value.getResult().getV8Serialized().size() > 0);
         KJ_EXPECT(value.hasCallPipeline() == (sequence == 15) && prepared.hasSession() == (sequence == 15));
-        if (sequence == 16) KJ_EXPECT(reply.getResult().totalSize().capCount == 0);
+        if (sequence == 16) {
+          KJ_EXPECT(reply.getResult().totalSize().capCount == 0);
+          checkSettled(reply.getResult(), sequence);
+        } else {
+          KJ_EXPECT(!prepared.getSettled());
+        }
       } else {
+        KJ_EXPECT(!prepared.getSettled());
         // A busy worker may exceed the inline cutoff. Its original method
         // and session must still be usable regardless of the offer.
         KJ_REQUIRE(prepared.hasSession());

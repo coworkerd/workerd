@@ -308,6 +308,10 @@ struct NativeExecutionOpenResult @0x869a06fd588662bc {
       # of method. Only an opted-in primitive may omit both the result
       # pipeline and the session. All other results keep both live.
       methodValue @16 :Worker.JsRpcTarget.CallResults;
+      # Only a completed GET or a primitive without exported capabilities
+      # may confirm its attempt, background work and local budget are done.
+      # The normal budget return still travels on its original channel.
+      settled @17 :Bool = false;
     }
     refused :group {
       reason @4 :NativeExecutionRefusal;
